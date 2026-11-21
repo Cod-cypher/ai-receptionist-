@@ -11,9 +11,14 @@
  *
  * For working out why a scenario fails, or what a real call would sound like,
  * without dialling. Uses the same settings as a live call (.env).
+ *
+ * With CALL_JOURNAL_DIR set, the run also leaves the gateway's journal of the
+ * call in that directory, as a benchmark run does (see realtime-eval.ts).
  */
 
 import '../../database/load-env';
+import { existsSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 import { createCallJudge } from '../judgment/judgment.module';
 import { OpenAiTtsProvider } from '../tts/openai-tts.provider';
@@ -21,6 +26,8 @@ import { formatEvent } from '../../call-session/trace-format';
 import { runCall, type HarnessOptions } from './eval/harness';
 import { SCENARIOS } from './eval/scenarios';
 import { scoreRun } from './eval/score';
+import type { JournalSink } from './journal/call-journal';
+import { FileJournalSink } from './journal/file-sink';
 import {
   readReasoningEffort,
   reasoningLabel,
@@ -28,6 +35,47 @@ import {
   type TurnDetectionMode,
   type TurnEagerness,
 } from './openai-realtime-conversation';
+
+/** How long the end of the run waits for its journal to be written. */
+const JOURNAL_WAIT_MS = 5_000;
+
+/**
+ * The journal of this run, when CALL_JOURNAL_DIR names a directory; null when
+ * it does not. Named as a benchmark run's is (scenario, run number, start
+ * time), since every eval call has the call id 'eval', and never deleted by
+ * age: the caller is synthetic.
+ */
+function runJournal(scenario: string) {
+  const setting = process.env.CALL_JOURNAL_DIR?.trim();
+  if (!setting) return null;
+  const dir = resolve(process.cwd(), setting);
+  let name: string | null = null;
+  let settled = false;
+  const files = new FileJournalSink(dir, {
+    fileName: (journal) => {
+      const at = new Date(journal.header.startedAt).toISOString().replace(/[:.]/g, '-');
+      name = `${scenario.replace(/[^A-Za-z0-9._-]/g, '_')}-run01-${at}.jsonl`;
+      return name;
+    },
+  });
+  const sink: JournalSink = {
+    write: async (journal) => {
+      await files.write(journal);
+      settled = true;
+    },
+  };
+  return {
+    dir,
+    sink,
+    /** The file's path once it is on disk; null if it was not written. The file sink logs why. */
+    async file(): Promise<string | null> {
+      const until = Date.now() + JOURNAL_WAIT_MS;
+      while (!settled && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+      const path = name ? join(dir, name) : null;
+      return path && existsSync(path) ? path : null;
+    },
+  };
+}
 
 async function main(): Promise<void> {
   const apiKey = process.env.OPENAI_API_KEY?.trim();
@@ -79,7 +127,8 @@ async function main(): Promise<void> {
     `${scenario.name} on ${options.model} (${options.turnDetection}, noise reduction ${options.noiseReduction}${reasoning ? `, ${reasoning}` : ''})\n`,
   );
 
-  const run = await runCall(options, scenario.lines);
+  const journal = runJournal(scenario.name);
+  const run = await runCall(journal ? { ...options, journalSink: journal.sink } : options, scenario.lines);
 
   for (const [i, turn] of run.turns.entries()) {
     console.log(`Turn ${i + 1}`);
@@ -117,6 +166,14 @@ async function main(): Promise<void> {
   const notes = failures.length - failed;
   console.log(`${failed === 0 ? 'Scored: pass' : `Scored: ${failed} failure(s)`}${notes > 0 ? `, ${notes} soft note(s)` : ''}`);
   for (const f of failures) console.log(`  [${f.category} · ${f.source}${f.soft ? ' · soft' : ''}] ${f.detail}`);
+  if (journal) {
+    const file = await journal.file();
+    console.log(
+      file
+        ? `Journals: 1 written, ${file}. Replay it with: npm run call:replay -- latest`
+        : `Journals: 0 written to ${journal.dir}: the gateway handed none over, or the file could not be written (see the log above).`,
+    );
+  }
   process.exit(0);
 }
 

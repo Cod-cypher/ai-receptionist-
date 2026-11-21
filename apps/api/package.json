@@ -19,6 +19,8 @@
     "realtime:eval": "tsx src/integrations/realtime/realtime-eval.ts",
     "realtime:explain": "tsx src/integrations/realtime/realtime-explain.ts",
     "call:trace": "tsx src/call-session/call-trace.cli.ts",
+    "call:replay": "tsx src/integrations/telephony/twilio/testing/call-replay.cli.ts",
+    "call:fuzz": "tsx src/integrations/telephony/twilio/testing/call-fuzz.cli.ts",
     "typesafe:check": "tsx src/integrations/judgment/typesafe-check.ts"
   },
   "dependencies": {

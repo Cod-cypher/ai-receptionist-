@@ -88,8 +88,15 @@ export class SpeechGauge {
    * known of the caller's level (the one that listens for the whole call).
    */
   feed(frame: Buffer, minVoicedRms = this.minVoicedRms): boolean {
-    const ms = frame.length / BYTES_PER_MS;
-    const rms = frameRms(frame);
+    return this.feedLevel(frameRms(frame), frame.length / BYTES_PER_MS, minVoicedRms);
+  }
+
+  /**
+   * The same, for a frame already measured: `rms` is its level and `ms` its
+   * length. The gateway measures each frame once and tells every gauge, and a
+   * call replayed from its journal has the levels and no audio.
+   */
+  feedLevel(rms: number, ms: number, minVoicedRms = this.minVoicedRms): boolean {
     const voiced = rms >= minVoicedRms && rms >= this.floor * FLOOR_RATIO;
 
     this.totalMs += ms;
@@ -120,7 +127,11 @@ export class VoiceLevel {
 
   /** One frame while the caller is speaking alone. Pauses between words are left out. */
   feed(frame: Buffer): void {
-    const rms = frameRms(frame);
+    this.feedLevel(frameRms(frame));
+  }
+
+  /** The same, for a frame already measured. */
+  feedLevel(rms: number): void {
     if (rms < QUIET_VOICED_RMS) return;
     this.levels.push(rms);
     if (this.levels.length > VOICE_HISTORY) this.levels.shift();

@@ -1,0 +1,1041 @@
+/**
+ * The playback ledger of a live call: one machine of the call kernel. Pure:
+ * `step(state, event)` gives the next state and what the shell must do about
+ * it. No sockets, no clock, no awaits, no logging, no buffers.
+ *
+ * What it keeps. Everything the receptionist says is an item: a message of
+ * the model's, or a recording the gateway plays (the greeting, a filler, the
+ * "Got it." ack). For each item the ledger knows how much audio has come from
+ * the model, how much has been sent to Twilio, and how much the caller has
+ * heard, which is what Twilio's `mark`s report. From those three numbers come
+ * the answers the rest of the call needs: is anything still playing, what did
+ * the caller hear of a reply that was cut off, where does a paused reply
+ * carry on from, how much of its own reply should the model remember.
+ *
+ * Audio is a count of bytes here, never a buffer. The shell keeps the audio;
+ * the machine says which bytes of which item to keep (`audio.keep`), to send
+ * (`audio.send`), and when none of an item's audio will be asked for again
+ * (`audio.forget`).
+ *
+ * It is not wired into the gateway yet. It does what the gateway's own
+ * playback code does today, frame for frame and mark for mark, the oddities
+ * included: see KEPT AS THE GATEWAY HAS IT below.
+ *
+ *
+ * WHAT LEAVES THE LEDGER, AND WHAT IS KEPT
+ *
+ * The gateway keeps every item of the call in one map and walks all of it to
+ * answer "is anything playing", on each of the caller's 50 frames a second.
+ * Here that answer is a count kept as items change (`isPlaying`, no walk), and
+ * `items` holds only what is still in play. An item leaves it once nothing can
+ * change it any more:
+ *
+ *  - a recording, as soon as it has settled;
+ *  - a message of the model's, once it has settled, has been stopped or heard
+ *    to the end, and the response it was opened under is done.
+ *  - An item opened under no response never leaves: nothing says when the
+ *    model has finished with it. (It takes a model that speaks before its
+ *    response is announced; the ledger then holds it for the call.)
+ *
+ * What is kept of an item that has left, and why:
+ *
+ *  - `past`, by response: its words, how it ended and its byte counts. The
+ *    gateway asks about a response after it is done, with no moment at which
+ *    it stops asking: the tools of a response run after it, and a reply that
+ *    asked the next question first is read again when its save comes back
+ *    (`saidBy`, `heardOf`, `wordsOf`, `playedInFull`). And every line the
+ *    receptionist has said in the call is read to tell the caller's words
+ *    from its own heard back (`spokenLines`). Nothing on the path of a frame,
+ *    a mark or a chunk of audio reads `past`.
+ *  - `gone`: the ids of the model's items that left stopped, so audio or
+ *    words that still arrive for one are dropped, as they were while it was
+ *    in the ledger.
+ *  - `lastReply`: the last line that left unstopped, for `lastReplyText`.
+ *  - A mark of an item that left played in full still asks for the idle
+ *    check when it is echoed, as it does today; the marks of an item that
+ *    left stopped are forgotten with it, since they were ignored anyway.
+ *
+ * Once the reply machine exists it can say when a response will not be asked
+ * about again, and `past` can then be let go response by response.
+ *
+ * The one thing taken on trust: `response.done` is the last that is heard of
+ * a response. After it the model sends no more audio or words for the items
+ * opened under it (OpenAI's `response.done` is the last event of a response),
+ * and the gateway does not drop it (it only drops the response under way). If
+ * that were broken, audio for an item that left stopped is still dropped;
+ * audio for one that left played in full would open a new item under the same
+ * id and play, as the gateway would play it, but with a second transcript
+ * line.
+ *
+ *
+ * WIRING NOTES: what replaces what in realtime-voice.gateway.ts
+ *
+ * The shell must store the new state before it carries out any effect, and
+ * every step, a nested one included, must start from the stored state (the
+ * transcript machine asks the same). Effects are carried out in the order
+ * given. `words.check` and `idle.check` lead to further steps (a stop, a
+ * filler); each is always the last effect of its step.
+ *
+ * Fields of RealtimeCallSession that move into PlaybackState: `items`,
+ * `marks`, `markCounter`, `fillerCounter`. Of `AssistantItem`, `chunks` stays
+ * with the shell, as a store of audio by item id filled and emptied by
+ * `audio.keep` and `audio.forget`; everything else, `wait` included, is here.
+ * `staleResponses` stays with the replies, and the ledger is told of each
+ * addition (`response.dropped`). Whether playback is held back for the
+ * caller's speech (`hold.paused && !hold.resumed`) is kept here as `paused`,
+ * from the `pause`, `resume` and `stop` it is sent.
+ *
+ * item(itemId), dropIfStale
+ *   Gone: the inside of `audio.received` and `words.received`, which carry
+ *   `responseId: session.currentResponseId` for an item they have to open.
+ *   Effect `reply.expected { key, synthetic }`: send the transcript
+ *   `{ type: 'reply.expected', key, callerTurn: session.callerTurn }`, or
+ *   without `callerTurn` when `synthetic`.
+ *
+ * forwardAudio(itemId, audio)
+ *   Keep the chunk aside, then
+ *   `{ type: 'audio.received', key: itemId, responseId: session.currentResponseId,
+ *      bytes: audio.length,
+ *      open: !session.closed && Boolean(session.streamSid) && socket.readyState === socket.OPEN,
+ *      turnEndedAt: session.turnEndedAt, lastSoundAt: session.lastSoundAt }`.
+ *   Effects:
+ *     audio.keep            store the chunk as bytes `from`..`to` of the item.
+ *                           No `audio.keep`: the chunk is dropped (the item is
+ *                           stopped, or its response was dropped).
+ *     timing.firstAudio     `timed = session.timing?.replies.find(r => r.responseId === effect.responseId)`,
+ *                           `if (timed && timed.audioAt === undefined) timed.audioAt = effect.at`.
+ *     timing.replyReached   the top of sendAudio: `latencies.push(afterTurnMs)`;
+ *                           with `afterLastSoundMs`, `heardAfter.push(it)` and
+ *                           `lastSoundAt = null`; `turnEndedAt = null`; the
+ *                           filler timer is cleared. The item's `wait` is
+ *                           already on the ledger.
+ *     audio.send            one media frame: bytes `from`..`to` of the item's
+ *                           stored audio, journalled and sent as sendAudio does,
+ *                           without looking at the socket.
+ *     mark.send             the `mark` message with that name, likewise.
+ *
+ * sendAudio, mark, unplayedMs, sendUnheard
+ *   Gone: the inside of `step`. `unplayedMs(state)` remains for a reader.
+ *
+ * handleMark(name)
+ *   `{ type: 'mark.echoed', name }` when there is a name. Effects:
+ *   `audio.forget` and `reply.settled` when it settled the item, then
+ *   `idle.check`: `this.checkIdle(socket, session)`.
+ *
+ * responseDone(response), its loop over the items
+ *   `{ type: 'response.done', responseId: response.id }`, in the place of the
+ *   loop. What it reads of the response afterwards comes from the selectors.
+ *
+ * onResponseStarted, where it adds to `staleResponses` (twice); dropUnheardReply
+ *   `{ type: 'response.dropped', responseId }` with each add. dropUnheardReply
+ *   keeps its first line and asks `canDropUnheard(state, current)` in place of
+ *   its two checks of the items; its loop is the event.
+ *
+ * monitorSpeech(itemId, text)
+ *   `{ type: 'words.received', key: itemId, responseId: session.currentResponseId, text }`.
+ *   Effect `words.check { key, text }`: `checkGuardrails`, then
+ *   `checkRequiredAction`. No effect: the words were not taken (the item is
+ *   stopped or dropped), and nothing is checked. Both checks read what was
+ *   heard after their stop: from that stop's `reply.settled`, or
+ *   `itemOf(state, key)`.
+ *
+ * playGreeting, playFiller
+ *   Their guards, the choice of the filler and `timing.fillers` stay. Then
+ *   `{ type: 'recording.played', kind: 'greeting' | 'filler', text, bytes: audio.length, saveAck }`
+ *   with `saveAck: kind === 'detail' && !stalled` for a filler. The clip is
+ *   the item's audio (`audio.keep` 0..bytes). `fillersPlayed(state)` is the
+ *   old `fillerCounter`; the ids are the same (`greeting`, `filler-<n>`).
+ *
+ * pausePlayback
+ *   `{ type: 'pause' }`. Effect `audio.clear`: `this.clearPlayback(socket, session)`,
+ *   which looks at the socket itself.
+ *
+ * endHold, the resume branch: its loop with sendUnheard
+ *   `{ type: 'resume', turnEndedAt: session.turnEndedAt, lastSoundAt: session.lastSoundAt }`.
+ *   Effects as for forwardAudio, then `resume.done { resumedMs }`, already
+ *   rounded, for the log line and HOLD_RESUMED.
+ *
+ * stopSpeaking(reason, only?)
+ *   `if (session.responding) session.conversation?.cancelResponse()` first, as
+ *   now, then `{ type: 'stop', reason, only: only?.id }`. Effects:
+ *   `model.truncate` (`conversation.truncate(key, audioEndMs)`) for each
+ *   message of the model's that was stopped, one `audio.clear`, then
+ *   `audio.forget` and `reply.settled` for each. The array it returned is this
+ *   step's `reply.settled` effects, in order: endHold reads the first as
+ *   `cut`, and finds the read-back and the ask by `responseId`.
+ *
+ * settleItem(item)
+ *   Its first four lines are the inside of `step`. The rest is the
+ *   transcript's: on `reply.settled` send it
+ *   `{ ...effect, at, greeting, requestedFor }`, `greeting` and `requestedFor`
+ *   worked out from `effect.responseId` as transcript.ts describes.
+ *
+ * teardown, its loop over the items
+ *   `{ type: 'teardown' }`, before the transcript's own `teardown`.
+ *
+ * Readers of the old fields use the selectors at the foot of this file:
+ *   session.playing            → isPlaying(state)
+ *                                the media frame handler, playFiller,
+ *                                answerDeferred, interrupt, judgeHold,
+ *                                wordsKnown, checkIdle, handleSilence
+ *   session.lastReplyText      → lastReplyText(state)
+ *                                judgeOverlap, settleOverlap, judged
+ *   unplayedMs(session)        → unplayedMs(state): only sendAudio, now inside
+ *   heardMs(item)              → heardMs(state, key), or `heardMs` on the item's
+ *                                `reply.settled`: endHold, checkGuardrails,
+ *                                checkRequiredAction, settleItem
+ *   heardPortion(...)          → the same function, from here: the gateway's
+ *                                copy goes, and `transcriptLine` reads this one
+ *   playedInFull(session, id)  → playedInFull(state, id): runTools
+ *   the walks over `items`:
+ *     isEcho                   → spokenLines(state)
+ *     takeBackUnputQuestion    → replyBeingSaid(state)
+ *     toolCallStarted          → hasAudio(state, responseId)
+ *     responseDone, first.said → heardOf(state, response.id)
+ *     runTools, `spoken`; followBareAck; recordUnsavedFollowUp
+ *                              → saidBy(state, responseId)
+ *     stopStrayQuestion        → stillSpeaking(state, responseId), a `stop`
+ *                                with `only` for each, then heardOf and wordsOf
+ *     dropUnheardReply         → canDropUnheard(state, responseId)
+ *   session.fillerCounter      → fillersPlayed(state): teardown
+ *
+ *
+ * KEPT AS THE GATEWAY HAS IT
+ *
+ * Each of these looks like a fault and is what the gateway does today. They
+ * are kept so the machine can replace the gateway's code without changing a
+ * recorded call.
+ *
+ *  - A `stop` of one item clears everything Twilio holds, but stops only that
+ *    item and forgets no marks. Twilio echoes the marks of audio it discards,
+ *    so another item still in play (a filler ahead of the reply) is then
+ *    counted as heard to the end though its audio was thrown away. `pause`
+ *    forgets the marks for exactly this reason; `stop` does not.
+ *  - A `stop` sends its `audio.clear` even when it stopped nothing.
+ *  - Audio that arrives for a stopped item is still counted as received, so
+ *    the share of it the caller heard, read later, is smaller than the share
+ *    recorded when it settled.
+ *  - An item of a dropped response that is opened after the drop is stopped
+ *    but not settled until its response is done. If the call ends first, it
+ *    never settles: `teardown` settles only what is neither.
+ *  - `isPlaying` counts an item that has settled; pause, resume, stop and
+ *    `unplayedMs` pass it over. Should audio arrive for an item after it
+ *    settled played in full (only an item opened under no response can get
+ *    any), it plays, cannot be stopped, and after a pause is counted as
+ *    playing for the rest of the call.
+ *  - `resume` sends without asking whether the line is open; `audio.received`
+ *    asks.
+ *  - `audio.received` sends the chunk that has just come and counts it as
+ *    sent, even when earlier audio of the item was never sent (it came while
+ *    the line was not open). The count no longer says which bytes went out,
+ *    and a resume would start from the wrong place. A line does not reopen,
+ *    so nothing is heard of it.
+ *  - Any audio of the model's sent while a caller turn is waiting for its
+ *    reply is taken for that reply: the tail of the reply before, still
+ *    arriving as the turn ends, ends the wait and is given its `wait`.
+ *  - An item belongs to the response current when its first audio or words
+ *    arrive, and to none when there is none; an item under no response is
+ *    marked generated by any response that finishes.
+ *  - A recording of no bytes is never settled before the call ends.
+ */
+
+/** Twilio plays 20 ms of μ-law per frame: 8000 samples/s × 0.02 s = 160 bytes. */
+export const FRAME_BYTES = 160;
+/** μ-law at 8 kHz: 8 bytes per millisecond. */
+export const BYTES_PER_MS = 8;
+/** A playback mark at least this often (100 ms), so "heard" is known finely. */
+export const MARK_EVERY_BYTES = 800;
+/** The id, and the response id, of a greeting played from a recording: no model response made it. */
+export const RECORDED_GREETING = 'greeting';
+/** The response id of every filler and recorded ack; their own ids are `filler-1`, `filler-2`, ... */
+export const FILLER_RESPONSE = 'filler';
+
+/** A length of audio as time, to the nearest millisecond. */
+export const bytesToMs = (bytes: number): number => Math.round(bytes / BYTES_PER_MS);
+
+/** The words of a reply the caller heard, by the share of its audio that played. */
+export function heardPortion(text: string, playedBytes: number, receivedBytes: number): string {
+  if (receivedBytes <= 0 || playedBytes <= 0) return '';
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  const count = Math.floor(words.length * Math.min(1, playedBytes / receivedBytes));
+  return words.slice(0, count).join(' ');
+}
+
+/**
+ * Why an item was stopped before it finished playing.
+ * `stale`: part of a reply that was dropped unheard; the caller never hears it.
+ * `hangup`: still playing when the call closed.
+ */
+export type StopReason = 'interrupted' | 'guardrail' | 'redirected' | 'stale' | 'hangup';
+
+/** For the first reply to a caller turn: how long the caller waited for it. */
+export interface Wait {
+  afterTurnMs: number;
+  /** From their last sound, with whatever was still playing ahead of the reply counted in. */
+  afterLastSoundMs?: number;
+}
+
+/** One thing the receptionist says: what was generated, sent to Twilio, and played. */
+export interface PlaybackItem {
+  readonly id: string;
+  /** Its place among the items of the call, from 1, in the order they were opened. */
+  readonly order: number;
+  /** The response current when it was opened; `greeting` or `filler` for a recording; null when there was none. */
+  readonly responseId: string | null;
+  /** The model's words so far, or the recording's. */
+  readonly text: string;
+  readonly bytesReceived: number;
+  /** Sent to Twilio. Wound back to `bytesPlayed` by a pause, since Twilio then discards the rest. */
+  readonly bytesSent: number;
+  /** Heard by the caller, by the marks Twilio has echoed. */
+  readonly bytesPlayed: number;
+  /** The response that produced it has finished generating. */
+  readonly generated: boolean;
+  readonly stopped: StopReason | null;
+  /** Final: played in full, or stopped. Its `reply.settled` has been given. */
+  readonly settled: boolean;
+  /** Played by the gateway from a recording, not spoken by the model: nothing to truncate or check. */
+  readonly synthetic: boolean;
+  /** A recorded ack played for a save the model made in silence. */
+  readonly saveAck?: boolean;
+  readonly wait?: Wait;
+}
+
+/** A mark sent to Twilio and not yet echoed: playback reaching it means `bytes` of the item were heard. */
+export interface PlaybackMark {
+  readonly name: string;
+  readonly key: string;
+  readonly bytes: number;
+}
+
+export interface PlaybackState {
+  /** The items still in play, in the order they were opened. */
+  readonly items: readonly PlaybackItem[];
+  /** Marks sent and not yet echoed, in the order sent. */
+  readonly marks: readonly PlaybackMark[];
+  /** Marks are named `p1`, `p2`, ... through the call. */
+  readonly markCounter: number;
+  /** Fillers and recorded acks played so far. */
+  readonly fillerCounter: number;
+  /** Items opened so far. */
+  readonly opened: number;
+  /** Playback is held back for the caller's speech: audio that arrives is kept, and sent when the hold ends. */
+  readonly paused: boolean;
+  /** How many items hold audio the caller has not heard yet: sent and unplayed, or held back. */
+  readonly unheard: number;
+  /** Responses dropped unheard: whatever still arrives for them goes nowhere. */
+  readonly stale: Readonly<Record<string, true>>;
+  /** Items that have left the ledger, by response, in the order they left. */
+  readonly past: Readonly<Record<string, readonly PlaybackItem[]>>;
+  /** The model's items that left the ledger stopped. */
+  readonly gone: Readonly<Record<string, true>>;
+  /** The latest item that left the ledger unstopped and with words. */
+  readonly lastReply: { readonly order: number; readonly text: string } | null;
+}
+
+/**
+ * What can happen to playback. `at` is when, in milliseconds. `key` is an
+ * item's id, as in the transcript machine.
+ */
+export type PlaybackEvent =
+  /**
+   * Audio of one of the model's messages has come: `bytes` more of it.
+   * `responseId`: the response under way, for an item this opens. `open`: the
+   * line can carry audio (the stream has started, its socket is open, the call
+   * is not closed). `turnEndedAt`, `lastSoundAt`: when the caller turn still
+   * waiting for its reply ended, and their last sound on it; null when no turn
+   * is waiting, or no sound was measured.
+   */
+  | {
+      type: 'audio.received';
+      at: number;
+      key: string;
+      responseId: string | null;
+      bytes: number;
+      open: boolean;
+      turnEndedAt: number | null;
+      lastSoundAt: number | null;
+    }
+  /** The running transcript of one of the model's messages: everything it has said so far. */
+  | { type: 'words.received'; at: number; key: string; responseId: string | null; text: string }
+  /**
+   * The gateway played a recording: the greeting, or a filler (`saveAck`: the
+   * ack for a save made in silence). All of it goes to Twilio at once.
+   */
+  | { type: 'recording.played'; at: number; kind: 'greeting' | 'filler'; text: string; bytes: number; saveAck?: boolean }
+  /** Twilio's playback reached a mark, or discarded the audio before it. */
+  | { type: 'mark.echoed'; at: number; name: string }
+  /** A response has finished generating: no more audio or words will come for its items. */
+  | { type: 'response.done'; at: number; responseId: string }
+  /**
+   * A response will not be heard: it was overtaken, or came once the call was
+   * ending, or the caller had heard none of it when it was replaced. What it
+   * has said so far is settled as never said; what still comes is dropped.
+   */
+  | { type: 'response.dropped'; at: number; responseId: string }
+  /** The caller is speaking over the receptionist: stop playback where they have heard it to, and keep the rest. */
+  | { type: 'pause'; at: number }
+  /** What the caller said was brief: carry on from where they stopped hearing. `turnEndedAt`, `lastSoundAt` as for audio. */
+  | { type: 'resume'; at: number; turnEndedAt: number | null; lastSoundAt: number | null }
+  /** Give up what has not been heard: all of it, or the one item `only`. */
+  | { type: 'stop'; at: number; reason: StopReason; only?: string }
+  /** The call is over: what is still playing was cut off by its end. */
+  | { type: 'teardown'; at: number };
+
+/** An item is final: played in full, or stopped. What the transcript and the trail record of it. */
+export interface ReplySettledEffect {
+  type: 'reply.settled';
+  key: string;
+  /** For the shell: which request it answered, and whether it is the greeting. */
+  responseId: string | null;
+  text: string;
+  stopped: StopReason | null;
+  bytesPlayed: number;
+  bytesReceived: number;
+  /** The same two as time. */
+  heardMs: number;
+  audioMs: number;
+  synthetic: boolean;
+  saveAck?: boolean;
+  wait?: Wait;
+}
+
+/** What the shell must do, in the order given. */
+export type PlaybackEffect =
+  /** A new item has begun: reserve its place in the transcript now. `synthetic`: a recording, in reply to no turn. */
+  | { type: 'reply.expected'; key: string; synthetic: boolean }
+  /** Keep the audio that has just come as bytes `from`..`to` of the item: it may be asked for, now or after a pause. */
+  | { type: 'audio.keep'; key: string; from: number; to: number }
+  /** The first audio of an item of this response has come from the model: the model's share of the wait ends here. */
+  | { type: 'timing.firstAudio'; key: string; responseId: string; at: number }
+  /** The reply the caller's turn was waiting for is going out: record the wait, and stop waiting (no filler now). */
+  | { type: 'timing.replyReached'; key: string; at: number; afterTurnMs: number; afterLastSoundMs?: number }
+  /** Send bytes `from`..`to` of the item's audio to Twilio as one media frame. */
+  | { type: 'audio.send'; key: string; from: number; to: number }
+  /** Send Twilio a mark with this name, here in the stream: `bytes` of the item will have been heard when it is echoed. */
+  | { type: 'mark.send'; name: string; key: string; bytes: number }
+  /** Have Twilio drop the audio it holds and has not played. Only when the line is open. */
+  | { type: 'audio.clear' }
+  /** Tell the model how much of its message the caller heard. */
+  | { type: 'model.truncate'; key: string; audioEndMs: number }
+  /** None of the item's audio will be asked for again: let it go. */
+  | { type: 'audio.forget'; key: string }
+  | ReplySettledEffect
+  /** The item's words so far were taken: check them against the guardrails and the required action. Last in its step. */
+  | { type: 'words.check'; key: string; text: string }
+  /** Playback has moved on: see whether the line has gone quiet. Last in its step. */
+  | { type: 'idle.check' }
+  /** A resume is done: how much audio it sent again or for the first time, for the trail. */
+  | { type: 'resume.done'; resumedMs: number };
+
+export interface PlaybackStep {
+  state: PlaybackState;
+  effects: PlaybackEffect[];
+}
+
+export function initialPlayback(): PlaybackState {
+  return {
+    items: [],
+    marks: [],
+    markCounter: 0,
+    fillerCounter: 0,
+    opened: 0,
+    paused: false,
+    unheard: 0,
+    stale: {},
+    past: {},
+    gone: {},
+    lastReply: null,
+  };
+}
+
+export function step(state: PlaybackState, event: PlaybackEvent): PlaybackStep {
+  const draft = begin(state);
+  switch (event.type) {
+    case 'audio.received':
+      audioReceived(draft, event);
+      break;
+    case 'words.received':
+      wordsReceived(draft, event.key, event.responseId, event.text);
+      break;
+    case 'recording.played':
+      recordingPlayed(draft, event);
+      break;
+    case 'mark.echoed':
+      markEchoed(draft, event.name);
+      break;
+    case 'response.done':
+      responseDone(draft, event.responseId);
+      break;
+    case 'response.dropped':
+      responseDropped(draft, event.responseId);
+      break;
+    case 'pause':
+      pause(draft);
+      break;
+    case 'resume':
+      resume(draft, event);
+      break;
+    case 'stop':
+      stop(draft, event.reason, event.only);
+      break;
+    case 'teardown':
+      teardown(draft);
+      break;
+  }
+  retire(draft);
+  return finish(draft);
+}
+
+/* -------------------------------------------------------------------------- */
+/*  A step's working copy                                                     */
+/* -------------------------------------------------------------------------- */
+
+/** The caller turn a reply is awaited for, as the event gave it. */
+interface AwaitedTurn {
+  turnEndedAt: number;
+  lastSoundAt: number | null;
+}
+
+/**
+ * The state being built by one step. The state it started from is never
+ * written to: the lists are copied the first time the step changes them, and
+ * what it leaves alone is shared with the state it returns.
+ */
+interface Draft {
+  readonly from: PlaybackState;
+  items: PlaybackItem[] | null;
+  marks: PlaybackMark[] | null;
+  markCounter: number;
+  fillerCounter: number;
+  opened: number;
+  paused: boolean;
+  unheard: number;
+  stale: PlaybackState['stale'];
+  past: PlaybackState['past'];
+  gone: PlaybackState['gone'];
+  lastReply: PlaybackState['lastReply'];
+  /** The turn waiting for its reply, until audio of the model's goes out in this step. */
+  awaited: AwaitedTurn | null;
+  effects: PlaybackEffect[];
+}
+
+function begin(state: PlaybackState): Draft {
+  return {
+    from: state,
+    items: null,
+    marks: null,
+    markCounter: state.markCounter,
+    fillerCounter: state.fillerCounter,
+    opened: state.opened,
+    paused: state.paused,
+    unheard: state.unheard,
+    stale: state.stale,
+    past: state.past,
+    gone: state.gone,
+    lastReply: state.lastReply,
+    awaited: null,
+    effects: [],
+  };
+}
+
+function finish(draft: Draft): PlaybackStep {
+  const from = draft.from;
+  const unchanged =
+    draft.items === null &&
+    draft.marks === null &&
+    draft.markCounter === from.markCounter &&
+    draft.fillerCounter === from.fillerCounter &&
+    draft.opened === from.opened &&
+    draft.paused === from.paused &&
+    draft.unheard === from.unheard &&
+    draft.stale === from.stale &&
+    draft.past === from.past &&
+    draft.gone === from.gone &&
+    draft.lastReply === from.lastReply;
+  if (unchanged) return { state: from, effects: draft.effects };
+  return {
+    state: {
+      items: draft.items ?? from.items,
+      marks: draft.marks ?? from.marks,
+      markCounter: draft.markCounter,
+      fillerCounter: draft.fillerCounter,
+      opened: draft.opened,
+      paused: draft.paused,
+      unheard: draft.unheard,
+      stale: draft.stale,
+      past: draft.past,
+      gone: draft.gone,
+      lastReply: draft.lastReply,
+    },
+    effects: draft.effects,
+  };
+}
+
+const itemsOf = (draft: Draft): readonly PlaybackItem[] => draft.items ?? draft.from.items;
+const marksOf = (draft: Draft): readonly PlaybackMark[] => draft.marks ?? draft.from.marks;
+
+/** Whether an item holds audio the caller has not heard yet: sent and unplayed, or held back. Stopped, it holds none. */
+const hasUnheard = (item: PlaybackItem): boolean =>
+  !item.stopped && (item.bytesPlayed < item.bytesSent || item.bytesSent < item.bytesReceived);
+
+/** Puts an item in the ledger, in its own place if it is there already, and keeps the count behind `isPlaying` right. */
+function put(draft: Draft, item: PlaybackItem): PlaybackItem {
+  const items = (draft.items ??= [...draft.from.items]);
+  const index = items.findIndex((other) => other.id === item.id);
+  const before = items[index];
+  if (before) items[index] = item;
+  else items.push(item);
+  draft.unheard += Number(hasUnheard(item)) - Number(before ? hasUnheard(before) : false);
+  return item;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Events                                                                    */
+/* -------------------------------------------------------------------------- */
+
+function audioReceived(draft: Draft, event: Extract<PlaybackEvent, { type: 'audio.received' }>): void {
+  const found = modelItem(draft, event.key, event.responseId);
+  if (!found || dropIfStale(draft, found)) return;
+  // The first audio of a reply: the model's share of the wait.
+  if (found.bytesReceived === 0 && found.responseId) {
+    draft.effects.push({ type: 'timing.firstAudio', key: found.id, responseId: found.responseId, at: event.at });
+  }
+  const from = found.bytesReceived;
+  const item = put(draft, { ...found, bytesReceived: from + event.bytes });
+  // Audio still arriving for a stopped reply must not reach the caller.
+  if (item.stopped) return;
+  if (event.bytes > 0) draft.effects.push({ type: 'audio.keep', key: item.id, from, to: item.bytesReceived });
+  if (!event.open) return;
+  // Held back while playback is paused for the caller's speech; sent when the hold ends.
+  if (draft.paused) return;
+  draft.awaited = awaitedTurn(event.turnEndedAt, event.lastSoundAt);
+  transmit(draft, item, from, item.bytesReceived, event.at);
+}
+
+function wordsReceived(draft: Draft, key: string, responseId: string | null, text: string): void {
+  const item = modelItem(draft, key, responseId);
+  if (!item || dropIfStale(draft, item)) return;
+  if (item.stopped) return;
+  put(draft, { ...item, text });
+  draft.effects.push({ type: 'words.check', key, text });
+}
+
+function recordingPlayed(draft: Draft, event: Extract<PlaybackEvent, { type: 'recording.played' }>): void {
+  const greeting = event.kind === 'greeting';
+  const id = greeting ? RECORDED_GREETING : `filler-${++draft.fillerCounter}`;
+  // A second greeting would take the first one's place, as a second `set` on the gateway's map does.
+  const order = itemsOf(draft).find((other) => other.id === id)?.order ?? ++draft.opened;
+  const item = put(draft, {
+    id,
+    order,
+    responseId: greeting ? RECORDED_GREETING : FILLER_RESPONSE,
+    text: event.text,
+    bytesReceived: event.bytes,
+    bytesSent: 0,
+    bytesPlayed: 0,
+    generated: true,
+    stopped: null,
+    settled: false,
+    synthetic: true,
+    ...(event.saveAck ? { saveAck: true } : {}),
+  });
+  draft.effects.push({ type: 'reply.expected', key: id, synthetic: true });
+  if (event.bytes > 0) draft.effects.push({ type: 'audio.keep', key: id, from: 0, to: event.bytes });
+  // A recording is no reply: it ends no wait, and is sent whole, at once.
+  transmit(draft, item, 0, event.bytes, event.at);
+}
+
+function markEchoed(draft: Draft, name: string): void {
+  const index = marksOf(draft).findIndex((mark) => mark.name === name);
+  const mark = marksOf(draft)[index];
+  if (!mark) return;
+  (draft.marks ??= [...draft.from.marks]).splice(index, 1);
+
+  const item = itemsOf(draft).find((other) => other.id === mark.key);
+  // Its item has left the ledger, played in full: nothing to count, and the line may have gone quiet.
+  if (!item) {
+    draft.effects.push({ type: 'idle.check' });
+    return;
+  }
+  // Twilio also echoes marks for audio discarded by `clear`; those were not heard.
+  if (item.stopped) return;
+  settle(draft, put(draft, { ...item, bytesPlayed: Math.max(item.bytesPlayed, mark.bytes) }));
+  draft.effects.push({ type: 'idle.check' });
+}
+
+function responseDone(draft: Draft, responseId: string): void {
+  for (const item of [...itemsOf(draft)]) {
+    if (item.responseId !== responseId && item.responseId !== null) continue;
+    settle(draft, item.generated ? item : put(draft, { ...item, generated: true }));
+  }
+}
+
+function responseDropped(draft: Draft, responseId: string): void {
+  if (!Object.hasOwn(draft.stale, responseId)) draft.stale = { ...draft.stale, [responseId]: true };
+  for (const item of [...itemsOf(draft)]) {
+    if (item.responseId !== responseId) continue;
+    settle(draft, item.stopped ? item : put(draft, { ...item, stopped: 'stale' }));
+  }
+}
+
+function pause(draft: Draft): void {
+  draft.effects.push({ type: 'audio.clear' });
+  // Twilio echoes the marks of cleared audio; they must not count as heard.
+  if (marksOf(draft).length > 0) draft.marks = [];
+  for (const item of [...itemsOf(draft)]) {
+    if (item.stopped || item.settled || item.bytesSent === item.bytesPlayed) continue;
+    put(draft, { ...item, bytesSent: item.bytesPlayed });
+  }
+  draft.paused = true;
+}
+
+function resume(draft: Draft, event: Extract<PlaybackEvent, { type: 'resume' }>): void {
+  draft.awaited = awaitedTurn(event.turnEndedAt, event.lastSoundAt);
+  let bytes = 0;
+  for (const item of [...itemsOf(draft)]) {
+    if (item.stopped || item.settled) continue;
+    bytes += item.bytesReceived - item.bytesSent;
+    transmit(draft, item, item.bytesSent, item.bytesReceived, event.at);
+  }
+  draft.paused = false;
+  draft.effects.push({ type: 'resume.done', resumedMs: bytesToMs(bytes) });
+}
+
+function stop(draft: Draft, reason: StopReason, only: string | undefined): void {
+  const stopped: PlaybackItem[] = [];
+  for (const item of [...itemsOf(draft)]) {
+    if (only !== undefined && item.id !== only) continue;
+    if (item.stopped || item.settled) continue;
+    stopped.push(put(draft, { ...item, stopped: reason }));
+    // The model is told how much of its own message was heard. A recording is not in its memory.
+    if (!item.synthetic) draft.effects.push({ type: 'model.truncate', key: item.id, audioEndMs: item.bytesPlayed / BYTES_PER_MS });
+  }
+  draft.effects.push({ type: 'audio.clear' });
+  for (const item of stopped) settle(draft, item);
+  // Everything was given up: nothing is left to hold back, and the hold is over.
+  if (only === undefined) draft.paused = false;
+}
+
+function teardown(draft: Draft): void {
+  for (const item of [...itemsOf(draft)]) {
+    if (item.settled || item.stopped) continue;
+    settle(draft, put(draft, { ...item, stopped: 'hangup' }));
+  }
+  draft.paused = false;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  The ledger                                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The model's item `key`, opened if this is the first that is known of it.
+ * Null for one that left the ledger stopped: what still comes for it is dropped.
+ */
+function modelItem(draft: Draft, key: string, responseId: string | null): PlaybackItem | null {
+  const known = itemsOf(draft).find((item) => item.id === key);
+  if (known) return known;
+  if (Object.hasOwn(draft.gone, key)) return null;
+  const item = put(draft, {
+    id: key,
+    order: ++draft.opened,
+    responseId,
+    text: '',
+    bytesReceived: 0,
+    bytesSent: 0,
+    bytesPlayed: 0,
+    generated: false,
+    stopped: null,
+    settled: false,
+    synthetic: false,
+  });
+  draft.effects.push({ type: 'reply.expected', key, synthetic: false });
+  return item;
+}
+
+/** Part of a response that was dropped. It goes nowhere, and is not counted. */
+function dropIfStale(draft: Draft, item: PlaybackItem): boolean {
+  if (!item.responseId || !Object.hasOwn(draft.stale, item.responseId)) return false;
+  if (!item.stopped) put(draft, { ...item, stopped: 'stale' });
+  return true;
+}
+
+const awaitedTurn = (turnEndedAt: number | null, lastSoundAt: number | null): AwaitedTurn | null =>
+  turnEndedAt === null ? null : { turnEndedAt, lastSoundAt };
+
+/**
+ * Sends bytes `from`..`to` of an item's audio to Twilio: frames of 160 bytes,
+ * a mark at least every 800 and one at the end. `bytesSent` grows by what was
+ * sent, wherever in the item it came from.
+ */
+function transmit(draft: Draft, item: PlaybackItem, from: number, to: number, at: number): PlaybackItem {
+  if (to <= from) return item;
+  let current = item;
+  const awaited = draft.awaited;
+  if (!item.synthetic && awaited) {
+    const wait: Wait = { afterTurnMs: at - awaited.turnEndedAt };
+    // Twilio plays in order: a filler still playing is heard out first.
+    if (awaited.lastSoundAt !== null) wait.afterLastSoundMs = at - awaited.lastSoundAt + unplayedIn(itemsOf(draft));
+    // One reply per turn: whatever else goes out in this step ends no wait.
+    draft.awaited = null;
+    current = put(draft, { ...current, wait });
+    draft.effects.push({ type: 'timing.replyReached', key: item.id, at, ...wait });
+  }
+
+  const marks = (draft.marks ??= [...draft.from.marks]);
+  let sent = current.bytesSent;
+  let sinceMark = 0;
+  const mark = () => {
+    const name = `p${++draft.markCounter}`;
+    marks.push({ name, key: item.id, bytes: sent });
+    draft.effects.push({ type: 'mark.send', name, key: item.id, bytes: sent });
+    sinceMark = 0;
+  };
+  for (let offset = from; offset < to; offset += FRAME_BYTES) {
+    const end = Math.min(offset + FRAME_BYTES, to);
+    draft.effects.push({ type: 'audio.send', key: item.id, from: offset, to: end });
+    sent += end - offset;
+    sinceMark += end - offset;
+    if (sinceMark >= MARK_EVERY_BYTES) mark();
+  }
+  if (sinceMark > 0) mark();
+  return put(draft, { ...current, bytesSent: sent });
+}
+
+/** An item is final once played in full, or once stopped. Once only. */
+function settle(draft: Draft, item: PlaybackItem): PlaybackItem {
+  if (item.settled) return item;
+  const playedInFull = item.generated && item.bytesSent >= item.bytesReceived && item.bytesPlayed >= item.bytesSent;
+  if (!item.stopped && !playedInFull) return item;
+  const settled = put(draft, { ...item, settled: true });
+  draft.effects.push({ type: 'audio.forget', key: item.id });
+  draft.effects.push({
+    type: 'reply.settled',
+    key: settled.id,
+    responseId: settled.responseId,
+    text: settled.text,
+    stopped: settled.stopped,
+    bytesPlayed: settled.bytesPlayed,
+    bytesReceived: settled.bytesReceived,
+    heardMs: bytesToMs(settled.bytesPlayed),
+    audioMs: bytesToMs(settled.bytesReceived),
+    synthetic: settled.synthetic,
+    ...(settled.saveAck ? { saveAck: true } : {}),
+    ...(settled.wait ? { wait: settled.wait } : {}),
+  });
+  return settled;
+}
+
+/**
+ * Nothing can change this item any more: it has settled, its response is done
+ * (a recording is done from the start), and it is stopped or heard to the end.
+ */
+const finished = (item: PlaybackItem): boolean =>
+  item.settled && item.generated && (item.stopped !== null || (item.bytesPlayed >= item.bytesSent && item.bytesSent >= item.bytesReceived));
+
+/**
+ * Takes out of the ledger what nothing can change any more (see WHAT LEAVES
+ * THE LEDGER at the top). Only after a step that changed the ledger: a step
+ * that did not has made nothing ready to leave.
+ */
+function retire(draft: Draft): void {
+  if (draft.items === null) return;
+  // Opened under no response, an item is never known to be done with.
+  const leaving = draft.items.filter((item) => item.responseId !== null && finished(item));
+  if (leaving.length === 0) return;
+
+  const left = new Set(leaving);
+  const stoppedKeys = new Set(leaving.filter((item) => item.stopped).map((item) => item.id));
+  draft.items = draft.items.filter((item) => !left.has(item));
+  // Marks of an item that left stopped were being ignored already.
+  if (stoppedKeys.size > 0 && marksOf(draft).some((mark) => stoppedKeys.has(mark.key))) {
+    draft.marks = marksOf(draft).filter((mark) => !stoppedKeys.has(mark.key));
+  }
+
+  const past = { ...draft.past };
+  for (const item of leaving) {
+    const responseId = item.responseId!;
+    past[responseId] = [...(Object.hasOwn(past, responseId) ? past[responseId]! : []), item];
+    // A recording's id is never the model's: nothing can arrive for it.
+    if (item.stopped && !item.synthetic) draft.gone = { ...draft.gone, [item.id]: true };
+    if (!item.stopped && item.text.trim() && (draft.lastReply === null || item.order > draft.lastReply.order)) {
+      draft.lastReply = { order: item.order, text: item.text };
+    }
+  }
+  draft.past = past;
+}
+
+/** Audio sent to Twilio and not yet played, in milliseconds, by the marks echoed so far. */
+function unplayedIn(items: readonly PlaybackItem[]): number {
+  let bytes = 0;
+  for (const item of items) {
+    if (!item.stopped && !item.settled) bytes += Math.max(0, item.bytesSent - item.bytesPlayed);
+  }
+  return bytesToMs(bytes);
+}
+
+/* -------------------------------------------------------------------------- */
+/*  What the rest of the call reads                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Whether there is audio the caller has not heard yet: sent and unplayed, or
+ * held back. A count kept as items change; nothing is walked.
+ * Was `session.playing`: the media frame handler (50 times a second),
+ * playFiller, answerDeferred, interrupt, judgeHold, wordsKnown, checkIdle,
+ * handleSilence.
+ */
+export function isPlaying(state: PlaybackState): boolean {
+  return state.unheard > 0;
+}
+
+/**
+ * Audio sent to Twilio and not yet played, by the marks echoed so far.
+ * Was `unplayedMs(session)`: sendAudio, which is now inside `step`.
+ */
+export function unplayedMs(state: PlaybackState): number {
+  return unplayedIn(state.items);
+}
+
+/** Whether playback is held back for the caller's speech. Was `session.hold?.paused && !session.hold.resumed`, in forwardAudio. */
+export function isPaused(state: PlaybackState): boolean {
+  return state.paused;
+}
+
+/**
+ * The item `key` as the ledger has it, in play or left; undefined if there
+ * was never one. The gateway held the item itself: checkGuardrails and
+ * checkRequiredAction read its byte counts after stopping it.
+ */
+export function itemOf(state: PlaybackState, key: string): PlaybackItem | undefined {
+  const inPlay = state.items.find((item) => item.id === key);
+  if (inPlay) return inPlay;
+  let found: PlaybackItem | undefined;
+  for (const items of Object.values(state.past)) {
+    for (const item of items) if (item.id === key && (!found || item.order > found.order)) found = item;
+  }
+  return found;
+}
+
+/**
+ * The audio of an item the caller has heard, by the marks Twilio has echoed.
+ * Was `heardMs(item)`: endHold, checkGuardrails, checkRequiredAction, settleItem.
+ */
+export function heardMs(state: PlaybackState, key: string): number {
+  return bytesToMs(itemOf(state, key)?.bytesPlayed ?? 0);
+}
+
+/**
+ * The most recent line the caller could hear in full: the last item, in the
+ * order they were opened, that has words and was not stopped.
+ * Was `session.lastReplyText`: judgeOverlap, settleOverlap, judged.
+ */
+export function lastReplyText(state: PlaybackState): string {
+  let last = state.lastReply;
+  for (const item of state.items) {
+    if (!item.stopped && item.text.trim() && (last === null || item.order > last.order)) last = item;
+  }
+  return last?.text ?? '';
+}
+
+/**
+ * Every item opened under a response, left or in play, in the order they were
+ * opened. Items leave one by one, as each is done with, which need not be the
+ * order they were opened in.
+ */
+function itemsUnder(state: PlaybackState, responseId: string): PlaybackItem[] {
+  const left = Object.hasOwn(state.past, responseId) ? state.past[responseId]! : [];
+  return [...left, ...state.items.filter((item) => item.responseId === responseId)].sort((a, b) => a.order - b.order);
+}
+
+/**
+ * Everything a reply said has been played to the caller, to the end.
+ * Was `playedInFull(session, responseId)`: runTools.
+ */
+export function playedInFull(state: PlaybackState, responseId: string): boolean {
+  const items = itemsUnder(state, responseId).filter((item) => item.text.trim());
+  return items.length > 0 && items.every((item) => item.settled && !item.stopped);
+}
+
+/**
+ * What a reply said, leaving out anything of it that was stopped.
+ * Was the walk in runTools (`spoken`), followBareAck and recordUnsavedFollowUp.
+ */
+export function saidBy(state: PlaybackState, responseId: string): string {
+  return itemsUnder(state, responseId)
+    .filter((item) => !item.stopped && item.text.trim())
+    .map((item) => item.text.trim())
+    .join(' ');
+}
+
+/**
+ * What the caller heard of a reply: all of what was not stopped, and of what
+ * was, the share that had played.
+ * Was the walk in responseDone (`first.said`) and stopStrayQuestion (`heard`).
+ */
+export function heardOf(state: PlaybackState, responseId: string): string {
+  return itemsUnder(state, responseId)
+    .filter((item) => item.text.trim())
+    .map((item) => (item.stopped ? heardPortion(item.text, item.bytesPlayed, item.bytesReceived) : item.text.trim()))
+    .filter(Boolean)
+    .join(' ');
+}
+
+/** Every word a reply produced, heard or not. Was the walk in stopStrayQuestion (`question`). */
+export function wordsOf(state: PlaybackState, responseId: string): string {
+  return itemsUnder(state, responseId)
+    .filter((item) => item.text.trim())
+    .map((item) => item.text.trim())
+    .join(' ');
+}
+
+/**
+ * The items of a reply that have words and can still be stopped, by id.
+ * Was the loop in stopStrayQuestion, which stops each.
+ */
+export function stillSpeaking(state: PlaybackState, responseId: string): string[] {
+  return state.items
+    .filter((item) => item.responseId === responseId && item.text.trim() && !item.stopped && !item.settled)
+    .map((item) => item.id);
+}
+
+/** Whether any audio has come for a reply: the model spoke in it. Was the walk in toolCallStarted. */
+export function hasAudio(state: PlaybackState, responseId: string): boolean {
+  return itemsUnder(state, responseId).some((item) => item.bytesReceived > 0);
+}
+
+/**
+ * Whether a reply under way can be dropped unheard: none of it has been sent
+ * (a reply held back by a pause counts as unsent), and it has not been
+ * stopped already. Was the two checks of the items in dropUnheardReply.
+ */
+export function canDropUnheard(state: PlaybackState, responseId: string): boolean {
+  const items = itemsUnder(state, responseId);
+  if (items.some((item) => item.bytesSent > 0)) return false;
+  return !(items.length > 0 && items.every((item) => item.stopped));
+}
+
+/**
+ * Whether a message of the model's is still being said: whether the caller
+ * will hear its question is not known yet. Was the walk in takeBackUnputQuestion.
+ */
+export function replyBeingSaid(state: PlaybackState): boolean {
+  return state.items.some((item) => !item.synthetic && !item.settled && !item.stopped);
+}
+
+/**
+ * The words of every item of the call that has any, played or not, in no
+ * order. Was `[...session.items.values()].map((item) => item.text)` in isEcho.
+ */
+export function spokenLines(state: PlaybackState): string[] {
+  const lines: string[] = [];
+  for (const items of Object.values(state.past)) for (const item of items) if (item.text) lines.push(item.text);
+  for (const item of state.items) if (item.text) lines.push(item.text);
+  return lines;
+}
+
+/** Fillers and recorded acks played so far. Was `session.fillerCounter`: teardown. */
+export function fillersPlayed(state: PlaybackState): number {
+  return state.fillerCounter;
+}

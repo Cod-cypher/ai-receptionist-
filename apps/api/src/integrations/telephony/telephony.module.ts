@@ -9,6 +9,8 @@ import { StreamGate } from './twilio/stream-gate';
 import { RealtimeFillerBank } from '../realtime/filler-bank';
 import { GreetingBank } from '../realtime/greeting-bank';
 import { REALTIME_LIVE_WORDS, createLiveWordsProvider } from '../realtime/live-words';
+import { CALL_JOURNAL_SINK } from '../realtime/journal/call-journal';
+import { createJournalSink } from '../realtime/journal/file-sink';
 import { RealtimeVoiceGateway } from './twilio/realtime-voice.gateway';
 import {
   OpenAiRealtimeConversation,
@@ -84,6 +86,22 @@ function realtimeSpeed(value: unknown): number | undefined {
         });
         if (provider) new Logger('TelephonyModule').log(`The caller's words are read live by ${provider.name}; the first reply does not wait for the transcript.`);
         return provider;
+      },
+    },
+    {
+      // Where the journal of each finished call is written, or null: with
+      // no directory set the gateway keeps no journal.
+      provide: CALL_JOURNAL_SINK,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => {
+        if (config.get<string>('VOICE_PIPELINE') !== 'chatgpt') return null;
+        const keepDays = config.get<number>('CALL_JOURNAL_KEEP_DAYS', 14);
+        const sink = createJournalSink(config.get<string>('CALL_JOURNAL_DIR'), keepDays);
+        if (sink) {
+          const kept = keepDays > 0 ? `for ${keepDays} day${keepDays === 1 ? '' : 's'}` : 'until deleted by hand';
+          new Logger('TelephonyModule').log(`A journal of each call (what was said and done, no audio) is written to ${sink.dir} and kept ${kept}.`);
+        }
+        return sink;
       },
     },
     {

@@ -46,6 +46,15 @@
  *    against it, so the model cannot confirm on the caller's behalf.
  *  - Silence (counted by the backend), transcript order, token usage, and
  *    how long each reply took to reach the caller.
+ *
+ * Everything that reaches a call comes in through one door (`enter`, and
+ * `protect` for a Twilio message): a message from Twilio, a callback of the
+ * model or of the live transcriber, a timer. Whatever throws behind that door
+ * ends that call and no other. With a journal sink, the same door and the
+ * few ways out (to Twilio, to the model, to the backend) are written down in
+ * the call's journal, so the call can be run again from it (see
+ * `journal/call-journal.ts`). The journal only watches: a call is handled
+ * the same with one as without.
  */
 
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
@@ -59,17 +68,19 @@ import type { IntakeSnapshot } from '../../../conversation/intake';
 import { ASKED_AS_ONE, type NextActionPlan, type Topic } from '../../../conversation/next-action';
 import { checkReplyAgainstAction, questionsIn } from '../../../conversation/response-check';
 import { BusinessConfigService } from '../../../modules/businesses/business-config.service';
-import { SpeechGauge, VoiceLevel } from '../../audio/speech-gauge';
+import { SpeechGauge, VoiceLevel, frameRms } from '../../audio/speech-gauge';
 import { CALL_JUDGE, type CallJudge } from '../../judgment/judgment.interface';
 import { OVERLAP_ACKNOWLEDGEMENT_CEILING, OVERLAP_ANSWER_FLOOR } from '../../judgment/typesafe-questions';
 import { NEEDS_REPLY, answersQuestion, classifyCallerWords, inLatinScript, readYesNo, type CallerWordsKind } from '../../realtime/caller-words';
 import { RealtimeFillerBank, type Filler, type FillerKind, type FillerPicker } from '../../realtime/filler-bank';
+import { CALL_JOURNAL_SINK, CallJournal, type JournalInputSource, type JournalSettings, type JournalSink } from '../../realtime/journal/call-journal';
 import { LiveWords, REALTIME_LIVE_WORDS } from '../../realtime/live-words';
 import { GreetingBank } from '../../realtime/greeting-bank';
 import {
   REALTIME_CONVERSATION_FACTORY,
   alreadySaidNote,
   type RealtimeConversation,
+  type RealtimeConversationCallbacks,
   type RealtimeConversationFactory,
   type RealtimeResponseSummary,
   type ResponseRequest,
@@ -104,7 +115,7 @@ import {
 } from '../../realtime/realtime-instructions';
 import { TOOL, createToolExecutor, type ToolExecutor } from '../../realtime/realtime-tools';
 import { addResponseUsage, addTranscriptionUsage, emptyUsage, type UsageTotals } from '../../realtime/usage';
-import type { SttProvider } from '../../stt/stt-provider.interface';
+import type { SttProvider, SttSessionCallbacks } from '../../stt/stt-provider.interface';
 import type { MediaSocket } from './media-stream.gateway';
 import { StreamGate } from './stream-gate';
 
@@ -294,6 +305,15 @@ const comparable =(text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/g
 
 /** An error as one line for the log. */
 const describe = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** What reached a call, in words, for the log when handling it failed. */
+const ENTERED: Record<JournalInputSource, (name: string) => string> = {
+  twilio: (name) => `the stream's ${name}`,
+  model: (name) => `the model's ${name}`,
+  stt: (name) => `the live transcriber's ${name}`,
+  timer: (name) => `the ${name} timer`,
+  result: (name) => `the result of ${name}`,
+};
 
 /** The words of a reply the caller heard, by the share of its audio that played. */
 export function heardPortion(text: string, playedBytes: number, sentBytes: number): string {
@@ -542,6 +562,124 @@ interface Hold {
   nothingHeard: boolean;
 }
 
+/** The timers a call arms, each by the name its firing is journalled under. */
+type TimerName = 'start' | 'limit' | 'stall' | 'retry' | 'unfinished' | 'wordsWait' | 'filler' | 'deferred' | 'end' | 'hold' | 'noInput' | 'line';
+
+/** What a call asks of the rest of the system: the backend, the judge, the stream gate and the recorded greetings. */
+interface Collaborators {
+  callSession: Pick<
+    CallSessionService,
+    'applyIntakeOperation' | 'logCallEvent' | 'appendAiTranscriptLine' | 'handleEvent' | 'judgeReply' | 'judgeCallerLine'
+  >;
+  businessConfig: Pick<BusinessConfigService, 'load'>;
+  judge?: Pick<CallJudge, 'judgeOverlap'>;
+  gate?: Pick<StreamGate, 'admit'>;
+  greetings?: Pick<GreetingBank, 'get' | 'record'>;
+}
+
+/**
+ * Writes a call to a collaborator in the journal and, when it settles, what
+ * came back. The promise handed on is the collaborator's own, not the
+ * journal's copy of it: nothing the gateway does next runs a step later for
+ * being watched, so a call goes the same way with a journal as without. The
+ * result is written first all the same, having been asked for first.
+ */
+function watched<T>(journal: CallJournal, name: string, args: unknown, work: () => Promise<T>): Promise<T> {
+  let own: Promise<T> | undefined;
+  journal
+    .call(name, args, () => {
+      own = work();
+      return Promise.resolve(own);
+    })
+    // The journal's copy fails when the work does. That failure is the gateway's to handle, on `own`.
+    .catch(() => undefined);
+  return own as Promise<T>;
+}
+
+/**
+ * The same collaborators, with every call to one written in the call's
+ * journal as `<collaborator>.<method>`. The business and call ids are in the
+ * journal's header and left out of what is written; so is the stream token.
+ */
+function journalled(journal: CallJournal, direct: Collaborators): Collaborators {
+  const { callSession, businessConfig, judge, gate, greetings } = direct;
+  return {
+    callSession: {
+      applyIntakeOperation: (...a) => watched(journal, 'callSession.applyIntakeOperation', { op: a[2], meta: a[3] }, () => callSession.applyIntakeOperation(...a)),
+      logCallEvent: (...a) => watched(journal, 'callSession.logCallEvent', { type: a[2], payload: a[3] }, () => callSession.logCallEvent(...a)),
+      appendAiTranscriptLine: (...a) => watched(journal, 'callSession.appendAiTranscriptLine', { text: a[2] }, () => callSession.appendAiTranscriptLine(...a)),
+      handleEvent: (...a) => watched(journal, 'callSession.handleEvent', { input: a[2], options: a[3] }, () => callSession.handleEvent(...a)),
+      judgeReply: (...a) => watched(journal, 'callSession.judgeReply', { reply: a[2], callerTurn: a[3] }, () => callSession.judgeReply(...a)),
+      judgeCallerLine: (...a) => watched(journal, 'callSession.judgeCallerLine', { text: a[2] }, () => callSession.judgeCallerLine(...a)),
+    },
+    businessConfig: { load: (...a) => watched(journal, 'businessConfig.load', {}, () => businessConfig.load(...a)) },
+    ...(judge
+      ? { judge: { judgeOverlap: (...a) => watched(journal, 'judge.judgeOverlap', { spoken: a[0], receptionistSaid: a[1] }, () => judge.judgeOverlap(...a)) } }
+      : {}),
+    ...(gate ? { gate: { admit: (...a) => watched(journal, 'gate.admit', { callSid: a[0].callSid }, () => gate.admit(...a)) } } : {}),
+    ...(greetings
+      ? {
+          greetings: {
+            // Answers at once: the recording is in memory or it is not.
+            get: (...a) => journal.callSync('greetings.get', { text: a[0] }, () => greetings.get(...a)),
+            record: (...a) => watched(journal, 'greetings.record', { text: a[0] }, () => greetings.record(...a)),
+          },
+        }
+      : {}),
+  };
+}
+
+/** A call's filler lines, with each one asked for written in its journal. */
+function journalledFillers(journal: CallJournal, picker: FillerPicker): FillerPicker {
+  return { next: (...a) => journal.callSync('fillers.next', { kind: a[0] }, () => picker.next(...a)) };
+}
+
+/**
+ * The conversation, with everything asked of the model written in the call's
+ * journal first. Not the caller's audio: every frame is forwarded, and the
+ * journal has each one as it came from Twilio.
+ */
+function journalledConversation(journal: CallJournal, inner: RealtimeConversation): RealtimeConversation {
+  const addAssistantMessage = inner.addAssistantMessage?.bind(inner);
+  return {
+    appendAudio: (chunk) => inner.appendAudio(chunk),
+    requestResponse: (...a) => {
+      journal.output('model', 'requestResponse', { request: a[0] });
+      inner.requestResponse(...a);
+    },
+    submitToolResults: (...a) => {
+      // `request: null` asks for no reply, and is kept as null: left out, it would read as "the usual reply".
+      journal.output('model', 'submitToolResults', { results: a[0], note: a[1], request: a[2] });
+      inner.submitToolResults(...a);
+    },
+    addNote: (...a) => {
+      journal.output('model', 'addNote', { text: a[0], pinned: Boolean(a[1]?.pinned) });
+      inner.addNote(...a);
+    },
+    // Only a conversation that can carry a line as the model's own is asked to.
+    ...(addAssistantMessage
+      ? {
+          addAssistantMessage: (...a: [text: string]) => {
+            journal.output('model', 'addAssistantMessage', { text: a[0] });
+            addAssistantMessage(...a);
+          },
+        }
+      : {}),
+    cancelResponse: (...a) => {
+      journal.output('model', 'cancelResponse', { keepQueued: Boolean(a[0]?.keepQueued) });
+      inner.cancelResponse(...a);
+    },
+    truncate: (...a) => {
+      journal.output('model', 'truncate', { itemId: a[0], audioEndMs: a[1] });
+      inner.truncate(...a);
+    },
+    close: () => {
+      journal.output('model', 'close', {});
+      inner.close();
+    },
+  };
+}
+
 class RealtimeCallSession {
   streamSid: string | null = null;
   businessId: string | null = null;
@@ -737,7 +875,16 @@ class RealtimeCallSession {
   limitTimer: NodeJS.Timeout | null = null;
   closed = false;
 
-  constructor(readonly socket: MediaSocket) {}
+  /** Everything this call received and did, in order, when journals are kept; null when they are not. */
+  journal: CallJournal | null = null;
+  /** The journal has gone to the sink. What happens after that (a late result, a timer) is still written in it. */
+  journalHandedOver = false;
+
+  constructor(
+    readonly socket: MediaSocket,
+    /** What the call asks of the rest of the system: the gateway's own collaborators or, with a journal, the same ones watched. */
+    public services: Collaborators,
+  ) {}
 
   /** Audio the caller has not heard yet: sent and unplayed, or held back. */
   get playing(): boolean {
@@ -769,6 +916,8 @@ export class RealtimeVoiceGateway {
    * longer on a real call (61fb40a9: voice at 1.7 s, the question at 2.5 s).
    */
   private readonly speakFirst: boolean;
+  /** The collaborators as they were given: what a call with no journal talks to. */
+  private readonly services: Collaborators;
 
   constructor(
     private readonly callSession: CallSessionService,
@@ -802,9 +951,21 @@ export class RealtimeVoiceGateway {
     @Optional() @Inject(REALTIME_LIVE_WORDS) private readonly liveWordsProvider?: SttProvider | null,
     /** Whether the next question may be asked before the answer is saved. Not given: AI_REALTIME_SPEAK_FIRST. */
     @Optional() @Inject(REALTIME_SPEAK_FIRST) speakFirst?: boolean,
+    /**
+     * Where each call's journal goes when the call is over (CALL_JOURNAL_DIR).
+     * Without one no journal is kept, and a call costs what it did before.
+     */
+    @Optional() @Inject(CALL_JOURNAL_SINK) private readonly journalSink?: JournalSink | null,
   ) {
     this.wordsWaitMs = readWordsWait(wordsWaitMs ?? process.env.AI_REALTIME_WORDS_WAIT_MS);
     this.speakFirst = speakFirst ?? process.env.AI_REALTIME_SPEAK_FIRST === 'on';
+    this.services = {
+      callSession: this.callSession,
+      businessConfig: this.businessConfig,
+      ...(this.judge ? { judge: this.judge } : {}),
+      ...(this.gate ? { gate: this.gate } : {}),
+      ...(this.greetings ? { greetings: this.greetings } : {}),
+    };
   }
 
   /** Attached from `main.ts` only when VOICE_PIPELINE=chatgpt. */
@@ -815,39 +976,191 @@ export class RealtimeVoiceGateway {
   }
 
   handleConnection(socket: MediaSocket, _request?: IncomingMessage): void {
-    const session = new RealtimeCallSession(socket);
+    const session = new RealtimeCallSession(socket, this.services);
     session.fillers = this.fillers?.forCall() ?? null;
-    session.startTimer = setTimeout(() => {
+    if (this.journalSink) {
+      // Read when asked, not kept: a replay puts its own clock in place of `Date`.
+      const journal = new CallJournal(this.journalSettings(), () => Date.now());
+      session.journal = journal;
+      session.services = journalled(journal, this.services);
+      if (session.fillers) session.fillers = journalledFillers(journal, session.fillers);
+    }
+    session.startTimer = this.timer(session, 'start', STREAM_START_TIMEOUT_MS, () => {
       session.startTimer = null;
       if (!session.callId && !session.closed) {
         this.logger.warn('A stream said nothing about which call it carries; closing it.');
-        socket.close();
+        this.hangUp(session);
       }
-    }, STREAM_START_TIMEOUT_MS);
+    });
 
     // Whatever goes wrong with one call's stream costs that call alone. Left
     // uncaught, a rejection here ends the process, and every live call with
     // it: a start for a business that cannot be loaded did exactly that.
-    socket.on('message', (raw: Buffer) => {
-      this.handleMessage(socket, session, raw.toString()).catch((error: unknown) => this.abandon(session, 'a message', error));
-    });
-    socket.on('close', () => {
-      this.teardown(session).catch((error: unknown) => this.logger.error(`Call ${session.callId}: teardown failed: ${describe(error)}`));
-    });
-    socket.on('error', (error: Error) => {
-      this.logger.error(`Socket error on call ${session.callId}: ${error.message}`);
-      this.abandon(session, 'the socket', error);
-    });
+    socket.on('message', (raw: Buffer) => this.protect(session, 'a message', () => this.handleMessage(socket, session, raw.toString())));
+    socket.on('close', () => this.enter(session, 'twilio', 'close', undefined, () => this.teardown(session)));
+    socket.on('error', (error: Error) =>
+      this.enter(session, 'twilio', 'error', { message: error.message }, () => {
+        this.logger.error(`Socket error on call ${session.callId}: ${error.message}`);
+        this.abandon(session, 'the socket', error);
+      }),
+    );
   }
+
+  /** What a replay needs to build a gateway like this one. */
+  private journalSettings(): JournalSettings {
+    return {
+      wordsWaitMs: this.wordsWaitMs,
+      speakFirst: this.speakFirst,
+      liveWords: Boolean(this.liveWordsProvider),
+      fillers: Boolean(this.fillers),
+      gate: Boolean(this.gate),
+      greetings: Boolean(this.greetings),
+      judge: Boolean(this.judge),
+    };
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  The way in: one door per call, and what fails behind it                 */
+  /* ------------------------------------------------------------------------ */
 
   /** Something failed that nothing else will recover from: the call's stream is closed, and only that. */
   private abandon(session: RealtimeCallSession, what: string, error: unknown): void {
-    this.logger.error(`Call ${session.callId ?? '(not started)'}: ${what} failed, closing the stream: ${describe(error)}`);
-    if (session.socket.readyState === session.socket.OPEN) session.socket.close();
-    else this.teardown(session).catch(() => undefined);
+    try {
+      this.logger.error(`Call ${session.callId ?? '(not started)'}: ${what} failed, closing the stream: ${describe(error)}`);
+      if (session.socket.readyState === session.socket.OPEN) this.hangUp(session);
+      else this.teardown(session).catch(() => undefined);
+    } catch (failure) {
+      // Nothing is left to try. It must still not reach the other calls.
+      this.logger.error(`Call ${session.callId ?? '(not started)'}: could not close the stream: ${describe(failure)}`);
+    }
   }
 
-  private async handleMessage(socket: MediaSocket, session: RealtimeCallSession, raw: string): Promise<void> {
+  /**
+   * Something in the handling of this call threw. Once the conversation is
+   * under way the caller is not simply cut off: the call ends as a technical
+   * failure, so they hear the apology and the towing team is left a callback
+   * with their number, as when the model is lost. Before that, or once the
+   * goodbye has begun, there is nothing to save and the stream is closed.
+   */
+  private broke(session: RealtimeCallSession, what: string, error: unknown): void {
+    if (session.conversation && session.callId && !session.closed && !session.ending && !session.failure) {
+      try {
+        this.fail(session, `${what} failed (${describe(error)})`);
+        return;
+      } catch {
+        // Could not even be ended properly: closed, below.
+      }
+    }
+    this.abandon(session, what, error);
+  }
+
+  /**
+   * Runs `work` for one call. Whatever it throws, now or once a promise it
+   * returned has settled, ends that call and goes no further. Thrown from a
+   * callback of the model's socket or from a timer, it would be an uncaught
+   * exception: the end of the process, and of every live call on it.
+   */
+  private protect(session: RealtimeCallSession, what: string, work: () => void | Promise<unknown>): void {
+    try {
+      const pending = work();
+      if (pending) pending.catch((error: unknown) => this.broke(session, what, error));
+    } catch (error) {
+      this.broke(session, what, error);
+    }
+  }
+
+  /**
+   * Something has reached this call from outside: Twilio, the model, the live
+   * transcriber, a timer. It is written in the call's journal, when one is
+   * kept, and then handled behind the call's own failure boundary.
+   */
+  private enter(session: RealtimeCallSession, source: JournalInputSource, name: string, data: unknown, work: () => void | Promise<unknown>): void {
+    try {
+      session.journal?.input(source, name, data ?? {});
+      const pending = work();
+      if (pending) pending.catch((error: unknown) => this.broke(session, ENTERED[source](name), error));
+    } catch (error) {
+      this.broke(session, ENTERED[source](name), error);
+    }
+  }
+
+  /** A timer for this call. Its firing comes in by the same door as everything else. */
+  private timer(session: RealtimeCallSession, name: TimerName, ms: number, fired: () => void | Promise<unknown>): NodeJS.Timeout {
+    return setTimeout(() => this.enter(session, 'timer', name, undefined, fired), ms);
+  }
+
+  /**
+   * How loud one frame of the caller's audio is. Asked once for each frame,
+   * in the order they arrive, and the answer is what every gauge is told. A
+   * replay has no audio: it answers with the level the journal recorded.
+   */
+  protected loudness(frame: Buffer): number {
+    return frameRms(frame);
+  }
+
+  /**
+   * The conversation's callbacks, each coming in through `enter`: written in
+   * the journal under its own name, and handled behind the call's failure
+   * boundary. They are called from the model's socket, where a throw would
+   * otherwise be nobody's to catch.
+   */
+  private fromModel(session: RealtimeCallSession, to: RealtimeConversationCallbacks): RealtimeConversationCallbacks {
+    const enter = (name: string, data: unknown, work: () => void) => this.enter(session, 'model', name, data, work);
+    // Audio and running text come many times a second: what is written of them is only put together when a journal is kept.
+    const kept = session.journal !== null;
+    return {
+      onSpeechStarted: () => enter('onSpeechStarted', undefined, () => to.onSpeechStarted()),
+      onSpeechStopped: (durationMs) => enter('onSpeechStopped', { durationMs }, () => to.onSpeechStopped?.(durationMs)),
+      onCallerTurn: (itemId) => enter('onCallerTurn', { itemId }, () => to.onCallerTurn(itemId)),
+      onCallerTranscript: (itemId, text) => enter('onCallerTranscript', { itemId, text }, () => to.onCallerTranscript(itemId, text)),
+      onResponseStarted: (responseId, requested, reason, tag) =>
+        enter('onResponseStarted', { responseId, requested, reason, tag }, () => to.onResponseStarted(responseId, requested, reason, tag)),
+      onToolCallStarted: (responseId, name) => enter('onToolCallStarted', { responseId, name }, () => to.onToolCallStarted?.(responseId, name)),
+      // The size of the audio, never the audio.
+      onAudio: (itemId, chunk) => enter('onAudio', kept ? { itemId, bytes: chunk.length } : undefined, () => to.onAudio(itemId, chunk)),
+      onSpokenText: (itemId, text) => enter('onSpokenText', kept ? { itemId, text } : undefined, () => to.onSpokenText(itemId, text)),
+      onResponseDone: (response) => enter('onResponseDone', { response }, () => to.onResponseDone(response)),
+      onUsage: (reported) => enter('onUsage', { kind: reported.kind, usage: reported.usage }, () => to.onUsage?.(reported)),
+      onError: (error) => enter('onError', { message: describe(error) }, () => to.onError(error)),
+      onClose: () => enter('onClose', undefined, () => to.onClose?.()),
+    };
+  }
+
+  /**
+   * The live transcriber as the call's `LiveWords` is given it: everything it
+   * reports comes in through `enter`, and whether it could be reached is
+   * written down too. Its callbacks run on its own socket, like the model's.
+   */
+  private fromTranscriber(session: RealtimeCallSession, provider: SttProvider): SttProvider {
+    const enter = (name: string, data: unknown, work: () => void) => this.enter(session, 'stt', name, data, work);
+    return {
+      name: provider.name,
+      open: (options) => {
+        const to = options.callbacks;
+        const callbacks: SttSessionCallbacks = {
+          onSpeechStarted: () => enter('onSpeechStarted', undefined, () => to.onSpeechStarted?.()),
+          onInterimTranscript: (text) => enter('onInterimTranscript', { text }, () => to.onInterimTranscript?.(text)),
+          onSettledSegment: (text) => enter('onSettledSegment', { text }, () => to.onSettledSegment?.(text)),
+          onFinalTranscript: (text, confidence) => enter('onFinalTranscript', { text, confidence }, () => to.onFinalTranscript(text, confidence)),
+          onUtteranceEnd: () => enter('onUtteranceEnd', undefined, () => to.onUtteranceEnd?.()),
+          onError: (error) => enter('onError', { message: describe(error) }, () => to.onError(error)),
+          onClose: () => enter('onClose', undefined, () => to.onClose?.()),
+        };
+        const opening = provider.open({ ...options, callbacks });
+        // Written on the provider's own promise, which is handed on as it is: `LiveWords` hears of it just after, as it always did.
+        const journal = session.journal;
+        if (journal) {
+          opening.then(
+            () => void journal.input('stt', 'opened', {}),
+            (error: unknown) => void journal.input('stt', 'openFailed', { message: describe(error) }),
+          );
+        }
+        return opening;
+      },
+    };
+  }
+
+  private handleMessage(socket: MediaSocket, session: RealtimeCallSession, raw: string): void | Promise<void> {
     let message: TwilioMessage;
     try {
       message = JSON.parse(raw) as TwilioMessage;
@@ -856,9 +1169,14 @@ export class RealtimeVoiceGateway {
     }
 
     switch (message.event) {
-      case 'start':
-        await this.handleStart(socket, session, message);
-        break;
+      case 'start': {
+        // The token is the stream's proof of who it is, and is kept out of the journal.
+        if (session.journal) {
+          const { token: _token, ...customParameters } = message.start?.customParameters ?? {};
+          session.journal.input('twilio', 'start', { streamSid: message.streamSid ?? null, callSid: message.start?.callSid ?? null, customParameters });
+        }
+        return this.handleStart(socket, session, message);
+      }
 
       case 'media': {
         // Twilio sends the audio as base64 text. Anything else is not audio,
@@ -866,28 +1184,32 @@ export class RealtimeVoiceGateway {
         const payload = message.media?.payload;
         if (typeof payload === 'string' && payload) {
           const frame = Buffer.from(payload, 'base64');
+          // Measured once, here. The journal keeps the level and the length, never the audio.
+          const rms = this.loudness(frame);
+          session.journal?.input('twilio', 'media', { bytes: frame.length, rms });
           session.conversation?.appendAudio(frame);
           session.liveWords?.write(frame);
           // Every frame shapes the line's noise floor; only sound while OpenAI
           // hears speech is taken for the caller's.
-          if (session.ear.feed(frame, session.voice.minVoicedRms) && session.callerSpeaking) session.lastVoicedAt = Date.now();
-          if (session.hold) this.judgeHold(socket, session, frame);
+          if (session.ear.feedLevel(rms, frame.length / BYTES_PER_MS, session.voice.minVoicedRms) && session.callerSpeaking) session.lastVoicedAt = Date.now();
+          if (session.hold) this.judgeHold(socket, session, rms, frame.length / BYTES_PER_MS);
           // Their own voice, with none of the receptionist's in the line.
-          else if (session.callerSpeaking && !session.playing) session.voice.feed(frame);
+          else if (session.callerSpeaking && !session.playing) session.voice.feedLevel(rms);
         }
-        break;
+        return;
       }
 
       case 'mark':
+        session.journal?.input('twilio', 'mark', { name: message.mark?.name ?? null });
         this.handleMark(socket, session, message.mark?.name);
-        break;
+        return;
 
       case 'stop':
-        await this.teardown(session);
-        break;
+        session.journal?.input('twilio', 'stop', {});
+        return this.teardown(session);
 
       default:
-        break;
+        return;
     }
   }
 
@@ -907,8 +1229,9 @@ export class RealtimeVoiceGateway {
 
     // Nothing the socket says about itself is taken on trust: the voice
     // webhook signed the ids, and the call record says what was said first.
-    if (this.gate) {
-      const verdict = await this.gate.admit({
+    const gate = session.services.gate;
+    if (gate) {
+      const verdict = await gate.admit({
         businessId: businessId ?? undefined,
         callId: callId ?? undefined,
         callSid: message.start?.callSid,
@@ -916,7 +1239,7 @@ export class RealtimeVoiceGateway {
       });
       if (!verdict.ok) {
         this.logger.warn(`Refused a stream for call ${callId ?? '?'}: ${verdict.reason}.`);
-        socket.close();
+        this.hangUp(session);
         return;
       }
       ({ businessId, callId, greeting, callerNumber } = verdict.call);
@@ -924,12 +1247,13 @@ export class RealtimeVoiceGateway {
 
     if (!businessId || !callId) {
       this.logger.error('Realtime stream started without businessId/callId parameters; closing.');
-      socket.close();
+      this.hangUp(session);
       return;
     }
     session.businessId = businessId;
     session.callId = callId;
     session.greeting = greeting;
+    session.journal?.identify(businessId, callId);
     if (session.startTimer) {
       clearTimeout(session.startTimer);
       session.startTimer = null;
@@ -937,10 +1261,10 @@ export class RealtimeVoiceGateway {
     // The greeting, recorded in the call voice, plays the instant the stream
     // starts. Spoken by the model, it came 1.5 to 2.5 s after the caller was
     // connected, while the OpenAI session was set up: silence, to the caller.
-    const recorded = session.greeting ? (this.greetings?.get(session.greeting) ?? null) : null;
+    const recorded = session.greeting ? (session.services.greetings?.get(session.greeting) ?? null) : null;
     const greeted = recorded !== null && this.playGreeting(session, recorded);
 
-    const config = await this.businessConfig.load(session.businessId);
+    const config = await session.services.businessConfig.load(session.businessId);
     // Twilio can hang up while the config loads. A session opened after that
     // would never be closed, and would still ask OpenAI for the greeting.
     if (session.closed) {
@@ -954,24 +1278,24 @@ export class RealtimeVoiceGateway {
     // The tenant's maximum call length, set on the dashboard and, until now,
     // never applied by any pipeline.
     if (typeof config.maxCallSeconds === 'number' && config.maxCallSeconds > 0) {
-      session.limitTimer = setTimeout(() => this.callTooLong(session, config.maxCallSeconds), config.maxCallSeconds * 1000);
+      session.limitTimer = this.timer(session, 'limit', config.maxCallSeconds * 1000, () => this.callTooLong(session, config.maxCallSeconds));
     }
     // The tools act on this call and no other, and confirmations are checked
     // against the caller turns counted here; nothing the model says changes that.
     session.execute = createToolExecutor({
-      callSession: this.callSession,
+      callSession: session.services.callSession,
       businessId: session.businessId,
       callId: session.callId,
       callerTurn: () => session.callerTurn,
       callerSaid: () => this.turnWords(session)?.text,
     });
 
-    session.conversation = this.createConversation({
+    const conversation = this.createConversation({
       label: session.callId,
       instructions: session.instructions,
       // No vocabulary prompt for the transcriber: on the first real call it
       // turned line noise into "Hello, this is Liberty Towing", twice.
-      callbacks: {
+      callbacks: this.fromModel(session, {
         onSpeechStarted: () => {
           session.callerSpeaking = true;
           session.speechBeganAt ??= Date.now();
@@ -1039,13 +1363,17 @@ export class RealtimeVoiceGateway {
           // ends as a technical failure: the caller hears an apology, and the
           // towing team gets a callback with the caller's number.
           if (!session.closed && !session.ending) this.fail(session, 'OpenAI realtime session closed mid-call');
-          else if (!session.closed) socket.close();
+          else if (!session.closed) this.hangUp(session);
         },
-      },
+      }),
     });
+    session.conversation = session.journal ? journalledConversation(session.journal, conversation) : conversation;
 
     if (this.liveWordsProvider) {
-      session.liveWords = new LiveWords(this.liveWordsProvider, { label: session.callId, onWords: () => this.liveWordsHeard(session) });
+      session.liveWords = new LiveWords(this.fromTranscriber(session, this.liveWordsProvider), {
+        label: session.callId,
+        onWords: () => this.liveWordsHeard(session),
+      });
     }
 
     // The greeting was chosen and stored by the voice webhook. Played from a
@@ -1198,11 +1526,19 @@ export class RealtimeVoiceGateway {
       clearTimeout(session.stallTimer);
       session.stallTimer = null;
     }
+    // A reply that failed was to be asked for again. Another has started in
+    // its place, or none is wanted after all. Left to fire, the retry asked
+    // for a reply nobody was owed: on a simulated call it came after the
+    // goodbye, and the caller heard a second one.
+    if (session.retryTimer) {
+      clearTimeout(session.retryTimer);
+      session.retryTimer = null;
+    }
   }
 
   private armStallTimer(session: RealtimeCallSession): void {
     if (session.stallTimer) clearTimeout(session.stallTimer);
-    session.stallTimer = setTimeout(() => this.replyStalled(session), REPLY_STALL_MS);
+    session.stallTimer = this.timer(session, 'stall', REPLY_STALL_MS, () => this.replyStalled(session));
   }
 
   /** The reply has still not started. Cover the wait; give up on it only after a long time. */
@@ -1241,7 +1577,7 @@ export class RealtimeVoiceGateway {
     }
     this.owe(session);
     if (session.retryTimer) clearTimeout(session.retryTimer);
-    session.retryTimer = setTimeout(() => {
+    session.retryTimer = this.timer(session, 'retry', FAILED_REPLY_RETRY_MS, () => {
       session.retryTimer = null;
       if (session.closed) return;
       // The plan changed while the failed reply was under way: ask under the fresh one.
@@ -1254,7 +1590,7 @@ export class RealtimeVoiceGateway {
       const reason = session.ending ? 'retry-goodbye' : 'retry';
       this.logEvent(session, CallEventType.REPLY_REQUESTED, { reason });
       session.conversation?.requestResponse(this.numbered(session, { reason }));
-    }, FAILED_REPLY_RETRY_MS);
+    });
   }
 
   /** One-off instructions for a single reply, on top of the receptionist's own. */
@@ -1297,7 +1633,7 @@ export class RealtimeVoiceGateway {
     // the state read, and the record of the wait would add to the wait.
     const finished = session.timing;
     session.timing = { turn: session.callerTurn, endedAt: session.turnEndedAt, lastSoundAt: session.lastSoundAt, replies: [], fillers: 0 };
-    if (finished) queueMicrotask(() => this.recordTiming(session, finished));
+    if (finished) queueMicrotask(() => this.protect(session, "recording a turn's timing", () => this.recordTiming(session, finished)));
     if (session.closed || !session.businessId || !session.callId) return;
 
     // Speech that ended before the receptionist was cut off was brief.
@@ -1348,7 +1684,7 @@ export class RealtimeVoiceGateway {
     if (session.takenBack.has(key)) return;
     session.takenBack.add(key);
     const { businessId, callId } = session;
-    void this.enqueue(session, () => this.callSession.applyIntakeOperation(businessId, callId, { kind: 'ask_unheard', action }, { callerTurn: turn }));
+    void this.enqueue(session, () => session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'ask_unheard', action }, { callerTurn: turn }));
   }
 
   /**
@@ -1408,7 +1744,7 @@ export class RealtimeVoiceGateway {
     // words as well. Not twice for one turn.
     if (reason === 'caller-turn') this.armFiller(session);
     this.enqueue(session, () =>
-      this.callSession.applyIntakeOperation(businessId, callId, { kind: 'state' }, { callerTurn }),
+      session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'state' }, { callerTurn }),
     )
       .then((result) => {
         // The backend's share of the wait, the queue ahead of it included.
@@ -1519,7 +1855,7 @@ export class RealtimeVoiceGateway {
       session.fillerTimer = null;
     }
     const line: UnfinishedLine = { reply, words, timer: null };
-    line.timer = setTimeout(() => this.moreNeverCame(session, line), UNFINISHED_WAIT_MS);
+    line.timer = this.timer(session, 'unfinished', UNFINISHED_WAIT_MS, () => this.moreNeverCame(session, line));
     session.unfinished = line;
   }
 
@@ -1534,7 +1870,7 @@ export class RealtimeVoiceGateway {
     // Talking again: what they say becomes a turn when they stop, and that
     // turn takes this line with it. If no turn comes of it, they are asked.
     if (session.callerSpeaking || session.hold) {
-      line.timer = setTimeout(() => this.moreNeverCame(session, line), UNFINISHED_RECHECK_MS);
+      line.timer = this.timer(session, 'unfinished', UNFINISHED_RECHECK_MS, () => this.moreNeverCame(session, line));
       return;
     }
     session.unfinished = null;
@@ -1591,7 +1927,7 @@ export class RealtimeVoiceGateway {
     if (left <= 0) return false;
     this.dropWordsWait(session);
     const wait: WordsWait = { key, reply, since: Date.now(), timer: null };
-    wait.timer = setTimeout(() => this.wordsWaitOver(session, wait), left);
+    wait.timer = this.timer(session, 'wordsWait', left, () => this.wordsWaitOver(session, wait));
     session.wordsWait = wait;
     return true;
   }
@@ -1615,7 +1951,7 @@ export class RealtimeVoiceGateway {
         clearTimeout(session.stallTimer);
         session.stallTimer = null;
       }
-      wait.timer = setTimeout(() => this.wordsWaitOver(session, wait), WORDS_WAIT_RECHECK_MS);
+      wait.timer = this.timer(session, 'wordsWait', WORDS_WAIT_RECHECK_MS, () => this.wordsWaitOver(session, wait));
       return;
     }
     session.wordsWait = null;
@@ -1857,13 +2193,15 @@ export class RealtimeVoiceGateway {
     if (session.closed || session.ending || !session.businessId || !session.callId) return;
     const { businessId, callId } = session;
     this.logger.warn(`Call ${callId}: reached the limit of ${seconds}s; ending it.`);
-    void this.enqueue(session, () =>
-      this.callSession.applyIntakeOperation(businessId, callId, { kind: 'end', reason: 'Call reached the maximum length before intake finished.' }),
-    ).then((result) => {
-      if (!result || session.closed || session.ending) return;
-      this.beginEnding(session.socket, session);
-      this.respond(session, { instructions: TURN_LIMIT_GOODBYE_INSTRUCTIONS, toolChoice: 'none', reason: 'time-limit-goodbye' });
-    });
+    this.enqueue(session, () =>
+      session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'end', reason: 'Call reached the maximum length before intake finished.' }),
+    )
+      .then((result) => {
+        if (!result || session.closed || session.ending) return;
+        this.beginEnding(session.socket, session);
+        this.respond(session, { instructions: TURN_LIMIT_GOODBYE_INSTRUCTIONS, toolChoice: 'none', reason: 'time-limit-goodbye' });
+      })
+      .catch((error: unknown) => this.abandon(session, 'ending a call at its limit', error));
   }
 
   /**
@@ -1875,10 +2213,10 @@ export class RealtimeVoiceGateway {
     if (!session.fillers) return;
     if (session.fillerTimer) clearTimeout(session.fillerTimer);
     session.fillerDueAt = Date.now() + after;
-    session.fillerTimer = setTimeout(() => {
+    session.fillerTimer = this.timer(session, 'filler', after, () => {
       session.fillerTimer = null;
       this.playFiller(session);
-    }, after);
+    });
   }
 
 
@@ -1984,10 +2322,10 @@ export class RealtimeVoiceGateway {
     if (!waited && !session.deferredTurns.every((id) => session.callerText.has(id))) {
       // Transcription can lag by seconds. The caller is waiting: answer
       // without the words rather than leave a long silence.
-      session.deferredTimer ??= setTimeout(() => {
+      session.deferredTimer ??= this.timer(session, 'deferred', OVERLAP_TRANSCRIPT_WAIT_MS, () => {
         session.deferredTimer = null;
         this.answerDeferred(socket, session, true);
-      }, OVERLAP_TRANSCRIPT_WAIT_MS);
+      });
       return;
     }
     if (session.deferredTimer) {
@@ -2002,8 +2340,8 @@ export class RealtimeVoiceGateway {
       .filter((text): text is string => Boolean(text))
       .join(' ')
       .trim();
-    if (known && said && this.judge) {
-      void this.judgeOverlap(socket, session, said);
+    if (known && said && session.services.judge) {
+      this.judgeOverlap(socket, session, said).catch((error: unknown) => this.abandon(session, 'judging words said over the receptionist', error));
       return;
     }
     this.settleOverlap(socket, session, said, known);
@@ -2020,7 +2358,7 @@ export class RealtimeVoiceGateway {
     const started = Date.now();
     let answers: number | null = null;
     try {
-      answers = (await this.judge!.judgeOverlap(said, session.lastReplyText))?.overlap?.answers ?? null;
+      answers = (await session.services.judge!.judgeOverlap(said, session.lastReplyText))?.overlap?.answers ?? null;
     } catch {
       answers = null;
     }
@@ -2174,6 +2512,7 @@ export class RealtimeVoiceGateway {
     let sinceMark = 0;
     for (let offset = 0; offset < audio.length; offset += FRAME_BYTES) {
       const frame = audio.subarray(offset, offset + FRAME_BYTES);
+      session.journal?.output('twilio', 'media', { item: item.id, bytes: frame.length });
       socket.send(
         JSON.stringify({ event: 'media', streamSid: session.streamSid, media: { payload: frame.toString('base64') } }),
       );
@@ -2200,7 +2539,21 @@ export class RealtimeVoiceGateway {
   private mark(socket: MediaSocket, session: RealtimeCallSession, item: AssistantItem): void {
     const name = `p${++session.markCounter}`;
     session.marks.set(name, { itemId: item.id, bytes: item.bytesSent });
+    session.journal?.output('twilio', 'mark', { name });
     socket.send(JSON.stringify({ event: 'mark', streamSid: session.streamSid, mark: { name } }));
+  }
+
+  /** Has Twilio drop the audio it holds and has not played. */
+  private clearPlayback(socket: MediaSocket, session: RealtimeCallSession): void {
+    if (!session.streamSid || socket.readyState !== socket.OPEN) return;
+    session.journal?.output('twilio', 'clear', {});
+    socket.send(JSON.stringify({ event: 'clear', streamSid: session.streamSid }));
+  }
+
+  /** Closes the call's stream: Twilio then asks the voice webhook what comes next, and the socket's close ends the call here. */
+  private hangUp(session: RealtimeCallSession): void {
+    session.journal?.output('twilio', 'close', {});
+    session.socket.close();
   }
 
   /** Sends what the caller has not heard yet of `item`, after a pause. */
@@ -2226,7 +2579,12 @@ export class RealtimeVoiceGateway {
   private responseDone(socket: MediaSocket, session: RealtimeCallSession, response: RealtimeResponseSummary): void {
     const stale = session.staleResponses.has(response.id);
     // A greeting the model had to speak is recorded now, after it, for the next call.
-    if (response.id === session.greetingResponseId && session.greeting && this.greetings) void this.greetings.record(session.greeting);
+    if (response.id === session.greetingResponseId && session.greeting && session.services.greetings) {
+      // For the next call, not this one: a recording that cannot be made costs this call nothing.
+      Promise.resolve(session.services.greetings.record(session.greeting)).catch((error: unknown) =>
+        this.logger.warn(`Call ${session.callId}: the greeting could not be recorded: ${describe(error)}`),
+      );
+    }
     session.responding = false;
     if (session.currentResponseId === response.id) session.currentResponseId = null;
     // Only a reply the caller could hear counts as the goodbye having been said.
@@ -2560,10 +2918,12 @@ export class RealtimeVoiceGateway {
     if (session.closed || session.failure) return;
     session.failure = why;
     this.logger.error(`Call ${session.callId}: ${why}; ending the call.`);
-    void this.enqueue(session, () => this.recordProviderError(session, 'fatal', why)).finally(() => {
-      if (session.socket.readyState === session.socket.OPEN) session.socket.close();
-      else this.teardown(session).catch(() => undefined);
-    });
+    this.enqueue(session, () => this.recordProviderError(session, 'fatal', why))
+      .finally(() => {
+        if (session.socket.readyState === session.socket.OPEN) this.hangUp(session);
+        else this.teardown(session).catch(() => undefined);
+      })
+      .catch((error: unknown) => this.logger.error(`Call ${session.callId}: could not close the stream of a failed call: ${describe(error)}`));
   }
 
   /** The backend has ended the call. Let the model say goodbye, then hang up. */
@@ -2577,7 +2937,7 @@ export class RealtimeVoiceGateway {
     // Only the goodbye is wanted now.
     this.dropWordsWait(session);
     this.clearNoInputTimer(session);
-    session.endTimer = setTimeout(() => socket.close(), GOODBYE_LIMIT_MS);
+    session.endTimer = this.timer(session, 'end', GOODBYE_LIMIT_MS, () => this.hangUp(session));
   }
 
   /* ------------------------------------------------------------------------ */
@@ -2607,7 +2967,7 @@ export class RealtimeVoiceGateway {
     session.hold = {
       startedAt,
       gauge: new SpeechGauge(undefined, session.voice.minVoicedRms),
-      timer: setTimeout(() => this.holdExpired(socket, session), HOLD_MAX_MS),
+      timer: this.timer(session, 'hold', HOLD_MAX_MS, () => this.holdExpired(socket, session)),
       paused: nothingHeard,
       pausedAt: nothingHeard ? startedAt : null,
       resumed: false,
@@ -2617,9 +2977,7 @@ export class RealtimeVoiceGateway {
 
   /** Stops playback where the caller has heard it to. What they have not heard is kept, to be sent again or dropped. */
   private pausePlayback(socket: MediaSocket, session: RealtimeCallSession): void {
-    if (session.streamSid && socket.readyState === socket.OPEN) {
-      socket.send(JSON.stringify({ event: 'clear', streamSid: session.streamSid }));
-    }
+    this.clearPlayback(socket, session);
     // Twilio echoes the marks of cleared audio; they must not count as heard.
     session.marks.clear();
     for (const item of session.items.values()) {
@@ -2644,10 +3002,10 @@ export class RealtimeVoiceGateway {
   }
 
   /** Every frame of caller audio while a hold is on: is this more than a short sound, and is it an interruption yet? */
-  private judgeHold(socket: MediaSocket, session: RealtimeCallSession, frame: Buffer): void {
+  private judgeHold(socket: MediaSocket, session: RealtimeCallSession, rms: number, ms: number): void {
     const hold = session.hold;
     if (!hold) return;
-    hold.gauge.feed(frame);
+    hold.gauge.feedLevel(rms, ms);
 
     if (hold.gauge.voicedMs >= BARGE_IN_VOICED_MS) {
       if (!hold.nothingHeard) this.endHold(socket, session, 'interrupt', 'gauge');
@@ -2672,7 +3030,7 @@ export class RealtimeVoiceGateway {
       hold.nothingHeard = false;
       hold.startedAt = Date.now();
       hold.pausedAt = hold.startedAt;
-      hold.timer = setTimeout(() => this.holdExpired(socket, session), HOLD_MAX_MS);
+      hold.timer = this.timer(session, 'hold', HOLD_MAX_MS, () => this.holdExpired(socket, session));
       this.pausePlayback(socket, session);
     }
   }
@@ -2743,7 +3101,7 @@ export class RealtimeVoiceGateway {
       if (readBack && session.businessId && session.callId) {
         const { businessId, callId } = session;
         const heard = heardPortion(readBack.text, readBack.bytesPlayed, readBack.bytesReceived);
-        void this.enqueue(session, () => this.callSession.applyIntakeOperation(businessId, callId, { kind: 'read_back_cut', heard }));
+        void this.enqueue(session, () => session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'read_back_cut', heard }));
       }
       // A question stopped before the caller heard it was not asked. On a
       // real call "Where is the vehicle right now?", cut with nothing heard,
@@ -2804,9 +3162,7 @@ export class RealtimeVoiceGateway {
       stopped.push(item);
     }
 
-    if (session.streamSid && socket.readyState === socket.OPEN) {
-      socket.send(JSON.stringify({ event: 'clear', streamSid: session.streamSid }));
-    }
+    this.clearPlayback(socket, session);
     for (const item of stopped) this.settleItem(session, item);
     return stopped;
   }
@@ -2921,7 +3277,7 @@ export class RealtimeVoiceGateway {
     if (session.hold && !session.hold.resumed) return;
 
     if (session.ending) {
-      if (session.responsesSinceEnding > 0) socket.close();
+      if (session.responsesSinceEnding > 0) this.hangUp(session);
       return;
     }
     if (session.deferredTurns.length > 0) {
@@ -2937,7 +3293,7 @@ export class RealtimeVoiceGateway {
     // A caller who asked for a moment is doing what they were asked: give
     // them one. Two checks seven seconds apart ended such calls before.
     const wait = session.patient ? PATIENT_NO_INPUT_MS : NO_INPUT_MS;
-    session.noInputTimer = setTimeout(() => void this.handleSilence(socket, session), wait);
+    session.noInputTimer = this.timer(session, 'noInput', wait, () => this.handleSilence(socket, session));
   }
 
   private clearNoInputTimer(session: RealtimeCallSession): void {
@@ -2953,7 +3309,7 @@ export class RealtimeVoiceGateway {
     const turnBefore = session.callerTurn;
 
     const result = await this.enqueue(session, () =>
-      this.callSession.applyIntakeOperation(businessId, callId, { kind: 'silence' }),
+      session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'silence' }),
     );
     if (!result || session.closed) return;
     // The caller spoke up while the silence was being counted: a check-in now
@@ -2978,7 +3334,7 @@ export class RealtimeVoiceGateway {
     const line: PendingLine = { speaker, key, text: null, ready: false };
     if (speaker === 'customer') {
       // A transcription that never arrives must not hold up every later line.
-      line.timer = setTimeout(() => this.resolveLine(session, key, null, { drop: 'timeout' }), TRANSCRIPT_WAIT_MS);
+      line.timer = this.timer(session, 'line', TRANSCRIPT_WAIT_MS, () => this.resolveLine(session, key, null, { drop: 'timeout' }));
     }
     session.lines.push(line);
   }
@@ -3036,6 +3392,16 @@ export class RealtimeVoiceGateway {
   }
 
   private callerTranscript(session: RealtimeCallSession, itemId: string, text: string | null): void {
+    // Words for a line already given up on and written past (the transcriber
+    // took longer than TRANSCRIPT_WAIT_MS, or sent them twice). Given a line
+    // of their own now, they were written after everything said since, out of
+    // the order they were spoken in, and the same line was both dropped and
+    // in the transcript. They are kept in the call's trail, where the turn
+    // they belong to can be read, and the transcript stays in order.
+    if (session.callerText.has(itemId) && !session.lines.some((line) => line.key === itemId)) {
+      if (text) this.logEvent(session, CallEventType.TRANSCRIPT_DROPPED, { speaker: 'customer', reason: 'late', text });
+      return;
+    }
     this.expectLine(session, 'customer', itemId);
     this.resolveLine(session, itemId, text);
   }
@@ -3092,23 +3458,27 @@ export class RealtimeVoiceGateway {
       const text = line.text;
 
       if (line.speaker === 'ai') {
-        void this.enqueue(session, () => this.callSession.appendAiTranscriptLine(businessId, callId, text));
+        void this.enqueue(session, () => session.services.callSession.appendAiTranscriptLine(businessId, callId, text));
         // Judged by what the caller heard: a reply stopped before its answer did not answer them.
         const heard = line.heard ?? text;
         if (line.turn !== undefined && heard) {
           // Everything said in reply to that turn so far: a few words, a lookup, then the answer.
           const said = [session.replies.get(line.turn), heard].filter(Boolean).join(' ');
           session.replies.set(line.turn, said);
-          void this.judgeReply(session, said, line.turn);
+          // It only records whether the caller was answered: a failure costs the call nothing.
+          this.judgeReply(session, said, line.turn).catch((error: unknown) =>
+            this.logger.error(`Call ${session.callId}: judging a reply failed: ${describe(error)}`),
+          );
         }
       } else {
         // The line's own turn, so the backend knows whether it is the caller's latest word.
         const turn = line.turn !== undefined ? { callerTurn: line.turn } : {};
         // Judged beside the call: every operation for a call runs in order,
         // and the next reply must not queue behind a judgment of the last line.
-        void this.judgeLine(session, this.wordsToJudge(session, line.key, text), turn);
+        // What it finds can move the call on (`judged`): a failure there is the call's.
+        this.judgeLine(session, this.wordsToJudge(session, line.key, text), turn).catch((error: unknown) => this.abandon(session, 'judging a caller line', error));
         void this.enqueue(session, async () => {
-          const result = await this.callSession.applyIntakeOperation(businessId, callId, { kind: 'caller_speech', text }, { ...turn, judge: false });
+          const result = await session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'caller_speech', text }, { ...turn, judge: false });
           // The call has run past its turn limit: close it politely, and
           // hang up in any case once the goodbye has had its chance.
           if (result.ended && !session.ending && !session.closed) {
@@ -3134,13 +3504,13 @@ export class RealtimeVoiceGateway {
     const { businessId, callId } = session;
     let judgment: Awaited<ReturnType<CallSessionService['judgeReply']>> = null;
     try {
-      judgment = await this.callSession.judgeReply(businessId, callId, said, callerTurn);
+      judgment = await session.services.callSession.judgeReply(businessId, callId, said, callerTurn);
     } catch {
       return;
     }
     if (!judgment || session.closed || session.ending) return;
     const op = judgment;
-    void this.enqueue(session, () => this.callSession.applyIntakeOperation(businessId, callId, op, { callerTurn }));
+    void this.enqueue(session, () => session.services.callSession.applyIntakeOperation(businessId, callId, op, { callerTurn }));
   }
 
   /** Has the judge read a caller line, and folds what it found into the call once it has. */
@@ -3167,13 +3537,13 @@ export class RealtimeVoiceGateway {
     const { businessId, callId } = session;
     let judgment: Awaited<ReturnType<CallSessionService['judgeCallerLine']>> = null;
     try {
-      judgment = await this.callSession.judgeCallerLine(businessId, callId, text);
+      judgment = await session.services.callSession.judgeCallerLine(businessId, callId, text);
     } catch {
       return;
     }
     if (!judgment || session.closed || session.ending) return;
     const op = judgment;
-    const result = await this.enqueue(session, () => this.callSession.applyIntakeOperation(businessId, callId, op, turn));
+    const result = await this.enqueue(session, () => session.services.callSession.applyIntakeOperation(businessId, callId, op, turn));
     if (result) this.judged(session, result, text);
   }
 
@@ -3267,13 +3637,13 @@ export class RealtimeVoiceGateway {
     const { businessId, callId } = session;
     // The caller turn it happened on, so the trail reads turn by turn.
     const stamped = payload.turn !== undefined ? payload : { ...payload, turn: session.callerTurn };
-    void this.enqueue(session, () => this.callSession.logCallEvent(businessId, callId, type, stamped));
+    void this.enqueue(session, () => session.services.callSession.logCallEvent(businessId, callId, type, stamped));
   }
 
   /** Leaves a trace in the call's event history, which outlives the API log. */
   private async recordProviderError(session: RealtimeCallSession, stage: string, message: string): Promise<void> {
     if (!session.businessId || !session.callId) return;
-    await this.callSession.logCallEvent(session.businessId, session.callId, CallEventType.PROVIDER_ERROR, {
+    await session.services.callSession.logCallEvent(session.businessId, session.callId, CallEventType.PROVIDER_ERROR, {
       provider: 'openai-realtime',
       stage,
       message,
@@ -3283,7 +3653,34 @@ export class RealtimeVoiceGateway {
   private async teardown(session: RealtimeCallSession): Promise<void> {
     if (session.closed) return;
     session.closed = true;
+    try {
+      await this.finish(session);
+    } finally {
+      this.handOver(session);
+    }
+  }
 
+  /**
+   * Hands the call's journal to the sink, once, when the call is over. The
+   * sink keeps the journal itself, so whatever is written after this (a
+   * result that comes back late, a timer that should not have fired) is in
+   * it too. A sink that fails is logged: the call is over either way.
+   */
+  private handOver(session: RealtimeCallSession): void {
+    const journal = session.journal;
+    if (!journal || !this.journalSink || session.journalHandedOver) return;
+    session.journalHandedOver = true;
+    const failed = (error: unknown) => this.logger.error(`Call ${session.callId ?? '(not started)'}: its journal could not be kept: ${describe(error)}`);
+    try {
+      const written = this.journalSink.write(journal);
+      if (written) written.catch(failed);
+    } catch (error) {
+      failed(error);
+    }
+  }
+
+  /** Everything that ends with the call: its timers, its sessions, the lines still open, and the backend's record of how it ended. */
+  private async finish(session: RealtimeCallSession): Promise<void> {
     this.clearNoInputTimer(session);
     if (session.startTimer) clearTimeout(session.startTimer);
     if (session.limitTimer) clearTimeout(session.limitTimer);
@@ -3354,7 +3751,7 @@ export class RealtimeVoiceGateway {
         endedBy: session.failure ? 'failure' : session.ending ? 'receptionist' : 'caller hung up',
         ...(session.ending ? { goodbyeHeard: session.responsesSinceEnding > 0 } : {}),
       };
-      await this.enqueue(session, () => this.callSession.handleEvent(businessId, callId, input, { phrase: false, trace }));
+      await this.enqueue(session, () => session.services.callSession.handleEvent(businessId, callId, input, { phrase: false, trace }));
     }
   }
 }

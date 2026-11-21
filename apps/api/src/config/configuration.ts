@@ -130,6 +130,15 @@ const EnvSchema = z
     // is English, wrote caller lines in Korean, Arabic and Turkish, and the
     // judge reads these lines to take a yes.
     AI_REALTIME_TRANSCRIPTION_MODEL: trimmedString.default('gpt-4o-transcribe'),
+    /**
+     * Where the journal of each call is written: everything the voice gateway
+     * received and did, without audio, so the call can be replayed. It holds
+     * what the caller said, their name, number and location. Unset: no
+     * journal is kept.
+     */
+    CALL_JOURNAL_DIR: optional(trimmedString),
+    /** Journals older than this many days are deleted at boot. 0 keeps them all. */
+    CALL_JOURNAL_KEEP_DAYS: z.preprocess(unsetIfBlank, z.coerce.number().int().min(0).default(14)),
 
     /**
      * TypeSafe Jev judges whether a location is precise enough to dispatch to

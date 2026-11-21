@@ -20,6 +20,7 @@ import { NoopJudge } from '../../judgment/noop.judge';
 import { ANSWERED_FLOOR, MOVE_CONFIDENCE_FLOOR } from '../../judgment/typesafe-questions';
 import { RealtimeVoiceGateway } from '../../telephony/twilio/realtime-voice.gateway';
 import type { RealtimeFillerBank } from '../filler-bank';
+import type { JournalSink } from '../journal/call-journal';
 import { createLiveWordsProvider } from '../live-words';
 import {
   OpenAiRealtimeConversation,
@@ -102,7 +103,7 @@ export interface RunRecord {
 }
 
 /** CallSessionService for one call, in memory, running the real intake rules. */
-class InMemoryCallSession {
+export class InMemoryCallSession {
   context: ConversationContext = initialContext({ customerPhone: EVAL_CALLER });
   readonly ops: OpRecord[] = [];
   readonly events: RunRecord['events'] = [];
@@ -190,7 +191,7 @@ export function heardReplies(events: RunRecord['events'], turn: number): string[
 }
 
 /** Twilio's side of the media stream: plays audio at `speed`× real time. */
-class PlaybackSocket extends EventEmitter {
+export class PlaybackSocket extends EventEmitter {
   readonly OPEN = 1;
   readyState = 1;
   closed = false;
@@ -263,6 +264,11 @@ export interface HarnessOptions {
   judge?: CallJudge;
   /** Filler lines played while a reply is slow, as on a live call. Default: none. */
   fillers?: Pick<RealtimeFillerBank, 'next' | 'forCall'>;
+  /**
+   * Where the gateway's journal of this call goes once the call is over: what
+   * it received and did, which replays for nothing. Default: none is kept.
+   */
+  journalSink?: JournalSink | null;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -371,7 +377,19 @@ export async function runCall(options: HarnessOptions, callerLines: string[]): P
     deepgramApiKey: process.env.DEEPGRAM_API_KEY,
     deepgramModel: process.env.DEEPGRAM_MODEL,
   });
-  const gateway = new RealtimeVoiceGateway(session as never, businessConfig as never, factory as never, options.fillers, judge, undefined, undefined, undefined, liveWords);
+  const gateway = new RealtimeVoiceGateway(
+    session as never,
+    businessConfig as never,
+    factory as never,
+    options.fillers,
+    judge,
+    undefined,
+    undefined,
+    undefined,
+    liveWords,
+    undefined,
+    options.journalSink,
+  );
   const socket = new PlaybackSocket(options.speed);
   gateway.handleConnection(socket as never);
 

@@ -68,6 +68,47 @@ describe('SpeechGauge', () => {
     gauge.feed(SILENCE);
     expect(Math.round(gauge.loudestRms)).toBe(Math.round(frameRms(tone(280))));
   });
+
+  it('judges a frame it is given the level of exactly as it judges the frame', () => {
+    // The gateway measures each frame once and tells its gauges the level; a
+    // call replayed from its journal has only the levels. Speech, hiss, a
+    // quiet voice, pauses, a short frame, and a noisy stretch that raises the floor.
+    const frames = [
+      ...Array.from({ length: 12 }, () => tone(6000)),
+      ...Array.from({ length: 20 }, () => SILENCE),
+      ...Array.from({ length: 60 }, () => tone(320)),
+      tone(600),
+      tone(280),
+      tone(500).subarray(0, 80),
+      ...Array.from({ length: 8 }, () => tone(4000)),
+      SILENCE,
+    ];
+    const reading = (gauge: SpeechGauge) => ({
+      voicedMs: gauge.voicedMs,
+      totalMs: gauge.totalMs,
+      trailingSilenceMs: gauge.trailingSilenceMs,
+      loudestRms: gauge.loudestRms,
+      floor: gauge.floor,
+    });
+
+    for (const bar of [undefined, QUIET_VOICED_RMS]) {
+      const byFrame = new SpeechGauge(undefined, bar);
+      const byLevel = new SpeechGauge(undefined, bar);
+      for (const frame of frames) {
+        expect(byLevel.feedLevel(frameRms(frame), frame.length / 8)).toBe(byFrame.feed(frame));
+        expect(reading(byLevel)).toEqual(reading(byFrame));
+      }
+      expect(byFrame.voicedMs).toBeGreaterThan(0);
+    }
+
+    // The bar given with one frame, as for the gauge that listens for the whole call.
+    const byFrame = new SpeechGauge();
+    const byLevel = new SpeechGauge();
+    for (const frame of frames) {
+      expect(byLevel.feedLevel(frameRms(frame), frame.length / 8, QUIET_VOICED_RMS)).toBe(byFrame.feed(frame, QUIET_VOICED_RMS));
+    }
+    expect(reading(byLevel)).toEqual(reading(byFrame));
+  });
 });
 
 describe('VoiceLevel', () => {
@@ -95,5 +136,18 @@ describe('VoiceLevel', () => {
     const voice = new VoiceLevel();
     for (let i = 0; i < 40; i += 1) voice.feed(tone(6000));
     expect(voice.minVoicedRms).toBe(MIN_VOICED_RMS);
+  });
+
+  it('learns the same level from the levels of the frames as from the frames', () => {
+    const byFrame = new VoiceLevel();
+    const byLevel = new VoiceLevel();
+    for (let i = 0; i < 40; i += 1) {
+      for (const frame of [tone(560), SILENCE, tone(i % 2 ? 400 : 700)]) {
+        byFrame.feed(frame);
+        byLevel.feedLevel(frameRms(frame));
+        expect(byLevel.minVoicedRms).toBe(byFrame.minVoicedRms);
+      }
+    }
+    expect(byFrame.minVoicedRms).toBeLessThan(MIN_VOICED_RMS);
   });
 });

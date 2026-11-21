@@ -1,5 +1,4 @@
 import 'reflect-metadata';
-import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CallEventType, type SlotValues } from '@towai/shared';
 
@@ -10,6 +9,7 @@ import { determineNextAction } from '../../../conversation/next-action';
 import { initialContext } from '../../../conversation/types';
 import { classifyCallerWords } from '../../realtime/caller-words';
 import type { Filler } from '../../realtime/filler-bank';
+import { CallJournal, MemoryJournalSink, serializeJournal, type JournalEntry, type JournalSink } from '../../realtime/journal/call-journal';
 import type { SttProvider, SttSession, SttSessionCallbacks } from '../../stt/stt-provider.interface';
 import { alreadySaidNote } from '../../realtime/openai-realtime-conversation';
 import {
@@ -28,11 +28,6 @@ import {
   readWordsWait,
   transcriptLine,
 } from './realtime-voice.gateway';
-import type {
-  RealtimeConversation,
-  RealtimeConversationCallbacks,
-  ResponseRequest,
-} from '../../realtime/openai-realtime-conversation';
 import {
   ENDING_NOTE,
   NO_SECOND_ACK_INSTRUCTIONS,
@@ -69,120 +64,7 @@ vi.mock('../../realtime/caller-words', async (importOriginal) => {
  * break the rules or the priority order.
  */
 
-type Sent = { event: string; mark?: { name: string } };
-
-class FakeTwilioSocket extends EventEmitter {
-  readonly OPEN = 1;
-  readyState = 1;
-  readonly sent: Sent[] = [];
-  closed = false;
-  private echoed = 0;
-
-  send(data: string): void {
-    this.sent.push(JSON.parse(data) as Sent);
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.readyState = 3;
-    this.emit('close');
-  }
-
-  fromTwilio(message: unknown): void {
-    this.emit('message', Buffer.from(JSON.stringify(message)));
-  }
-
-  count(event: string): number {
-    return this.sent.filter((m) => m.event === event).length;
-  }
-
-  /** Twilio reporting that playback reached the next `n` marks (all by default). */
-  play(n = Infinity): void {
-    const marks = this.sent.filter((m) => m.event === 'mark').slice(this.echoed);
-    for (const mark of marks.slice(0, n)) {
-      this.echoed += 1;
-      this.fromTwilio({ event: 'mark', streamSid: 'MZ1', mark: { name: mark.mark!.name } });
-    }
-  }
-}
-
-class FakeConversation implements RealtimeConversation {
-  readonly appendAudio = vi.fn();
-  readonly requestResponse = vi.fn<(request?: ResponseRequest) => void>();
-  readonly submitToolResults = vi.fn();
-  readonly addNote = vi.fn<(text: string) => void>();
-  readonly addAssistantMessage = vi.fn<(text: string) => void>();
-  readonly cancelResponse = vi.fn();
-  readonly truncate = vi.fn();
-  readonly close = vi.fn();
-  private responses = 0;
-
-  constructor(
-    readonly instructions: string,
-    readonly callbacks: RealtimeConversationCallbacks,
-    readonly transcriptionPrompt?: string,
-  ) {}
-
-  /** The latest request for a reply, as OpenAI would hand its reason and number back. */
-  private lastAsked(): { reason?: string; tag?: string } | undefined {
-    const asked = this.requestResponse.mock.calls.map(([request], i) => ({
-      order: this.requestResponse.mock.invocationCallOrder[i]!,
-      reason: request?.reason,
-      tag: request?.tag,
-    }));
-    // Tool results returned with `null` asked for no reply.
-    const afterTools = this.submitToolResults.mock.calls.flatMap(([, , request], i) => {
-      if (request === null) return [];
-      const asked = request as ResponseRequest | undefined;
-      return [{ order: this.submitToolResults.mock.invocationCallOrder[i]!, reason: asked?.reason ?? 'tool-results', tag: asked?.tag }];
-    });
-    return [...asked, ...afterTools].sort((a, b) => a.order - b.order).at(-1);
-  }
-
-  /**
-   * The model starts a response, says `text` as `chunks` × 0.2 s of audio, and
-   * optionally finishes. It answers the latest request unless `reason` names
-   * an earlier one.
-   */
-  say(
-    itemId: string,
-    text: string,
-    options: { chunks?: number; finish?: boolean; requested?: boolean; reason?: string; tag?: string } = {},
-  ): string {
-    const id = `resp-${++this.responses}`;
-    // A reason named here is an earlier request's: its number is not known, so none is handed back.
-    const asked = this.lastAsked();
-    this.callbacks.onResponseStarted(id, options.requested ?? true, options.reason ?? asked?.reason, options.tag ?? (options.reason ? undefined : asked?.tag));
-    this.callbacks.onSpokenText(itemId, text);
-    for (let i = 0; i < (options.chunks ?? 1); i += 1) this.callbacks.onAudio(itemId, Buffer.alloc(1600, 0xff));
-    if (options.finish !== false) this.callbacks.onResponseDone({ id, status: 'completed', toolCalls: [] });
-    return id;
-  }
-
-  /** A response that only calls tools. */
-  callTools(calls: Array<{ callId: string; name: string; arguments: unknown }>): void {
-    const id = `resp-${++this.responses}`;
-    this.callbacks.onResponseStarted(id, true);
-    this.callbacks.onResponseDone({
-      id,
-      status: 'completed',
-      toolCalls: calls.map((c) => ({ ...c, arguments: JSON.stringify(c.arguments) })),
-    });
-  }
-
-  lastRequest(): ResponseRequest | undefined {
-    return this.requestResponse.mock.calls.at(-1)?.[0];
-  }
-
-  lastNote(): string | undefined {
-    return this.addNote.mock.calls.at(-1)?.[0];
-  }
-}
-
-const settle = async () => {
-  for (let i = 0; i < 30; i += 1) await new Promise((r) => setImmediate(r));
-};
+import { FakeConversation, FakeTwilioSocket, settle } from './testing/call-fakes';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -3869,5 +3751,658 @@ describe('a greeting recorded in the call voice', () => {
 
     expect(greetings.record).toHaveBeenCalledWith(GREETING);
     expect(callSession.appendAiTranscriptLine).not.toHaveBeenCalled();
+  });
+});
+
+describe('the journal of a call', () => {
+  // The call's event trail says what the gateway decided, not what it was
+  // given. With a sink, everything a call received and did is kept in order,
+  // with no audio in it, so the call can be run again from it.
+  const TOKEN = 'stream-token-9f3a';
+  const CLOCK = 1_800_000_000_000;
+  const SAVED: SlotValues = { ...MIKE, location: 'I-95, exit 42' };
+  const SAID = 'My semi broke down on I-95 at exit 42.';
+  const REPLY = 'Okay, exit 42, thank you.';
+
+  let sink: MemoryJournalSink;
+  let gate: { admit: ReturnType<typeof vi.fn> };
+  let greetings: { get: ReturnType<typeof vi.fn>; record: ReturnType<typeof vi.fn> };
+
+  beforeEach(() => {
+    sink = new MemoryJournalSink();
+    gate = {
+      admit: vi.fn(async (start: { businessId?: string; callId?: string }) => ({
+        ok: true,
+        call: { businessId: start.businessId, callId: start.callId, callerNumber: '+18174098408', greeting: GREETING },
+      })),
+    };
+    greetings = { get: vi.fn(() => null), record: vi.fn(async () => null) };
+    // The backend's view of the call: MIKE's details, and the exit once the model has saved it.
+    const previous = callSession.applyIntakeOperation.getMockImplementation()!;
+    callSession.applyIntakeOperation.mockImplementation(async (b: string, c: string, op: { kind: string }, meta?: unknown) =>
+      op.kind === 'state' ? backend(MIKE) : op.kind === 'update' ? backend(SAVED) : previous(b, c, op, meta),
+    );
+  });
+
+  /** A gateway with everything the running API gives it, and a stream on it. `sink: null` keeps no journal. */
+  function journalling(options: { sink?: JournalSink | null; liveWords?: SttProvider; Gateway?: typeof RealtimeVoiceGateway } = {}) {
+    const gateway = new (options.Gateway ?? RealtimeVoiceGateway)(
+      callSession as never,
+      businessConfig as never,
+      ({ instructions, callbacks }) => (model = new FakeConversation(instructions, callbacks)),
+      fillers,
+      judge,
+      gate,
+      greetings,
+      0,
+      options.liveWords,
+      false,
+      options.sink === undefined ? sink : options.sink,
+    );
+    socket = new FakeTwilioSocket();
+    gateway.handleConnection(socket as never);
+    return gateway;
+  }
+
+  /** The stream starts, with its token, and the greeting is spoken and heard. */
+  async function begin() {
+    socket.fromTwilio({
+      event: 'start',
+      streamSid: 'MZ1',
+      start: {
+        callSid: 'CA1',
+        customParameters: { businessId: 'biz-1', callId: 'call-1', greeting: GREETING, callerNumber: '+18174098408', token: TOKEN },
+      },
+    });
+    await settle();
+    model.say('greet', GREETING);
+    socket.play();
+    await settle();
+  }
+
+  /** The caller says where they are; the reply is slow, so a filler covers the wait; the model saves the exit with a tool. */
+  async function turnWithSave() {
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, 100);
+    callerAudio(QUIET, 40);
+    model.callbacks.onSpeechStopped?.(700);
+    model.callbacks.onCallerTurn('c1');
+    await settle();
+    model.callbacks.onCallerTranscript('c1', SAID);
+    await settle();
+    vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS + 50);
+    socket.play();
+    await settle();
+    model.callTools([{ callId: 'fc1', name: 'update_call_information', arguments: { location: 'I-95, exit 42' } }]);
+    await settle();
+  }
+
+  /** A short call: the greeting, one caller turn whose answer is saved with a tool, the reply, and the caller hanging up. */
+  async function shortCall() {
+    await begin();
+    await turnWithSave();
+    model.say('a1', REPLY);
+    socket.play();
+    await settle();
+    socket.fromTwilio({ event: 'stop' });
+    await settle();
+  }
+
+  /** A call with more in it: a reply the caller cuts short, a question, a silence that is checked, and the line closing. */
+  async function busyCall() {
+    await begin();
+    await turnWithSave();
+    model.say('a1', 'Okay, exit 42. The towing team will need to know a little more about the truck.', { chunks: 4, finish: false });
+    // The recorded ack for the save, then the first 0.2 s of the reply.
+    socket.play(4);
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, BARGE_IN_VOICED_MS);
+    callerAudio(QUIET, 100);
+    model.callbacks.onSpeechStopped?.(900);
+    model.callbacks.onCallerTurn('c2');
+    await settle();
+    model.callbacks.onCallerTranscript('c2', 'How long will it take?');
+    await settle();
+    model.say('a2', 'The towing team will call you about that.');
+    socket.play();
+    await settle();
+    vi.advanceTimersByTime(7_100);
+    await settle();
+    model.say('s1', SILENCE_CHECK_LINE);
+    socket.play();
+    await settle();
+    socket.close();
+    await settle();
+  }
+
+  const label = (entry: JournalEntry) => `${entry.dir} ${entry.source} ${entry.name}`;
+  const entriesOf = (journal: CallJournal, wanted: string) => journal.entries.filter((entry) => label(entry) === wanted);
+  const dataOf = (journal: CallJournal, wanted: string) => entriesOf(journal, wanted).map((entry) => entry.data);
+
+  /** Whether `value` holds audio anywhere inside it. */
+  function holdsAudio(value: unknown): boolean {
+    if (Buffer.isBuffer(value) || value instanceof Uint8Array) return true;
+    if (Array.isArray(value)) return value.some(holdsAudio);
+    if (value && typeof value === 'object') return Object.values(value).some(holdsAudio);
+    return false;
+  }
+
+  it('hands over, once, everything the call received and did, in order and by the names of the contract', async () => {
+    journalling();
+    await shortCall();
+
+    expect(sink.journals).toHaveLength(1);
+    const journal = sink.last!;
+    expect(journal.header).toEqual({
+      journal: 1,
+      callId: 'call-1',
+      businessId: 'biz-1',
+      startedAt: expect.any(Number),
+      settings: { wordsWaitMs: 0, speakFirst: false, liveWords: false, fillers: true, gate: true, greetings: true, judge: true },
+    });
+    expect(journal.entries.map((entry) => entry.seq)).toEqual(journal.entries.map((_, i) => i));
+    for (let i = 1; i < journal.entries.length; i += 1) expect(journal.entries[i]!.t).toBeGreaterThanOrEqual(journal.entries[i - 1]!.t);
+
+    // In the order it happened.
+    const labels = journal.entries.map(label);
+    let at = -1;
+    for (const wanted of [
+      'in twilio start',
+      'out call gate.admit',
+      'in result gate.admit',
+      'out call greetings.get',
+      'in result greetings.get',
+      'out call businessConfig.load',
+      'in result businessConfig.load',
+      'out model requestResponse',
+      'in model onResponseStarted',
+      'in model onSpokenText',
+      'in model onAudio',
+      'out twilio media',
+      'out twilio mark',
+      'in model onResponseDone',
+      'out call greetings.record',
+      'in twilio mark',
+      'in model onSpeechStarted',
+      'in twilio media',
+      'in model onSpeechStopped',
+      'in model onCallerTurn',
+      'out call callSession.applyIntakeOperation',
+      'in result callSession.applyIntakeOperation',
+      'out model addNote',
+      'out model requestResponse',
+      'in model onCallerTranscript',
+      'in timer filler',
+      'out call fillers.next',
+      'in result fillers.next',
+      'out twilio media',
+      'in model onResponseStarted',
+      'in model onResponseDone',
+      'out call callSession.applyIntakeOperation',
+      'in result callSession.applyIntakeOperation',
+      'out model submitToolResults',
+      'in model onResponseStarted',
+      'in model onAudio',
+      'out twilio media',
+      'in model onResponseDone',
+      'in twilio stop',
+      'out model close',
+      'out call callSession.handleEvent',
+      'in result callSession.handleEvent',
+    ]) {
+      const found = labels.indexOf(wanted, at + 1);
+      expect(found, `"${wanted}" after entry ${at}`).toBeGreaterThan(at);
+      at = found;
+    }
+
+    // What came from Twilio. The stream's token is nowhere in it.
+    expect(journal.entries[0]).toMatchObject({ seq: 0, dir: 'in', source: 'twilio', name: 'start' });
+    expect(journal.entries[0]!.data).toEqual({
+      streamSid: 'MZ1',
+      callSid: 'CA1',
+      customParameters: { businessId: 'biz-1', callId: 'call-1', greeting: GREETING, callerNumber: '+18174098408' },
+    });
+    expect(dataOf(journal, 'out call gate.admit')).toEqual([{ args: { callSid: 'CA1' } }]);
+    expect(gate.admit).toHaveBeenCalledWith(expect.objectContaining({ token: TOKEN }));
+    const frames = dataOf(journal, 'in twilio media') as Array<{ bytes: number; rms: number }>;
+    expect(frames).toHaveLength(7);
+    for (const frame of frames) expect(frame).toEqual({ bytes: 160, rms: expect.any(Number) });
+    expect(frames.map((frame) => frame.rms > 10_000)).toEqual([true, true, true, true, true, false, false]);
+    expect(dataOf(journal, 'in twilio mark')[0]).toEqual({ name: 'p1' });
+    expect(dataOf(journal, 'in twilio stop')).toEqual([{}]);
+
+    // What the model reported, each under the name of its callback.
+    expect(dataOf(journal, 'in model onResponseStarted')[0]).toEqual({ responseId: 'resp-1', requested: true, reason: 'greeting', tag: '1' });
+    expect(dataOf(journal, 'in model onSpokenText')[0]).toEqual({ itemId: 'greet', text: GREETING });
+    expect(dataOf(journal, 'in model onAudio')[0]).toEqual({ itemId: 'greet', bytes: 1600 });
+    expect(dataOf(journal, 'in model onResponseDone')[0]).toEqual({ response: { id: 'resp-1', status: 'completed', toolCalls: [] } });
+    expect(dataOf(journal, 'in model onResponseDone')[1]).toEqual({
+      response: { id: 'resp-2', status: 'completed', toolCalls: [{ callId: 'fc1', name: 'update_call_information', arguments: JSON.stringify({ location: 'I-95, exit 42' }) }] },
+    });
+    expect(dataOf(journal, 'in model onSpeechStarted')).toEqual([{}]);
+    expect(dataOf(journal, 'in model onSpeechStopped')).toEqual([{ durationMs: 700 }]);
+    expect(dataOf(journal, 'in model onCallerTurn')).toEqual([{ itemId: 'c1' }]);
+    expect(dataOf(journal, 'in model onCallerTranscript')).toEqual([{ itemId: 'c1', text: SAID }]);
+
+    // What went to Twilio: the size of each piece of a reply, and the marks that follow it.
+    const sent = dataOf(journal, 'out twilio media') as Array<{ item: string; bytes: number }>;
+    expect(sent).toHaveLength(socket.count('media'));
+    expect(sent.filter((piece) => piece.item === 'greet')).toEqual(Array.from({ length: 10 }, () => ({ item: 'greet', bytes: 160 })));
+    // The filler that covered the wait, and the recorded ack for the save the model made in silence.
+    expect(new Set(sent.map((piece) => piece.item))).toEqual(new Set(['greet', 'filler-1', 'filler-2', 'a1']));
+    expect(dataOf(journal, 'out twilio mark')).toEqual(socket.sent.filter((m) => m.event === 'mark').map((m) => ({ name: m.mark!.name })));
+
+    // What was asked of the model.
+    const requests = dataOf(journal, 'out model requestResponse') as Array<{ request: Record<string, unknown> }>;
+    expect(requests.map(({ request }) => request.reason)).toEqual(['greeting', 'caller-turn']);
+    expect(requests[0]!.request).toEqual({ reason: 'greeting', toolChoice: 'none', tag: '1', instructions: model.requestResponse.mock.calls[0]![0]!.instructions });
+    expect(requests[1]!.request).toEqual({ reason: 'caller-turn', tag: '2' });
+    expect(dataOf(journal, 'out model addNote')).toEqual([{ text: buildActionNote(stateOf(MIKE), { beforeSave: true }), pinned: true }]);
+    const [results] = dataOf(journal, 'out model submitToolResults') as Array<{ results: unknown[]; note?: string; request?: Record<string, unknown> | null }>;
+    expect(results).toEqual({
+      results: [{ callId: 'fc1', output: expect.any(Object) }],
+      note: expect.stringContaining('THE CALLER JUST SAID'),
+      request: expect.objectContaining({ reason: 'tool-results', tag: '3' }),
+    });
+    expect(dataOf(journal, 'out model close')).toEqual([{}]);
+
+    // Every call to a collaborator, and what came back, linked by `of`. The ids are in the header, not in the arguments.
+    const calls = journal.entries.filter((entry) => entry.dir === 'out' && entry.source === 'call');
+    const answers = journal.entries.filter((entry) => entry.source === 'result');
+    expect(calls.length).toBeGreaterThan(10);
+    expect(answers).toHaveLength(calls.length);
+    for (const call of calls) {
+      const answer = answers.filter((entry) => (entry.data as { of: number }).of === call.seq);
+      expect(answer, `one result for ${call.name} (${call.seq})`).toHaveLength(1);
+      expect(answer[0]).toMatchObject({ dir: 'in', name: call.name });
+      expect(answer[0]!.seq).toBeGreaterThan(call.seq);
+      // An answer of nothing (a write that returns nothing) is kept as no value at all.
+      expect(['of', 'of,value']).toContain(Object.keys(answer[0]!.data as object).sort().join());
+      const { args } = call.data as { args: Record<string, unknown> };
+      expect(Object.keys(call.data as object)).toEqual(['args']);
+      expect(args).not.toHaveProperty('businessId');
+      expect(args).not.toHaveProperty('callId');
+      expect(JSON.stringify(args)).not.toContain('biz-1');
+    }
+    expect(new Set(calls.map((call) => call.name))).toEqual(
+      new Set([
+        'gate.admit',
+        'greetings.get',
+        'greetings.record',
+        'businessConfig.load',
+        'fillers.next',
+        'callSession.applyIntakeOperation',
+        'callSession.logCallEvent',
+        'callSession.appendAiTranscriptLine',
+        'callSession.judgeCallerLine',
+        'callSession.judgeReply',
+        'callSession.handleEvent',
+      ]),
+    );
+    expect(dataOf(journal, 'out call callSession.judgeReply')).toEqual([{ args: { reply: REPLY, callerTurn: 1 } }]);
+    const operations = dataOf(journal, 'out call callSession.applyIntakeOperation') as Array<{ args: { op: { kind: string }; meta?: unknown } }>;
+    expect(operations.map(({ args }) => args.op.kind)).toEqual(['state', 'caller_speech', 'update']);
+    expect(operations[0]).toEqual({ args: { op: { kind: 'state' }, meta: { callerTurn: 1 } } });
+    expect(operations[1]).toEqual({ args: { op: { kind: 'caller_speech', text: SAID }, meta: { callerTurn: 1, judge: false } } });
+    expect(dataOf(journal, 'out call callSession.logCallEvent')[0]).toEqual({ args: { type: expect.any(String), payload: expect.any(Object) } });
+    expect(dataOf(journal, 'out call businessConfig.load')).toEqual([{ args: {} }]);
+    expect(dataOf(journal, 'out call greetings.get')).toEqual([{ args: { text: GREETING } }]);
+    expect(dataOf(journal, 'out call greetings.record')).toEqual([{ args: { text: GREETING } }]);
+    expect(dataOf(journal, 'out call callSession.judgeCallerLine')).toEqual([{ args: { text: SAID } }]);
+    expect(dataOf(journal, 'out call callSession.handleEvent')).toEqual([
+      { args: { input: { kind: 'HANGUP' }, options: { phrase: false, trace: { endedBy: 'caller hung up' } } } },
+    ]);
+    // A collaborator that answers at once has its answer straight after the call. A recording is kept as its size.
+    const asked = entriesOf(journal, 'out call fillers.next')[0]!;
+    expect(asked.data).toEqual({ args: { kind: 'detail' } });
+    expect(journal.entries[asked.seq + 1]).toMatchObject({ dir: 'in', source: 'result', name: 'fillers.next' });
+    expect(journal.entries[asked.seq + 1]!.data).toEqual({ of: asked.seq, value: { text: 'One moment.', audio: { bytes: 1600 } } });
+
+    // The timers that fired, by name.
+    const fired = journal.entries.filter((entry) => entry.source === 'timer');
+    expect(fired.map((entry) => [entry.dir, entry.name, entry.data])).toEqual([['in', 'filler', {}]]);
+
+    // No audio anywhere: not a buffer, and not the text Twilio carries it as.
+    expect(journal.entries.some((entry) => holdsAudio(entry.data))).toBe(false);
+    const text = serializeJournal(journal);
+    for (const audio of [LOUD, QUIET, Buffer.alloc(1600, 0xff)]) expect(text).not.toContain(audio.toString('base64').slice(0, 64));
+    expect(text).not.toContain(TOKEN);
+    expect(JSON.parse(JSON.stringify(journal.entries))).toEqual(journal.entries);
+
+    // What happens after the handover is still written in the same journal, and it is not handed over again.
+    const before = journal.entries.length;
+    socket.close();
+    await settle();
+    expect(sink.journals).toEqual([journal]);
+    expect(journal.entries.slice(before).map(label)).toEqual(['in twilio close']);
+  });
+
+  it('handles a call the same with a journal as without one', async () => {
+    // The journal only watches. What Twilio is sent, what the model is asked
+    // and what the backend is asked, in the order they happen, must not
+    // depend on it: a call recorded and run again would otherwise differ
+    // from the call that was taken.
+    const mocks = (): Array<[string, ReturnType<typeof vi.fn>]> => [
+      ['callSession.applyIntakeOperation', callSession.applyIntakeOperation],
+      ['callSession.logCallEvent', callSession.logCallEvent],
+      ['callSession.appendAiTranscriptLine', callSession.appendAiTranscriptLine],
+      ['callSession.handleEvent', callSession.handleEvent],
+      ['callSession.judgeReply', callSession.judgeReply],
+      ['callSession.judgeCallerLine', callSession.judgeCallerLine],
+      ['businessConfig.load', businessConfig.load],
+      ['judge.judgeOverlap', judge.judgeOverlap],
+      ['gate.admit', gate.admit],
+      ['greetings.get', greetings.get],
+      ['greetings.record', greetings.record],
+      ['fillers.next', fillers.next],
+      ['model.requestResponse', model.requestResponse],
+      ['model.submitToolResults', model.submitToolResults],
+      ['model.addNote', model.addNote],
+      ['model.addAssistantMessage', model.addAssistantMessage],
+      ['model.cancelResponse', model.cancelResponse],
+      ['model.truncate', model.truncate],
+      ['model.close', model.close],
+      ['model.appendAudio', model.appendAudio],
+    ];
+    async function run(call: () => Promise<void>, journalSink: JournalSink | null) {
+      vi.clearAllMocks();
+      // The same clock for both, so the times in the trail are the same too.
+      vi.useRealTimers();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: CLOCK });
+      journalling({ sink: journalSink });
+      await call();
+      const calls = mocks().flatMap(([name, mock]) => mock.mock.calls.map((args, i) => ({ order: mock.mock.invocationCallOrder[i]!, name, args })));
+      return { sent: [...socket.sent], closed: socket.closed, did: calls.sort((a, b) => a.order - b.order).map(({ name, args }) => ({ name, args })) };
+    }
+
+    for (const call of [shortCall, busyCall]) {
+      const without = await run(call, null);
+      const kept = await run(call, sink);
+      expect(without.did.length).toBeGreaterThan(30);
+      expect(kept.did.map((done) => done.name)).toEqual(without.did.map((done) => done.name));
+      expect(kept.did).toEqual(without.did);
+      expect(kept.sent).toEqual(without.sent);
+      expect(kept.closed).toBe(without.closed);
+    }
+    expect(sink.journals).toHaveLength(2);
+    // The busier call stopped a reply and checked a silence: both are in its journal.
+    const labels = sink.last!.entries.map(label);
+    for (const wanted of ['out twilio clear', 'out model cancelResponse', 'out model truncate', 'in timer noInput', 'in twilio close']) expect(labels).toContain(wanted);
+    expect(dataOf(sink.last!, 'out model truncate')).toEqual([{ itemId: 'a1', audioEndMs: 200 }]);
+    expect(dataOf(sink.last!, 'out model cancelResponse')[0]).toEqual({ keepQueued: false });
+    expect(dataOf(sink.last!, 'out twilio clear')[0]).toEqual({});
+  });
+
+  it('keeps no journal without a sink', async () => {
+    const input = vi.spyOn(CallJournal.prototype, 'input');
+    const output = vi.spyOn(CallJournal.prototype, 'output');
+    try {
+      journalling({ sink: null });
+      await shortCall();
+      expect(callSession.handleEvent).toHaveBeenCalledTimes(1);
+      expect(input).not.toHaveBeenCalled();
+      expect(output).not.toHaveBeenCalled();
+      expect(sink.journals).toHaveLength(0);
+    } finally {
+      input.mockRestore();
+      output.mockRestore();
+    }
+  });
+
+  it('measures each frame of the caller once, and tells its gauges what it was told', async () => {
+    // A replay has the loudness of each frame and no audio: it answers in
+    // place of the measurement, so the gauges must hear of a frame only this way.
+    const measured: number[] = [];
+    class Deaf extends RealtimeVoiceGateway {
+      protected override loudness(frame: Buffer): number {
+        measured.push(frame.length);
+        return 12;
+      }
+    }
+    journalling({ Gateway: Deaf });
+    await begin();
+    model.say('a1', 'Can you tell me the nearest exit', { chunks: 4, finish: false });
+    socket.play(2);
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, BARGE_IN_VOICED_MS + 150);
+    // Not audio: nothing to measure.
+    socket.fromTwilio({ event: 'media', media: { payload: 12345 } });
+    socket.fromTwilio({ event: 'media', media: {} });
+    socket.fromTwilio({ event: 'media', media: { payload: '' } });
+    await settle();
+
+    const frames = (BARGE_IN_VOICED_MS + 150) / 20;
+    expect(measured).toEqual(Array.from({ length: frames }, () => 160));
+    // Full-scale audio, taken for the quiet it was said to be: the reply is not stopped.
+    expect(socket.count('clear')).toBe(0);
+    expect(model.cancelResponse).not.toHaveBeenCalled();
+
+    socket.close();
+    await settle();
+    expect(dataOf(sink.last!, 'in twilio media')).toEqual(Array.from({ length: frames }, () => ({ bytes: 160, rms: 12 })));
+  });
+
+  describe('with a live transcriber', () => {
+    let heard: SttSessionCallbacks;
+    const stream: SttSession = { write: () => undefined, finish: async () => undefined, close: () => undefined };
+    const reported = () => sink.last!.entries.filter((entry) => entry.source === 'stt').map((entry) => [entry.dir, entry.name, entry.data]);
+
+    it('writes down what it reported, under the name of each callback', async () => {
+      journalling({ liveWords: { name: 'fake', open: async (opened) => ((heard = opened.callbacks), stream) } });
+      await begin();
+      heard.onSpeechStarted?.();
+      heard.onInterimTranscript?.('My semi');
+      heard.onSettledSegment?.('My semi broke down.');
+      heard.onFinalTranscript('My semi broke down.', 0.92);
+      heard.onFinalTranscript('On I-95.');
+      heard.onUtteranceEnd?.();
+      heard.onError(new Error('socket hang up'));
+      heard.onClose?.();
+      socket.close();
+      await settle();
+
+      expect(sink.last!.header.settings.liveWords).toBe(true);
+      expect(reported()).toEqual([
+        ['in', 'opened', {}],
+        ['in', 'onSpeechStarted', {}],
+        ['in', 'onInterimTranscript', { text: 'My semi' }],
+        ['in', 'onSettledSegment', { text: 'My semi broke down.' }],
+        ['in', 'onFinalTranscript', { text: 'My semi broke down.', confidence: 0.92 }],
+        ['in', 'onFinalTranscript', { text: 'On I-95.' }],
+        ['in', 'onUtteranceEnd', {}],
+        ['in', 'onError', { message: 'socket hang up' }],
+        ['in', 'onClose', {}],
+      ]);
+    });
+
+    it('writes down that it could not be reached, and the call goes on without it', async () => {
+      journalling({ liveWords: { name: 'fake', open: async () => Promise.reject(new Error('401 from the transcriber')) } });
+      await shortCall();
+
+      expect(reported()).toEqual([['in', 'openFailed', { message: '401 from the transcriber' }]]);
+      expect(sink.last!.entries.map(label)).toContain('out model submitToolResults');
+    });
+  });
+
+  it('keeps the journal of a stream it refused, under no call', async () => {
+    gate.admit.mockResolvedValueOnce({ ok: false, reason: 'the stream token is missing or wrong' });
+    journalling();
+    socket.fromTwilio({ event: 'start', streamSid: 'MZ1', start: { callSid: 'CA1', customParameters: { businessId: 'biz-1', callId: 'call-1', token: 'tok-bad-123' } } });
+    await settle();
+
+    expect(socket.closed).toBe(true);
+    expect(sink.journals).toHaveLength(1);
+    expect(sink.last!.header).toMatchObject({ callId: null, businessId: null });
+    expect(sink.last!.entries.map(label)).toEqual(['in twilio start', 'out call gate.admit', 'in result gate.admit', 'out twilio close', 'in twilio close']);
+    expect(serializeJournal(sink.last!)).not.toContain('tok-bad-123');
+  });
+
+  it('writes down a collaborator that failed, and treats the failure as it always did', async () => {
+    businessConfig.load.mockRejectedValueOnce(new Error('Business biz-1 not found'));
+    journalling();
+    socket.fromTwilio({ event: 'start', streamSid: 'MZ1', start: { callSid: 'CA1', customParameters: { businessId: 'biz-1', callId: 'call-1', greeting: GREETING } } });
+    await settle();
+
+    expect(socket.closed).toBe(true);
+    const asked = entriesOf(sink.last!, 'out call businessConfig.load')[0]!;
+    expect(dataOf(sink.last!, 'in result businessConfig.load')).toEqual([{ of: asked.seq, error: 'Business biz-1 not found' }]);
+    expect(callSession.handleEvent).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'HANGUP' }, expect.objectContaining({ phrase: false }));
+  });
+
+  it('does not let a sink that fails touch the call', async () => {
+    const throws = { write: vi.fn(() => { throw new Error('the disk is full'); }) };
+    const rejects = { write: vi.fn(async () => { throw new Error('the disk is full'); }) };
+    for (const failing of [throws, rejects]) {
+      callSession.handleEvent.mockClear();
+      journalling({ sink: failing });
+      await shortCall();
+      socket.close();
+      await settle();
+
+      expect(failing.write).toHaveBeenCalledTimes(1);
+      expect(callSession.handleEvent).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'HANGUP' }, expect.objectContaining({ phrase: false }));
+    }
+  });
+});
+
+describe('a failure inside one call', () => {
+  // A throw inside a callback of the model's socket, or inside a timer, is an
+  // uncaught exception: the end of the process and of every live call on it.
+  // Each way into the gateway now ends the call it belongs to, and only that.
+
+  /** One gateway, and a way to open any number of calls on it. */
+  function gateway() {
+    const models: FakeConversation[] = [];
+    const shared = new RealtimeVoiceGateway(
+      callSession as never,
+      businessConfig as never,
+      ({ instructions, callbacks }) => {
+        models.push(new FakeConversation(instructions, callbacks));
+        return models.at(-1)!;
+      },
+      fillers,
+      judge,
+      undefined,
+      undefined,
+      0,
+    );
+    return async (callId: string) => {
+      const stream = new FakeTwilioSocket();
+      shared.handleConnection(stream as never);
+      stream.fromTwilio({ event: 'start', streamSid: `MZ-${callId}`, start: { callSid: `CA-${callId}`, customParameters: { businessId: 'biz-1', callId, greeting: GREETING } } });
+      await settle();
+      return { socket: stream, model: models.at(-1)! };
+    };
+  }
+
+  /** The call hears its greeting, and its caller's turn is answered: it works. */
+  async function works(call: { socket: FakeTwilioSocket; model: FakeConversation }) {
+    call.model.say('greet', GREETING);
+    call.socket.play();
+    await settle();
+    expect(call.socket.count('media')).toBe(10);
+    call.model.requestResponse.mockClear();
+    call.model.callbacks.onCallerTurn('c1');
+    await settle();
+    expect(call.model.requestResponse).toHaveBeenCalledWith(expect.objectContaining({ reason: 'caller-turn' }));
+    expect(call.socket.closed).toBe(false);
+  }
+
+  const ended = (callId: string) => callSession.handleEvent.mock.calls.filter(([, id]) => id === callId).length;
+
+  it('ends that call alone when a callback of the model throws', async () => {
+    const open = gateway();
+    const first = await open('call-a');
+    const second = await open('call-b');
+    first.socket.send = () => {
+      throw new Error('the socket would not take the audio');
+    };
+
+    expect(() => first.model.say('greet', GREETING)).not.toThrow();
+    await settle();
+
+    expect(first.socket.closed).toBe(true);
+    expect(first.model.close).toHaveBeenCalled();
+    expect(ended('call-a')).toBe(1);
+    // Not simply cut off: the call ends as a technical failure, which has the
+    // caller apologised to and leaves the towing team a callback with their number.
+    expect(callSession.logCallEvent).toHaveBeenCalledWith('biz-1', 'call-a', CallEventType.PROVIDER_ERROR, expect.objectContaining({ stage: 'fatal' }));
+    expect(callSession.handleEvent).toHaveBeenCalledWith('biz-1', 'call-a', expect.objectContaining({ kind: 'PROVIDER_ERROR' }), expect.anything());
+    expect(second.socket.closed).toBe(false);
+    expect(ended('call-b')).toBe(0);
+    // The call beside it carries on, and the gateway takes the next one.
+    await works(second);
+    await works(await open('call-c'));
+  });
+
+  it('ends that call alone when a timer throws', async () => {
+    const open = gateway();
+    const first = await open('call-a');
+    const second = await open('call-b');
+    first.model.say('greet', GREETING);
+    first.socket.play();
+    await settle();
+    first.model.callbacks.onCallerTurn('c1');
+    await settle();
+    // The reply is slow, and the filler that should cover the wait cannot be had.
+    fillers.next.mockImplementationOnce(() => {
+      throw new Error('the recordings are gone');
+    });
+
+    expect(() => vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS + 50)).not.toThrow();
+    await settle();
+
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+    expect(first.socket.closed).toBe(true);
+    expect(ended('call-a')).toBe(1);
+    expect(second.socket.closed).toBe(false);
+    await works(second);
+    await works(await open('call-c'));
+  });
+
+  it('ends that call alone when work nobody waits for fails', async () => {
+    // The judge reads a caller line beside the call. What it finds can end
+    // the call (a yes to the read-back), and a failure on that path was a
+    // rejection nobody handled.
+    const open = gateway();
+    const first = await open('call-a');
+    const second = await open('call-b');
+    first.model.say('greet', GREETING);
+    first.socket.play();
+    await settle();
+    first.model.addNote.mockImplementation((text: string) => {
+      if (text === ENDING_NOTE) throw new Error('the model is gone');
+    });
+    callSession.judgeCallerLine.mockResolvedValueOnce({ kind: 'judgment', text: 'Yes.', judgments: {}, asked: [] });
+    const previous = callSession.applyIntakeOperation.getMockImplementation()!;
+    callSession.applyIntakeOperation.mockImplementation(async (b: string, c: string, op: { kind: string }, meta?: unknown) =>
+      op.kind === 'judgment' ? { output: { callEnded: true }, ended: true, outcome: 'lead_created', plan: null } : previous(b, c, op, meta),
+    );
+
+    first.model.callbacks.onCallerTurn('c1');
+    first.model.callbacks.onCallerTranscript('c1', 'Yes.');
+    await settle();
+
+    expect(first.socket.closed).toBe(true);
+    expect(ended('call-a')).toBe(1);
+    expect(second.socket.closed).toBe(false);
+    callSession.applyIntakeOperation.mockImplementation(previous);
+    await works(second);
+  });
+
+  it('ends that call alone when its own stream cannot be read', async () => {
+    const open = gateway();
+    const first = await open('call-a');
+    const second = await open('call-b');
+    first.model.appendAudio.mockImplementation(() => {
+      throw new Error('the session is closed');
+    });
+
+    expect(() => first.socket.fromTwilio({ event: 'media', media: { payload: LOUD.toString('base64') } })).not.toThrow();
+    await settle();
+
+    expect(first.socket.closed).toBe(true);
+    expect(second.socket.closed).toBe(false);
+    await works(second);
   });
 });

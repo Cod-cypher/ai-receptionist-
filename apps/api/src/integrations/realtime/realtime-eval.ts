@@ -14,11 +14,15 @@
  * Every run is a real gpt-realtime session driven through the production
  * gateway (see eval/harness.ts). Results are saved as JSON so two benchmarks
  * can be compared. Costs are printed when REALTIME_PRICE_* are set in .env.
+ *
+ * With CALL_JOURNAL_DIR set, every run also leaves the gateway's journal of
+ * its call in that directory, and `npm run call:replay -- <file>` runs it
+ * again without the model, for nothing.
  */
 
 import '../../database/load-env';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 import { createCallJudge } from '../judgment/judgment.module';
 import { OpenAiTtsProvider } from '../tts/openai-tts.provider';
@@ -30,6 +34,8 @@ import {
   type RealtimeConversationFactory,
 } from './openai-realtime-conversation';
 import { RealtimeFillerBank } from './filler-bank';
+import type { JournalSink } from './journal/call-journal';
+import { FileJournalSink } from './journal/file-sink';
 import { runCall, type HarnessOptions, type RunRecord } from './eval/harness';
 import { SCENARIOS, type Scenario } from './eval/scenarios';
 import { OVERLONG_WORDS, scoreRun, type Failure, type FailureCategory } from './eval/score';
@@ -124,6 +130,57 @@ function printRun(run: RunRecord, label: string): void {
   });
 }
 
+/** How long the end of the benchmark waits for journals still being written. */
+const JOURNAL_WAIT_MS = 5_000;
+
+/**
+ * The journals of this benchmark's runs, when CALL_JOURNAL_DIR names a
+ * directory; null when it does not, and nothing is kept.
+ *
+ * A journal is everything the gateway received and did on one call, with no
+ * audio, and it replays for nothing: kept, a run paid for once is a test for
+ * good. Every eval call has the call id 'eval', so a file is named for its
+ * run instead: scenario, run number, start time. Nothing is deleted by age.
+ * An eval caller is synthetic, and these are meant to be kept.
+ */
+function runJournals() {
+  const setting = process.env.CALL_JOURNAL_DIR?.trim();
+  if (!setting) return null;
+  const dir = resolve(process.cwd(), setting);
+  let handedOut = 0;
+  let settled = 0;
+  let written = 0;
+  return {
+    dir,
+    /** The sink for one run. A run tried again after the rate limit gets another, and its own file. */
+    sinkFor(scenario: string, run: number): JournalSink {
+      handedOut += 1;
+      let name: string | null = null;
+      const files = new FileJournalSink(dir, {
+        fileName: (journal) => {
+          const at = new Date(journal.header.startedAt).toISOString().replace(/[:.]/g, '-');
+          name = `${scenario.replace(/[^A-Za-z0-9._-]/g, '_')}-run${String(run).padStart(2, '0')}-${at}.jsonl`;
+          return name;
+        },
+      });
+      return {
+        write: async (journal) => {
+          // The file sink logs a failure and resolves either way: the file is the proof.
+          await files.write(journal);
+          if (name && existsSync(join(dir, name))) written += 1;
+          settled += 1;
+        },
+      };
+    },
+    /** How many were written, of how many runs, once each run's journal is on disk or has failed. */
+    async count(): Promise<{ written: number; runs: number }> {
+      const until = Date.now() + JOURNAL_WAIT_MS;
+      while (settled < handedOut && Date.now() < until) await sleep(50);
+      return { written, runs: handedOut };
+    },
+  };
+}
+
 async function main(): Promise<void> {
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey) {
@@ -209,13 +266,15 @@ async function main(): Promise<void> {
   const started = Date.now();
   let finished = 0;
   let retries = 0;
+  const journals = runJournals();
   const tasks = scenarios.flatMap((scenario) =>
-    Array.from({ length: runsFor(scenario) }, () => async () => {
-      let run = await runCall(options, scenario.lines);
+    Array.from({ length: runsFor(scenario) }, (_, index) => async () => {
+      const call = () => runCall(journals ? { ...options, journalSink: journals.sinkFor(scenario.name, index + 1) } : options, scenario.lines);
+      let run = await call();
       for (let attempt = 1; run.rateLimited && attempt <= RATE_LIMIT_RETRIES; attempt += 1) {
         retries += 1;
         await sleep(15_000 * attempt);
-        run = await runCall(options, scenario.lines);
+        run = await call();
       }
       // A run the rate limit still cut short measures the account, not the
       // receptionist: it is reported, never scored.
@@ -363,6 +422,11 @@ async function main(): Promise<void> {
   const file = resolve(dir, `${args.label}.json`);
   writeFileSync(file, JSON.stringify({ model, label: args.label, at: new Date().toISOString(), results }, null, 2));
   console.log(`Saved ${file}`);
+  if (journals) {
+    const kept = await journals.count();
+    const short = kept.written < kept.runs ? ` (of ${kept.runs} calls: for the rest the gateway handed none over, or the file could not be written)` : '';
+    console.log(`Journals: ${kept.written} written to ${journals.dir}${short}. Replay the last with: npm run call:replay -- latest`);
+  }
   process.exit(0);
 }
 

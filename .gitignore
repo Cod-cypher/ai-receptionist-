@@ -27,3 +27,7 @@ Thumbs.db
 voice-check.wav
 realtime-check.wav
 realtime-eval-results/
+
+# Journals of real calls (CALL_JOURNAL_DIR): callers' words, names, numbers
+# and locations.
+call-journals/

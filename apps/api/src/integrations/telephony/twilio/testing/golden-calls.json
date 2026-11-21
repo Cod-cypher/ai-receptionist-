@@ -1,0 +1,194 @@
+{
+  "plain-tow | obedient | usual | seed 1": {
+    "sha": "f2506342281596101807f3cae86aa238e2c1d86a00a86e3effc28ca8657fd3b0",
+    "entries": 6168
+  },
+  "plain-tow | obedient | usual | seed 2": {
+    "sha": "5f44ddcadae039b4094b50ca85786eb2bfb8d876a7093dcb914242a762a2e5c7",
+    "entries": 6529
+  },
+  "plain-tow | obedient | usual | seed 3": {
+    "sha": "ee333b83ec2140a04c310cc331f4e57be7dd15f2b5873cbdd3b1bcbfb815fa44",
+    "entries": 6134
+  },
+  "plain-tow | obedient | wide | seed 1": {
+    "sha": "28dc21d8f4f4f5b6fcbd7058710bba0967901beb20faecf593a06d0c2bc031c9",
+    "entries": 6569
+  },
+  "plain-tow | obedient | wide | seed 2": {
+    "sha": "14d7ef057a6c5af295af9576afb0502f77b35e39e77881d2ec51fccf244d2084",
+    "entries": 6525
+  },
+  "plain-tow | obedient | wide | seed 3": {
+    "sha": "ed52ac4f1063cd7207b623a14af2cb67e1fa7f9cdb2e8e4d697dee5eb98b7922",
+    "entries": 6566
+  },
+  "plain-tow | misbehaving | usual | seed 1": {
+    "sha": "474361ee9a260a2180eea5a3269f87ae75320f0be1d4524c38d98ff83137c011",
+    "entries": 5891
+  },
+  "plain-tow | misbehaving | usual | seed 2": {
+    "sha": "a92328cfecafd8bfbf684519d8718a042d7c420425b0ff91dfd68e68625eed71",
+    "entries": 8725
+  },
+  "plain-tow | misbehaving | usual | seed 3": {
+    "sha": "dff0fbd7218d8daa30b2729d54a23e95a1d0872d4b2fb218c3ee09a201cc7e17",
+    "entries": 8619
+  },
+  "plain-tow | misbehaving | wide | seed 1": {
+    "sha": "040f94fe0ff936ec5b74d66917d8af397a3d5b0d6573b53f0bac4087dc1eca03",
+    "entries": 6272
+  },
+  "plain-tow | misbehaving | wide | seed 2": {
+    "sha": "c2c2baef26ce1aef40bcbcc3db748184bf4db841035f0d62e6095b02866b9588",
+    "entries": 8637
+  },
+  "plain-tow | misbehaving | wide | seed 3": {
+    "sha": "0f737003814ba297b87fdf8ae4364ffa1d54331246ad364057ca364555298d6e",
+    "entries": 9268
+  },
+  "correction-over-read-back | obedient | usual | seed 1": {
+    "sha": "abf6eba008462729dd71c885d2bc6fb11616f0d1684168744a75f388a7e7abd5",
+    "entries": 7492
+  },
+  "correction-over-read-back | obedient | usual | seed 2": {
+    "sha": "ce2e0cc9540355e67cabfc32c612b86d9995028053ecdd18de81e2703adb7cdb",
+    "entries": 8269
+  },
+  "correction-over-read-back | obedient | usual | seed 3": {
+    "sha": "070734b8033b2e15c3a74f6cfeafab3c04d58426bc59642fa03d95fae32c0235",
+    "entries": 7918
+  },
+  "correction-over-read-back | obedient | wide | seed 1": {
+    "sha": "de16c1fc1b3c94bdab51d46c02820870af66e48f8eeb263bdb811d476e2c18f0",
+    "entries": 7994
+  },
+  "correction-over-read-back | obedient | wide | seed 2": {
+    "sha": "108d96d99d48553aac3458e4ba1609172b4eeb8cddfae18b1540a676245b5c18",
+    "entries": 8293
+  },
+  "correction-over-read-back | obedient | wide | seed 3": {
+    "sha": "1c2ac6ab5b4f367762a1b8cac6cd75a7e65f6c6c63c6b4749d54fd86fe385341",
+    "entries": 8459
+  },
+  "correction-over-read-back | misbehaving | usual | seed 1": {
+    "sha": "8b8f0f41f8ad45ddfe6b908bc28dd08f51507256e0f24e46b2fa2106f1abb5bd",
+    "entries": 7098
+  },
+  "correction-over-read-back | misbehaving | usual | seed 2": {
+    "sha": "bbea87a41dd8352cd0d94a091d273a0a1e0c1632fd738d2fa32c1e21b68d58a9",
+    "entries": 10467
+  },
+  "correction-over-read-back | misbehaving | usual | seed 3": {
+    "sha": "62186aeb9c0a236dc2c85d0b35cc40ae67e10818a3d94af82196367fabcca328",
+    "entries": 10152
+  },
+  "correction-over-read-back | misbehaving | wide | seed 1": {
+    "sha": "705645de438c5e88797fdd79fe30662c729692a9bd20029f3c660f370ac2d103",
+    "entries": 7949
+  },
+  "correction-over-read-back | misbehaving | wide | seed 2": {
+    "sha": "32357e9ffe5464840b4fb00f91f94b91e7e0b1c14ac0a17d8782740fa15cbed4",
+    "entries": 10643
+  },
+  "correction-over-read-back | misbehaving | wide | seed 3": {
+    "sha": "a4cee88cad523a5a39e9d5889859a572824f07e4b0c9261f244bb312ccab35ea",
+    "entries": 11083
+  },
+  "hesitant-caller | obedient | usual | seed 1": {
+    "sha": "e7f1c9f415daf8c3e55c9c7a247c842cae0637ee24a0c66e38527ac8818baf23",
+    "entries": 9467
+  },
+  "hesitant-caller | obedient | usual | seed 2": {
+    "sha": "84d7efd59f74eada62adbba565280bd175f0d056c11b567681c81059e01be81b",
+    "entries": 9671
+  },
+  "hesitant-caller | obedient | usual | seed 3": {
+    "sha": "f7aee9d61b6c559f0efc69913ca7e9e5f14a1e3d0a4c294fa90d1cc605991b05",
+    "entries": 9115
+  },
+  "hesitant-caller | obedient | wide | seed 1": {
+    "sha": "12aa8aaef0086fda8c7690c464351d75a35bd85c5042fd7bc597705b6b48f4df",
+    "entries": 9395
+  },
+  "hesitant-caller | obedient | wide | seed 2": {
+    "sha": "5f91e84e2c493312f5b750931859ae4d38cd7204461e42704326861b759d1dce",
+    "entries": 10529
+  },
+  "hesitant-caller | obedient | wide | seed 3": {
+    "sha": "d039a8f683be2f77bfec7bf2f09e16368d82a0c02334f6f304e11862f4158198",
+    "entries": 10541
+  },
+  "hesitant-caller | misbehaving | usual | seed 1": {
+    "sha": "31236ae77e0d4853d6feaec0002fa960ac3321dd26d99c16524e626ff2c8d781",
+    "entries": 9122
+  },
+  "hesitant-caller | misbehaving | usual | seed 2": {
+    "sha": "67bf8fc64163c78c46a25b3c02d738e6e60630c35a23a318464e39c1ba9cebfb",
+    "entries": 10214
+  },
+  "hesitant-caller | misbehaving | usual | seed 3": {
+    "sha": "011f0dd2ad81408bcdbc81f7023e9aa9427705eeafde319473fed4917a888eaf",
+    "entries": 9279
+  },
+  "hesitant-caller | misbehaving | wide | seed 1": {
+    "sha": "7a31ad09123fd9608b8c02ed5489b7d9e86952403f370d70ccf7d9a8415cda78",
+    "entries": 9193
+  },
+  "hesitant-caller | misbehaving | wide | seed 2": {
+    "sha": "b4c13785ffe81b1df46d23a5376cc5746082a3e702d34f7d1e1f051c816b2d4a",
+    "entries": 9779
+  },
+  "hesitant-caller | misbehaving | wide | seed 3": {
+    "sha": "6798e246886056a1175e48a2a8d21e01ce6e157a6f8b48006f71aaef6b0e465c",
+    "entries": 10328
+  },
+  "hang-up-half-way | obedient | usual | seed 1": {
+    "sha": "45a5b4ea3e919a618d3b3f90093b9d8ed2845a5e87251c207c69f532ade83951",
+    "entries": 2138
+  },
+  "hang-up-half-way | obedient | usual | seed 2": {
+    "sha": "55b8c188dec2bc5235eb5ec6dd4e74342c2e185bbe1498bfb8a37d13948022ec",
+    "entries": 2119
+  },
+  "hang-up-half-way | obedient | usual | seed 3": {
+    "sha": "04c6522795b18ea168f64eb3cb427f662f5c0d4d8a662d3b9fbb52b056d2a510",
+    "entries": 2110
+  },
+  "hang-up-half-way | obedient | wide | seed 1": {
+    "sha": "ac6301006c8cb2abba34d0dba11ce7e44d33462593f20939a95f1635aea215ac",
+    "entries": 2322
+  },
+  "hang-up-half-way | obedient | wide | seed 2": {
+    "sha": "945be8226edf641637d229ae47455c2599af7915d301967290936b83db5b8957",
+    "entries": 2479
+  },
+  "hang-up-half-way | obedient | wide | seed 3": {
+    "sha": "8415de70b3ac5446b08745f91a25c9d486b1c219e5039370198ee64e6ccab163",
+    "entries": 2602
+  },
+  "hang-up-half-way | misbehaving | usual | seed 1": {
+    "sha": "2565e6b520576bc6ad3596bbaebc7fd88697dc130ba22b63e0dcdd53458a6206",
+    "entries": 2243
+  },
+  "hang-up-half-way | misbehaving | usual | seed 2": {
+    "sha": "e0bfb0f39bf8fa77ea1e2824092420dd22c3ac5f3d69252c106bef07a7793774",
+    "entries": 2275
+  },
+  "hang-up-half-way | misbehaving | usual | seed 3": {
+    "sha": "95e89a9b0499094174d651d9b55f28ea87ff34e52180eb6605d863af43adbd7e",
+    "entries": 2346
+  },
+  "hang-up-half-way | misbehaving | wide | seed 1": {
+    "sha": "1ad495a971644622974b927130e5cacd795136538f7f66d7b4a2ac527a039aca",
+    "entries": 2643
+  },
+  "hang-up-half-way | misbehaving | wide | seed 2": {
+    "sha": "986bd03072797fe08b744f82663d9eb242b7c393f8d2db5833f84030bdea34b4",
+    "entries": 2631
+  },
+  "hang-up-half-way | misbehaving | wide | seed 3": {
+    "sha": "631f2ea25c1a2dc62e543ccfabd24a8347ba3f2c5e33c8327eb76052ddadc0c0",
+    "entries": 2621
+  }
+}
