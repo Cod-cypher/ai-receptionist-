@@ -49,25 +49,30 @@ import {
 } from './reply';
 
 /**
- * The reply machine: events in, effects out. It is not wired into the
- * gateway yet, so nothing here mirrors a test of the gateway's by running
- * it. What holds the machine to the gateway is the last block: the gateway's
- * own reply code (realtime-voice.gateway.ts at fe9deea), copied out below
- * method by method with its content taken away, is run beside the machine
- * through long made-up calls, and the two are held together at every step.
+ * The reply machine: events in, effects out. What a call does with the
+ * machine in place is recorded by the gateway's own tests
+ * (realtime-voice.gateway.test.ts), the golden calls and the fuzzer. What
+ * holds the machine to what the gateway did before it is the last block here:
+ * the gateway's own reply code as it was (realtime-voice.gateway.ts at
+ * fe9deea), copied out below method by method with its content taken away,
+ * is run beside the machine through long made-up calls, and the two are held
+ * together at every step.
  *
- * The machine was also held to the gateway itself, once, by a probe that is
- * not kept here: the gateway's reply methods were wrapped at run time, 192
- * simulated calls were run (the 48 golden ones among them), and at each of
- * 87,934 calls of those methods the machine was stepped from the session's
- * fields as they stood and its state set against the session's afterwards.
- * None differed. Those calls never reach `judged`, a turn that ended over an
- * unheard reply, a change of plan, the tools' results, a silence or a limit:
- * for those the copy below is all there is, and it was read against the
- * gateway's source line by line (264 of the 316 lines that touch a reply field
- * are in it word for word; the other 52 carry content that is taken away).
+ * Before it took the gateway's place the machine was held to the gateway
+ * itself, by a probe that is not kept: the gateway's reply methods were
+ * wrapped at run time, and at each call of one the machine was stepped from
+ * the session's fields as they stood and its state set against the session's
+ * afterwards. Over 1,000 fuzzed calls (248,417 such steps) and the gateway's
+ * 249 tests (3,424) none differed but by the clock: on the real clock the
+ * gateway read the time more than once in a method, a millisecond apart,
+ * where the machine is given it once. The probe could not reach the tail of
+ * runTools, which is no method of its own. For that the copy below was read
+ * against the gateway's source line by line (264 of the 316 lines that touch
+ * a reply field are in it word for word; the other 52 carry content that is
+ * taken away), and the wiring was held to the journals of 1,000 fuzzed calls
+ * and the 48 golden ones, which came out the same byte for byte.
  *
- * Both are driven the way the gateway will drive the machine: by a shell that
+ * Both are driven the way the gateway drives the machine: by a shell that
  * stores each state before carrying out its effects, and stands in for the
  * rest of the call. What the rest of the call would say (is anything playing,
  * is the caller talking, do their words break off) is a `World` of plain
@@ -117,6 +122,7 @@ interface World {
   /* the stream and the filler bank */
   open: boolean;
   clip: boolean;
+  fillersEmpty: boolean;
   /* the caller's words and the backend's state */
   hesitation: boolean;
   unfinished: boolean;
@@ -146,6 +152,7 @@ const calm = (): World => ({
   overlaps: false,
   open: true,
   clip: true,
+  fillersEmpty: false,
   hesitation: false,
   unfinished: false,
   speakFirst: false,
@@ -171,7 +178,7 @@ function factsFor(w: World, turn: { reason: string; overlap: boolean; answered?:
 const turnLine = (turn: { reason: string; turn: number; overlap: boolean; answered?: string; ref?: number }) =>
   JSON.stringify({ reason: turn.reason, turn: turn.turn, overlap: turn.overlap, ...(turn.answered !== undefined ? { answered: turn.answered } : {}), ...(turn.ref !== undefined ? { ref: turn.ref } : {}) });
 
-const SETTINGS: ReplySettings = { fillers: true, fillersEmpty: false, wordsWaitMs: 500 };
+const SETTINGS: ReplySettings = { fillers: true, wordsWaitMs: 500 };
 
 /**
  * What the gateway will be to the machine. Everything that would reach the
@@ -399,7 +406,7 @@ class Call {
     const key = callerTurns(this.state) > 0 ? `c${callerTurns(this.state)}` : null;
     // The caller's words are read for an ordinary turn, and for no other.
     const ask = isOrdinary(this.state, turn!) ? factsFor(this.w, turn!) : factsFor(this.w, { reason: '', overlap: false });
-    return this.send({ type: 'state.ready', turn: turn!, ended, hasState: this.w.hasState, key, wordsIn: this.w.wordsIn, ask });
+    return this.send({ type: 'state.ready', turn: turn!, ended, hasState: this.w.hasState, key, wordsIn: this.w.wordsIn, fillersEmpty: this.w.fillersEmpty, ask });
   }
 
   /** wordsArrived and liveWordsHeard, as far as the held reply goes. */
@@ -578,7 +585,7 @@ describe('a caller turn', () => {
       expect(types(call.ready())).toContain('request');
     };
     asksAtOnce({ ...SETTINGS, wordsWaitMs: 0 }, () => undefined);
-    asksAtOnce({ ...SETTINGS, fillersEmpty: true }, () => undefined);
+    asksAtOnce(SETTINGS, (call) => (call.w.fillersEmpty = true));
     asksAtOnce(SETTINGS, (call) => (call.w.hasState = false));
     asksAtOnce(SETTINGS, (call) => (call.w.wordsIn = true));
     asksAtOnce(SETTINGS, (call) => (call.now += 500));
@@ -1319,7 +1326,6 @@ class Gateway {
 
   constructor(
     private readonly fillers: boolean,
-    private readonly fillersEmpty: boolean,
     private readonly wordsWaitMs: number,
   ) {}
 
@@ -1636,7 +1642,7 @@ class Gateway {
   private holdForWords(reply: GatewayReply): boolean {
     const key = this.callerTurn > 0 ? `c${this.callerTurn}` : null;
     if (this.wordsWaitMs <= 0 || !this.w.hasState || !key || this.turnEndedAt === null) return false;
-    if (this.fillersEmpty) return false;
+    if (this.w.fillersEmpty) return false;
     if (this.w.wordsIn) return false;
     if (this.toolsRunning) return false;
     const left = this.wordsWaitMs - (this.now - this.turnEndedAt);
@@ -2191,9 +2197,9 @@ function madeUpCall(seed: number, length: number) {
   const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)]!;
   const between = (low: number, high: number) => low + Math.floor(next() * (high - low + 1));
 
-  const settings: ReplySettings = { fillers: !chance(0.1), fillersEmpty: chance(0.1), wordsWaitMs: pick([500, 500, 500, 300, 0]) };
+  const settings: ReplySettings = { fillers: !chance(0.1), wordsWaitMs: pick([500, 500, 500, 300, 0]) };
   const call = new Call(settings);
-  const gateway = new Gateway(settings.fillers, settings.fillersEmpty, settings.wordsWaitMs);
+  const gateway = new Gateway(settings.fillers, settings.wordsWaitMs);
 
   const kinds = new Set<string>();
   const seen = { steps: 0, requests: 0, dropped: 0, stalls: 0, fillers: 0, turns: 0 };
@@ -2209,6 +2215,7 @@ function madeUpCall(seed: number, length: number) {
     overlaps: chance(0.08),
     open: !chance(0.03),
     clip: !chance(0.1),
+    fillersEmpty: chance(0.08),
     hesitation: chance(0.06),
     unfinished: chance(0.1),
     speakFirst: chance(0.2),

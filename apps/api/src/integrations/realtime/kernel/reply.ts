@@ -5,11 +5,13 @@
  * `step(state, event)` gives the next state and what the shell must do about
  * it. No sockets, no clock, no awaits, no logging.
  *
- * NOT WIRED IN. The voice gateway (realtime-voice.gateway.ts) still does all
- * of this itself, at commit fe9deea. This file is what its reply code becomes
- * once it is the machine's shell; reply.test.ts holds the machine to a copy of
- * that code. Until it is wired, the gateway is the authority and any
- * difference from it is a fault here.
+ * The voice gateway (realtime-voice.gateway.ts) is its shell: it holds the
+ * state and the timers, sends the events and carries out the effects, and
+ * keeps what a reply says. The machine took the place of the gateway's own
+ * reply code (as it stood at fe9deea) and does what that code did, the
+ * oddities included: see KEPT AS THE GATEWAY HAD IT below. reply.test.ts
+ * holds it to a copy of that code. When it took over, the journals of 1,000
+ * fuzzed calls and of the 48 golden ones came out the same, byte for byte.
  *
  *
  * WHAT IT KEEPS
@@ -108,7 +110,8 @@
  *    gateway set `spokenFirst` and `judgedYesSeq` after sending the request;
  *    a model that began its reply from inside `requestResponse` would have
  *    found them unset there and set here. OpenAI's does not, nor does the
- *    simulator's.
+ *    simulator's: of 9,676 replies begun on 1,000 fuzzed calls, none began
+ *    inside a request, and the gateway's tests' model never answers one.
  *  - `hangup`, `fail`: a socket that reports its close from inside `close()`
  *    comes back as `teardown`; both are the last thing their step does that
  *    matters.
@@ -121,10 +124,37 @@
  * state note was added before the stall clock was armed; here the clock's
  * effect comes before the `request` that carries the note). Nothing can tell:
  * a timer armed is seen only when it fires, and queued work runs after the
- * step.
+ * step. The journals named above are the proof of it: they record what is
+ * said, what is queued and what fires, each in its order.
  *
  *
- * THE EVENTS, and where the gateway will send each from
+ * HOW THE GATEWAY USES IT (realtime-voice.gateway.ts)
+ *
+ * The call's session holds one `ReplyState`, beside the other machines'
+ * states, made as the stream connects with the call's settings. `toReply`
+ * sends an event and `afterReply` carries out each effect, in the order
+ * given. The gateway keeps the timers' handles, by name (`replyTimers`), and
+ * of the reply nothing else but its content, each piece set just before the
+ * event that may need it: `asking` (the turn's reply and the caller's words
+ * the event is about), `held` and `broken` (the replies the machine holds
+ * for words or for the rest of a sentence), `starting`, `redirecting`,
+ * `rewording`, `acking`, `tripped`, `judging`, `done`, `spokeFirst`, and the
+ * two closures over a tool run's results (`resultsDue`, `resultsSubmit`).
+ * It still counts caller turns for itself (`callerTurn`), in step with the
+ * machine, and keeps its own `closed`.
+ *
+ * Nothing of the reply runs on a frame of the caller's audio: the media
+ * branch sends the floor its frame and reads no reply state. `idle.check` is
+ * asked at every mark Twilio echoes; while anything is still playing the
+ * machine would do nothing, so the gateway does not send it then.
+ *
+ * Two of the gateway's guards have no part in the machine, and cannot fail
+ * once a call has started: a turn is not started for a call without its ids,
+ * and tools are not run without an executor (the machine is told
+ * `tools.failed` if there is none).
+ *
+ *
+ * THE EVENTS, and where the gateway sends each from
  *
  *   caller.turn       callerTurn, once the turn is counted and its line
  *                     placed, just before the floor's `caller.turn`.
@@ -237,24 +267,45 @@
  *  - Tools that fail leave `turnDuringTools` as it was. (runTools)
  */
 
-/** A reply asked of the model that has not started after this long has stalled; the same clock covers a reply that has started and says nothing. */
+/**
+ * A reply asked of the model that has not started after this long has
+ * stalled. On a real call OpenAI took 16 s to start one; the caller waited in
+ * silence, was counted as silent themselves, twice, and the call was closed.
+ * A stalled reply is covered by a filler line and is never counted as the
+ * caller's silence. The same clock covers a reply that has started and says
+ * nothing (a save the model is slow over, a reply that fails or is stopped):
+ * it runs from the last thing the caller heard until they hear the reply.
+ */
 export const REPLY_STALL_MS = 5_000;
-/** Stalls after which the reply is given up on and the call ends as a failure. */
+/** Stalls after which the gateway stops waiting for that reply and treats the line as idle again. */
 export const REPLY_STALL_LIMIT = 6;
 /** A reply OpenAI reports as failed is asked for again, this many times per caller turn. */
 export const FAILED_REPLY_RETRIES = 2;
 export const FAILED_REPLY_RETRY_MS = 1_500;
-/** Replies stopped for breaking a rule on one caller turn, past which the call ends as a failure. */
+/** Replies stopped for breaking a rule on one caller turn, past which the model is given up on and the call ends as a failure. */
 export const GUARDRAIL_STOPS_PER_TURN = 3;
-/** Silence after the caller's turn before a filler line covers the wait for the reply. */
+/** Silence after the caller's turn before a filler line ("Mm-hm.") covers the wait for the reply. */
 export const FILLER_AFTER_MS = 1_100;
-/** The least time a reply asked of the model is given to start before a filler covers the wait. */
+/**
+ * The least time a reply asked of the model is given to start before a
+ * filler covers the wait. On a live run (8 calls, 18 Nov) a reply's first
+ * audio came a median 657 ms after it was asked for (p90 1,105 ms), and it
+ * was asked for about 430 ms after the turn ended: right at FILLER_AFTER_MS.
+ * A filler played on 16 of 19 turns, each just ahead of the reply, which
+ * then waited for the clip to finish: about 0.6 s added to the turns the
+ * filler was meant to shorten.
+ */
 export const FILLER_AFTER_REQUEST_MS = 1_200;
 /** While the caller talks over a reply held for their words, how often to look whether they have stopped. */
 export const WORDS_WAIT_RECHECK_MS = 200;
-/** How long a caller who broke off mid-sentence is given to go on. */
+/**
+ * How long a caller who broke off mid-sentence ("I am on the", "so what
+ * happens if we try to") is given to go on before they are asked to. The turn
+ * detector ends a turn on a pause; a pause in the middle of a sentence is
+ * not the end of one, and a reply there talks over the rest of it.
+ */
 export const UNFINISHED_WAIT_MS = 1_200;
-/** While they are talking again at the end of that wait, how often to look whether they have stopped. */
+/** While the caller is talking again at the end of that wait, how often to look whether they have stopped. */
 export const UNFINISHED_RECHECK_MS = 300;
 /** Longest wait for the goodbye to be spoken and played once the call has ended. */
 export const GOODBYE_LIMIT_MS = 20_000;
@@ -337,8 +388,6 @@ export interface AskFacts {
 export interface ReplySettings {
   /** The call has filler lines (`session.fillers`). */
   readonly fillers: boolean;
-  /** The filler bank is there and holds no recording (`fillers.size === 0`). */
-  readonly fillersEmpty: boolean;
   /** How long the first reply to a turn may wait for the caller's words; 0 asks at once. */
   readonly wordsWaitMs: number;
 }
@@ -421,9 +470,11 @@ export type ReplyEvent =
    * The backend's state for `turn` is back. `ended`: it ended the call
    * instead. `hasState`: there is a state to pin. `key`: the audio item of the
    * caller's latest turn. `wordsIn`: that turn is transcribed, by either
-   * transcriber, or known to have no words.
+   * transcriber, or known to have no words. `fillersEmpty`: the filler bank
+   * is there and holds no recording (`fillers.size === 0`), asked now: the
+   * bank fills as the API starts.
    */
-  | { type: 'state.ready'; at: number; turn: TurnRef; ended: boolean; hasState: boolean; key: string | null; wordsIn: boolean; ask: AskFacts }
+  | { type: 'state.ready'; at: number; turn: TurnRef; ended: boolean; hasState: boolean; key: string | null; wordsIn: boolean; fillersEmpty: boolean; ask: AskFacts }
   /**
    * The words of the turn held for them are here, or will not come. `busy`:
    * the caller is speaking again or a hold is on. `noWords`: two transcribers
@@ -722,7 +773,7 @@ export function step(state: ReplyState, event: ReplyEvent): ReplyStep {
 /** The state being built by one step: a field is changed by putting a new value in its place, never by writing into the old one. */
 type Draft = { -readonly [Field in keyof ReplyState]: ReplyState[Field] };
 
-const FIELDS = Object.keys(initialReply({ fillers: false, fillersEmpty: false, wordsWaitMs: 0 })) as Array<keyof ReplyState>;
+const FIELDS = Object.keys(initialReply({ fillers: false, wordsWaitMs: 0 })) as Array<keyof ReplyState>;
 
 /** The state a step leaves: the one it was given, when nothing in it changed. */
 function finish(from: ReplyState, draft: Draft, effects: ReplyEffect[]): ReplyStep {
@@ -1056,10 +1107,10 @@ function ordinary(state: Pick<ReplyState, 'callerTurn'>, turn: TurnRef): boolean
 
 /** Holds the first reply to an ordinary turn until the caller's words are transcribed. True if it is held. */
 function holdForWords(draft: Draft, effects: ReplyEffect[], event: Extract<ReplyEvent, { type: 'state.ready' }>): boolean {
-  const { wordsWaitMs, fillersEmpty } = draft.settings;
+  const { wordsWaitMs } = draft.settings;
   if (wordsWaitMs <= 0 || !event.hasState || event.key === null || draft.turnEndedAt === null) return false;
   // With no filler recorded there is nothing to cover the wait.
-  if (fillersEmpty) return false;
+  if (event.fillersEmpty) return false;
   if (event.wordsIn) return false;
   // Tools started while the state was read: their results' reply follows at once.
   if (draft.toolsRunning) return false;
