@@ -12,10 +12,10 @@
  * none. A caller line that gets no words within TRANSCRIPT_WAIT_MS is given
  * up, so one lost transcription cannot hold up the rest of the call.
  *
- * It is not wired into the gateway yet. It does what the gateway's own
- * transcript code does today (`expectLine`, `resolveLine`, `callerTranscript`,
- * `settleItem`, `flushLines` in realtime-voice.gateway.ts), the oddities
- * included: see KEPT AS THE GATEWAY HAS IT below.
+ * The voice gateway (realtime-voice.gateway.ts) is its shell: it holds the
+ * state, sends the events and carries out the effects. The machine took the
+ * place of the gateway's own transcript code and does what that code did,
+ * the oddities included: see KEPT AS THE GATEWAY HAD IT below.
  *
  *
  * WRITING IS A STEP OF ITS OWN, AFTER A CALLER LINE
@@ -38,144 +38,81 @@
  * stored state.
  *
  *
- * WIRING NOTES: what replaces what in realtime-voice.gateway.ts
+ * HOW THE GATEWAY USES IT (realtime-voice.gateway.ts)
  *
- * Fields of RealtimeCallSession that move into TranscriptState: `lines`,
- * `callerText`, `replies`, `heardQuestions`, `patient`. `PendingLine` loses
- * its `timer`: a timer is an effect here, named `line:<key>`.
+ * The call's session holds one `TranscriptState`. `toTranscript` sends an
+ * event and `afterTranscript` carries out each effect, in the order given.
  *
- * callerTurn(itemId)
- *   Its `expectLine(session, 'customer', itemId)`, its `line.turn = ...` and
- *   its `session.patient = false` become one event, sent where the turn is
- *   counted: `{ type: 'caller.turn', key: itemId, turn: session.callerTurn }`
- *   (after the `+= 1`). Nothing between the old `expectLine` at the top of the
- *   method and the count reads the queue, so one event in that place does.
+ * The events, and where each is sent from:
+ *   caller.turn         callerTurn, where the turn is counted.
+ *   reply.expected      on the playback ledger's `reply.expected`, as an item
+ *                       is opened: with the count of caller turns for a
+ *                       message of the model's, and without it for a greeting
+ *                       or a filler played from a recording, which replies to
+ *                       no turn and is never judged as a reply. The machine
+ *                       leaves a line without a turn while the count is 0
+ *                       (the greeting).
+ *   caller.transcribed  callerTranscript. `echo` is the gateway's to say,
+ *                       since it reads the playback ledger and the greeting:
+ *                       it is asked of the words kept (`keptWords`), not of
+ *                       what the transcriber wrote.
+ *   reply.settled       on the playback ledger's `reply.settled` (the gateway's
+ *                       `settled`), once per item: the ledger keeps that.
+ *                       `greeting` is left out unless the item is the
+ *                       greeting; then it is `as-stored` when the stored
+ *                       greeting starts with the item's words, and `reworded`
+ *                       otherwise.
+ *   timer.fired         the shell's timer for a caller line, as it goes off.
+ *   flush               on `flush.due`.
+ *   callerLine.saved    when the backend's write of a caller line comes back.
+ *   teardown            finish, after what was still playing has been settled.
  *
- * item(itemId), where it makes a new item
- *   `{ type: 'reply.expected', key: itemId, callerTurn: session.callerTurn }`.
- *   The machine leaves the line without a turn while the count is 0, as
- *   `item()` does.
+ * The effects, and what the gateway does for each:
+ *   timer.arm / timer.clear  its timers, kept by name (`line:<key>`), one per
+ *                            caller line waited for. All are journalled as
+ *                            `line`. A timer that fired is never cleared: the
+ *                            shell forgets it as it fires. A timer armed and
+ *                            cleared in the same breath (words for a line not
+ *                            yet expected) is not asked for at all.
+ *   trail                    `logEvent`, which stamps the current caller turn
+ *                            on a payload that has none.
+ *   caller.words             `wordsArrived`: a reply held for the words goes,
+ *                            an overlap waiting on them is settled, a reply
+ *                            planned without them may be replaced.
+ *   quiet.retime             the quiet is timed again, if it is being timed.
+ *   flush.due                sends `flush`, now.
+ *   write.replyLine          the backend's `appendAiTranscriptLine`, queued.
+ *   judge.reply              `judgeReply`, beside the call.
+ *   judge.callerLine         `judgeLine`, beside the call. Which words the
+ *                            judge reads is the gateway's choice
+ *                            (`wordsToJudge`): it has the live transcriber's.
+ *   write.callerLine         the backend's `caller_speech`, queued; its
+ *                            result comes back as `callerLine.saved`.
+ *   call.end                 the turn-limit goodbye, unless the call is ending
+ *                            already: that is the call's to know.
+ * Without the call's ids nothing is written or judged. No line is expected
+ * before they are known.
  *
- * playGreeting, playFiller
- *   `{ type: 'reply.expected', key: item.id }`, with no `callerTurn`: a
- *   greeting, a filler and a recorded ack reply to no turn, and are never
- *   judged as a reply.
- *
- * callerTranscript(itemId, text)
- *   `{ type: 'caller.transcribed', key: itemId, text, echo }`. `isEcho` stays
- *   with the gateway, since it reads the playback ledger and the greeting and
- *   its helper (`comparable`) is not exported. The shell asks it about the
- *   words that are kept, not the raw text:
- *   `echo = kept ? this.isEcho(session, kept) : false` with
- *   `kept = keptWords(text)`.
- *
- * the timer in expectLine (`this.timer(session, 'line', ...)`)
- *   `timer.arm` / `timer.clear` effects, and `{ type: 'timer.fired', name }`
- *   from the shell's timer when it goes off. The shell keeps the handles by
- *   name (`line:<key>`), one per caller line waited for. A timer that fired
- *   is never cleared, and the shell forgets it as it fires. A timer armed and
- *   cleared in the same breath (`callerTranscript` for a line not yet
- *   expected) is not asked for at all.
- *
- * settleItem(item)
- *   The first four lines stay with the playback ledger: the `item.settled`
- *   guard, the played-in-full check, setting `settled`, dropping the chunks.
- *   That guard is what makes this once per item. The rest is one event:
- *     { type: 'reply.settled', key: item.id, text: item.text,
- *       stopped: item.stopped, bytesPlayed, bytesReceived,
- *       heardMs: heardMs(item),
- *       audioMs: Math.round(item.bytesReceived / BYTES_PER_MS),
- *       synthetic: item.synthetic, saveAck: item.saveAck,
- *       greeting: <see below>, wait: item.wait,
- *       requestedFor: (item.responseId && session.responseReasons.get(item.responseId)) ?? null }
- *   `greeting` is left out unless `item.responseId === session.greetingResponseId`
- *   (and is not null); then it is 'as-stored' when
- *   `session.greeting && comparable(session.greeting).startsWith(comparable(item.text))`,
- *   and 'reworded' otherwise.
- *
- * resolveLine, flushLines
- *   Gone: they are the inside of `step`. The shell carries out the effects,
- *   in the order given:
- *     timer.arm / timer.clear  the shell's timers, by name.
- *     trail                    `this.logEvent(session, effect.event, effect.payload)`.
- *                              logEvent still stamps the current caller turn
- *                              on a payload that has none.
- *     caller.words             what resolveLine did for the rest of the call,
- *                              in this order:
- *                                if (session.wordsWait?.key === key) this.wordsWaitOver(...)
- *                                const deferred = session.deferredTurns.includes(key)
- *                                if (deferred) this.answerDeferred(...)
- *                                if (text && turn !== undefined && turn === session.callerTurn)
- *                                  this.wordsKnown(session, text, deferred)
- *     quiet.retime             `if (session.noInputTimer) this.armNoInputTimer(...)`.
- *     flush.due                send `{ type: 'flush' }` now.
- *     write.replyLine          `enqueue(appendAiTranscriptLine(businessId, callId, text))`.
- *     judge.reply              `this.judgeReply(session, said, turn)`, with the
- *                              catch flushLines puts on it today (logged).
- *     judge.callerLine         `this.judgeLine(session, this.wordsToJudge(session, key, text),
- *                              turn !== undefined ? { callerTurn: turn } : {})`,
- *                              with its catch (the call is abandoned).
- *                              `wordsToJudge` stays with the gateway: it reads
- *                              the live transcriber's words.
- *     write.callerLine         `enqueue(applyIntakeOperation(..., { kind: 'caller_speech', text },
- *                              { ...(turn !== undefined ? { callerTurn: turn } : {}), judge: false }))`,
- *                              and when it comes back:
- *                              `{ type: 'callerLine.saved', key, ended: result.ended }`.
- *     call.end                 the turn limit:
- *                              `if (!session.ending && !session.closed) { beginEnding; respond(TURN_LIMIT_GOODBYE...) }`.
- *                              Whether the call is already ending is the
- *                              call's to know, not the transcript's.
- *   flushLines skips a line while the call has no ids (`businessId`, `callId`).
- *   The shell does the same by not carrying out `write.*` and `judge.*`
- *   without them; `logEvent`, `judgeReply` and `judgeLine` check for
- *   themselves already. No line is expected before the ids are known, so the
- *   two come to the same thing.
- *
- * teardown
- *   The loop that marks what is still playing `hangup` and settles it stays
- *   (each a `reply.settled`). The loop over `session.lines` after it becomes
- *   `{ type: 'teardown' }`. No `caller.words` comes of it: the call is closed
- *   and nothing is left to act on them.
- *
- * Readers of the old fields use the selectors at the foot of this file:
- *   callerText.has(key)       → transcribed(state, key)
- *                               askForReply, holdForWords, askHeldReply,
- *                               takeLiveWords, answerDeferred
- *   callerText.get(key)       → callerWords(state, key)
- *                               wordsOf, answerDeferred
- *   patient                   → isPatient(state)
- *                               followBareAck, armNoInputTimer
- *   heardQuestions.get(turn)  → questionsHeardOn(state, turn)
- *                               takeBackUnputQuestion
- *   replies.get(turn)         → saidInReplyTo(state, turn)
- *                               read only by flushLines itself, today
- *   isAwaited, awaited        → no reader today: for the fuzzer's rules
- *                               ("nothing awaited after teardown").
- *
- * Borrowed, not copied: `transcriptLine` (and through it `heardPortion`) from
- * the gateway file, `inLatinScript` and `isAskingForTime` from caller-words,
- * `questionsIn` from response-check. Once the gateway calls this module, the
- * import of `transcriptLine` from the gateway makes a circle: move it, with
- * `heardPortion` and `STOP_MARK`, to the kernel when wiring.
+ * What the rest of the call reads, it reads through the selectors at the
+ * foot of this file.
  *
  *
- * KEPT AS THE GATEWAY HAS IT
+ * KEPT AS THE GATEWAY HAD IT
  *
- * Each of these looks like a fault and is what the gateway does today. They
- * are kept so the machine can replace the gateway's code without changing a
- * recorded call, and each has a test that names it.
+ * Each of these looks like a fault and is what the gateway did before the
+ * machine took its place. They were kept so that it could, without changing
+ * a recorded call, and each has a test that names it.
  *
- *  - A transcription that arrives after its line timed out and was written
- *    past: it joins the END of the queue as a new line, with no turn, and is
- *    written there, out of speaking order.
- *  - The same, while the timed-out line is still queued behind an earlier
- *    one: the words are ignored, with no record of it.
- *  - The same transcription twice: ignored while its line is still queued,
- *    written a second time once the line has been written.
+ *  - A transcription that arrives after its line timed out, while that line
+ *    is still queued behind an earlier one: the words are ignored, with no
+ *    record of it. (Once the line has been written past, they are recorded
+ *    on the trail as `late`, and that is meant.)
+ *  - The same transcription twice, while its line is still queued: ignored,
+ *    with no record of it either.
  *  - A transcription that arrives before its turn is counted: the turn then
- *    reserves a second line for the same audio, which can only time out. It
- *    holds later lines for up to 8 s, records a `timeout`, and replaces the
- *    words in `callerText` with null.
+ *    reserves a second line for the same audio. Unless the words are sent
+ *    again, it can only time out: it holds later lines for up to 8 s,
+ *    records a `timeout`, and replaces the words in `callerText` with null.
  *  - A receptionist line has no time limit: one that never settles holds
  *    every later line until the call ends.
  *  - `inLatinScript` also tidies spacing and leading punctuation, so a line
@@ -186,14 +123,13 @@ import { CallEventType } from '@towai/shared';
 
 import type { Topic } from '../../../conversation/next-action';
 import { questionsIn } from '../../../conversation/response-check';
-import { transcriptLine } from '../../telephony/twilio/realtime-voice.gateway';
 import { inLatinScript, isAskingForTime } from '../caller-words';
+import { heardPortion, type StopReason } from './playback';
 
-/**
- * How long a caller line may wait for its transcription before it is given
- * up. The gateway has its own copy, not exported; that one goes when this
- * machine is wired in.
- */
+/** Why a receptionist line was stopped before it finished playing, as the playback ledger has it. */
+export type { StopReason } from './playback';
+
+/** How long a caller line may wait for its transcription before it is given up. */
 export const TRANSCRIPT_WAIT_MS = 8_000;
 
 const LINE_TIMER = 'line:';
@@ -201,14 +137,39 @@ const LINE_TIMER = 'line:';
 /** The name of the timer that gives up on the caller line `key`. */
 export const lineTimer = (key: string): string => `${LINE_TIMER}${key}`;
 
-/** Why a receptionist line was stopped before it finished playing, as the playback ledger has it. */
-export type StopReason = NonNullable<Parameters<typeof transcriptLine>[0]['stopped']>;
+/** How a stopped line is marked in the transcript. A reply never played (`stale`) is not a line at all. */
+const STOP_MARK: Record<Exclude<StopReason, 'stale'>, string> = {
+  interrupted: 'interrupted',
+  guardrail: 'stopped',
+  redirected: 'stopped',
+  hangup: 'call ended',
+};
+
+/**
+ * The transcript line for a receptionist item, and how much of it the caller
+ * heard. The line is everything the model said: audio reaches the caller
+ * ahead of the playback marks that measure it, so a reply stopped with "no"
+ * audio heard was often heard in part, and once left no line at all.
+ * `heard` is the estimate, for judging the reply and for the event trail.
+ */
+export function transcriptLine(item: { text: string; stopped: StopReason | null; bytesPlayed: number; bytesReceived: number }): {
+  text: string | null;
+  heard: string;
+} {
+  const full = item.text.trim();
+  if (!full || item.stopped === 'stale') return { text: null, heard: '' };
+  if (!item.stopped) return { text: full, heard: full };
+  return { text: `${full} [${STOP_MARK[item.stopped]}]`, heard: heardPortion(full, item.bytesPlayed, item.bytesReceived) };
+}
 
 /** What a question the caller heard was about. `unplaced`: about nothing the word lists know. */
 export type HeardTopic = Topic | 'unplaced';
 
-/** Why a caller line has no words in the transcript. */
-export type DropReason = 'script' | 'echo' | 'failed' | 'timeout' | 'teardown';
+/**
+ * Why a caller line has no words in the transcript. `late`: the words came
+ * once the line had been given up on, or written, and written past.
+ */
+export type DropReason = 'script' | 'echo' | 'failed' | 'timeout' | 'teardown' | 'late';
 
 /** A transcript line held in speaking order until its text is known. */
 export interface PendingLine {
@@ -249,7 +210,7 @@ export interface ReplySettled {
   /** Audio the caller has heard, and audio that came from the model: the share heard is worked out from the two. */
   bytesPlayed: number;
   bytesReceived: number;
-  /** The same two as time, for the trail. The gateway's bytes-per-millisecond is not exported, so the shell does the sum. */
+  /** The same two as time, for the trail. */
   heardMs: number;
   audioMs: number;
   /** Played by the gateway from a recording, not spoken by the model: a filler, an ack, a recorded greeting. */
@@ -380,6 +341,14 @@ function callerTurn(state: TranscriptState, key: string, turn: number): Transcri
 }
 
 function callerTranscribed(state: TranscriptState, key: string, text: string | null, echo: boolean): TranscriptStep {
+  // Words for a line already given up on and written past (the transcriber
+  // took longer than TRANSCRIPT_WAIT_MS, or sent them twice). Given a line of
+  // their own now, they would be written after everything said since, out of
+  // the order they were spoken in. They are kept on the trail, where the
+  // shell stamps the turn, and the transcript stays in order.
+  if (Object.hasOwn(state.callerText, key) && !state.lines.some((line) => line.key === key)) {
+    return { state, effects: text ? [dropped({ reason: 'late', text })] : [] };
+  }
   const expected = expectLine(state, 'customer', key);
   // A line reserved just now has no timer to clear: the gateway arms one and
   // clears it in the same breath, which comes to nothing.
@@ -459,7 +428,7 @@ function teardown(state: TranscriptState): TranscriptStep {
   let current = state;
   const effects: TranscriptEffect[] = [];
   // In speaking order, each given up and then written past, as the gateway
-  // does: the trail then reads in the order the lines were spoken.
+  // did: the trail then reads in the order the lines were spoken.
   for (const line of state.lines) {
     // The call is closed: nothing is left to act on a caller's words, so they are not announced.
     const resolved = resolveLine(current, line.key, line.text, { drop: 'teardown', clearTimer: true });
@@ -468,9 +437,11 @@ function teardown(state: TranscriptState): TranscriptStep {
     effects.push(...resolved.effects, ...flushed.effects);
     current = flushed.state;
   }
-  // Ready lines a `flush` was still owed for are not left behind.
-  const rest = flush(current);
-  return { state: rest.state, effects: [...effects, ...rest.effects] };
+  // A caller line ready at the head with its `flush` still owed is left for
+  // that `flush`: the call ended while the rest of it was being told the
+  // words (a hang-up on hearing them), and the gateway writes that line once
+  // the telling is over, after the end of the call is on record.
+  return { state: current, effects };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -616,8 +587,8 @@ export function keptWords(text: string | null): string | null {
 /**
  * Whether the transcriber has answered for the caller line `key`, with words
  * or without. False while its words are still waited for.
- * Was `callerText.has(key)`: askForReply, holdForWords, askHeldReply,
- * takeLiveWords, answerDeferred.
+ * Read by the gateway's askForReply, holdForWords, askHeldReply,
+ * takeLiveWords and answerDeferred.
  */
 export function transcribed(state: TranscriptState, key: string): boolean {
   return Object.hasOwn(state.callerText, key);
@@ -626,7 +597,7 @@ export function transcribed(state: TranscriptState, key: string): boolean {
 /**
  * What the caller said on the line `key`: null when no words came of it,
  * undefined while they are still waited for.
- * Was `callerText.get(key)`: wordsOf, answerDeferred.
+ * Read by the gateway's wordsOf and answerDeferred.
  */
 export function callerWords(state: TranscriptState, key: string): string | null | undefined {
   return Object.hasOwn(state.callerText, key) ? state.callerText[key] : undefined;
@@ -634,7 +605,7 @@ export function callerWords(state: TranscriptState, key: string): string | null 
 
 /**
  * Whether the caller's latest line asked for a moment.
- * Was `session.patient`: followBareAck, armNoInputTimer.
+ * Read by the gateway's followBareAck and armNoInputTimer.
  */
 export function isPatient(state: TranscriptState): boolean {
   return state.patient;
@@ -643,7 +614,7 @@ export function isPatient(state: TranscriptState): boolean {
 /**
  * What the questions the caller heard on `turn` were about; undefined when
  * they heard none.
- * Was `heardQuestions.get(turn)`: takeBackUnputQuestion.
+ * Read by the gateway's takeBackUnputQuestion.
  */
 export function questionsHeardOn(state: TranscriptState, turn: number): ReadonlySet<HeardTopic> | undefined {
   const topics = state.heardQuestions[turn];
@@ -653,13 +624,13 @@ export function questionsHeardOn(state: TranscriptState, turn: number): Readonly
 /**
  * Everything the receptionist has said in reply to `turn` so far, as the
  * caller heard it, of the lines already written.
- * Was `replies.get(turn)`: read only by flushLines itself.
+ * No reader in the gateway: the machine keeps it to build what the judge is asked.
  */
 export function saidInReplyTo(state: TranscriptState, turn: number): string | undefined {
   return state.replies[turn];
 }
 
-/** Whether the line `key` has been spoken and its text is still waited for. No reader in the gateway today: for the rules a simulated call is checked against. */
+/** Whether the line `key` has been spoken and its text is still waited for. No reader in the gateway: for the rules a simulated call is checked against. */
 export function isAwaited(state: TranscriptState, key: string): boolean {
   return state.lines.some((line) => line.key === key && !line.ready);
 }

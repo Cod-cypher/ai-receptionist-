@@ -113,6 +113,8 @@ export class InMemoryCallSession {
   constructor(
     private readonly turn: () => number,
     private readonly judge: CallJudge,
+    /** The business's flow settings. Default: the eval's. A simulated call gives its own to reach a limit sooner. */
+    private readonly config: FlowConfig = EVAL_CONFIG,
   ) {}
 
   private async apply(op: IntakeOperation, meta: IntakeMeta & { judge?: boolean } = {}) {
@@ -122,7 +124,7 @@ export class InMemoryCallSession {
       judge === false
         ? { judgments: {}, asked: [] }
         : await judgeForTraced(this.judge, this.context, op, { knownAreas: EVAL_FACTS.serviceAreas, defaultRegionPrefix: '+1' });
-    const result = applyIntake(this.context, op, EVAL_CONFIG, {
+    const result = applyIntake(this.context, op, this.config, {
       defaultRegionPrefix: '+1',
       emergencyNumber: '911',
       knownAreas: EVAL_FACTS.serviceAreas,
@@ -190,18 +192,34 @@ export function heardReplies(events: RunRecord['events'], turn: number): string[
   return replies;
 }
 
-/** Twilio's side of the media stream: plays audio at `speed`× real time. */
+/**
+ * Twilio's side of the media stream: plays audio at `speed`× real time.
+ *
+ * As Twilio's Media Streams do (twilio.com/docs/voice/media-streams/websocket-messages):
+ * media is buffered and played in the order received; a `mark` is sent back
+ * "when the audio ends (or if there is no audio buffered)"; a `clear` "empties
+ * all buffered audio and causes any mark messages to be sent back".
+ *
+ * Those echoes come back over the socket, so they reach the gateway after
+ * its own `send` has returned, never from inside it. They used to be sent
+ * from inside `send`: the gateway forgets the marks of cleared audio straight
+ * after sending the `clear`, so here it was handed them before it had, and
+ * counted everything it had buffered as heard on every pause.
+ */
 export class PlaybackSocket extends EventEmitter {
   readonly OPEN = 1;
   readyState = 1;
   closed = false;
   private playhead = 0;
   private readonly pending = new Map<string, NodeJS.Timeout>();
+  /** Echoes of marks whose audio a `clear` dropped, on their way back. */
+  private readonly clearedEchoes = new Set<NodeJS.Timeout>();
 
   constructor(private readonly speed: number) {
     super();
   }
 
+  /** Audio sent and not yet played. Nothing, once the line has been cleared. */
   get playing(): boolean {
     return this.pending.size > 0;
   }
@@ -225,10 +243,14 @@ export class PlaybackSocket extends EventEmitter {
       this.playhead = Date.now();
       const cleared = [...this.pending.entries()];
       this.pending.clear();
-      for (const [name, timer] of cleared) {
-        clearTimeout(timer);
-        this.fromTwilio({ event: 'mark', mark: { name } });
-      }
+      for (const [, timer] of cleared) clearTimeout(timer);
+      if (cleared.length === 0) return;
+      // In the order they were sent, once this `send` has returned.
+      const echo = setTimeout(() => {
+        this.clearedEchoes.delete(echo);
+        for (const [name] of cleared) this.fromTwilio({ event: 'mark', mark: { name } });
+      }, 0);
+      this.clearedEchoes.add(echo);
     }
   }
 
@@ -242,6 +264,8 @@ export class PlaybackSocket extends EventEmitter {
     this.readyState = 3;
     for (const timer of this.pending.values()) clearTimeout(timer);
     this.pending.clear();
+    for (const timer of this.clearedEchoes) clearTimeout(timer);
+    this.clearedEchoes.clear();
     this.emit('close');
   }
 }

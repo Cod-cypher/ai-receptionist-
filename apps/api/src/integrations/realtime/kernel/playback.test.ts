@@ -101,18 +101,38 @@ class Call {
   private echoed = 0;
   private responses = 0;
   private readonly kept = new Map<string, Array<[number, number]>>();
+  /** What the player does from inside a `clear`, for a test in which it answers at once, as a fake one does. Once. */
+  insideClear: (() => void) | null = null;
 
-  /** Sends an event, stamped with the time, and returns the effects it asked for. */
+  /**
+   * Sends an event, stamped with the time, and returns the effects carried
+   * out because of it, in order. The new state is stored before any of them
+   * is, and `rewind` is sent when a pause asks for it.
+   */
   send(event: Input): PlaybackEffect[] {
+    const from = this.log.length;
     const result = once(this.state, { ...event, at: this.now } as PlaybackEvent);
     this.state = result.state;
-    for (const effect of result.effects) this.carryOut(effect);
-    this.log.push(...result.effects);
-    return result.effects;
+    for (const [index, effect] of result.effects.entries()) {
+      this.log.push(effect);
+      this.carryOut(effect);
+      if (effect.type === 'rewind.due') {
+        // Always the last thing a step asks for.
+        expect(index).toBe(result.effects.length - 1);
+        this.send({ type: 'rewind' });
+      }
+    }
+    return this.log.slice(from);
   }
 
   private carryOut(effect: PlaybackEffect): void {
     switch (effect.type) {
+      case 'audio.clear': {
+        const act = this.insideClear;
+        this.insideClear = null;
+        act?.();
+        break;
+      }
       case 'audio.keep':
         this.kept.set(effect.key, [...(this.kept.get(effect.key) ?? []), [effect.from, effect.to]]);
         break;
@@ -580,7 +600,7 @@ describe('barge-in', () => {
     call.play(2); // the caller heard the first 0.2 s of 0.4 s
 
     // Playback stops once the sound has gone on; the reply is not given up yet.
-    expect(call.pause()).toEqual([{ type: 'audio.clear' }]);
+    expect(call.pause()).toEqual([{ type: 'audio.clear' }, { type: 'rewind.due' }]);
     expect(of(call.log, 'model.truncate')).toEqual([]);
 
     // The caller has taken the floor.
@@ -616,7 +636,8 @@ describe('barge-in', () => {
     call.say('a1', 'So that is a Honda Civic at exit 12 on I-95, and the best number is the one you are calling from.', { chunks: 4 });
     call.play(2);
 
-    expect(call.pause()).toEqual([{ type: 'audio.clear' }]);
+    // The clear, and then, in a step of its own, the winding back.
+    expect(call.pause()).toEqual([{ type: 'audio.clear' }, { type: 'rewind.due' }]);
     // The marks of what Twilio threw away are forgotten, and "sent" is wound back to "heard".
     expect(call.state.marks).toEqual([]);
     expect(call.item('a1')).toMatchObject({ bytesReceived: 6400, bytesSent: 1600, bytesPlayed: 1600 });
@@ -648,6 +669,42 @@ describe('barge-in', () => {
     // Heard out, it is a line like any other.
     expect(of(call.play(), 'reply.settled')).toEqual([expect.objectContaining({ key: 'a1', stopped: null, heardMs: 800 })]);
     expect(of(call.log, 'model.truncate')).toEqual([]);
+  });
+
+  it('counts a mark reported from inside the clear as heard, and winds back to it', () => {
+    // A player that answers a `clear` at once hands back the marks of the audio it dropped from
+    // inside the call. The gateway had not forgotten them yet, so they counted; Twilio's own come
+    // later, and do not. (Gateway replay test: 'reports dropped marks from inside the clear, as a fake player does'.)
+    const call = new Call();
+    call.say('a1', 'Where exactly on I-95 are you?', { chunks: 4, finish: false });
+    call.play(2);
+
+    call.insideClear = () => call.play(3);
+    expect(types(call.pause())).toEqual(['audio.clear', 'idle.check', 'idle.check', 'idle.check', 'rewind.due']);
+    expect(call.item('a1')).toMatchObject({ bytesReceived: 6400, bytesSent: 4000, bytesPlayed: 4000 });
+    expect(call.state.marks).toEqual([]);
+
+    // What is reported once the pause has been dealt with is not heard.
+    expect(call.play()).toEqual([]);
+    expect(of(call.resume(), 'audio.send')).toEqual(frames('a1', 4000, 6400));
+  });
+
+  it('holds audio back from the moment of the pause, and winds back only when asked to', () => {
+    const call = new Call();
+    call.say('a1', 'Where exactly on I-95 are you?', { chunks: 2, finish: false });
+    call.play(1);
+
+    const paused = step(call.state, { type: 'pause', at: call.now });
+    expect(paused.effects).toEqual([{ type: 'audio.clear' }, { type: 'rewind.due' }]);
+    expect(isPaused(paused.state)).toBe(true);
+    // Not wound back yet: the marks are still out, and what was sent still counts as sent.
+    expect(paused.state.marks).toBe(call.state.marks);
+    expect(paused.state.items).toBe(call.state.items);
+
+    const wound = step(paused.state, { type: 'rewind', at: call.now });
+    expect(wound.effects).toEqual([]);
+    expect(wound.state.marks).toEqual([]);
+    expect(itemOf(wound.state, 'a1')).toMatchObject({ bytesSent: 800, bytesPlayed: 800 });
   });
 
   it('says how much it sent again, for the trail', () => {
@@ -1685,6 +1742,8 @@ function asLines(effects: PlaybackEffect[]): string[] {
         break;
       case 'audio.keep':
       case 'audio.forget':
+      // The second step of a pause is the shell's to ask for: the gateway's code did both in one.
+      case 'rewind.due':
         break;
     }
   }

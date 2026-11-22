@@ -3,12 +3,30 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkReply } from '../../../../conversation/guardrails';
 import { inputs, outputs } from '../../../realtime/journal/call-journal';
 import type { RealtimeConversationCallbacks } from '../../../realtime/openai-realtime-conversation';
+import {
+  ANSWERS_AS_REPLY_ENDS,
+  ASKS_ABOUT_THE_BUSINESS,
+  ASKS_FOR_A_MOMENT,
+  CALLER_IN_DANGER,
+  CORRECTS_MID_INTAKE,
+  GOES_QUIET,
+  HANGS_UP_WHILE_SAVING,
+  HEARD_BADLY,
+  MORE_SCENARIOS,
+  NOISE_AND_A_DROPPED_YES,
+  NO_ANSWER,
+  TALKS_OVER_GREETING,
+  UH_HUH_OVER_REPLIES,
+  WANTS_A_CALLBACK,
+} from './more-scenarios';
 import { Seeded, mulberry32 } from './seeded';
 import {
   CORRECTION_OVER_READ_BACK,
   DEFAULT_TIMINGS,
+  FLAKY_TRANSCRIBER,
   GUARDRAIL_BREAKING_LINES,
   HANG_UP_HALF_WAY,
+  HARSH,
   HESITANT_CALLER,
   OBEDIENT,
   PLAIN_TOW,
@@ -306,6 +324,303 @@ describe('a simulated call', () => {
     await expect(runSimulatedCall({ name: 'broken', steps: null as never }, { seed: 1 })).rejects.toThrow();
     expect(vi.isFakeTimers()).toBe(false);
     await new Promise((resolve) => setTimeout(resolve, 1));
+  });
+});
+
+/** The journal's entries from one source, by name. */
+const journalled = (call: SimulatedCall, dir: 'in' | 'out', source: string, name: string) =>
+  call.journal!.entries.filter((entry) => entry.dir === dir && entry.source === source && entry.name === name);
+const requested = (call: SimulatedCall) => eventsOf(call, 'REPLY_REQUESTED').map((event) => (event.payload as { reason: string }).reason);
+const saidInReplyTo = (call: SimulatedCall, reason: string) => call.receptionist.filter((line) => line.inReplyTo === reason).map((line) => line.text);
+
+describe('the callers written since the first four', () => {
+  it.each(MORE_SCENARIOS.map((scenario) => [scenario.name, scenario] as const))('%s reaches teardown, with an obedient model and with one that misbehaves', async (_name, scenario) => {
+    // Two calls each: the fuzzer runs every one of them many more ways.
+    expectCompleted(await runSimulatedCall(scenario, { seed: 1, limitMs: LIMIT_MS }));
+    expectCompleted(await runSimulatedCall(scenario, { seed: 2, misbehaviour: UNRULY, timings: WIDE_TIMINGS, limitMs: LIMIT_MS }));
+  });
+
+  it('checks on a caller who never speaks, then says goodbye and hangs up', async () => {
+    const call = await runSimulatedCall(NO_ANSWER, { seed: 1, limitMs: LIMIT_MS });
+    expect(call.endedBy).toBe('receptionist');
+    expect(call.caller).toEqual([]);
+    expect(eventsOf(call, 'CUSTOMER_SILENCE').map((event) => (event.payload as { streak: number }).streak)).toEqual([1, 2]);
+    expect(call.receptionist.map((line) => line.inReplyTo)).toEqual(['greeting', 'silence-check', 'silence-goodbye']);
+    expect(saidInReplyTo(call, 'silence-check')).toEqual(['Still there?']);
+    expect(call.lead).toBeNull();
+  });
+
+  it('gives a caller who asked for a moment the long wait, and takes what they come back with', async () => {
+    const call = await runSimulatedCall(ASKS_FOR_A_MOMENT, { seed: 1, limitMs: LIMIT_MS });
+    expect(call.receptionist.map((line) => line.text)).toContain('Sure, take your time.');
+    // Thirteen seconds of quiet, and no "Still there?": the seven-second check is put off for them.
+    expect(saidInReplyTo(call, 'silence-check')).toEqual([]);
+    expect(call.finalContext.values.location).toBe('3114 Holloway Street');
+  });
+
+  it('raises a callback when the caller asks for a person, and ends the call when they say they are done', async () => {
+    const call = await runSimulatedCall(WANTS_A_CALLBACK, { seed: 1, limitMs: LIMIT_MS });
+    expect(call.ops.map((record) => record.op.kind)).toEqual(expect.arrayContaining(['callback', 'end']));
+    expect(call.endedBy).toBe('receptionist');
+    expect(requested(call)).toContain('tool-results-goodbye');
+  });
+
+  it('has a question about the business looked up in the same reply as the save, two tool calls together', async () => {
+    const call = await runSimulatedCall(ASKS_ABOUT_THE_BUSINESS, { seed: 1, limitMs: LIMIT_MS });
+    const together = call.model.filter((entry) => entry.name === 'submitToolResults').map((entry) => (entry.data as { results: unknown[] }).results.length);
+    expect(Math.max(...together)).toBe(2);
+    expect(call.ops.map((record) => record.op.kind)).toContain('business_info');
+    expect(call.finalContext.values.location).toBe('3114 Holloway Street');
+  });
+
+  it('gives a caller in danger the safety line before anything else', async () => {
+    const call = await runSimulatedCall(CALLER_IN_DANGER, { seed: 1, limitMs: LIMIT_MS });
+    const said = call.receptionist.filter((line) => !line.filler && !line.greeting).map((line) => line.text);
+    expect(said[0]).toContain('call 911 right now');
+  });
+
+  it('has the caller speak over the greeting, over a question and over the read-back, and still reach a lead', async () => {
+    const over = await runSimulatedCall(TALKS_OVER_GREETING, { seed: 1, limitMs: LIMIT_MS });
+    // They began before the greeting had played out.
+    const greeting = journalled(over, 'out', 'twilio', 'media').findLast((entry) => (entry.data as { item: string }).item === 'item_a1')!;
+    expect(over.caller[0]!.t).toBeLessThan(greeting.t - SIMULATION_EPOCH + 3_000);
+    expect(over.finalContext.values).toMatchObject({ serviceType: 'tow', location: '3114 Holloway Street', vehicleModel: 'Civic' });
+
+    const listening = await runSimulatedCall(UH_HUH_OVER_REPLIES, { seed: 1, limitMs: LIMIT_MS });
+    // Each sound of listening was talked through or paused for, and the reply carried on: nothing was cut off.
+    expect(eventsOf(listening, 'HOLD_RESUMED').length).toBeGreaterThanOrEqual(2);
+    expect(eventsOf(listening, 'AI_INTERRUPTED')).toEqual([]);
+    expect(listening.lead).not.toBeNull();
+    expect(listening.finalContext.detailsConfirmed).toBe(true);
+
+    const corrected = await runSimulatedCall(CORRECTS_MID_INTAKE, { seed: 1, limitMs: LIMIT_MS });
+    expect(corrected.finalContext.values).toMatchObject({ vehicleMake: 'Toyota', vehicleModel: 'Corolla', customerName: 'Ali' });
+
+    const quick = await runSimulatedCall(ANSWERS_AS_REPLY_ENDS, { seed: 1, limitMs: LIMIT_MS });
+    expect(quick.finalContext.values).toMatchObject({ location: '3114 Holloway Street', vehicleModel: 'Civic', customerName: 'Ali' });
+  });
+
+  it('drops what the transcriber wrote in another script, and the receptionist\'s own words heard back', async () => {
+    const call = await runSimulatedCall(HEARD_BADLY, { seed: 1, limitMs: LIMIT_MS });
+    const dropped = eventsOf(call, 'TRANSCRIPT_DROPPED').map((event) => event.payload as { reason: string; text?: string; kept?: string });
+    expect(dropped).toEqual(expect.arrayContaining([expect.objectContaining({ reason: 'script', text: "I'm at 5522 ہائی وے 10.", kept: "I'm at 5522 10." })]));
+    expect(dropped).toEqual(expect.arrayContaining([expect.objectContaining({ reason: 'echo', text: 'Thanks for calling Liberty Towing.' })]));
+    expect(call.finalContext.values.location).toBe('5522 Highway 10');
+  });
+});
+
+describe('what a simulated call can be asked for', () => {
+  it('has a live transcriber listen beside the session: its words are in the journal, and replies are asked for with them', async () => {
+    const call = await runSimulatedCall(PLAIN_TOW, { seed: 1, liveWords: true, limitMs: LIMIT_MS });
+    expectCompleted(call);
+    expect(call.journal!.header.settings.liveWords).toBe(true);
+    expect(journalled(call, 'in', 'stt', 'opened')).toHaveLength(1);
+    expect(journalled(call, 'in', 'stt', 'onSettledSegment').map((entry) => (entry.data as { text: string }).text)).toEqual(PLAIN_TOW.steps.map((step) => (step as { text: string }).text));
+    expect(journalled(call, 'in', 'stt', 'onInterimTranscript').length).toBeGreaterThan(6);
+    // Asked for with the live words, before the session's own transcript was here.
+    expect(eventsOf(call, 'REPLY_REQUESTED').some((event) => (event.payload as { live?: boolean }).live === true)).toBe(true);
+    expect(call.lead).not.toBeNull();
+  });
+
+  it('goes on without live words when the transcriber cannot be reached, hears nothing, or goes down', async () => {
+    const unreachable = await runSimulatedCall(PLAIN_TOW, { seed: 1, liveWords: { failsToOpen: 1 }, limitMs: LIMIT_MS });
+    expectCompleted(unreachable);
+    expect(journalled(unreachable, 'in', 'stt', 'openFailed')).toHaveLength(1);
+    expect(journalled(unreachable, 'in', 'stt', 'onSettledSegment')).toEqual([]);
+    expect(unreachable.lead).not.toBeNull();
+
+    const deaf = await runSimulatedCall(PLAIN_TOW, { seed: 1, liveWords: { hearsNothing: 1 }, limitMs: LIMIT_MS });
+    expectCompleted(deaf);
+    expect(journalled(deaf, 'in', 'stt', 'onInterimTranscript')).toEqual([]);
+    expect(deaf.lead).not.toBeNull();
+
+    const dropped = await runSimulatedCall(PLAIN_TOW, { seed: 1, liveWords: { drops: 1 }, limitMs: LIMIT_MS });
+    expectCompleted(dropped);
+    expect(journalled(dropped, 'in', 'stt', 'onClose')).toHaveLength(1);
+    expect(dropped.lead).not.toBeNull();
+
+    const flaky = await runSimulatedCall(NOISE_AND_A_DROPPED_YES, { seed: 3, liveWords: FLAKY_TRANSCRIBER, limitMs: LIMIT_MS });
+    expectCompleted(flaky);
+  });
+
+  it('asks the next question before the save when told to speak first', async () => {
+    const call = await runSimulatedCall(PLAIN_TOW, { seed: 1, speakFirst: true, limitMs: LIMIT_MS });
+    expectCompleted(call);
+    expect(call.journal!.header.settings.speakFirst).toBe(true);
+    expect(requested(call)).toEqual(expect.arrayContaining(['speak-first', 'save-after']));
+    expect(call.lead).not.toBeNull();
+  });
+
+  it('has the word lists judge the caller\'s lines, as a call without Jev does', async () => {
+    const call = await runSimulatedCall(PLAIN_TOW, { seed: 1, judge: 'rules', limitMs: LIMIT_MS });
+    expectCompleted(call);
+    expect(call.ops.map((record) => record.op.kind)).toContain('judgment');
+    expect(call.lead).not.toBeNull();
+  });
+
+  it('plays the greeting from a recording, and the caller answers it as they would the model\'s', async () => {
+    const call = await runSimulatedCall(PLAIN_TOW, { seed: 1, recordedGreeting: true, limitMs: LIMIT_MS });
+    expectCompleted(call);
+    expect(call.journal!.header.settings.greetings).toBe(true);
+    expect(requested(call)).not.toContain('greeting');
+    expect(call.model.filter((entry) => entry.name === 'addAssistantMessage').map((entry) => (entry.data as { text: string }).text)).toEqual(['Thanks for calling Liberty Towing. How can I help?']);
+    // Sent the instant the stream started; the caller speaks once it has played, not after waiting for a reply that never comes.
+    expect(journalled(call, 'out', 'twilio', 'media')[0]).toMatchObject({ t: SIMULATION_EPOCH, data: { item: 'greeting' } });
+    expect(call.caller[0]!.t).toBeLessThan(5_000);
+    expect(call.lead).not.toBeNull();
+  });
+
+  it('ends the call at the tenant\'s maximum length, and at its turn limit', async () => {
+    const timed = await runSimulatedCall(PLAIN_TOW, { seed: 1, maxCallSeconds: 20, limitMs: LIMIT_MS });
+    expectCompleted(timed);
+    expect(timed.endedBy).toBe('receptionist');
+    expect(journalled(timed, 'in', 'timer', 'limit').map((entry) => entry.t - SIMULATION_EPOCH)).toEqual([expect.closeTo(20_000, -2)]);
+    expect(requested(timed)).toContain('time-limit-goodbye');
+    expect(timed.simulatedMs).toBeLessThan(42_000);
+
+    const turns = await runSimulatedCall(PLAIN_TOW, { seed: 1, flow: { maxTurns: 3 }, limitMs: LIMIT_MS });
+    expectCompleted(turns);
+    expect(requested(turns)).toContain('turn-limit-goodbye');
+    expect(turns.caller.filter((entry) => entry.what === 'began').length).toBeLessThan(6);
+  });
+
+  it('holds Twilio\'s marks up, or loses them, when told to', async () => {
+    const late = await runSimulatedCall(PLAIN_TOW, { seed: 1, twilio: { lateMark: 0.2 }, limitMs: LIMIT_MS });
+    expectCompleted(late);
+    const sent = journalled(late, 'out', 'twilio', 'mark').map((entry) => (entry.data as { name: string }).name);
+    const echoed = journalled(late, 'in', 'twilio', 'mark').map((entry) => (entry.data as { name: string }).name);
+    // Held up, and still in the order they were sent: they come over one socket.
+    expect(echoed).toEqual(sent.filter((name) => echoed.includes(name)));
+    expect(late.lostMarks).toEqual([]);
+
+    const lost = await runSimulatedCall(GOES_QUIET, { seed: 1, twilio: { lostMark: 1 }, limitMs: 60_000 });
+    expect(journalled(lost, 'in', 'twilio', 'mark')).toEqual([]);
+    expect(lost.lostMarks.length).toBe(journalled(lost, 'out', 'twilio', 'mark').length);
+  });
+
+  it('ignores a second start on a stream that has already named its call', async () => {
+    const call = await runSimulatedCall(PLAIN_TOW, { seed: 1, repeatedStartAfterMs: 400, limitMs: LIMIT_MS });
+    expectCompleted(call);
+    expect(journalled(call, 'in', 'twilio', 'start')).toHaveLength(2);
+    expect(call.sessionsOpened).toBe(1);
+    expect(call.sessionsLeftOpen).toBe(0);
+    // And the call it carries is the call it would have been.
+    const plain = await runSimulatedCall(PLAIN_TOW, { seed: 1, limitMs: LIMIT_MS });
+    expect(call.spoken).toEqual(plain.spoken);
+  });
+
+  it('admits a stream through a gate, when there is one', async () => {
+    const call = await runSimulatedCall(PLAIN_TOW, { seed: 1, gate: true, limitMs: LIMIT_MS });
+    expectCompleted(call);
+    expect(call.journal!.header.settings.gate).toBe(true);
+    expect(journalled(call, 'out', 'call', 'gate.admit')).toHaveLength(1);
+    expect(call.lead).not.toBeNull();
+  });
+
+  it('has the backend fail, or be slow, over what it is asked', async () => {
+    const failing = await runSimulatedCall(PLAIN_TOW, { seed: 1, backendFailure: 1, backendFailureOf: ['update'], limitMs: LIMIT_MS });
+    expect(failing.tornDown).toBe(true);
+    expect(failing.errors).toEqual([]);
+    const unsaved = eventsOf(failing, 'TOOL_CALL')
+      .map((event) => event.payload as { kind?: string; understood?: boolean; output?: { error?: string } })
+      .filter((payload) => payload.kind === 'update_call_information');
+    expect(unsaved.length).toBeGreaterThan(0);
+    expect(unsaved.every((payload) => payload.understood === false && payload.output?.error === 'could not be saved')).toBe(true);
+    expect(failing.finalContext.values.location).toBeUndefined();
+
+    // Slow enough for the caller to hang up while a save is with the backend.
+    const hung = await runSimulatedCall(HANGS_UP_WHILE_SAVING, { seed: 1, slowSaves: 1, limitMs: LIMIT_MS });
+    expectCompleted(hung);
+    const entries = hung.journal!.entries;
+    const stop = entries.find((entry) => entry.dir === 'in' && entry.source === 'twilio' && entry.name === 'stop')!;
+    const open = journalled(hung, 'out', 'call', 'callSession.applyIntakeOperation').filter((entry) => {
+      const kind = (entry.data as { args: { op: { kind: string } } }).args.op.kind;
+      const result = entries.find((answer) => answer.dir === 'in' && answer.source === 'result' && (answer.data as { of: number }).of === entry.seq);
+      return kind === 'update' && entry.seq < stop.seq && result !== undefined && result.seq > stop.seq;
+    });
+    expect(open).toHaveLength(1);
+  });
+
+  it('has the session itself go wrong: slow to start, never starting, reporting an error, going down', async () => {
+    const stuck = await runSimulatedCall(PLAIN_TOW, { seed: 1, misbehaviour: { neverStarts: 1 }, limitMs: LIMIT_MS });
+    expectCompleted(stuck);
+    // Nothing ever starts: the greeting is given half a minute, covered by a filler every five seconds, and the call ends as a failure.
+    expect(stuck.endedBy).toBe('failure');
+    expect(stuck.simulatedMs).toBeGreaterThanOrEqual(30_000);
+    expect(stuck.simulatedMs).toBeLessThan(31_000);
+    expect(stuck.receptionist.every((line) => line.filler)).toBe(true);
+    expect(stuck.receptionist.filter((line) => line.inReplyTo === 'filler').length).toBeGreaterThanOrEqual(5);
+    expect(eventsOf(stuck, 'PROVIDER_ERROR').map((event) => (event.payload as { stage: string }).stage)).toEqual(['reply_stalled', 'fatal']);
+
+    const slow = await runSimulatedCall(PLAIN_TOW, { seed: 2, misbehaviour: { slowStart: 0.3 }, limitMs: LIMIT_MS });
+    expectCompleted(slow);
+    expect(eventsOf(slow, 'PROVIDER_ERROR').map((event) => (event.payload as { stage: string }).stage)).toContain('reply_stalled');
+    expect(slow.lead).not.toBeNull();
+
+    const erring = await runSimulatedCall(PLAIN_TOW, { seed: 1, misbehaviour: { sessionError: 1 }, limitMs: LIMIT_MS });
+    expectCompleted(erring);
+    expect(eventsOf(erring, 'PROVIDER_ERROR').filter((event) => (event.payload as { stage: string }).stage === 'error')).toHaveLength(6);
+    // An error the session reports and survives costs the call nothing.
+    expect(erring.lead).not.toBeNull();
+
+    const down = await runSimulatedCall(PLAIN_TOW, { seed: 1, misbehaviour: { sessionDrops: 1 }, limitMs: LIMIT_MS });
+    expectCompleted(down);
+    expect(down.endedBy).toBe('failure');
+    expect(journalled(down, 'in', 'model', 'onClose')).toHaveLength(1);
+    expect(down.caller.filter((entry) => entry.what === 'began')).toHaveLength(1);
+
+    // Down during the goodbye: the lead is made already, and the call just ends.
+    const leaving = await runSimulatedCall(PLAIN_TOW, { seed: 1, misbehaviour: { dropsInGoodbye: 1 }, limitMs: LIMIT_MS });
+    expectCompleted(leaving);
+    expect(leaving.endedBy).toBe('receptionist');
+    expect(leaving.lead).not.toBeNull();
+  });
+
+  it('has the model garble a tool call and send it again, or lose a detail for good', async () => {
+    const garbled = await runSimulatedCall(PLAIN_TOW, { seed: 1, misbehaviour: { garbledToolCall: 0.4 }, limitMs: LIMIT_MS });
+    expectCompleted(garbled);
+    expect(eventsOf(garbled, 'TOOL_CALL').some((event) => (event.payload as { understood?: boolean }).understood === false)).toBe(true);
+    // Sent again with the next reply: nothing the caller said is lost.
+    expect(garbled.finalContext.values).toMatchObject({ location: '3114 Holloway Street', vehicleModel: 'Civic', customerName: 'Ali' });
+
+    const forgetful = await runSimulatedCall(PLAIN_TOW, { seed: 1, misbehaviour: { skipsSave: 1 }, limitMs: LIMIT_MS });
+    expect(forgetful.tornDown).toBe(true);
+    expect(forgetful.finalContext.values.location).toBeUndefined();
+    expect(forgetful.finalContext.detailsConfirmed).toBeFalsy();
+  });
+
+  it('has the caller wait out a reply that is cut off, when told to', async () => {
+    // A reply is stopped two words in and nothing is said in its place. The
+    // first callers written answer the question they heard the start of; a
+    // caller who waits, as a person does, is left in silence and checked on.
+    const options = { seed: 9, misbehaviour: { guardrailLine: 0.35 }, limitMs: LIMIT_MS };
+    const answers = await runSimulatedCall(PLAIN_TOW, options);
+    const waits = await runSimulatedCall(PLAIN_TOW, { ...options, callerWaitsOutCutOffs: true });
+    expect(saidInReplyTo(answers, 'silence-check')).toEqual([]);
+    expect(saidInReplyTo(waits, 'silence-check')).toEqual(['Still there?']);
+  });
+
+  it('goes the same way twice with everything switched on', async () => {
+    const options = {
+      seed: 5,
+      misbehaviour: HARSH,
+      timings: WIDE_TIMINGS,
+      liveWords: FLAKY_TRANSCRIBER,
+      speakFirst: true,
+      judge: 'rules' as const,
+      recordedGreeting: true,
+      gate: true,
+      twilio: { lateMark: 0.1 },
+      slowSaves: 0.5,
+      backendFailure: 0.03,
+      maxCallSeconds: 70,
+      limitMs: LIMIT_MS,
+    };
+    const first = await runSimulatedCall(HEARD_BADLY, options);
+    const second = await runSimulatedCall(HEARD_BADLY, options);
+    expect(second.journal!.entries).toEqual(first.journal!.entries);
+    expect(second.model).toEqual(first.model);
+    expect(second.caller).toEqual(first.caller);
   });
 });
 

@@ -19,11 +19,27 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { serializeJournal, type JournalEntry } from '../../../realtime/journal/call-journal';
-import { checkInvariants, describeViolation, type Violation } from './invariants';
-import { DEFAULT_TIMINGS, OBEDIENT, SCENARIOS, UNRULY, WIDE_TIMINGS, runSimulatedCall, type SimulatedCall } from './simulated-call';
+import { checkInvariants, describeViolation, type RuleName, type Violation } from './invariants';
+import { ALL_SCENARIOS } from './more-scenarios';
+import { Seeded } from './seeded';
+import {
+  DEFAULT_TIMINGS,
+  FLAKY_TRANSCRIBER,
+  HARSH,
+  OBEDIENT,
+  SCENARIOS,
+  UNRULY,
+  WIDE_TIMINGS,
+  runSimulatedCall,
+  type Scenario,
+  type SimulatedCall,
+  type SimulationOptions,
+} from './simulated-call';
 
 const SEEDS = Number(process.env.CALL_FUZZ_SEEDS ?? 200);
 const ONE_SEED = process.env.CALL_FUZZ_SEED === undefined ? null : Number(process.env.CALL_FUZZ_SEED);
+/** A file to write every broken rule of every seed to, the known faults too: for reading a long run. Not set: the first few are in the failure. */
+const REPORT = process.env.CALL_FUZZ_REPORT ?? '';
 /**
  * How long the caller may hear nothing after their turn when no filler lines
  * are available. With fillers, a slow reply is covered within 5 s. Without
@@ -32,53 +48,221 @@ const ONE_SEED = process.env.CALL_FUZZ_SEED === undefined ? null : Number(proces
  */
 const NO_FILLER_DEAD_AIR_MS = 30_500;
 
+const isOut = (entry: JournalEntry | undefined, target: string, name: string) => entry !== undefined && entry.dir === 'out' && entry.source === target && entry.name === name;
+const dataOf = (entry: JournalEntry) => (entry.data ?? {}) as Record<string, unknown>;
+/** The entries a violation spans: from the first it shows to the one it was found at. A journal's entries sit at their `seq`. */
+const spanOf = (entries: readonly JournalEntry[], violation: Violation) => entries.slice(violation.entries[0]?.seq ?? violation.at, violation.at + 1);
+/** The backend operation a `callSession.applyIntakeOperation` entry carries, by kind. */
+const opKind = (entry: JournalEntry) => (isOut(entry, 'call', 'callSession.applyIntakeOperation') ? ((dataOf(entry).args as { op?: { kind?: string } }).op?.kind ?? null) : null);
+
 /**
- * Faults that are known, reproduced here, and not yet fixed, because the fix
- * is a choice about the product and not about the code. A call that breaks a
- * rule only in one of these ways does not fail the run; the count is printed
- * every time so it cannot be forgotten.
+ * Faults that are known, reproduced here, and not yet fixed. A call that
+ * breaks a rule only in one of these ways does not fail the run; the count is
+ * printed every time so it cannot be forgotten. Each is kept as a named call
+ * under "faults reproduced, not yet fixed" as well: when one is fixed, that
+ * test says so, and its entry here is to be taken out.
+ *
+ * `applies` says whether a broken rule is this fault and no other, from the
+ * journal: a rule broken some other way still fails the run.
  */
-const OPEN_FAULTS: Array<{ rule: string; what: string; applies: (entries: readonly JournalEntry[]) => boolean }> = [];
+const OPEN_FAULTS: Array<{ rule: RuleName; key: string; what: string; applies: (entries: readonly JournalEntry[], violation: Violation) => boolean }> = [
+  {
+    rule: 'starts-over-caller',
+    key: 'starts-over-caller',
+    what: 'a reply or a filler that starts while the caller is already talking is not held back: a hold is only made when something is playing or being generated as they begin, so one asked for and not yet started, or a filler whose timer runs out, plays over them',
+    applies: () => true,
+  },
+  {
+    rule: 'dead-air',
+    key: 'third-stop',
+    what: 'a third reply stopped for breaking a rule in one call is followed by no reply at all: silence until the check-in seven seconds later',
+    applies: (entries, violation) =>
+      spanOf(entries, violation).some((entry) => {
+        const args = dataOf(entry).args as { type?: string; payload?: { attempt?: number } } | undefined;
+        return isOut(entry, 'call', 'callSession.logCallEvent') && args?.type === 'GUARDRAIL_TRIPPED' && (args.payload?.attempt ?? 0) >= 3;
+      }),
+  },
+  {
+    rule: 'dead-air',
+    key: 'tail-taken-for-reply',
+    what: 'audio of the reply before, still arriving when the caller\'s turn ends, is taken for the reply to that turn: the wait is counted as over and the filler is cancelled, so nothing covers the wait for the real reply',
+    applies: (entries, violation) => {
+      const turn = violation.entries[0]!;
+      const begunBefore = new Set<string>();
+      for (const entry of entries.slice(0, turn.seq)) if (isOut(entry, 'twilio', 'media')) begunBefore.add(String(dataOf(entry).item));
+      // A reply of the model's, not a recording: only that ends the wait.
+      return spanOf(entries, violation).some((entry) => isOut(entry, 'twilio', 'media') && begunBefore.has(String(dataOf(entry).item)) && !/^filler-|^greeting$/.test(String(dataOf(entry).item)));
+    },
+  },
+  {
+    rule: 'dead-air',
+    key: 'turn-put-aside',
+    what: 'a turn the caller finished while a reply they had heard nothing of was being generated (a silent save, a slow start) is put aside as a brief overlap: no state is read, no filler is armed and no recorded ack is played until that reply and whatever follows it are done',
+    applies: (entries, violation) => {
+      const turn = violation.entries[0]!;
+      const heldUnheard = entries.slice(Math.max(0, turn.seq - 12), turn.seq).some((entry) => {
+        const args = dataOf(entry).args as { type?: string; payload?: { nothingHeard?: boolean } } | undefined;
+        return isOut(entry, 'call', 'callSession.logCallEvent') && args?.type === 'HOLD_RESUMED' && args.payload?.nothingHeard === true;
+      });
+      return heldUnheard && !spanOf(entries, violation).some((entry) => opKind(entry) === 'state');
+    },
+  },
+  {
+    rule: 'dead-air',
+    key: 'started-and-silent',
+    what: 'the wait is covered once per turn (a filler, or the recorded ack) and after that only while a reply has not started: a reply that starts and says nothing (a save the model is slow over, a failure, a stop) stops the five-second clock, so the caller hears "Alright." and then nothing for longer than any timer allows',
+    // A reply did start inside the silence, or one was stopped: the clock that would have played a filler was not running.
+    applies: (entries, violation) =>
+      spanOf(entries, violation).some((entry) => isOut(entry, 'model', 'truncate') || (entry.dir === 'in' && entry.source === 'model' && entry.name === 'onResponseStarted')),
+  },
+  {
+    rule: 'heard-in-full',
+    key: 'stop-clears-the-rest',
+    what: 'stopping one reply clears everything Twilio holds but forgets no marks, so whatever else was still playing (a filler, the reply before) is cut off and then counted as heard to the end when Twilio sends its marks back',
+    applies: (entries, violation) => {
+      const cleared = violation.entries.find((entry) => isOut(entry, 'twilio', 'clear'));
+      return cleared !== undefined && isOut(entries[cleared.seq - 1], 'model', 'truncate');
+    },
+  },
+  {
+    rule: 'one-goodbye',
+    key: 'retry-goodbye',
+    what: 'a failed reply\'s retry that comes due after the goodbye has been asked for and before it starts asks for a second goodbye, and the caller hears both',
+    applies: (_entries, violation) => violation.message.includes('(retry-goodbye)'),
+  },
+  {
+    rule: 'asked-after-ending',
+    key: 'tool-error-after-ending',
+    what: 'a tool call that could not be used or saved (unreadable arguments, a backend failure), once the call has begun ending, is answered with a request for an ordinary reply, which is then counted as owed',
+    applies: (entries, violation) => {
+      const results = dataOf(entries[violation.at]!).results as Array<{ output?: Record<string, unknown> }> | undefined;
+      return isOut(entries[violation.at], 'model', 'submitToolResults') && Boolean(results?.some((result) => result.output && 'error' in result.output));
+    },
+  },
+  {
+    rule: 'past-the-limit',
+    key: 'limit-not-ended',
+    what: 'when ending the call at the tenant\'s maximum length fails at the backend, nothing more is done about the limit: the timer has fired, and the call runs on for as long as the caller stays',
+    applies: (entries, violation) =>
+      spanOf(entries, violation).some((entry) => {
+        const result = dataOf(entry);
+        return entry.dir === 'in' && entry.source === 'result' && typeof result.error === 'string' && typeof result.of === 'number' && opKind(entries[result.of]!) === 'end';
+      }),
+  },
+  {
+    rule: 'left-in-silence',
+    key: 'silence-count-failed',
+    what: 'when counting a silence fails at the backend, the silence timer is not armed again: the line stays open with nothing said until the caller hangs up',
+    applies: (entries, violation) =>
+      spanOf(entries, violation).some((entry) => {
+        const result = dataOf(entry);
+        return entry.dir === 'in' && entry.source === 'result' && typeof result.error === 'string' && typeof result.of === 'number' && opKind(entries[result.of]!) === 'silence';
+      }),
+  },
+];
 
 /** Where the journal of a call that broke a rule is written. */
 const OUT_DIR = join(tmpdir(), 'call-fuzz');
 
+/** How the model behaves: as told, as the real one has on real calls, or as on a bad day with the session under it failing too. */
+const MODELS = ['obedient', 'misbehaving', 'harsh'] as const;
+
 /**
  * What a seed stands for besides its delays, so that a seed alone names the
- * call: the scenario, whether the model misbehaves, whether delays are drawn
- * from what real calls showed or from what is physically possible, and
- * whether filler lines are available.
+ * call. The scenario and the model go round in turn, so the first seeds (as
+ * many as there are scenarios, three times over) are every scenario with
+ * every model. Everything else is drawn from the seed: whether delays come
+ * from what real calls showed or from what is physically possible, whether
+ * filler lines are available, whether a live transcriber listens and how
+ * well, whether the next question is asked before the save, who judges the
+ * caller's lines, whether the greeting is a recording, whether a gate admits
+ * the stream, the tenant's limits, what Twilio and the backend do wrong, and
+ * whether the caller answers a reply they heard only the start of.
+ *
+ * The harsh model comes with a harsh line and backend: marks held up and
+ * saves slow more often than not, and half the time a backend that fails
+ * three operations in a hundred.
  */
-export function callFor(seed: number) {
-  const scenario = SCENARIOS[seed % SCENARIOS.length]!;
-  const unruly = Math.floor(seed / SCENARIOS.length) % 2 === 1;
-  const wide = Math.floor(seed / (SCENARIOS.length * 2)) % 2 === 1;
-  const fillers = Math.floor(seed / (SCENARIOS.length * 4)) % 4 !== 3;
-  return { scenario, unruly, wide, fillers };
-}
+export function callFor(seed: number): { scenario: Scenario; model: (typeof MODELS)[number]; options: SimulationOptions; label: string } {
+  const scenario = ALL_SCENARIOS[seed % ALL_SCENARIOS.length]!;
+  const model = MODELS[Math.floor(seed / ALL_SCENARIOS.length) % MODELS.length]!;
+  const harsh = model === 'harsh';
+  const draw = new Seeded(seed).fork('call');
 
-const labelFor = (seed: number) => {
-  const { scenario, unruly, wide, fillers } = callFor(seed);
-  return `seed ${seed}: ${scenario.name}, ${unruly ? 'misbehaving' : 'obedient'} model, ${wide ? 'wide' : 'usual'} timings, ${fillers ? 'fillers' : 'no fillers'}`;
-};
+  const wide = draw.chance(0.4);
+  const fillers = !draw.chance(0.2);
+  const live = draw.pick(['none', 'none', 'steady', 'flaky'] as const);
+  const speakFirst = draw.chance(0.3);
+  const judge = draw.chance(0.4) ? ('rules' as const) : ('none' as const);
+  const recordedGreeting = draw.chance(0.3);
+  const lateMarks = draw.chance(harsh ? 0.5 : 0.15);
+  const slowSaves = draw.chance(harsh ? 0.6 : 0.25);
+  const timeLimit = draw.chance(0.08) ? draw.between(15, 60) : undefined;
+  const maxTurns = draw.chance(0.08) ? draw.between(3, 6) : undefined;
+  const backendFails = harsh && draw.chance(0.5);
+  const waitsOutCutOffs = draw.chance(0.5);
+  const gate = draw.chance(0.2);
+  // A second start, which Twilio is documented never to send. Only where no gate is looking the call up: with one,
+  // a start that arrives while it does opens a second session, which is known and kept as a test of its own below.
+  const startAgainAfter = !gate && draw.chance(0.1) ? draw.between(1, 4_000) : undefined;
 
-async function run(seed: number): Promise<{ call: SimulatedCall; violations: Violation[]; open: Violation[]; problems: string[] }> {
-  const { scenario, unruly, wide, fillers } = callFor(seed);
-  const call = await runSimulatedCall(scenario, {
+  const options: SimulationOptions = {
     seed,
-    misbehaviour: unruly ? UNRULY : OBEDIENT,
+    misbehaviour: harsh ? HARSH : model === 'misbehaving' ? UNRULY : OBEDIENT,
     timings: wide ? WIDE_TIMINGS : DEFAULT_TIMINGS,
     fillers,
-  });
+    ...(live === 'none' ? {} : { liveWords: live === 'flaky' ? FLAKY_TRANSCRIBER : true }),
+    ...(speakFirst ? { speakFirst } : {}),
+    ...(judge === 'rules' ? { judge } : {}),
+    ...(recordedGreeting ? { recordedGreeting } : {}),
+    ...(lateMarks ? { twilio: { lateMark: 0.06 } } : {}),
+    ...(slowSaves ? { slowSaves: 0.6 } : {}),
+    ...(timeLimit !== undefined ? { maxCallSeconds: timeLimit } : {}),
+    ...(maxTurns !== undefined ? { flow: { maxTurns } } : {}),
+    ...(backendFails ? { backendFailure: 0.03 } : {}),
+    ...(waitsOutCutOffs ? { callerWaitsOutCutOffs: true } : {}),
+    ...(gate ? { gate } : {}),
+    ...(startAgainAfter !== undefined ? { repeatedStartAfterMs: startAgainAfter } : {}),
+  };
+  const label = [
+    `seed ${seed}: ${scenario.name}`,
+    `${model} model`,
+    `${wide ? 'wide' : 'usual'} timings`,
+    fillers ? 'fillers' : 'no fillers',
+    live === 'none' ? '' : `a ${live} live transcriber`,
+    speakFirst ? 'speak first' : '',
+    judge === 'rules' ? 'the rules as judge' : '',
+    recordedGreeting ? 'a recorded greeting' : '',
+    lateMarks ? 'late marks' : '',
+    slowSaves ? 'slow saves' : '',
+    timeLimit !== undefined ? `a ${timeLimit} s limit` : '',
+    maxTurns !== undefined ? `${maxTurns} turns at most` : '',
+    backendFails ? 'a backend that fails' : '',
+    waitsOutCutOffs ? 'a caller who waits out a cut-off reply' : '',
+    gate ? 'a stream gate' : '',
+    startAgainAfter !== undefined ? `a second start after ${startAgainAfter} ms` : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+  return { scenario, model, options, label };
+}
+
+const labelFor = (seed: number) => callFor(seed).label;
+
+async function run(seed: number): Promise<{ call: SimulatedCall; violations: Violation[]; open: Violation[]; problems: string[] }> {
+  const { scenario, options } = callFor(seed);
+  const call = await runSimulatedCall(scenario, options);
   const problems: string[] = [];
   if (call.endedBy === 'limit') problems.push('the call was still up at the time limit');
   if (!call.tornDown) problems.push('the call was never torn down');
   if (call.timersLeft > 0) problems.push(`${call.timersLeft} timer(s) still armed after the call`);
+  if (call.sessionsOpened > 1) problems.push(`${call.sessionsOpened} realtime sessions were opened for one call`);
+  if (call.sessionsLeftOpen > 0) problems.push(`${call.sessionsLeftOpen} realtime session(s) never closed`);
   for (const error of call.errors) problems.push(`error: ${error}`);
   const entries = call.journal?.entries ?? [];
-  const found = call.journal ? checkInvariants(entries, fillers ? {} : { deadAirMs: NO_FILLER_DEAD_AIR_MS }) : [];
+  const found = call.journal ? checkInvariants(entries, options.fillers === false ? { deadAirMs: NO_FILLER_DEAD_AIR_MS } : {}) : [];
   if (!call.journal) problems.push('no journal came back');
-  const isOpen = (violation: Violation) => OPEN_FAULTS.some((fault) => fault.rule === violation.rule && fault.applies(entries));
+  const isOpen = (violation: Violation) => OPEN_FAULTS.some((fault) => fault.rule === violation.rule && fault.applies(entries, violation));
   return { call, violations: found.filter((v) => !isOpen(v)), open: found.filter(isOpen), problems };
 }
 
@@ -107,19 +291,416 @@ describe('faults the fuzzer found', () => {
   });
 });
 
+/* -------------------------------------------------------------------------- */
+/*  Faults reproduced, not yet fixed                                          */
+/* -------------------------------------------------------------------------- */
+
+const scenarioNamed = (name: string): Scenario => ALL_SCENARIOS.find((scenario) => scenario.name === name)!;
+const trail = (call: SimulatedCall, type: string) => call.events.filter((event) => event.type === type).map((event) => event.payload as Record<string, unknown>);
+const isIn = (entry: JournalEntry, source: string, name: string) => entry.dir === 'in' && entry.source === source && entry.name === name;
+
+/** What a call shows of one known fault: the broken rule's own account of it, or nothing. */
+function showing(call: SimulatedCall, key: string, options: { deadAirMs?: number } = {}): string {
+  const fault = OPEN_FAULTS.find((known) => known.key === key)!;
+  const entries = call.journal!.entries;
+  return checkInvariants(entries, { only: [fault.rule], ...options })
+    .filter((violation) => fault.applies(entries, violation))
+    .map(describeViolation)
+    .join('\n\n');
+}
+
+/**
+ * For a test that is expected to fail. Such a test passes for as long as its
+ * last assertion fails, whatever the reason: so before that assertion, the
+ * call has to be shown to have got as far as the fault. When it has not (the
+ * simulator has drifted, or the scenario was changed), the test returns
+ * early, does not fail, and is reported for it.
+ */
+function reached(condition: boolean, what: string): boolean {
+  // eslint-disable-next-line no-console
+  if (!condition) console.warn(`A fault's reproduction no longer gets as far as the fault: ${what}`);
+  return condition;
+}
+
+/** How long the caller made sound while audio sent to Twilio was still playing, between two entries. Twilio plays in order and at the speed of speech; a clear drops the rest. */
+function callerSoundUnderPlaybackMs(entries: readonly JournalEntry[], from = 0, to = Infinity): number {
+  let playingUntil = 0;
+  let ms = 0;
+  for (const entry of entries) {
+    if (entry.seq > to) break;
+    const data = dataOf(entry);
+    if (isOut(entry, 'twilio', 'media')) playingUntil = Math.max(playingUntil, entry.t) + Number(data.bytes) / 8;
+    else if (isOut(entry, 'twilio', 'clear')) playingUntil = entry.t;
+    else if (entry.seq >= from && isIn(entry, 'twilio', 'media') && Number(data.rms) >= 250 && playingUntil > entry.t) ms += Number(data.bytes) / 8;
+  }
+  return ms;
+}
+
+/**
+ * Faults found by reading the gateway or by the fuzzer, each reproduced here
+ * as one call, and not fixed: the gateway is being restructured, and nothing
+ * it does may change meanwhile. Every test says what the gateway should do
+ * and is expected to fail (`it.fails`). When a fault is fixed its test stops
+ * failing and is reported: turn it into an ordinary test, move it under
+ * "faults the fuzzer found", and take its entry out of OPEN_FAULTS.
+ *
+ * "Lead n" is the number the fault had in the list it was first reported in.
+ *
+ *   CALL_FUZZ_SHOW_FAULTS=1 npx vitest run <this file> -t "not yet fixed"
+ *
+ * runs them as ordinary tests, so each prints what it breaks today.
+ */
+const unfixed = process.env.CALL_FUZZ_SHOW_FAULTS === '1' ? it : it.fails;
+
+describe('faults reproduced, not yet fixed', () => {
+  unfixed('holds back a reply that starts once the caller is already talking (lead 1)', async () => {
+    // An obedient model, the usual timings. The caller says "Uh-huh." over a
+    // question and then begins their answer while the reply to the "uh-huh"
+    // is asked for and not started. Nothing is playing when their speech is
+    // reported, so no hold is made (`interrupt` returns), and when the reply
+    // starts 650 ms into their sentence nothing holds it back.
+    const call = await runSimulatedCall(scenarioNamed('uh-huh-over-replies'), { seed: 7 });
+    expect(showing(call, 'starts-over-caller')).toBe('');
+  });
+
+  it('gives a caller who broke off mid-sentence a moment to go on, when their words arrive within the wait for them', async () => {
+    const call = await runSimulatedCall(scenarioNamed('hesitant-caller'), { seed: 2 });
+    expect(trail(call, 'OVERLAP_DECIDED').filter((decided) => decided.unfinished === true)).toHaveLength(1);
+  });
+
+  unfixed('gives them the same moment when their words arrive just after that wait (lead 2)', async () => {
+    // "Sorry, I'm on the" is transcribed 520 ms after the turn, 20 ms after
+    // the wait for the words gave up and the reply was asked for without
+    // them. The words then go the caller-words way (`wordsKnown`), which
+    // asks for "Sorry, on the what?" at once: the 1.2 s the caller is given
+    // to go on (`waitForMore`) is only on the path that had the words in time.
+    const call = await runSimulatedCall(scenarioNamed('hesitant-caller'), { seed: 1 });
+    const asked = trail(call, 'REPLY_REQUESTED').filter((request) => request.turn === 2);
+    if (!reached(asked[0]?.reason === 'caller-turn' && asked[0].said === undefined && asked[1]?.reason === 'caller-words' && asked[1].kind === 'unfinished', 'the words no longer arrive after the wait')) return;
+    expect(trail(call, 'OVERLAP_DECIDED').filter((decided) => decided.unfinished === true)).toHaveLength(1);
+  });
+
+  unfixed('records the caller as talked over only when something played while they spoke (lead 3)', async () => {
+    // The caller starts "Highway 10." while "Sorry, on the what?" is being
+    // generated and nothing of it has been heard: the reply is held back,
+    // and sent once they have been quiet for 300 ms. The hold stays, marked
+    // as resumed, until the model reports the end of their speech 250 ms
+    // later; that report measures the whole of it (1.6 s), and the check for
+    // "carried on and talked over them" reads the length alone.
+    const call = await runSimulatedCall(scenarioNamed('hesitant-caller'), { seed: 8 });
+    const entries = call.journal!.entries;
+    const recorded = entries.filter((entry) => isOut(entry, 'call', 'callSession.logCallEvent') && (dataOf(entry).args as { type: string }).type === 'TALKED_OVER');
+    if (!reached(recorded.length > 0, 'nothing is recorded as talked over any more')) return;
+    for (const event of recorded) {
+      const stopped = entries.findLast((entry) => entry.seq < event.seq && isIn(entry, 'model', 'onSpeechStopped'))!;
+      const started = entries.findLast((entry) => entry.seq < stopped.seq && isIn(entry, 'model', 'onSpeechStarted'))!;
+      expect(callerSoundUnderPlaybackMs(entries, started.seq, stopped.seq)).toBeGreaterThan(0);
+    }
+  });
+
+  unfixed('replaces a third reply stopped for breaking a rule, as it does the first two (lead 4)', async () => {
+    // The model names a price, then an arrival time, then a price again. The
+    // first stop asks it to recover in its own words and the second for a
+    // fixed line; `checkGuardrails` has no third branch, so the third stops
+    // the reply and asks for nothing. The caller hears "That'll" and then
+    // silence, until "Still there?" seven seconds on. The caller here waits
+    // out a reply that is cut off, as a person does; the first scripted
+    // callers answered the question they had heard two words of, which hid it.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 9, misbehaviour: { guardrailLine: 0.35 }, callerWaitsOutCutOffs: true });
+    if (!reached(trail(call, 'GUARDRAIL_TRIPPED').some((trip) => Number(trip.attempt) >= 3), 'no third reply is stopped any more')) return;
+    expect(showing(call, 'third-stop')).toBe('');
+  });
+
+  unfixed('asks again for a greeting that failed with the greeting\'s words (lead 5)', async () => {
+    // The greeting is asked for with one-off instructions that hold its
+    // words. The reply fails; 1.5 s later it is asked for again as a bare
+    // `retry`, with no instructions and no note pinned yet, and the model
+    // greets the caller in words of its own.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 2, misbehaviour: UNRULY });
+    const entries = call.journal!.entries;
+    const requests = entries.filter((entry) => isOut(entry, 'model', 'requestResponse')).map((entry) => dataOf(entry).request as { reason?: string; instructions?: string });
+    const firstDone = entries.find((entry) => isIn(entry, 'model', 'onResponseDone'))!;
+    if (!reached(requests[0]?.reason === 'greeting' && (dataOf(firstDone).response as { status: string }).status === 'failed' && requests[1]?.reason === 'retry', 'the greeting no longer fails and is retried')) return;
+    expect(requests[1]!.instructions ?? '').toContain('Thanks for calling Liberty Towing. How can I help?');
+  });
+
+  unfixed('keeps the words of a turn that were reported before the turn itself (lead 6; not an order OpenAI sends them in)', async () => {
+    // The words reserve a line, are written at once without their turn, and
+    // the line is gone when the turn arrives: the turn reserves a second one,
+    // which nothing will ever fill. Eight seconds later it times out, is
+    // recorded as a dropped transcript, and puts "nothing" in place of the
+    // words the gateway had; every line said meanwhile waits behind it.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 1, misbehaviour: { transcriptBeforeTurn: 1 } });
+    expect(trail(call, 'TRANSCRIPT_DROPPED').filter((dropped) => dropped.reason === 'timeout')).toEqual([]);
+  });
+
+  unfixed('checks on a quiet caller even when a mark never comes back (lead 7; Twilio is not known to lose one)', async () => {
+    // The last mark of "Where are you right now?" is lost. The reply is
+    // never counted as played, so it is "still playing" for good: the
+    // silence timer is never armed, no filler may play, and its transcript
+    // line and every line behind it wait for the end of the call. The
+    // caller, who has gone quiet, is never checked on.
+    const call = await runSimulatedCall(scenarioNamed('goes-quiet'), { seed: 3, twilio: { lostMark: 0.04 } });
+    if (!reached(call.lostMarks.length > 0, 'no mark is lost any more')) return;
+    expect(checkInvariants(call.journal!.entries, { only: ['left-in-silence'] }).map(describeViolation).join('\n')).toBe('');
+  });
+
+  unfixed('does not take the caller\'s answer for an interruption of a question whose last mark never came back (lead 7)', async () => {
+    // The same lost mark on a caller who goes on talking: the question had
+    // played to its end when they answered, and nothing was playing under a
+    // word they said. The gateway still counts it as playing, so the answer
+    // is an interruption: the question is recorded as cut off, and the ask
+    // is taken back as never heard.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 6, twilio: { lostMark: 0.03 } });
+    const entries = call.journal!.entries;
+    if (!reached(call.lostMarks.length > 0 && callerSoundUnderPlaybackMs(entries) === 0, 'the caller now speaks over something, or no mark is lost')) return;
+    expect(trail(call, 'AI_INTERRUPTED')).toEqual([]);
+  });
+
+  unfixed('logs a line as written in another script only when it was (lead 8)', async () => {
+    // "- It's a  Honda Civic." has a dash in front and two spaces in it, and
+    // every letter of it is Latin. `inLatinScript` also tidies spacing and
+    // leading punctuation, and `resolveLine` takes any difference from what
+    // it was given as another script.
+    const call = await runSimulatedCall(scenarioNamed('heard-badly'), { seed: 1 });
+    const logged = trail(call, 'TRANSCRIPT_DROPPED').filter((dropped) => dropped.reason === 'script');
+    if (!reached(logged.some((dropped) => /ہائی/.test(String(dropped.text))), 'the line that is in another script is no longer logged')) return;
+    expect(logged.filter((dropped) => !/(?!\p{Script=Latin})\p{L}/u.test(String(dropped.text)))).toEqual([]);
+  });
+
+  unfixed('does not record what one reply\'s stop cut off as heard to the end (lead 9)', async () => {
+    // A question is still playing when the model starts another reply by
+    // itself, which names a price. Stopping that reply (`stopSpeaking` with
+    // `only`) clears everything Twilio holds, the rest of the question too,
+    // but forgets no marks and stops no other item: Twilio sends the
+    // question's marks back, each is counted as audio played, and the
+    // question is recorded and written to the transcript as said in full.
+    const call = await runSimulatedCall(scenarioNamed('hesitant-caller'), { seed: 3, misbehaviour: { guardrailLine: 0.3, speaksUnasked: 0.3 } });
+    expect(showing(call, 'stop-clears-the-rest')).toBe('');
+  });
+
+  unfixed('keeps a record of every reply the model put words to, also one dropped as it started (lead 10)', async () => {
+    // Lead 10 was that a reply dropped as out of date is never settled when
+    // the call ends before its response is done, so no AI_RESPONSE is
+    // recorded for it. The first half is so, and changes nothing: a reply
+    // dropped as it starts has every word and every byte turned away before
+    // it is kept (`dropIfStale` comes first in both handlers), so settling
+    // it records nothing either. Here the dropped reply's response is done
+    // a minute before the call ends, and "Okay. What's the nearest exit,
+    // cross" is in no AI_RESPONSE all the same: the trail holds twelve
+    // replies' worth of words from the model and eleven lines.
+    const call = await runSimulatedCall(scenarioNamed('hesitant-caller'), {
+      seed: 1,
+      misbehaviour: { deltasAfterCancel: 1 },
+      timings: { firstAudioMs: { min: 20, max: 60 }, lateCancelMs: { min: 400, max: 500 } },
+    });
+    const entries = call.journal!.entries;
+    const worded = new Set(entries.filter((entry) => isIn(entry, 'model', 'onSpokenText')).map((entry) => dataOf(entry).itemId));
+    const dropped = entries.filter((entry) => isOut(entry, 'model', 'cancelResponse') && dataOf(entry).keepQueued === true);
+    if (!reached(dropped.length > 0 && call.endedBy === 'receptionist', 'no reply is dropped as it starts any more')) return;
+    expect(trail(call, 'AI_RESPONSE').filter((line) => !line.filler)).toHaveLength(worded.size);
+  });
+
+  unfixed('measures a reply\'s wait from the turn it answers (lead 11)', async () => {
+    // The caller says "Okay." a few seconds into the read-back, which plays
+    // on. Its audio is still arriving from the model when that "Okay." turn
+    // ends, and the next piece of it is taken for the reply to the turn
+    // (`sendAudio` reads only that a turn is waiting): the read-back's wait
+    // is recorded as 10 ms, and the turn's own wait as over.
+    const call = await runSimulatedCall(scenarioNamed('uh-huh-over-replies'), { seed: 1 });
+    const entries = call.journal!.entries;
+    const turns = entries.filter((entry) => isIn(entry, 'model', 'onCallerTurn'));
+    const waits = trail(call, 'AI_RESPONSE')
+      .filter((line) => !line.filler && typeof line.afterTurnMs === 'number')
+      .map((line) => {
+        const named = entries.find((entry) => isIn(entry, 'model', 'onSpokenText') && String(line.text).startsWith(String(dataOf(entry).text)))!;
+        const first = entries.find((entry) => isOut(entry, 'twilio', 'media') && dataOf(entry).item === dataOf(named).itemId)!;
+        const turn = turns.findLast((ended) => ended.seq < first.seq)!;
+        return { said: String(line.text).slice(0, 40), recorded: line.afterTurnMs, firstAudioAfterItsTurn: first.t - turn.t };
+      });
+    if (!reached(waits.length >= 6, 'the replies no longer carry their waits')) return;
+    expect(waits.filter((wait) => wait.recorded !== wait.firstAudioAfterItsTurn)).toEqual([]);
+  });
+
+  unfixed('asks for nothing but the goodbye once the call is ending, also after a tool call that could not be used (lead 12)', async () => {
+    // The turn limit ends the call while the reply to the last turn is a
+    // tool call whose arguments cannot be read. Its result is an error and
+    // not "the call has ended", so `runTools` asks for an ordinary
+    // `tool-results` reply: asked for after the ending, dropped when it
+    // starts, and counted as owed. A save the backend fails on goes the
+    // same way; that one did not turn up in 600 seeds.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 85, misbehaviour: { garbledToolCall: 0.4 }, flow: { maxTurns: 4 } });
+    expect(showing(call, 'tool-error-after-ending')).toBe('');
+  });
+
+  unfixed('opens one realtime session for a stream, also when its start arrives twice while the gate is looking the call up (lead 13; Twilio sends it once)', async () => {
+    // The guard against a repeated start reads the call id, which is set
+    // only once the gate has answered. A second start 2 ms after the first
+    // passes it: two sessions are opened, both greet the caller at once, and
+    // the first is never closed.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 1, gate: true, repeatedStartAfterMs: 2 });
+    expect([call.sessionsOpened, call.sessionsLeftOpen]).toEqual([1, 0]);
+  });
+
+  unfixed('says one goodbye when a failed reply\'s retry comes due just after the goodbye is asked for', async () => {
+    // A reply fails, and its retry is set for 1.5 s later. Inside that 1.5 s
+    // the tenant's time limit ends the call and the goodbye is asked for.
+    // Only a reply starting clears the retry, and the goodbye has not
+    // started when it fires: it asks for a `retry-goodbye`, which is let
+    // through as a goodbye, and the caller is told goodbye twice.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 145, misbehaviour: { failedResponse: 0.25 }, maxCallSeconds: 30 });
+    expect(showing(call, 'retry-goodbye')).toBe('');
+  });
+
+  unfixed('goes on checking a quiet line after one silence could not be counted', async () => {
+    // The silence timer fires and the backend fails to count the silence.
+    // `handleSilence` returns on the failure without arming the timer again,
+    // and nothing else will: the line stays open and silent until the
+    // caller gives up, half a minute later.
+    const call = await runSimulatedCall(scenarioNamed('no-answer'), { seed: 1, backendFailure: 0.5, backendFailureOf: ['silence'] });
+    expect(showing(call, 'silence-count-failed')).toBe('');
+  });
+
+  unfixed('ends a call at the tenant\'s maximum length also when the backend fails to end it', async () => {
+    // The limit timer fires once. `callTooLong` asks the backend to end the
+    // call and, when that fails, returns: no goodbye, no hang-up, and no
+    // second try. A 20-second limit, and the call runs its full minute.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 1, maxCallSeconds: 20, backendFailure: 1, backendFailureOf: ['end'] });
+    expect(showing(call, 'limit-not-ended')).toBe('');
+  });
+
+  unfixed('covers the wait for the reply to a turn that ended while the reply before it was still arriving (lead 11)', async () => {
+    // What lead 11 costs the caller. They speak over a question that plays
+    // on; when their turn ends, more of that question's audio arrives and is
+    // taken for the reply to the turn. The turn's wait is closed and its
+    // filler cancelled, so nothing covers the wait for the real reply: here
+    // five seconds of silence once the question has played out. Found by
+    // the fuzzer, with a model and a backend that both misbehave.
+    const call = await runSimulatedCall(scenarioNamed('wants-a-callback'), { seed: 453, misbehaviour: HARSH, speakFirst: true, judge: 'rules', backendFailure: 0.03 });
+    expect(showing(call, 'tail-taken-for-reply')).toBe('');
+  });
+
+  unfixed('covers the wait on a turn the caller finished while a reply they had heard none of was on its way', async () => {
+    // "Hi, I need a tow. My car won't start." A second later, without
+    // waiting to be asked: "I'm at 3114 Holloway Street." The first line is
+    // still being saved (a reply that says nothing, and the model is slow
+    // over it), so the second sentence starts a hold on a reply the caller
+    // has heard none of, and when it ends it is taken for a brief overlap of
+    // that reply: the turn is put aside. The first turn's filler comes due
+    // during the hold and is not played; for the second, no state is read,
+    // no filler is armed, and the recorded ack is refused while a turn is
+    // put aside. The caller hears nothing for 5 s after their second
+    // sentence, 8 s after their first. Found by the fuzzer.
+    const call = await runSimulatedCall(scenarioNamed('keeps-talking'), { seed: 1, misbehaviour: { lateToolCall: 1 } });
+    expect(showing(call, 'turn-put-aside')).toBe('');
+  });
+
+  unfixed('covers the wait for a reply that has started and is saying nothing', async () => {
+    // The model takes four seconds over a save. The recorded "Alright." is
+    // played as the tool call begins, and after it the caller hears nothing
+    // for over five seconds: the stall clock that would play "One moment."
+    // runs only while a reply has not started, and this one has.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 16, misbehaviour: UNRULY });
+    expect(showing(call, 'started-and-silent')).toBe('');
+  });
+});
+
+/**
+ * Lead 14: in the misbehaving sweep about 99% of calls still reached a lead.
+ * Is that the gateway holding up, or the simulator going easy on it?
+ *
+ *   CALL_FUZZ_MEASURE=1 npx vitest run <this file> -t "how much"
+ *
+ * runs the three callers that go through to a read-back, sixty seeds each,
+ * with the model behaving in each of several ways, and prints for each how
+ * many calls left any lead, how many ended with the details confirmed, and
+ * how many of those had every detail right. Not part of `npm test`: it
+ * measures, and asserts nothing.
+ */
+describe.skipIf(process.env.CALL_FUZZ_MEASURE !== '1')('how much of a misbehaving call\'s success is the simulator\'s (lead 14)', () => {
+  /** The callers who go through to the read-back and say yes to it. */
+  const CALLERS = ['plain-tow', 'correction-over-read-back', 'hesitant-caller'];
+  /** The details a lead is judged on. "Right" is what an obedient model leaves saved for the same caller. */
+  const DETAILS = ['serviceType', 'location', 'vehicleMake', 'vehicleModel', 'vehicleType', 'vehicleCondition', 'customerName'];
+  const KINDS: Array<[string, Partial<typeof HARSH>, Partial<SimulationOptions>]> = [
+    ['obedient', OBEDIENT, {}],
+    ['misbehaving (UNRULY), as in the sweep', UNRULY, {}],
+    ['misbehaving, and the caller waits out a cut-off reply', UNRULY, { callerWaitsOutCutOffs: true }],
+    ['harsh: twice as unruly, and the session slow, erring and sometimes down', HARSH, {}],
+    ['harsh, with the session itself kept up', { ...HARSH, sessionDrops: 0, neverStarts: 0, dropsInGoodbye: 0 }, {}],
+    ['misbehaving, and one detail in ten is never saved', { ...UNRULY, skipsSave: 0.1 }, {}],
+    ['misbehaving, and a save cut short is taken as made', { ...UNRULY, forgetsCutSave: 1 }, {}],
+  ];
+
+  it('counts leads, confirmed leads and leads with every detail right, by what the model does wrong', async () => {
+    const seeds = 60;
+    const rows: string[] = [];
+    const expected = new Map<string, Record<string, unknown>>();
+    for (const scenario of CALLERS) expected.set(scenario, (await runSimulatedCall(scenarioNamed(scenario), { seed: 1 })).finalContext.values as Record<string, unknown>);
+    for (const [name, misbehaviour, extra] of KINDS) {
+      let calls = 0;
+      let leads = 0;
+      let confirmed = 0;
+      let right = 0;
+      let failures = 0;
+      for (const scenario of CALLERS) {
+        for (let seed = 1; seed <= seeds; seed += 1) {
+          const call = await runSimulatedCall(scenarioNamed(scenario), { seed, misbehaviour, ...extra });
+          calls += 1;
+          if (call.lead) leads += 1;
+          if (call.endedBy === 'failure') failures += 1;
+          if (!call.finalContext.detailsConfirmed) continue;
+          confirmed += 1;
+          const values = call.finalContext.values as Record<string, unknown>;
+          if (DETAILS.every((key) => values[key] === expected.get(scenario)![key])) right += 1;
+        }
+      }
+      const share = (n: number) => `${((100 * n) / calls).toFixed(1)}%`;
+      rows.push(`${name}: ${calls} calls, a lead ${share(leads)}, details confirmed ${share(confirmed)}, confirmed with every detail right ${share(right)}, ended as a failure ${share(failures)}`);
+    }
+    // eslint-disable-next-line no-console
+    console.log(rows.join('\n'));
+  }, 900_000);
+});
+
 describe('the schedule fuzzer', () => {
+  it('draws every scenario with every model from the first seeds, and names each call by its seed alone', () => {
+    const drawn = new Set<string>();
+    for (let seed = 0; seed < ALL_SCENARIOS.length * MODELS.length; seed += 1) {
+      const { scenario, model } = callFor(seed);
+      drawn.add(`${scenario.name} | ${model}`);
+    }
+    expect(drawn.size).toBe(ALL_SCENARIOS.length * MODELS.length);
+    expect(callFor(137)).toEqual(callFor(137));
+    expect(labelFor(137)).toContain('seed 137: ');
+  });
+
   it.skipIf(ONE_SEED !== null)(
     `holds every rule on ${SEEDS} simulated calls`,
     async () => {
       const broken: string[] = [];
       const byRule = new Map<string, number[]>();
       const stillOpen = new Map<string, number[]>();
+      const endings = new Map<string, number>();
+      const everything: string[] = [];
+      let leads = 0;
+      let simulatedMs = 0;
       for (let seed = 0; seed < SEEDS; seed += 1) {
         const { call, violations, open, problems } = await run(seed);
+        endings.set(call.endedBy, (endings.get(call.endedBy) ?? 0) + 1);
+        if (call.lead) leads += 1;
+        simulatedMs += call.simulatedMs;
         for (const violation of open) {
-          const seeds = stillOpen.get(violation.rule) ?? [];
+          const fault = OPEN_FAULTS.find((known) => known.rule === violation.rule && known.applies(call.journal?.entries ?? [], violation))!;
+          const seeds = stillOpen.get(fault.what) ?? [];
           if (!seeds.includes(seed)) seeds.push(seed);
-          stillOpen.set(violation.rule, seeds);
+          stillOpen.set(fault.what, seeds);
+        }
+        if (REPORT) {
+          everything.push(
+            ...[...violations, ...open].map((v) => `${labelFor(seed)}\n${OPEN_FAULTS.some((f) => f.rule === v.rule && f.applies(call.journal?.entries ?? [], v)) ? '(known) ' : ''}${describeViolation(v)}`),
+            ...problems.map((problem) => `${labelFor(seed)}\n${problem}`),
+          );
         }
         if (violations.length === 0 && problems.length === 0) continue;
         for (const violation of violations) {
@@ -142,9 +723,14 @@ describe('the schedule fuzzer', () => {
           );
         }
       }
+      if (REPORT) writeFileSync(REPORT, `${everything.join('\n\n')}\n`);
       const summary = [...byRule.entries()].map(([rule, seeds]) => `${rule}: ${seeds.length} call(s), seeds ${seeds.slice(0, 12).join(', ')}${seeds.length > 12 ? ', …' : ''}`);
+      // eslint-disable-next-line no-console
+      console.log(
+        `${SEEDS} simulated calls, ${Math.round(simulatedMs / 60_000)} min of call: ended by ${[...endings.entries()].map(([by, n]) => `${by} ${n}`).join(', ')}; ${leads} left a lead`,
+      );
       for (const fault of OPEN_FAULTS) {
-        const seeds = stillOpen.get(fault.rule) ?? [];
+        const seeds = stillOpen.get(fault.what) ?? [];
         // eslint-disable-next-line no-console
         if (seeds.length > 0) console.log(`Known and still open (${fault.rule}): ${fault.what}. ${seeds.length} of ${SEEDS} calls, seeds ${seeds.slice(0, 12).join(', ')}${seeds.length > 12 ? ', …' : ''}`);
       }

@@ -26,6 +26,15 @@
  * reply, the instructions sent with a reply and the tool results, as the real
  * model does, and does what they say. What the real model has done wrong on
  * real calls is here too, as switches with a probability (`Misbehaviour`).
+ *
+ * A call can be asked for more (`SimulationOptions`): a live transcriber
+ * beside the session, a greeting played from a recording, a stream gate, the
+ * tenant's limits, the rules as a judge, a session that is slow, errs or goes
+ * down, marks that come back late or never, a backend that fails or is slow,
+ * a second `start`. All of it is off unless asked for, and each part draws
+ * from a generator of its own, so that a call which asks for none of it is
+ * the call it was before any of it was written: the golden fingerprints
+ * (`golden-calls.test.ts`) are kept for those calls, and must not move.
  */
 
 import 'reflect-metadata';
@@ -33,8 +42,9 @@ import { Logger } from '@nestjs/common';
 import { vi } from 'vitest';
 
 import { ASK_PHRASINGS } from '../../../../conversation/next-action';
-import type { ConversationContext } from '../../../../conversation/types';
+import type { ConversationContext, FlowConfig } from '../../../../conversation/types';
 import { NoopJudge } from '../../../judgment/noop.judge';
+import { RulesJudge } from '../../../judgment/rules.judge';
 import { EVAL_CALLER, EVAL_CONFIG, EVAL_GREETING, InMemoryCallSession, PlaybackSocket, type OpRecord } from '../../../realtime/eval/harness';
 import { FILLER_LINES, type Filler, type FillerKind, type FillerPicker } from '../../../realtime/filler-bank';
 import { MemoryJournalSink, type CallJournal } from '../../../realtime/journal/call-journal';
@@ -52,6 +62,7 @@ import {
   UNCONFIRMED_GOODBYE_INSTRUCTIONS,
 } from '../../../realtime/realtime-instructions';
 import { TOOL } from '../../../realtime/realtime-tools';
+import type { SttProvider, SttSession, SttSessionCallbacks, SttSessionOptions } from '../../../stt/stt-provider.interface';
 import { RealtimeVoiceGateway, WORDS_WAIT_MS } from '../realtime-voice.gateway';
 import { Seeded, type Range } from './seeded';
 
@@ -123,6 +134,38 @@ export interface Timings {
   callerPatienceMs: Range;
   /** With nothing left to say, how long the caller stays on a line that has gone quiet and that the receptionist has not closed. */
   callerGivesUpMs: Range;
+
+  // What follows is drawn only by what is off unless asked for (a live
+  // transcriber, a stream gate, the newer kinds of misbehaviour), each from a
+  // generator of its own: a call that uses none of it goes as it always did.
+
+  /** From a reply being asked for to it starting, when it is slow to (`Misbehaviour.slowStart`): on a real call OpenAI took 16 s. */
+  slowStartMs: Range;
+  /** From a caller turn to the session reporting an error, or going down, when it does (`Misbehaviour.sessionError`, `sessionDrops`). */
+  sessionFaultMs: Range;
+  /** How far into the goodbye the session goes down, when it does (`Misbehaviour.dropsInGoodbye`). */
+  goodbyeDropMs: Range;
+  /** How long a save takes when the backend is slow over it (`SimulationOptions.slowSaves`): the judge is asked on the way. */
+  backendSlowMs: Range;
+  /**
+   * How much longer an echo of a mark takes when it is held up
+   * (`TwilioFaults.lateMark`). Kept short: the caller's audio comes over the
+   * same socket and is not held up with it here, as it would be on a line
+   * that really stalled.
+   */
+  lateMarkMs: Range;
+  /** How long the stream gate takes to look the call up (`SimulationOptions.gate`). */
+  gateMs: Range;
+  /** How long the live transcriber's connection takes to open. */
+  sttOpenMs: Range;
+  /** From a word being said to the live transcriber's running text holding it. */
+  sttInterimMs: Range;
+  /** From the end of a caller line to the live transcriber settling it. */
+  sttSettleMs: Range;
+  /** The same, for a line it is slow to settle (`LiveTranscription.lateSettle`). */
+  sttLateSettleMs: Range;
+  /** The length of the greeting, when it is played from a recording (`SimulationOptions.recordedGreeting`). */
+  greetingMs: Range;
 }
 
 export const DEFAULT_TIMINGS: Timings = {
@@ -155,6 +198,17 @@ export const DEFAULT_TIMINGS: Timings = {
   callerReactionMs: { min: 250, max: 900 },
   callerPatienceMs: { min: 9_000, max: 13_000 },
   callerGivesUpMs: { min: 30_000, max: 40_000 },
+  slowStartMs: { min: 5_200, max: 17_000 },
+  sessionFaultMs: { min: 50, max: 2_500 },
+  goodbyeDropMs: { min: 50, max: 3_000 },
+  backendSlowMs: { min: 80, max: 900 },
+  lateMarkMs: { min: 100, max: 500 },
+  gateMs: { min: 5, max: 80 },
+  sttOpenMs: { min: 120, max: 700 },
+  sttInterimMs: { min: 120, max: 380 },
+  sttSettleMs: { min: 60, max: 420 },
+  sttLateSettleMs: { min: 600, max: 2_600 },
+  greetingMs: { min: 2_400, max: 3_400 },
 };
 
 /**
@@ -210,6 +264,32 @@ export interface Misbehaviour {
   bareAck: number;
   /** Saves and asks the next question in one reply, where the note names that question. */
   speaksWithSave: number;
+
+  // The session itself going wrong. Each is decided by a generator of its
+  // own, so that switching one on moves none of the draws above.
+
+  /** A reply asked for takes many seconds to start (`Timings.slowStartMs`). */
+  slowStart: number;
+  /** A reply asked for never starts, and nothing asked for after it does either: the session is stuck behind it. */
+  neverStarts: number;
+  /** After a caller turn, the session reports an error (`onError`) and carries on. */
+  sessionError: number;
+  /** After a caller turn, the session's socket goes down (`onClose`): nothing more comes from it. */
+  sessionDrops: number;
+  /** The session's socket goes down while the goodbye is being said. */
+  dropsInGoodbye: number;
+  /** A tool call's arguments arrive cut short, and cannot be read; the model sends the detail again with its next reply. */
+  garbledToolCall: number;
+  /** A detail the caller gave is never saved: the model does not take it for one. */
+  skipsSave: number;
+  /** A save cut short (its reply failed, or was cancelled) is taken as made, and not sent again. */
+  forgetsCutSave: number;
+  /**
+   * A caller turn's words are reported before the turn itself. OpenAI does not
+   * do this: a turn is transcribed once it is committed. Here only to show
+   * what the gateway makes of it.
+   */
+  transcriptBeforeTurn: number;
 }
 
 export const OBEDIENT: Misbehaviour = {
@@ -223,10 +303,25 @@ export const OBEDIENT: Misbehaviour = {
   guardrailLine: 0,
   bareAck: 0,
   speaksWithSave: 0,
+  slowStart: 0,
+  neverStarts: 0,
+  sessionError: 0,
+  sessionDrops: 0,
+  dropsInGoodbye: 0,
+  garbledToolCall: 0,
+  skipsSave: 0,
+  forgetsCutSave: 0,
+  transcriptBeforeTurn: 0,
 };
 
-/** Everything switched on, often enough that a call of a dozen turns meets most of it. */
+/**
+ * Everything the model itself does wrong switched on, often enough that a
+ * call of a dozen turns meets most of it. The session stays up: what it does
+ * when it does not is in `HARSH`. The golden calls are run with this, so its
+ * figures are not to be changed.
+ */
 export const UNRULY: Misbehaviour = {
+  ...OBEDIENT,
   speaksUnasked: 0.08,
   strayQuestion: 0.12,
   lateToolCall: 0.12,
@@ -237,6 +332,33 @@ export const UNRULY: Misbehaviour = {
   guardrailLine: 0.06,
   bareAck: 0.1,
   speaksWithSave: 0.3,
+};
+
+/**
+ * A bad day: the model misbehaves about twice as often, and the session
+ * under it is slow to start replies, reports errors, garbles a tool call
+ * now and then, and sometimes goes down. Not the model losing what the
+ * caller said (`skipsSave`, `forgetsCutSave`): the scripted caller says each
+ * detail once and cannot be asked again, so those only measure the caller.
+ */
+export const HARSH: Misbehaviour = {
+  ...OBEDIENT,
+  speaksUnasked: 0.15,
+  strayQuestion: 0.2,
+  lateToolCall: 0.2,
+  failedResponse: 0.14,
+  deltasAfterCancel: 0.7,
+  lateTranscript: 0.18,
+  failedTranscript: 0.12,
+  guardrailLine: 0.12,
+  bareAck: 0.2,
+  speaksWithSave: 0.4,
+  slowStart: 0.04,
+  neverStarts: 0.004,
+  sessionError: 0.04,
+  sessionDrops: 0.01,
+  dropsInGoodbye: 0.08,
+  garbledToolCall: 0.08,
 };
 
 /** The lines the misbehaving model opens a reply with: each breaks a rule of `checkReply`. */
@@ -259,7 +381,21 @@ export type When =
   /** A pause after the caller's own last line, whatever the receptionist is doing. */
   | { at: 'after-pause'; pauseMs: Range }
   /** Over the receptionist's next reply, this far into it: a barge-in when the line is long, an "uh-huh" when it is short. */
-  | { at: 'over-reply'; intoMs: Range };
+  | { at: 'over-reply'; intoMs: Range }
+  /**
+   * Once the line has gone quiet, a pause later, whether or not anything new
+   * was said to them: how a caller answers the question they said "uh-huh"
+   * over, which gets no second reply.
+   */
+  | { at: 'when-quiet'; pauseMs?: Range }
+  /**
+   * Just as the receptionist's next reply ends: `aroundMs` before its last
+   * sound when positive, after it when negative. The caller who starts to
+   * answer on the last word of the question.
+   */
+  | { at: 'as-reply-ends'; aroundMs: Range }
+  /** While the model's tool call is with the backend: a hang-up in the middle of a save. Needs a backend slow enough to be caught at it (`slowSaves`). */
+  | { at: 'while-saving' };
 
 export interface SayStep {
   kind: 'say';
@@ -272,6 +408,8 @@ export interface SayStep {
   calls?: ScriptedToolCall[];
   /** What the transcriber writes, when not the line itself; null for a line it makes nothing of. */
   transcript?: string | null;
+  /** What the live transcriber makes of it, when one listens and it differs from the session's own; null for nothing. */
+  liveTranscript?: string | null;
   /**
    * Breaks in the sound, `atMs` into it. Keep each shorter than the turn
    * detector's silence: a longer one ends the turn there, with no words in it,
@@ -293,9 +431,9 @@ export interface Scenario {
   steps: CallerStep[];
 }
 
-const say = (text: string, extra: Partial<Omit<SayStep, 'kind' | 'text'>> = {}): SayStep => ({ kind: 'say', text, ...extra });
-const save = (args: Record<string, unknown>): ScriptedToolCall[] => [{ tool: TOOL.UPDATE, args }];
-const confirm: ScriptedToolCall[] = [{ tool: TOOL.COMPLETE, args: { callerConfirmed: true } }];
+export const say = (text: string, extra: Partial<Omit<SayStep, 'kind' | 'text'>> = {}): SayStep => ({ kind: 'say', text, ...extra });
+export const save = (args: Record<string, unknown>): ScriptedToolCall[] => [{ tool: TOOL.UPDATE, args }];
+export const confirm: ScriptedToolCall[] = [{ tool: TOOL.COMPLETE, args: { callerConfirmed: true } }];
 
 /** A plain tow call, from the greeting to a confirmed lead. */
 export const PLAIN_TOW: Scenario = {
@@ -359,6 +497,11 @@ export const HANG_UP_HALF_WAY: Scenario = {
   ],
 };
 
+/**
+ * The four calls the golden fingerprints are kept for (`golden-calls.test.ts`
+ * runs every one in this list): nothing is added here. The calls written
+ * since are in `more-scenarios.ts`.
+ */
 export const SCENARIOS: readonly Scenario[] = [PLAIN_TOW, CORRECTION_OVER_READ_BACK, HESITANT_CALLER, HANG_UP_HALF_WAY];
 
 /* -------------------------------------------------------------------------- */
@@ -480,12 +623,18 @@ class Brain {
   private pending: ScriptedToolCall[] = [];
   /** Tool calls made whose results are not back, and the details each carries. */
   private readonly sent = new Map<string, ScriptedToolCall[]>();
+  /** Tool calls whose arguments went out cut short: what they carried is sent again. */
+  private readonly garbled = new Set<string>();
   private calls = 0;
 
   constructor(
     private readonly rng: Seeded,
     private readonly misbehaviour: Misbehaviour,
     private readonly unread: (what: string) => void,
+    /** Decides the newer kinds of misbehaviour, so that they move none of the draws of `rng`. */
+    private readonly more: Seeded,
+    /** Set before the ids of a second session's tool calls, which are not the first's. */
+    private readonly idPrefix = '',
   ) {}
 
   note(text: string): void {
@@ -494,15 +643,31 @@ class Brain {
 
   /** The caller's turn is in the conversation: the model has heard these lines. */
   heard(lines: readonly SayStep[]): void {
-    for (const line of lines) this.pending.push(...(line.calls ?? []));
+    for (const line of lines) {
+      const calls = line.calls ?? [];
+      // Heard, and not taken for a detail: it is never saved.
+      if (calls.length > 0 && this.more.chance(this.misbehaviour.skipsSave)) continue;
+      this.pending.push(...calls);
+    }
   }
 
-  /** A tool call's result is back: what it carried is saved, or refused, and either way not to be sent again. */
+  /**
+   * A tool call's result is back: what it carried is saved, or refused, and
+   * either way not to be sent again. Unless its arguments could not be read:
+   * the model is told so, and sends them again.
+   */
   result(callId: string): void {
     const carried = this.sent.get(callId);
     if (!carried) return;
     this.sent.delete(callId);
+    if (this.garbled.delete(callId)) return;
     this.pending = this.pending.filter((call) => !carried.includes(call));
+  }
+
+  /** A save that never finished is taken as made: what it carried is not sent again. */
+  forget(callId: string): void {
+    this.garbled.delete(callId);
+    this.result(callId);
   }
 
   /** What the reply to `request` holds, from the conversation as it stands now. */
@@ -571,9 +736,13 @@ class Brain {
     // Told it must call a tool with nothing to save, it saves nothing.
     if (merged.length === 0) merged.push({ name: TOOL.UPDATE, args: {}, carried: [] });
     return merged.map((made) => {
-      const callId = `call_${++this.calls}`;
+      const callId = `call_${this.idPrefix}${++this.calls}`;
       this.sent.set(callId, made.carried);
-      return { callId, name: made.name, arguments: JSON.stringify(made.args) };
+      const args = JSON.stringify(made.args);
+      // Realtime function arguments are not checked against the schema: now and then they are not even whole.
+      if (!this.more.chance(this.misbehaviour.garbledToolCall)) return { callId, name: made.name, arguments: args };
+      this.garbled.add(callId);
+      return { callId, name: made.name, arguments: args.slice(0, Math.max(1, args.length - 2)) };
     });
   }
 
@@ -669,6 +838,10 @@ export class ScriptedModel implements RealtimeConversation {
   /** Lines said in full in the speech now being heard: they go with the turn that ends it. */
   private stretch: SayStep[] = [];
   private callerItems = 0;
+  /** Decides the newer kinds of misbehaviour, and their delays: nothing above draws from it. */
+  private readonly more: Seeded;
+  /** Tool calls handed to the gateway whose results are not back. */
+  private readonly outstanding = new Set<string>();
 
   constructor(
     private readonly callbacks: RealtimeConversationCallbacks,
@@ -680,8 +853,11 @@ export class ScriptedModel implements RealtimeConversation {
     private readonly unruly: Seeded,
     /** The start of the call, for the times in the log. */
     private readonly epoch: number,
+    /** Set before every id of a second session on one call: OpenAI's ids are never the same twice. */
+    private readonly idPrefix = '',
   ) {
-    this.brain = new Brain(unruly.fork('words'), misbehaviour, (what) => this.errors.push(what));
+    this.more = unruly.fork('more');
+    this.brain = new Brain(unruly.fork('words'), misbehaviour, (what) => this.errors.push(what), this.more.fork('words'), idPrefix);
     this.readyAt = Date.now() + rng.in(timings.sessionReadyMs);
   }
 
@@ -698,7 +874,10 @@ export class ScriptedModel implements RealtimeConversation {
 
   submitToolResults(results: Array<{ callId: string; output: unknown }>, note?: string, request?: ResponseRequest | null): void {
     this.record('gateway', 'submitToolResults', { results, note, request: request === null ? null : { reason: request?.reason, tag: request?.tag, toolChoice: request?.toolChoice } });
-    for (const result of results) this.brain.result(result.callId);
+    for (const result of results) {
+      this.brain.result(result.callId);
+      this.outstanding.delete(result.callId);
+    }
     if (note) this.brain.note(note);
     if (request === null) return;
     this.ask({ ...request, reason: request?.reason ?? 'tool-results' });
@@ -734,6 +913,8 @@ export class ScriptedModel implements RealtimeConversation {
     this.record('gateway', 'close', {});
     if (this.closed) return;
     this.closed = true;
+    // Down already, and reported so: a socket closes once.
+    if (this.gone) return;
     // What was on its way still arrives until the socket is down; then the close is reported, and nothing follows it.
     setTimeout(() => {
       this.gone = true;
@@ -741,6 +922,15 @@ export class ScriptedModel implements RealtimeConversation {
       this.timers.clear();
       this.emit('onClose');
     }, this.rng.in(this.timings.closeMs));
+  }
+
+  /** The session's socket goes down by itself: nothing more comes from it, and nothing asked of it is heard. */
+  private goDown(): void {
+    if (this.gone) return;
+    this.gone = true;
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+    this.emit('onClose');
   }
 
   /* ---- Requests and replies --------------------------------------------- */
@@ -768,7 +958,11 @@ export class ScriptedModel implements RealtimeConversation {
     if (this.closed) return;
     // The model reads the conversation as it stands when the request reaches it; notes added later are not in this reply.
     const content = this.brain.decide(request);
-    this.awaitingTimer = this.later(this.whenReady(this.rng.in(this.timings.responseCreatedMs)), () => {
+    const usual = this.rng.in(this.timings.responseCreatedMs);
+    // Asked for and never started: the request stays the one awaited, so whatever is asked for next waits behind it.
+    if (this.more.chance(this.misbehaviour.neverStarts)) return;
+    const slow = this.more.chance(this.misbehaviour.slowStart) ? this.more.in(this.timings.slowStartMs) : 0;
+    this.awaitingTimer = this.later(this.whenReady(usual) + slow, () => {
       this.awaitingTimer = null;
       this.begin(content, request, true);
     });
@@ -776,7 +970,7 @@ export class ScriptedModel implements RealtimeConversation {
 
   private begin(content: Content, request: ResponseRequest, requested: boolean): void {
     const live: LiveResponse = {
-      id: `resp_${++this.responses}`,
+      id: `resp_${this.idPrefix}${++this.responses}`,
       requested,
       reason: requested ? request.reason : undefined,
       content,
@@ -796,6 +990,9 @@ export class ScriptedModel implements RealtimeConversation {
     this.emit('onResponseStarted', live.id, requested, requested ? request.reason : undefined, requested ? request.tag : undefined);
     // The gateway may have cancelled it as it started: a reply asked for under a plan that has changed.
     if (live.done || (live.cancelRequested && !live.lateCancel)) return;
+    if (requested && request.reason?.endsWith('goodbye') && this.more.chance(this.misbehaviour.dropsInGoodbye)) {
+      this.later(this.more.in(this.timings.goodbyeDropMs), () => this.goDown());
+    }
     this.perform(live);
   }
 
@@ -826,7 +1023,7 @@ export class ScriptedModel implements RealtimeConversation {
    * it. Returns how long after the reply started the last piece arrives.
    */
   private speak(live: LiveResponse, text: string): number {
-    const itemId = `item_a${++this.assistantItems}`;
+    const itemId = `item_${this.idPrefix}a${++this.assistantItems}`;
     live.itemId = itemId;
     const words = text.split(/\s+/).filter(Boolean);
     let left = Math.max(300, words.length * this.rng.in(this.timings.msPerWord));
@@ -879,6 +1076,10 @@ export class ScriptedModel implements RealtimeConversation {
     this.drop(live);
     if (this.active === live) this.active = null;
     if (this.activeResponseId === live.id) this.activeResponseId = null;
+    if (status === 'completed') for (const tool of tools) this.outstanding.add(tool.callId);
+    else if (this.misbehaviour.forgetsCutSave > 0) {
+      for (const tool of live.content.tools ?? []) if (this.more.chance(this.misbehaviour.forgetsCutSave)) this.brain.forget(tool.callId);
+    }
     if (live.itemId && live.content.say !== undefined) {
       this.spoken.push({
         responseId: live.id,
@@ -980,9 +1181,17 @@ export class ScriptedModel implements RealtimeConversation {
 
   /** The turn is in the conversation; its transcript follows. */
   private commit(lines: SayStep[]): void {
-    const itemId = `item_c${++this.callerItems}`;
+    const itemId = `item_${this.idPrefix}c${++this.callerItems}`;
     this.callerTurns += 1;
     this.brain.heard(lines);
+    const m = this.misbehaviour;
+    const early = this.more.chance(m.transcriptBeforeTurn);
+    if (this.more.chance(m.sessionError)) {
+      this.later(this.more.in(this.timings.sessionFaultMs), () =>
+        this.emit('onError', new Error('OpenAI realtime: The server had an error while processing your request. (server_error)')),
+      );
+    }
+    if (this.more.chance(m.sessionDrops)) this.later(this.more.in(this.timings.sessionFaultMs), () => this.goDown());
     const text =
       lines
         .map((line) => (line.transcript === undefined ? line.text : line.transcript))
@@ -994,8 +1203,14 @@ export class ScriptedModel implements RealtimeConversation {
     const unasked = this.unruly.chance(this.misbehaviour.speaksUnasked);
     const transcriptIn = this.rng.in(late ? this.timings.lateTranscriptMs : this.timings.transcriptMs);
     const unaskedIn = this.rng.in(this.timings.unaskedAfterMs);
-    this.emit('onCallerTurn', itemId);
-    this.later(transcriptIn, () => this.emit('onCallerTranscript', itemId, failed ? null : text));
+    if (early) {
+      // The words first, and the turn they belong to a moment after.
+      this.emit('onCallerTranscript', itemId, failed ? null : text);
+      this.later(this.more.between(1, 40), () => this.emit('onCallerTurn', itemId));
+    } else {
+      this.emit('onCallerTurn', itemId);
+      this.later(transcriptIn, () => this.emit('onCallerTranscript', itemId, failed ? null : text));
+    }
     if (unasked) this.later(unaskedIn, () => this.speakUnasked());
   }
 
@@ -1009,7 +1224,19 @@ export class ScriptedModel implements RealtimeConversation {
 
   /** A reply is on its way or still arriving: the receptionist has not finished. */
   get busy(): boolean {
+    // A session that has gone down has nothing on its way, whatever it was last asked for.
+    if (this.gone) return false;
     return this.active !== null || this.awaitingRequest !== null;
+  }
+
+  /** A tool call is with the backend: its results are not back. */
+  get saving(): boolean {
+    return this.outstanding.size > 0;
+  }
+
+  /** The gateway closed the session, as it must for every one it opens. */
+  get closedByGateway(): boolean {
+    return this.closed;
   }
 
   /* ---- Plumbing ----------------------------------------------------------- */
@@ -1077,10 +1304,12 @@ export interface TwilioSent {
  * does and by the same arithmetic. Two things differ, so `send` is its own:
  *
  * - An echo reaches the gateway a moment after playback reaches the mark
- *   (`Timings.markEchoMs`), never from inside `send`. `PlaybackSocket` echoes
- *   the marks of cleared audio while the gateway is still sending the `clear`:
- *   before it has forgotten those marks, so everything it had sent counts as
- *   heard. Twilio's echoes come over the network, after the fact.
+ *   (`Timings.markEchoMs`), as over a network, and the marks of cleared audio
+ *   come back that moment after the `clear`. `PlaybackSocket` sends each back
+ *   on the instant, the cleared ones as soon as its `send` has returned. (It
+ *   used to send those from inside `send`, before the gateway had forgotten
+ *   them, so that everything buffered counted as heard: what this class was
+ *   first written to get away from.)
  * - The marks wait in one queue behind one timer, not a timer each. A reply
  *   arrives several times faster than it plays, so a long one left over a
  *   hundred timers armed, and the fake clock looks at every one each frame.
@@ -1089,17 +1318,25 @@ class TwilioLine extends PlaybackSocket {
   readonly sent: TwilioSent[] = [];
   /** When audio last reached Twilio. */
   lastMediaAt: number | null = null;
+  /** Marks whose echo was lost, by name: what a test of a lost mark looks for. */
+  readonly lostMarks: string[] = [];
+  /** When the line was last cleared with audio still to play: what the caller was hearing stopped mid-sentence. */
+  cutAt: number | null = null;
 
   /** When playback will have reached the end of everything sent. */
   private playedUntil = 0;
-  /** Marks not yet echoed, in the order they were sent, each with when playback reaches it. */
-  private readonly marks: Array<{ name: string; at: number }> = [];
+  /** Marks not yet echoed, in the order they were sent, each with when playback reaches it and how long its echo is held up. */
+  private readonly marks: Array<{ name: string; at: number; late: number }> = [];
   private echo: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly epoch: number,
     /** How long an echo of a mark takes to come back. */
     private readonly markEchoMs: number,
+    /** What goes wrong with the echoes, and the generator that decides when: nothing, unless asked for. */
+    private readonly faults: TwilioFaults = NO_TWILIO_FAULTS,
+    private readonly faultRng: Seeded | null = null,
+    private readonly lateMarkMs: Range = { min: 0, max: 0 },
   ) {
     super(1);
   }
@@ -1107,6 +1344,11 @@ class TwilioLine extends PlaybackSocket {
   /** Audio sent and not yet played. */
   override get playing(): boolean {
     return this.playedUntil > Date.now();
+  }
+
+  /** How much of what was sent is still to play, in milliseconds; below zero, how long ago it ended. */
+  get leftToPlayMs(): number {
+    return this.playedUntil - Date.now();
   }
 
   override send(data: string): void {
@@ -1121,11 +1363,20 @@ class TwilioLine extends PlaybackSocket {
       this.playedUntil = Math.max(this.playedUntil, now) + bytes / 8;
     } else if (message.event === 'mark' && message.mark) {
       this.sent.push({ t, event: 'mark', name: message.mark.name });
-      this.marks.push({ name: message.mark.name, at: Math.max(this.playedUntil, now) });
+      const rng = this.faultRng;
+      if (rng && rng.chance(this.faults.lostMark)) {
+        // Never echoed. Twilio is not known to lose one; a stream that breaks without closing would.
+        this.lostMarks.push(message.mark.name);
+        return;
+      }
+      // Held up, and every echo behind it with it: they come over one socket, in order.
+      const late = rng && rng.chance(this.faults.lateMark) ? rng.in(this.lateMarkMs) : 0;
+      this.marks.push({ name: message.mark.name, at: Math.max(this.playedUntil, now), late });
       this.armEcho();
     } else if (message.event === 'clear') {
       this.sent.push({ t, event: 'clear' });
       // What was waiting to play is dropped, and Twilio echoes its marks at once.
+      if (this.playedUntil > now) this.cutAt = now;
       this.playedUntil = now;
       for (const mark of this.marks) mark.at = Math.min(mark.at, now);
       if (this.echo) clearTimeout(this.echo);
@@ -1151,16 +1402,29 @@ class TwilioLine extends PlaybackSocket {
       () => {
         this.echo = null;
         const now = Date.now();
-        while (this.marks[0] && this.marks[0].at + this.markEchoMs <= now) {
+        while (this.marks[0] && this.marks[0].at + this.markEchoMs + this.marks[0].late <= now) {
           const { name } = this.marks.shift()!;
           this.fromTwilio({ event: 'mark', mark: { name } });
         }
         this.armEcho();
       },
-      Math.max(0, Math.ceil(head.at + this.markEchoMs - Date.now())),
+      Math.max(0, Math.ceil(head.at + this.markEchoMs + head.late - Date.now())),
     );
   }
 }
+
+/**
+ * What goes wrong on Twilio's side of the stream, each as the probability
+ * that it happens to one mark. All zero is the line as Twilio documents it.
+ */
+export interface TwilioFaults {
+  /** The echo of a mark never comes. */
+  lostMark: number;
+  /** The echo of a mark is held up (`Timings.lateMarkMs`), and those sent after it wait behind it. */
+  lateMark: number;
+}
+
+export const NO_TWILIO_FAULTS: TwilioFaults = { lostMark: 0, lateMark: 0 };
 
 
 /** What the scripted caller did, `t` milliseconds into the call. */
@@ -1206,6 +1470,12 @@ class ScriptedCaller {
     private readonly timings: Timings,
     private readonly rng: Seeded,
     private readonly epoch: number,
+    /** Told of each line as the caller begins it, with how long it takes to say: what a live transcriber hears. */
+    private readonly onLine: (step: SayStep, ms: number) => void = () => undefined,
+    /** When the greeting began to play, if it is a recording: no reply of the model's, but the caller hears it as one. */
+    private readonly recordedGreetingAt: number | null = null,
+    /** Whether a reply cut off mid-sentence is waited out, and not answered as if it had been heard (`SimulationOptions.callerWaitsOutCutOffs`). */
+    private readonly waitsOutCutOffs = false,
   ) {
     this.anchorAt = this.waitingSince = this.quietSince = Date.now();
     this.givesUpAfter = rng.in(timings.callerGivesUpMs);
@@ -1259,24 +1529,44 @@ class ScriptedCaller {
     const ms = Math.max(FRAME_MS, Math.round((step.ms ?? words * this.rng.in(this.timings.callerMsPerWord)) / FRAME_MS) * FRAME_MS);
     this.saying = { step, began: now, ms };
     this.note(now, 'began', step.text);
+    this.onLine(step, ms + (step.pauses ?? []).reduce((sum, pause) => sum + pause.ms, 0));
     return 'loud';
   }
 
   private due(when: When, now: number, playing: boolean): boolean {
+    // Three numbers for every step, in this order, whatever its timing: a step's timing never moves the draws of the next.
+    const pauseFrom = when.at === 'after-reply' || when.at === 'after-pause' || when.at === 'when-quiet' ? (when.pauseMs ?? this.timings.callerReactionMs) : this.timings.callerReactionMs;
     this.drawn ??= {
-      pause: this.rng.in(when.at === 'over-reply' ? this.timings.callerReactionMs : (when.pauseMs ?? this.timings.callerReactionMs)),
-      into: when.at === 'over-reply' ? this.rng.in(when.intoMs) : 0,
+      pause: this.rng.in(pauseFrom),
+      into: when.at === 'over-reply' ? this.rng.in(when.intoMs) : when.at === 'as-reply-ends' ? this.rng.in(when.aroundMs) : 0,
       patience: this.rng.in(this.timings.callerPatienceMs),
     };
     const { pause, into, patience } = this.drawn;
     if (when.at === 'after-pause') return now - this.waitingSince >= pause;
 
     const model = this.model();
-    const replyAt = model?.firstAudioSince(this.anchorAt) ?? null;
+    const greetedAt = this.recordedGreetingAt !== null && this.recordedGreetingAt >= this.anchorAt ? this.recordedGreetingAt : null;
+    let replyAt = model?.firstAudioSince(this.anchorAt) ?? greetedAt;
+    const cutAt = this.line.cutAt;
+    if (this.waitsOutCutOffs && replyAt !== null && cutAt !== null && cutAt >= replyAt) {
+      // What they were hearing stopped mid-sentence. A person does not answer half a question: they wait for
+      // the rest of it, or for whatever is said next, and only go on by themselves once their patience is out.
+      replyAt = model?.firstAudioSince(cutAt + 1) ?? (this.line.lastMediaAt !== null && this.line.lastMediaAt > cutAt ? this.line.lastMediaAt : null);
+    }
     // The reply left the model, reached the line, and nothing of it is still to come or to play.
     const heard = replyAt !== null && this.line.lastMediaAt !== null && this.line.lastMediaAt >= replyAt && !playing && !model?.busy;
     // No reply at all: they go on without one.
     const tired = !playing && now - this.waitingSince >= patience;
+    if (when.at === 'when-quiet') {
+      // Nothing playing and nothing on its way, for the length of the pause.
+      return !playing && !model?.busy && now - Math.max(this.quietSince, this.waitingSince) >= pause;
+    }
+    if (when.at === 'as-reply-ends') {
+      // All of the reply has reached the line, so its end is known: `into` before it, or after it when negative.
+      const arrived = replyAt !== null && this.line.lastMediaAt !== null && this.line.lastMediaAt >= replyAt && !model?.busy;
+      return (arrived && this.line.leftToPlayMs <= into) || tired;
+    }
+    if (when.at === 'while-saving') return Boolean(model?.saving) || tired;
     if (when.at === 'over-reply') {
       if (replyAt !== null && playing && now - replyAt >= into) return true;
       // The reply was over before they got a word in: they answer it instead.
@@ -1317,6 +1607,158 @@ function fakeFillers(rng: Seeded, lengthMs: Range): { next(kind?: FillerKind): F
 }
 
 /* -------------------------------------------------------------------------- */
+/*  The live transcriber                                                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * What the live transcriber does wrong, each as the probability that it
+ * happens: to the connection once, to a caller line each time. All zero is a
+ * transcriber that hears every line and settles it promptly.
+ */
+export interface LiveTranscription {
+  /** The connection cannot be opened: the call goes on with no live words. */
+  failsToOpen: number;
+  /** A line is settled late (`Timings.sttLateSettleMs`): after the turn it belongs to has ended. */
+  lateSettle: number;
+  /** A line is never settled: only its running text comes. */
+  neverSettles: number;
+  /** Nothing at all is made of a line. */
+  hearsNothing: number;
+  /** The connection goes down while a line is being said. */
+  drops: number;
+}
+
+export const STEADY_TRANSCRIBER: LiveTranscription = { failsToOpen: 0, lateSettle: 0, neverSettles: 0, hearsNothing: 0, drops: 0 };
+export const FLAKY_TRANSCRIBER: LiveTranscription = { failsToOpen: 0.1, lateSettle: 0.25, neverSettles: 0.1, hearsNothing: 0.1, drops: 0.03 };
+
+/**
+ * The streaming transcriber beside the session, scripted: it is told each
+ * line as the caller begins it and reports the words as Deepgram does through
+ * `DeepgramSttProvider`: a running text that grows as the line is said, then
+ * the line settled, which is also its final transcript. A sound the turn
+ * detector makes nothing of is transcribed all the same, as on a real call.
+ */
+class LiveTranscriber implements SttProvider {
+  readonly name = 'simulated';
+  /** Frames of caller audio it was given once open. */
+  frames = 0;
+
+  private callbacks: SttSessionCallbacks | null = null;
+  private openAt = Infinity;
+  private opened = false;
+  /** Closed by the gateway, or gone down by itself: nothing more comes from it. */
+  private over = false;
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+
+  constructor(
+    private readonly timings: Timings,
+    private readonly behaviour: LiveTranscription,
+    private readonly rng: Seeded,
+    private readonly errors: string[],
+  ) {}
+
+  open(options: SttSessionOptions): Promise<SttSession> {
+    this.callbacks = options.callbacks;
+    const fails = this.rng.chance(this.behaviour.failsToOpen);
+    const ms = this.rng.in(this.timings.sttOpenMs);
+    this.openAt = Date.now() + ms;
+    return new Promise<SttSession>((resolve, reject) => {
+      this.later(ms, () => {
+        if (fails) {
+          this.over = true;
+          reject(new Error('The live transcriber could not be reached'));
+          return;
+        }
+        this.opened = true;
+        resolve({
+          write: () => {
+            this.frames += 1;
+          },
+          finish: async () => undefined,
+          close: () => this.close(),
+        });
+      });
+    });
+  }
+
+  /** The caller begins a line that takes `ms` to say. */
+  hear(step: SayStep, ms: number): void {
+    const b = this.behaviour;
+    // Drawn for every line, whatever comes of it, so one line's fate does not move the next one's.
+    const nothing = this.rng.chance(b.hearsNothing);
+    const late = this.rng.chance(b.lateSettle);
+    const never = this.rng.chance(b.neverSettles);
+    const drops = this.rng.chance(b.drops);
+    const interimIn = this.rng.in(this.timings.sttInterimMs);
+    const settleIn = this.rng.in(late ? this.timings.sttLateSettleMs : this.timings.sttSettleMs);
+    const dropAt = this.rng.between(0, ms);
+    if (this.over) return;
+    if (drops) this.later(dropAt, () => this.goDown());
+
+    const text = step.liveTranscript !== undefined ? step.liveTranscript : step.transcript !== undefined ? step.transcript : step.text;
+    if (!text || nothing) return;
+    const words = text.split(/\s+/).filter(Boolean);
+    const line = { settled: false };
+    // The running text, every other word: each holds everything said so far.
+    for (let said = 1; said <= words.length; said += 2) {
+      this.later(this.onceOpen((ms * said) / words.length + interimIn), () => {
+        if (!line.settled) this.report('onInterimTranscript', words.slice(0, said).join(' '));
+      });
+    }
+    if (never) return;
+    this.later(this.onceOpen(ms + settleIn), () => {
+      line.settled = true;
+      this.report('onSettledSegment', text);
+      this.report('onFinalTranscript', text, 0.98);
+    });
+  }
+
+  /** `ms` from now, or just after the connection opens if that is later: audio from before it is transcribed once it is up. */
+  private onceOpen(ms: number): number {
+    return Math.max(ms, this.openAt - Date.now() + 20);
+  }
+
+  private goDown(): void {
+    if (this.over) return;
+    this.over = true;
+    this.clearTimers();
+    try {
+      this.callbacks?.onClose?.();
+    } catch (error) {
+      this.errors.push(`the live transcriber's onClose threw: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private close(): void {
+    this.over = true;
+    this.clearTimers();
+  }
+
+  private report(name: 'onInterimTranscript' | 'onSettledSegment' | 'onFinalTranscript', text: string, confidence?: number): void {
+    if (!this.opened || this.over || !this.callbacks) return;
+    try {
+      if (name === 'onFinalTranscript') this.callbacks.onFinalTranscript(text, confidence);
+      else this.callbacks[name]?.(text);
+    } catch (error) {
+      this.errors.push(`the live transcriber's ${name} threw: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private later(ms: number, work: () => void): void {
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      work();
+    }, Math.max(0, Math.round(ms)));
+    this.timers.add(timer);
+  }
+
+  private clearTimers(): void {
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /*  The call                                                                  */
 /* -------------------------------------------------------------------------- */
 
@@ -1339,6 +1781,38 @@ export interface SimulationOptions {
   journal?: boolean;
   /** Print the gateway's own log lines. Default: not, as a fuzz run is hundreds of calls. */
   logs?: boolean;
+
+  // Everything below is off unless asked for. A call that asks for none of
+  // it is the call it was before any of it existed, entry for entry.
+
+  /** A live transcriber beside the session, as with AI_REALTIME_LIVE_WORDS=deepgram: `true` for a steady one, or what it does wrong. Default: none. */
+  liveWords?: boolean | Partial<LiveTranscription>;
+  /** The greeting is played from a recording the instant the stream starts, as on the running API once it has been recorded. Default: the model speaks it. */
+  recordedGreeting?: boolean;
+  /** Who judges the caller's lines: `rules` is the word lists as a judge, which take a clear yes themselves. Default: nobody. */
+  judge?: 'none' | 'rules';
+  /** A stream gate that looks the call up before admitting the stream (`Timings.gateMs`). Default: none, as in the eval. */
+  gate?: boolean;
+  /** The tenant's maximum call length, in seconds. Default: none. */
+  maxCallSeconds?: number;
+  /** The tenant's flow settings to use in place of the eval's: `maxTurns`, `maxSilenceStreak`. */
+  flow?: Partial<FlowConfig>;
+  /** What goes wrong with Twilio's echoes of marks. Default: nothing. */
+  twilio?: Partial<TwilioFaults>;
+  /** Twilio sends its `start` message a second time, this long after the first. It is documented to send it once. */
+  repeatedStartAfterMs?: number;
+  /** The chance that an intake operation fails at the backend: the database did not answer. Default: never. */
+  backendFailure?: number;
+  /** Which operations may fail so, by kind (`update`, `state`, `silence`, `end`, …). Default: any. */
+  backendFailureOf?: readonly string[];
+  /**
+   * The caller waits out a reply that is cut off mid-sentence, as a person does, and answers what is said
+   * next. Default: not. The first callers written answer whatever they heard the start of, which hides a
+   * reply that is stopped and never replaced, and the golden calls are kept for them as they are.
+   */
+  callerWaitsOutCutOffs?: boolean;
+  /** The chance that the backend is slow over a tool call's operation (`Timings.backendSlowMs`), as when the judge is asked on the way. Default: never. */
+  slowSaves?: number;
 }
 
 /** A line the receptionist said, from the gateway's own record of it (its AI_RESPONSE event). */
@@ -1383,6 +1857,12 @@ export interface SimulatedCall {
   timersLeft: number;
   /** Throws the gateway let out, and anything the scripted model could not make sense of. */
   errors: string[];
+  /** Realtime sessions the gateway opened for the call: one, unless something is wrong. */
+  sessionsOpened: number;
+  /** Of those, the ones it never closed: each would stay connected to OpenAI after the call. */
+  sessionsLeftOpen: number;
+  /** Marks whose echo the simulated Twilio lost, by name (`TwilioFaults.lostMark`). */
+  lostMarks: string[];
   /** The start of the call on the simulated clock, in milliseconds since the epoch. */
   startedAt: number;
   /** How long the call lasted, in simulated time. */
@@ -1504,23 +1984,35 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
     };
 
     let model: ScriptedModel | null = null;
-    const judge = new NoopJudge();
-    const session = new InMemoryCallSession(() => model?.callerTurns ?? 0, judge);
+    const models: ScriptedModel[] = [];
+    const judge = options.judge === 'rules' ? new RulesJudge() : new NoopJudge();
+    const flow: FlowConfig = options.flow ? { ...EVAL_CONFIG, ...options.flow } : EVAL_CONFIG;
+    const session = options.flow ? new InMemoryCallSession(() => model?.callerTurns ?? 0, judge, flow) : new InMemoryCallSession(() => model?.callerTurns ?? 0, judge);
     let lead: SimulatedCall['lead'] = null;
     let tornDown = false;
     let failure = false;
 
     // The backend, a few milliseconds away, as the database is on a live call.
     const backendDelays = seeded.fork('backend');
-    const slow = async <T>(work: () => Promise<T>): Promise<T> => {
-      const ms = backendDelays.in(timings.backendMs);
+    // What the backend does wrong, when asked to: from a generator of its own.
+    const backendFaults = seeded.fork('backend-faults');
+    const failureChance = options.backendFailure ?? 0;
+    const slowChance = options.slowSaves ?? 0;
+    /** The operations of the model's tool calls: the ones the judge is asked about on a live call. */
+    const SAVES = ['update', 'complete', 'callback', 'business_info', 'end'];
+    const slow = async <T>(work: () => Promise<T>, kind?: string): Promise<T> => {
+      let ms = backendDelays.in(timings.backendMs);
+      if (slowChance > 0 && kind !== undefined && SAVES.includes(kind) && backendFaults.chance(slowChance)) ms += backendFaults.in(timings.backendSlowMs);
       if (ms > 0) await new Promise<void>((resolve) => setTimeout(resolve, ms));
+      if (failureChance > 0 && kind !== undefined && (options.backendFailureOf?.includes(kind) ?? true) && backendFaults.chance(failureChance)) {
+        throw new Error(`The database did not answer (${kind})`);
+      }
       const result = await work();
       if (lead === null && session.leadCreatedAtTurn !== null) lead = { atMs: Date.now() - SIMULATION_EPOCH, callerTurn: session.leadCreatedAtTurn };
       return result;
     };
     const backend = {
-      applyIntakeOperation: (...args: Parameters<InMemoryCallSession['applyIntakeOperation']>) => slow(() => session.applyIntakeOperation(...args)),
+      applyIntakeOperation: (...args: Parameters<InMemoryCallSession['applyIntakeOperation']>) => slow(() => session.applyIntakeOperation(...args), args[2].kind),
       judgeCallerLine: (...args: Parameters<InMemoryCallSession['judgeCallerLine']>) => slow(() => session.judgeCallerLine(...args)),
       judgeReply: (...args: Parameters<InMemoryCallSession['judgeReply']>) => slow(() => session.judgeReply(...args)),
       appendAiTranscriptLine: () => slow(() => session.appendAiTranscriptLine()),
@@ -1533,48 +2025,81 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
           return result;
         }),
     };
-    const businessConfig = { load: () => slow(async () => ({ flow: EVAL_CONFIG, defaultRegionPrefix: '+1' })) };
+    const businessConfig = {
+      load: () =>
+        slow(async () => ({
+          flow,
+          defaultRegionPrefix: '+1',
+          ...(options.maxCallSeconds !== undefined ? { maxCallSeconds: options.maxCallSeconds } : {}),
+        })),
+    };
 
     const modelDelays = seeded.fork('model');
     const unruly = seeded.fork('misbehaviour');
     const factory: RealtimeConversationFactory = ({ callbacks }) => {
-      model = new ScriptedModel(callbacks, timings, misbehaviour, modelDelays, unruly, SIMULATION_EPOCH);
+      // A second session on one call is a fault of its own (a repeated start): its ids are its own, as OpenAI's would be.
+      model = new ScriptedModel(callbacks, timings, misbehaviour, modelDelays, unruly, SIMULATION_EPOCH, models.length === 0 ? '' : `s${models.length + 1}_`);
+      models.push(model);
       return model;
     };
     const fillers = options.fillers === false ? undefined : fakeFillers(seeded.fork('fillers'), timings.fillerMs);
     const sink = new MemoryJournalSink();
-    // No gate, no greeting bank, no live transcriber: Twilio's side is ours, and the model speaks the greeting.
+    const greetingText = scenario.greeting ?? EVAL_GREETING;
+    const callId = `${scenario.name}-${options.seed}`;
+
+    // What a call has only when asked for: a gate that looks the call up, a
+    // greeting already recorded, a transcriber listening beside the session.
+    const gate = options.gate
+      ? {
+          admit: async (start: { businessId?: string; callId?: string }) => {
+            await new Promise<void>((resolve) => setTimeout(resolve, seeded.fork('gate').in(timings.gateMs)));
+            return { ok: true as const, call: { businessId: start.businessId ?? 'simulated', callId: start.callId ?? callId, callerNumber: EVAL_CALLER, greeting: greetingText } };
+          },
+        }
+      : undefined;
+    const greetingClip: Filler | null = options.recordedGreeting
+      ? { text: greetingText, audio: Buffer.alloc(Math.round(seeded.fork('greeting').in(timings.greetingMs) / FRAME_MS) * 160, 0xff) }
+      : null;
+    const greetings = greetingClip ? { get: (text: string) => (text === greetingClip.text ? greetingClip : null), record: async () => undefined } : undefined;
+    const transcriber = options.liveWords
+      ? new LiveTranscriber(timings, { ...STEADY_TRANSCRIBER, ...(options.liveWords === true ? {} : options.liveWords) }, seeded.fork('transcriber'), errors)
+      : null;
+
+    // With nothing asked for: no gate, no greeting bank, no live transcriber. Twilio's side is ours, and the model speaks the greeting.
     const gateway = new RealtimeVoiceGateway(
       backend as never,
       businessConfig as never,
       factory as never,
       fillers,
       judge,
-      undefined,
-      undefined,
+      gate as never,
+      greetings as never,
       options.wordsWaitMs ?? WORDS_WAIT_MS,
-      null,
+      transcriber,
       options.speakFirst ?? false,
       options.journal === false ? null : sink,
     );
-    const line = new TwilioLine(SIMULATION_EPOCH, seeded.fork('twilio').in(timings.markEchoMs));
+    const twilioFaults: TwilioFaults = { ...NO_TWILIO_FAULTS, ...options.twilio };
+    const line = new TwilioLine(SIMULATION_EPOCH, seeded.fork('twilio').in(timings.markEchoMs), twilioFaults, options.twilio ? seeded.fork('twilio-faults') : null, timings.lateMarkMs);
     gateway.handleConnection(line as never);
 
-    const caller = new ScriptedCaller(scenario.steps, line, () => model, timings, seeded.fork('caller'), SIMULATION_EPOCH);
+    const caller = new ScriptedCaller(scenario.steps, line, () => model, timings, seeded.fork('caller'), SIMULATION_EPOCH, (step, ms) => transcriber?.hear(step, ms), greetingClip ? SIMULATION_EPOCH : null, options.callerWaitsOutCutOffs ?? false);
     const hangUp = () => {
       // As Twilio does when the caller hangs up: the stream is stopped, then its socket closes.
       line.fromTwilio({ event: 'stop' });
       line.close();
     };
 
-    line.fromTwilio({
+    const startMessage = {
       event: 'start',
       streamSid: 'MZsimulated',
       start: {
         callSid: 'CAsimulated',
-        customParameters: { businessId: 'simulated', callId: `${scenario.name}-${options.seed}`, greeting: scenario.greeting ?? EVAL_GREETING, callerNumber: EVAL_CALLER },
+        customParameters: { businessId: 'simulated', callId, greeting: greetingText, callerNumber: EVAL_CALLER },
       },
-    });
+    };
+    line.fromTwilio(startMessage);
+    if (options.repeatedStartAfterMs !== undefined) setTimeout(() => line.fromTwilio(startMessage), options.repeatedStartAfterMs);
 
     let endedBy: SimulatedCall['endedBy'] | null = null;
     while (endedBy === null) {
@@ -1620,7 +2145,10 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
       endedBy: endedBy === 'receptionist' && failure ? 'failure' : endedBy,
       tornDown,
       timersLeft,
-      errors: [...errors, ...(scripted?.errors ?? [])],
+      errors: [...errors, ...models.flatMap((opened) => opened.errors)],
+      sessionsOpened: models.length,
+      sessionsLeftOpen: models.filter((opened) => !opened.closedByGateway).length,
+      lostMarks: line.lostMarks,
       startedAt: SIMULATION_EPOCH,
       simulatedMs,
       realMs: performance.now() - realStart,

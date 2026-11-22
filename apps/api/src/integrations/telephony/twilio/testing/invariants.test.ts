@@ -9,16 +9,20 @@ import {
   describeViolation,
   everyCallAnswered,
   fillerNotAheadOfReply,
+  heardInFullWasPlayed,
+  limitIsKept,
   lineClosesAfterGoodbye,
   marksEchoedOnce,
   noDeadAir,
   nothingAfterAStop,
   nothingAfterTeardown,
   nothingSaidTwice,
+  nothingStartsOverTheCaller,
   oneGoodbye,
   oneVoiceAtATime,
   onlyAGoodbyeAskedAfterEnding,
   onlyAGoodbyeHeardAfterEnding,
+  quietLineNotLeftAlone,
   supersededNeverHeard,
   transcriptInSpeakingOrder,
 } from './invariants';
@@ -481,7 +485,7 @@ describe('journals of calls that went as they should', () => {
     expect(rulesBroken(j.entries)).toEqual(['marks']);
     expect(checkInvariants(j.entries, { skip: ['marks'] })).toEqual([]);
     expect(checkInvariants(j.entries, { only: ['dead-air', 'one-voice'] })).toEqual([]);
-    expect(RULE_NAMES).toHaveLength(15);
+    expect(RULE_NAMES).toHaveLength(19);
   });
 
   it('reads a journal again once it has grown', () => {
@@ -592,10 +596,25 @@ describe('no dead air', () => {
     return j;
   }
 
-  it('is satisfied by a reply, or by a filler, within the bound', () => {
-    expect(noDeadAir(turnThen(1_500, (j) => j.started('r1', 'caller-turn', '1').speak('a1', 'Where is the vehicle?')).entries)).toEqual([]);
-    expect(noDeadAir(turnThen(1_100, (j) => j.timer('filler').filler('Mm-hm.')).entries)).toEqual([]);
-    expect(noDeadAir(turnThen(DEFAULT_DEAD_AIR_MS, (j) => j.timer('stall').filler('One moment.')).entries)).toEqual([]);
+  it('is satisfied by a reply within the bound, with or without a filler ahead of it', () => {
+    const reply = (j: Journal) => j.started('r1', 'caller-turn', '1').speak('a1', 'Where is the vehicle?');
+    expect(noDeadAir(turnThen(1_500, reply).entries)).toEqual([]);
+    expect(noDeadAir(turnThen(1_100, (j) => reply(j.timer('filler').filler('Mm-hm.') && j.wait(900))).entries)).toEqual([]);
+    // A reply that stalls is covered by a filler every five seconds, for as long as it takes.
+    const stalled = turnThen(DEFAULT_DEAD_AIR_MS, (j) => {
+      j.timer('stall').filler('One moment.');
+      j.wait(DEFAULT_DEAD_AIR_MS).timer('stall').filler('Still with you.');
+      reply(j.wait(3_000));
+    });
+    expect(noDeadAir(stalled.entries)).toEqual([]);
+  });
+
+  it('does not take a filler for an answer: the silence is counted again from it', () => {
+    // "Mm-hm.", and then nothing: the reply it covered was stopped unheard, and none was asked for in its place.
+    const j = turnThen(1_100, (journal) => journal.timer('filler').filler('Mm-hm.'));
+    const [found] = noDeadAir(j.entries);
+    expect(found?.message).toContain(`nothing reached the caller for ${DEFAULT_DEAD_AIR_MS + 1_000} ms after their turn c1`);
+    expect(found?.entries[1]).toMatchObject({ source: 'twilio', name: 'media', data: { item: 'filler-1' } });
   });
 
   it('catches a turn met with silence: the reply stalled and nothing covered it', () => {
@@ -661,6 +680,27 @@ describe('no dead air', () => {
     unanswered.wait(DEFAULT_DEAD_AIR_MS + 1).in('twilio', 'media', { bytes: 160, rms: 10 });
     const [found] = noDeadAir(unanswered.entries);
     expect(found?.message).toContain(`nothing reached the caller for ${DEFAULT_DEAD_AIR_MS + 1} ms after their turn c2`);
+  });
+
+  it('does not take the start of a reply the gateway went on to stop for an answer', () => {
+    // A third reply stopped for breaking a rule: its first words played, it was stopped, and nothing was asked for in its place.
+    const stopped = (then: (j: Journal) => void) =>
+      turnThen(1_500, (j) => {
+        j.started('r1', 'caller-turn', '1').speak('a1', 'A driver will be');
+        j.wait(200).out('model', 'truncate', { itemId: 'a1', audioEndMs: 150 });
+        j.clear();
+        then(j);
+      });
+    const [found] = noDeadAir(stopped(() => undefined).entries);
+    expect(found?.rule).toBe('dead-air');
+    expect(found?.message).toContain(`nothing reached the caller for ${DEFAULT_DEAD_AIR_MS + 1_000} ms`);
+    // Counted from the stop, not from the turn.
+    expect(found?.entries[1]).toMatchObject({ source: 'model', name: 'truncate' });
+
+    // The reply asked for in its place answers the turn, if it comes in time.
+    const recovered = (after: number) => stopped((j) => j.wait(after).done('r1', 'cancelled').started('r2', 'guardrail-recovery', '2').speak('a2', 'The team will go over that with you.'));
+    expect(noDeadAir(recovered(2_000).entries)).toEqual([]);
+    expect(noDeadAir(recovered(DEFAULT_DEAD_AIR_MS + 1).entries)).toHaveLength(1);
   });
 
   it('excuses a call that is ending, hung up, or whose journal stops first', () => {
@@ -931,6 +971,36 @@ describe('transcript in speaking order', () => {
     j.turn('c2');
     j.callerLine('Exit 12.', undefined);
     expect(transcriptInSpeakingOrder(j.entries)).toEqual([]);
+  });
+
+  it('does not place a recorded line at a dropped reply that had the same words', () => {
+    // The reply asked for without the caller's words is dropped as it starts, having got as far as "Alright.";
+    // the recorded ack played later says "Alright." too, and is written where it was played.
+    const j = greeted();
+    j.wait(400).speechStarted();
+    j.wait(900).speechStopped(900);
+    const turn = j.wait(20).turn('c1');
+    j.ask('caller-turn', '1');
+    j.wait(150).heardAs('c1', 'Can you hear me?');
+    j.ask('caller-words', '2');
+    j.callerLine('Can you hear me?', turn);
+    j.wait(300).started('r1', 'caller-turn', '1');
+    j.out('model', 'cancelResponse', { keepQueued: true });
+    j.wait(80).says('a1', 'Alright.').audio('a1', 3_200);
+    j.done('r1', 'cancelled');
+    j.wait(300).started('r2', 'caller-words', '2');
+    const mark = j.wait(100).speak('a2', 'Yes, I can hear you.', 8_000);
+    j.done('r2');
+    j.wait(1_000).played(mark);
+    j.aiLine('Yes, I can hear you.');
+    const ack = j.wait(500).filler('Alright.', 3_200, 'detail');
+    j.wait(400).played(ack.mark);
+    j.aiLine('Alright.');
+    expect(transcriptInSpeakingOrder(j.entries).map(describeViolation)).toEqual([]);
+
+    // The same line written when nothing was dropped is out of order, and still caught.
+    const kept = j.entries.filter((entry) => entry.name !== 'cancelResponse').map((entry, seq) => ({ ...entry, seq }));
+    expect(transcriptInSpeakingOrder(kept)).toHaveLength(1);
   });
 
   it('leaves out a line it cannot place, unless told to report it', () => {
@@ -1294,6 +1364,251 @@ describe('every caller line is accounted for', () => {
     j.recordEnd();
     expect(callerLinesAccountedFor(j.entries)).toHaveLength(1);
     expect(callerLinesAccountedFor(j.entries, { complete: false })).toEqual([]);
+  });
+});
+
+describe('nothing starts on top of the caller', () => {
+  /** `ms` of the caller's voice, as the frames Twilio sends: 20 ms each. */
+  const voice = (j: Journal, ms: number, rms = 2_000) => {
+    for (let at = 0; at < ms; at += 20) j.wait(20).in('twilio', 'media', { bytes: 160, rms });
+  };
+
+  /** The check-in is asked for just as the caller begins to speak: it starts after they have, and nothing holds it back. */
+  function startsOverThem(then: (j: Journal) => void): Journal {
+    const j = greeted();
+    j.wait(7_000).timer('noInput');
+    j.ask('silence-check', '1');
+    j.wait(100).speechStarted();
+    voice(j, 200);
+    j.started('r1', 'silence-check', '1');
+    voice(j, 400);
+    j.speak('a1', 'Still there?', 4_800);
+    then(j);
+    return j;
+  }
+
+  it('catches a reply that begins while the caller is speaking and plays on over them', () => {
+    const j = startsOverThem((journal) => voice(journal, 600));
+    const [found] = nothingStartsOverTheCaller(j.entries);
+    expect(found?.rule).toBe('starts-over-caller');
+    expect(found?.message).toContain('reply item a1 began while the caller was speaking, and played over 500 ms of their speech');
+    expect(found?.entries.map((entry) => entry.name)).toEqual(['onSpeechStarted', 'media', 'media']);
+    expect(nothingStartsOverTheCaller(j.entries)).toHaveLength(1);
+  });
+
+  it('catches a filler that begins over the caller too', () => {
+    const j = greeted();
+    j.wait(1_000).turn('c1');
+    j.wait(800).speechStarted();
+    voice(j, 300);
+    j.timer('filler').filler('Mm-hm.');
+    voice(j, 700);
+    expect(nothingStartsOverTheCaller(j.entries)[0]?.message).toContain('filler filler-1 began while the caller was speaking');
+  });
+
+  it('lets a reply start on the caller\'s last word, or be paused as soon as it has started', () => {
+    // They stop 200 ms after it starts; the model reports the end of their speech half a second later.
+    const lastWord = startsOverThem((j) => {
+      voice(j, 200);
+      voice(j, 500, 10);
+      j.speechStopped(1_400);
+    });
+    expect(nothingStartsOverTheCaller(lastWord.entries)).toEqual([]);
+
+    // The hold pauses it 300 ms in: the line is cleared, and the caller goes on.
+    const paused = startsOverThem((j) => {
+      voice(j, 300);
+      j.clear();
+      voice(j, 2_000);
+    });
+    expect(nothingStartsOverTheCaller(paused.entries)).toEqual([]);
+  });
+
+  it('is not about a reply that was already playing when the caller spoke up, and takes its bounds as options', () => {
+    expect(nothingStartsOverTheCaller(talkedThrough().entries)).toEqual([]);
+    expect(nothingStartsOverTheCaller(pausedAndResumed().entries)).toEqual([]);
+
+    const j = startsOverThem((journal) => voice(journal, 300));
+    expect(nothingStartsOverTheCaller(j.entries)).toEqual([]);
+    expect(nothingStartsOverTheCaller(j.entries, { overCallerMs: 300 })).toHaveLength(1);
+    // Sound too quiet to be a voice is not the caller speaking.
+    expect(nothingStartsOverTheCaller(j.entries, { overCallerMs: 300, voicedRms: 5_000 })).toEqual([]);
+  });
+
+  it('stops counting once the call is torn down', () => {
+    const j = startsOverThem((journal) => {
+      voice(journal, 200);
+      journal.torn();
+      voice(journal, 800);
+    });
+    expect(nothingStartsOverTheCaller(j.entries)).toEqual([]);
+  });
+});
+
+describe('heard to the end means played to the end', () => {
+  /**
+   * A filler is still playing when the reply behind it is stopped for
+   * breaking a rule. Stopping the reply clears the line, the filler with it;
+   * Twilio sends the filler's mark back, and the gateway counts it as heard.
+   */
+  function fillerCutByAStop(playedMs: number): Journal {
+    const j = greeted();
+    j.wait(1_000).turn('c1');
+    j.wait(1_100).timer('filler');
+    const filler = j.filler('One moment.', 4_000);
+    j.wait(playedMs).started('r1', 'caller-turn', '1');
+    j.says('a1', "That'll be about $95");
+    j.out('model', 'truncate', { itemId: 'a1', audioEndMs: 0 });
+    j.clear();
+    j.event('AI_RESPONSE', { text: "That'll be about $95", stopped: 'guardrail', heard: '', turn: 1 });
+    j.wait(10).played(filler.mark);
+    j.event('AI_RESPONSE', { text: 'One moment.', stopped: null, heardMs: 500, audioMs: 500, filler: true, turn: 1 });
+    return j;
+  }
+
+  it('catches a filler cut off by the stop of another reply and recorded as heard in full', () => {
+    const [found] = heardInFullWasPlayed(fillerCutByAStop(200).entries);
+    expect(found?.rule).toBe('heard-in-full');
+    expect(found?.message).toBe('filler filler-1 is recorded as heard to the end, but 200 ms of its 500 ms had played when the line was cleared');
+    expect(found?.entries.map((entry) => entry.name)).toEqual(['media', 'clear', 'callSession.logCallEvent']);
+  });
+
+  it('is satisfied when the line was cleared only after it had played out, whenever its mark came back', () => {
+    // All 500 ms had played when the line was cleared; the echo of its mark arrives after the clear all the same.
+    expect(heardInFullWasPlayed(fillerCutByAStop(500).entries)).toEqual([]);
+    expect(heardInFullWasPlayed(fillerCutByAStop(480).entries)).toEqual([]);
+  });
+
+  it('catches a reply cut off behind the one that followed it', () => {
+    // The safety line is two seconds in when the reply after it is stopped: the caller heard less than half of it.
+    const j = greeted();
+    plainTurn(j, 1, 'My car broke down.', 'Where is the vehicle right now?');
+    j.wait(600).turn('c2');
+    j.wait(600).started('r2', 'caller-turn', '2');
+    const safety = j.speak('a2', "First, are you safely off the road? If anyone's hurt, call 911 right now.", 40_000);
+    j.done('r2');
+    j.wait(2_000).started('r3', undefined);
+    j.says('a3', 'A driver will be there in 20 minutes.');
+    j.out('model', 'truncate', { itemId: 'a3', audioEndMs: 0 });
+    j.clear();
+    j.played(safety);
+    j.event('AI_RESPONSE', { text: "First, are you safely off the road? If anyone's hurt, call 911 right now.", stopped: null, heardMs: 5_000, audioMs: 5_000, turn: 2 });
+    const [found] = heardInFullWasPlayed(j.entries);
+    expect(found?.message).toBe('reply item a2 is recorded as heard to the end, but 2000 ms of its 5000 ms had played when the line was cleared');
+  });
+
+  it('has nothing to say about a line recorded as stopped, a paused reply carried on, or a journal still settling', () => {
+    expect(heardInFullWasPlayed(interrupted().entries)).toEqual([]);
+    expect(heardInFullWasPlayed(hungUpMidReply().entries)).toEqual([]);
+    expect(heardInFullWasPlayed(pausedAndResumed().entries)).toEqual([]);
+    expect(heardInFullWasPlayed(normalCall().entries)).toEqual([]);
+    expect(heardInFullWasPlayed(fillerCutByAStop(200).entries, { complete: false })).toEqual([]);
+  });
+
+  it('counts a paused reply that never said its rest as cut short', () => {
+    // Paused half-way, and then recorded as heard without the rest ever being sent again.
+    const j = greeted();
+    const [m1, m2, m3, m4] = replyUnderWay(j) as [string, string, string, string];
+    j.wait(1_000).played(m1, m2);
+    j.clear();
+    j.played(m3, m4);
+    j.event('AI_RESPONSE', { text: 'Sorry to hear that. Where is the vehicle right now?', stopped: null, turn: 1 });
+    expect(heardInFullWasPlayed(j.entries)).toHaveLength(1);
+  });
+});
+
+describe('a quiet line is not left alone', () => {
+  /** The caller's own audio keeps arriving on an open line: time passes in the journal. */
+  const quiet = (j: Journal, ms: number) => {
+    for (let at = 0; at < ms; at += 1_000) j.wait(1_000).in('twilio', 'media', { bytes: 160, rms: 10 });
+  };
+
+  it('catches a line where the silence was never checked on', () => {
+    // The silence was counted, the count failed, and the timer was not armed again.
+    const j = greeted();
+    j.wait(7_000).timer('noInput');
+    const silence = j.call('callSession.applyIntakeOperation', { op: { kind: 'silence' } });
+    j.in('result', silence.name, { of: silence.seq, error: 'The database did not answer' });
+    quiet(j, 40_000);
+    const [found] = quietLineNotLeftAlone(j.entries);
+    expect(found?.rule).toBe('left-in-silence');
+    // Counted from the greeting's last mark, 7 s before the timer: the first frame past the bound is 34 s after it.
+    expect(found?.message).toBe('nothing was said, heard or asked for on an open line for 34000 ms (the bound is 33000 ms)');
+    expect(quietLineNotLeftAlone(j.entries)).toHaveLength(1);
+  });
+
+  it('is satisfied by a check-in, by the caller speaking, or by the line being closed', () => {
+    const checked = greeted();
+    quiet(checked, 25_000);
+    checked.timer('noInput').ask('silence-check', '1');
+    quiet(checked, 20_000);
+    expect(quietLineNotLeftAlone(checked.entries)).toEqual([]);
+
+    const spoke = greeted();
+    quiet(spoke, 30_000);
+    spoke.speechStarted();
+    quiet(spoke, 40_000);
+    spoke.speechStopped(40_000);
+    quiet(spoke, 30_000);
+    expect(quietLineNotLeftAlone(spoke.entries)).toEqual([]);
+
+    const closed = greeted();
+    quiet(closed, 20_000);
+    closed.hangUp();
+    quiet(closed, 60_000);
+    expect(quietLineNotLeftAlone(closed.entries)).toEqual([]);
+  });
+
+  it('takes the bound as an option, and says nothing of a journal that stops before it', () => {
+    const j = greeted();
+    quiet(j, 20_000);
+    expect(quietLineNotLeftAlone(j.entries)).toEqual([]);
+    expect(quietLineNotLeftAlone(j.entries, { silentMs: 15_000 })).toHaveLength(1);
+    expect(quietLineNotLeftAlone(normalCall().entries)).toEqual([]);
+  });
+});
+
+describe("the tenant's limit is kept", () => {
+  /** The limit timer fires 30 s into a call, and `then` is what the gateway does about it. */
+  function atTheLimit(then: (j: Journal) => void): Journal {
+    const j = greeted();
+    j.wait(28_000).timer('limit');
+    then(j);
+    for (let at = 0; at < 30_000; at += 1_000) j.wait(1_000).in('twilio', 'media', { bytes: 160, rms: 10 });
+    return j;
+  }
+
+  it('is satisfied by a call that says goodbye and hangs up', () => {
+    const j = atTheLimit((journal) => {
+      journal.ending().ask('time-limit-goodbye', '9');
+      journal.wait(400).started('r9', 'time-limit-goodbye', '9');
+      const goodbye = journal.speak('a9', 'The towing team will give you a call. Goodbye.', 16_000);
+      journal.done('r9');
+      journal.wait(2_000).played(goodbye);
+      journal.hangUp();
+    });
+    expect(limitIsKept(j.entries)).toEqual([]);
+  });
+
+  it('catches a call that goes on as if nothing had happened: the operation that ends it failed', () => {
+    const j = atTheLimit((journal) => {
+      const end = journal.call('callSession.applyIntakeOperation', { op: { kind: 'end' } });
+      journal.in('result', end.name, { of: end.seq, error: 'The database did not answer' });
+    });
+    const [found] = limitIsKept(j.entries);
+    expect(found?.rule).toBe('past-the-limit');
+    expect(found?.message).toBe("the call was still up 25000 ms after it reached the tenant's maximum length");
+    expect(found?.entries[0]).toMatchObject({ source: 'timer', name: 'limit' });
+  });
+
+  it('takes the bound as an option, and has nothing to say of a call with no limit or a journal that stops first', () => {
+    const j = atTheLimit(() => undefined);
+    expect(limitIsKept(j.entries, { pastTheLimitMs: 40_000 })).toEqual([]);
+    expect(limitIsKept(normalCall().entries)).toEqual([]);
+    const early = greeted();
+    early.wait(28_000).timer('limit');
+    early.wait(5_000).in('twilio', 'media', { bytes: 160, rms: 10 });
+    expect(limitIsKept(early.entries)).toEqual([]);
   });
 });
 

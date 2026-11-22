@@ -1,5 +1,3 @@
-// The machine borrows `transcriptLine` from the gateway file, which is a Nest class: its decorators need this.
-import 'reflect-metadata';
 import { describe, expect, it } from 'vitest';
 import { CallEventType } from '@towai/shared';
 
@@ -387,20 +385,35 @@ describe('a caller line with no words', () => {
 });
 
 describe('late and repeated transcriptions, kept as the gateway has them', () => {
-  it('writes words that come after their line timed out at the end of the queue, out of order and without a turn', () => {
+  it('keeps words that come after their line timed out and was written past on the trail, as late, and out of the transcript', () => {
+    // Gateway: the guard at the top of callerTranscript. Before it, these words were written at the end of the queue.
     const shell = greeted();
     shell.send(turn('c1', 1));
     shell.fire('c1');
     shell.send(turn('c2', 2));
 
-    // The line was given up and written past: these words reserve a new one, behind the next turn's.
+    // The line was given up and written past: the words take no place in the queue.
+    // They carry no turn: the shell stamps the current one, as logEvent does.
+    const before = shell.state;
     const late = shell.send(words('c1', 'I need a tow'));
-    expect(late).toEqual([{ type: 'caller.words', key: 'c1', text: 'I need a tow' }]);
-    expect(callerWords(shell.state, 'c1')).toBe('I need a tow');
+    expect(late).toEqual([{ type: 'trail', event: CallEventType.TRANSCRIPT_DROPPED, payload: { speaker: 'customer', reason: 'late', text: 'I need a tow' } }]);
+    expect(shell.state).toBe(before);
+    // Nothing is told to the rest of the call, and the line stays one with no words.
+    expect(callerWords(shell.state, 'c1')).toBeNull();
 
-    const next = shell.send(words('c2', 'Exit 12.'));
-    expect(written(next)).toEqual(['caller: Exit 12.', 'caller: I need a tow']);
-    expect(next).toContainEqual({ type: 'write.callerLine', key: 'c1', text: 'I need a tow' });
+    expect(written(shell.send(words('c2', 'Exit 12.')))).toEqual(['caller: Exit 12.']);
+    expect(written(shell.log)).toEqual(['caller: Exit 12.']);
+  });
+
+  it('makes no record of a late transcription that has no words', () => {
+    const shell = greeted();
+    shell.send(turn('c1', 1));
+    shell.fire('c1');
+
+    const before = shell.state;
+    expect(shell.send(words('c1', null))).toEqual([]);
+    expect(shell.send(words('c1', ''))).toEqual([]);
+    expect(shell.state).toBe(before);
   });
 
   it('ignores words that come after their line timed out while the line is still queued', () => {
@@ -427,17 +440,18 @@ describe('late and repeated transcriptions, kept as the gateway has them', () =>
     expect(written(shell.send(settles('a1', 'Is that all correct?')))).toEqual(['ai: Is that all correct?', 'caller: Yes.']);
   });
 
-  it('writes the same transcription a second time once its line has been written', () => {
+  it('keeps the same transcription, sent again once its line has been written, on the trail as late', () => {
     const shell = greeted();
     shell.send(turn('c1', 1));
     expect(written(shell.send(words('c1', 'Yes.')))).toEqual(['caller: Yes.']);
 
+    const before = shell.state;
     const again = shell.send(words('c1', 'Yes.'));
-    expect(written(again)).toEqual(['caller: Yes.']);
-    // The second has lost its turn, and no timer was started for it.
-    expect(again).toContainEqual({ type: 'write.callerLine', key: 'c1', text: 'Yes.' });
-    expect(types(again)).not.toContain('timer.arm');
+    // Not written twice, no line reserved, no timer started, and nothing told to the rest of the call.
+    expect(again).toEqual([{ type: 'trail', event: CallEventType.TRANSCRIPT_DROPPED, payload: { speaker: 'customer', reason: 'late', text: 'Yes.' } }]);
+    expect(shell.state).toBe(before);
     expect(shell.timers.size).toBe(0);
+    expect(callerWords(shell.state, 'c1')).toBe('Yes.');
   });
 
   it('reserves a second line for a turn whose words came first, which holds the queue until it times out', () => {
@@ -454,6 +468,19 @@ describe('late and repeated transcriptions, kept as the gateway has them', () =>
     expect(written(effects)).toEqual(['ai: Where is the vehicle?']);
     // The words the rest of the call reads for that turn are gone.
     expect(callerWords(shell.state, 'c1')).toBeNull();
+  });
+
+  it('writes the words a second time when they are sent again for that second line', () => {
+    const shell = greeted();
+    expect(written(shell.send(words('c1', 'I need a tow')))).toEqual(['caller: I need a tow']);
+    shell.send(turn('c1', 1));
+
+    // Not late: a line of that audio is queued again, and takes them, with its turn.
+    const again = shell.send(words('c1', 'I need a tow'));
+    expect(again[0]).toEqual({ type: 'timer.clear', name: 'line:c1' });
+    expect(again).toContainEqual({ type: 'write.callerLine', key: 'c1', text: 'I need a tow', turn: 1 });
+    expect(written(shell.log)).toEqual(['caller: I need a tow', 'caller: I need a tow']);
+    expect(shell.timers.size).toBe(0);
   });
 
   it('holds every later line behind a receptionist line that never settles, until the call ends', () => {

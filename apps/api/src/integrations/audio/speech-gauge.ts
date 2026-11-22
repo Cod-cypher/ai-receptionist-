@@ -53,17 +53,108 @@ export function frameRms(frame: Buffer): number {
   return Math.sqrt(sum / frame.length);
 }
 
-export class SpeechGauge {
-  /** Milliseconds of voiced audio heard since the gauge was created. */
-  voicedMs = 0;
-  /** Milliseconds heard in total. */
-  totalMs = 0;
-  /** Milliseconds of unvoiced audio since the last voiced frame (or since the start). */
-  trailingSilenceMs = 0;
-  /** The loudest frame heard, for the trail: how near a missed voice came to counting. */
-  loudestRms = 0;
+/* -------------------------------------------------------------------------- */
+/*  The gauges as plain data                                                  */
+/* -------------------------------------------------------------------------- */
 
-  private readonly recent: number[] = [];
+/**
+ * What a gauge has heard so far, as plain data. The call kernel's machines
+ * are pure and keep their state as data, so the arithmetic lives in the
+ * functions below, which never write to the state they are given. The
+ * classes further down hold one of these and hand every frame to the same
+ * functions: there is one implementation.
+ */
+export interface GaugeState {
+  /** Milliseconds of voiced audio heard since the gauge was started. */
+  readonly voicedMs: number;
+  /** Milliseconds heard in total. */
+  readonly totalMs: number;
+  /** Milliseconds of unvoiced audio since the last voiced frame (or since the start). */
+  readonly trailingSilenceMs: number;
+  /** The loudest frame heard, for the trail: how near a missed voice came to counting. */
+  readonly loudestRms: number;
+  /** The levels of the latest quiet frames, oldest first: what the noise floor is read from. */
+  readonly recent: readonly number[];
+  /** How loud a frame must be to count, for this caller. */
+  readonly minVoicedRms: number;
+}
+
+/**
+ * A gauge that has heard nothing yet. It starts from a typical quiet phone
+ * line; the floor adapts from there.
+ */
+export function newGauge(initialFloor = 60, minVoicedRms = MIN_VOICED_RMS): GaugeState {
+  return { voicedMs: 0, totalMs: 0, trailingSilenceMs: 0, loudestRms: 0, recent: [initialFloor], minVoicedRms };
+}
+
+/** The noise floor: the quietest fifth of recent frames. */
+export function gaugeFloor(gauge: GaugeState): number {
+  const sorted = [...gauge.recent].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 5)] ?? sorted[0] ?? 0;
+}
+
+/**
+ * One frame of caller audio, already measured: `rms` is its level and `ms`
+ * its length. Gives the gauge as it stands after the frame, and whether the
+ * frame was voiced. `minVoicedRms`: the bar for this frame, for a gauge that
+ * outlives what is known of the caller's level.
+ */
+export function feedGauge(gauge: GaugeState, rms: number, ms: number, minVoicedRms = gauge.minVoicedRms): { gauge: GaugeState; voiced: boolean } {
+  const voiced = rms >= minVoicedRms && rms >= gaugeFloor(gauge) * FLOOR_RATIO;
+  const totalMs = gauge.totalMs + ms;
+  const loudestRms = Math.max(gauge.loudestRms, rms);
+  if (voiced) {
+    return { gauge: { ...gauge, voicedMs: gauge.voicedMs + ms, totalMs, trailingSilenceMs: 0, loudestRms }, voiced };
+  }
+  // Only quiet frames shape the floor, so a long utterance cannot raise it
+  // until speech itself stops counting as speech.
+  const recent = gauge.recent.slice(gauge.recent.length + 1 > HISTORY ? 1 : 0);
+  recent.push(rms);
+  return { gauge: { ...gauge, totalMs, trailingSilenceMs: gauge.trailingSilenceMs + ms, loudestRms, recent }, voiced };
+}
+
+/** How loudly a caller speaks, as plain data: see `VoiceLevel`. */
+export interface VoiceLevelState {
+  /** The levels of the latest frames of the caller speaking alone, oldest first. */
+  readonly levels: readonly number[];
+  /**
+   * How loud a frame must be to count as this caller's voice, by those
+   * levels. Worked out as each level is taken, since it is asked for on every
+   * frame of the call and changes only on some.
+   */
+  readonly minVoicedRms: number;
+}
+
+export function newVoiceLevel(): VoiceLevelState {
+  return { levels: [], minVoicedRms: MIN_VOICED_RMS };
+}
+
+/** The bar a caller's levels set. Never above the usual bar, only below it. */
+function voiceBar(levels: readonly number[]): number {
+  if (levels.length < VOICE_FRAMES_NEEDED) return MIN_VOICED_RMS;
+  const sorted = [...levels].sort((a, b) => a - b);
+  const usual = sorted[Math.floor(sorted.length / 2)]!;
+  return Math.round(Math.min(MIN_VOICED_RMS, Math.max(QUIET_VOICED_RMS, usual * VOICE_SHARE)));
+}
+
+/**
+ * One frame, already measured, while the caller is speaking alone. Pauses
+ * between words are left out: a frame too quiet to be a voice changes nothing,
+ * and the state given is the state returned.
+ */
+export function feedVoiceLevel(voice: VoiceLevelState, rms: number): VoiceLevelState {
+  if (rms < QUIET_VOICED_RMS) return voice;
+  const levels = voice.levels.slice(voice.levels.length + 1 > VOICE_HISTORY ? 1 : 0);
+  levels.push(rms);
+  return { levels, minVoicedRms: voiceBar(levels) };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  The gauges the gateway holds                                              */
+/* -------------------------------------------------------------------------- */
+
+export class SpeechGauge {
+  private state: GaugeState;
 
   /**
    * Starts from a typical quiet phone line; the floor adapts from there.
@@ -73,13 +164,32 @@ export class SpeechGauge {
     initialFloor = 60,
     readonly minVoicedRms = MIN_VOICED_RMS,
   ) {
-    this.recent.push(initialFloor);
+    this.state = newGauge(initialFloor, minVoicedRms);
+  }
+
+  /** Milliseconds of voiced audio heard since the gauge was created. */
+  get voicedMs(): number {
+    return this.state.voicedMs;
+  }
+
+  /** Milliseconds heard in total. */
+  get totalMs(): number {
+    return this.state.totalMs;
+  }
+
+  /** Milliseconds of unvoiced audio since the last voiced frame (or since the start). */
+  get trailingSilenceMs(): number {
+    return this.state.trailingSilenceMs;
+  }
+
+  /** The loudest frame heard, for the trail: how near a missed voice came to counting. */
+  get loudestRms(): number {
+    return this.state.loudestRms;
   }
 
   /** The noise floor: the quietest fifth of recent frames. */
   get floor(): number {
-    const sorted = [...this.recent].sort((a, b) => a - b);
-    return sorted[Math.floor(sorted.length / 5)] ?? sorted[0] ?? 0;
+    return gaugeFloor(this.state);
   }
 
   /**
@@ -97,21 +207,9 @@ export class SpeechGauge {
    * call replayed from its journal has the levels and no audio.
    */
   feedLevel(rms: number, ms: number, minVoicedRms = this.minVoicedRms): boolean {
-    const voiced = rms >= minVoicedRms && rms >= this.floor * FLOOR_RATIO;
-
-    this.totalMs += ms;
-    this.loudestRms = Math.max(this.loudestRms, rms);
-    if (voiced) {
-      this.voicedMs += ms;
-      this.trailingSilenceMs = 0;
-    } else {
-      this.trailingSilenceMs += ms;
-      // Only quiet frames shape the floor, so a long utterance cannot raise it
-      // until speech itself stops counting as speech.
-      this.recent.push(rms);
-      if (this.recent.length > HISTORY) this.recent.shift();
-    }
-    return voiced;
+    const heard = feedGauge(this.state, rms, ms, minVoicedRms);
+    this.state = heard.gauge;
+    return heard.voiced;
   }
 }
 
@@ -123,7 +221,7 @@ export class SpeechGauge {
  * them for two seconds while OpenAI heard them speaking.
  */
 export class VoiceLevel {
-  private readonly levels: number[] = [];
+  private state = newVoiceLevel();
 
   /** One frame while the caller is speaking alone. Pauses between words are left out. */
   feed(frame: Buffer): void {
@@ -132,16 +230,11 @@ export class VoiceLevel {
 
   /** The same, for a frame already measured. */
   feedLevel(rms: number): void {
-    if (rms < QUIET_VOICED_RMS) return;
-    this.levels.push(rms);
-    if (this.levels.length > VOICE_HISTORY) this.levels.shift();
+    this.state = feedVoiceLevel(this.state, rms);
   }
 
   /** How loud a frame must be to count as this caller's voice. Never above the usual bar, only below it. */
   get minVoicedRms(): number {
-    if (this.levels.length < VOICE_FRAMES_NEEDED) return MIN_VOICED_RMS;
-    const sorted = [...this.levels].sort((a, b) => a - b);
-    const usual = sorted[Math.floor(sorted.length / 2)]!;
-    return Math.round(Math.min(MIN_VOICED_RMS, Math.max(QUIET_VOICED_RMS, usual * VOICE_SHARE)));
+    return this.state.minVoicedRms;
   }
 }

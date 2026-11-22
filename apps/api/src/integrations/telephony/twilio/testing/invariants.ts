@@ -55,6 +55,30 @@ export const DEFAULT_GOODBYE_LIMIT_MS = 20_000;
  * flight to finish.
  */
 export const DEFAULT_HANG_UP_WITHIN_MS = 2_000;
+/**
+ * How much the caller may say under something that began while they were
+ * speaking before it counts as talked over. The gateway plays through
+ * PLAY_THROUGH_VOICED_MS (300 ms) of sound before it pauses; past 500 ms it
+ * has not paused at all.
+ */
+export const DEFAULT_OVER_CALLER_MS = 500;
+/** How much of a line recorded as heard in full may be unplayed by the journal's own arithmetic: a frame or two of rounding. */
+const HEARD_SLACK_MS = 40;
+/** A caller frame at least this loud is sound: the gateway's own floor for a voice (`VoiceLevel`'s least). */
+export const DEFAULT_VOICED_RMS = 250;
+/**
+ * The longest an open line may go with nothing said, heard or asked for. The
+ * gateway's longest wait is PATIENT_NO_INPUT_MS (25 s); a stalled reply ends
+ * the call at 30 s. A few seconds over both.
+ */
+export const DEFAULT_SILENT_MS = 33_000;
+/**
+ * How long past the tenant's maximum length a call may still be up: the
+ * goodbye is asked for at the limit, and the line is closed GOODBYE_LIMIT_MS
+ * (20 s) after that at the latest. Five seconds over, for a backend that is
+ * slow to end the call while other work is queued ahead of it.
+ */
+export const DEFAULT_PAST_THE_LIMIT_MS = 25_000;
 
 /** How a stopped line is marked in the transcript. */
 const STOP_MARKS = ['interrupted', 'stopped', 'call ended'];
@@ -86,6 +110,14 @@ export interface InvariantOptions {
   goodbyeLimitMs?: number;
   /** The longest the line may stay open once the goodbye has played (`line-left-open`). */
   hangUpWithinMs?: number;
+  /** How much caller sound something that began over them may play through (`starts-over-caller`). */
+  overCallerMs?: number;
+  /** How loud a caller frame is to count as sound (`starts-over-caller`). */
+  voicedRms?: number;
+  /** The longest an open line may go with nothing happening on it (`left-in-silence`). */
+  silentMs?: number;
+  /** How long after the tenant's limit the line may still be open (`past-the-limit`). */
+  pastTheLimitMs?: number;
   /**
    * The journal is whole: the call's operations queue has drained, so every
    * call has its result and every decision its trail entry. False for a
@@ -404,8 +436,15 @@ export const oneVoiceAtATime: Rule = (entries) => {
  *
  * In journal terms: after `model onCallerTurn`, the line is silent for no
  * longer than the bound (`deadAirMs`) before one of these:
- *  - audio of an item that had not begun before the turn is sent (a reply or
- *    a filler: the caller hears something new);
+ *  - audio of a reply that had not begun before the turn is sent: the caller
+ *    hears their answer. Not a reply the gateway went on to stop (`model
+ *    truncate`: a guardrail, a redirect): the start of a sentence is not an
+ *    answer, and the bound is counted again from the stop. And not a filler:
+ *    "Mm-hm." covers a wait and does not end one, so the bound is counted
+ *    again from each, which is the gateway's own promise (one every 5 s while
+ *    a reply is owed). Taken for an answer, a filler followed by nothing
+ *    passed: the third reply stopped for breaking a rule in a call is
+ *    replaced by nothing at all, behind the filler that covered it;
  *  - the trail records that no reply is needed: OVERLAP_DECIDED with
  *    `decision: 'no reply'` (an acknowledgement, a sound of thinking, a noise);
  *  - the caller's next turn ends, which carries the wait from there;
@@ -458,9 +497,18 @@ export const noDeadAir: Rule = (entries, options = {}) => {
         since = entry;
       } else if (isOut(entry, 'twilio', 'media')) {
         const item = mediaItem(reading, entry);
-        if (item?.firstMedia && item.firstMedia.seq > turn.seq) break;
+        // A reply that began after the turn, and that the gateway did not go on to stop: the caller has their answer.
+        if (item?.firstMedia && item.firstMedia.seq > turn.seq && item.kind === 'reply' && !item.truncated) break;
+        // Anything else (a filler, more of a reply already under way) is sound on the line and no answer.
         deadline = entry.t + bound;
         since = entry;
+      } else if (isOut(entry, 'model', 'truncate')) {
+        // A reply to this turn was stopped: whatever the caller heard of it, the line is silent again from here.
+        const item = reading.items.get(text(fields(entry.data).itemId) ?? '');
+        if (item?.truncated === entry && item.firstMedia && item.firstMedia.seq > turn.seq) {
+          deadline = entry.t + bound;
+          since = entry;
+        }
       } else if (reading.played.has(entry.seq)) {
         deadline = entry.t + bound;
         since = entry;
@@ -715,9 +763,11 @@ export const oneGoodbye: Rule = (entries) => {
  * The transcript call carries the words and not the item, so a receptionist
  * line is placed by its words: the earliest item not yet written whose final
  * text is the line (less its "[interrupted]", "[stopped]" or "[call ended]").
- * Two items with the same words are taken in order. A line that matches
- * nothing is left out, or reported with `strictTranscript`. An `itemId` in
- * the call's args would make the placing exact.
+ * Two items with the same words are taken in order. A reply the gateway
+ * dropped as out of date (`cancelResponse { keepQueued: true }`) is never
+ * written, and is not a candidate. A line that matches nothing is left out,
+ * or reported with `strictTranscript`. An `itemId` in the call's args would
+ * make the placing exact.
  */
 export const transcriptInSpeakingOrder: Rule = (entries, options = {}) => {
   const reading = read(entries);
@@ -737,7 +787,11 @@ export const transcriptInSpeakingOrder: Rule = (entries, options = {}) => {
     if (entry.name === 'onCallerTranscript' && said) transcripts.push({ itemId, text: said.trim(), used: false });
   }
 
-  const spoken = [...reading.items.values()].sort((a, b) => a.named.seq - b.named.seq);
+  // A reply the gateway dropped as out of date is no line at all: its words are never written. Left among
+  // the candidates, a dropped "Alright." took the place of the recorded "Alright." played after it.
+  const spoken = [...reading.items.values()]
+    .filter((item) => !(item.responseId && reading.responses.get(item.responseId)?.dropped))
+    .sort((a, b) => a.named.seq - b.named.seq);
   const written = new Set<string>();
   /** A reply's words when its line was settled: the last before it was stopped, the call was torn down, or the line was written. */
   const finalText = (item: Item, before: number): string | undefined => {
@@ -1311,6 +1365,249 @@ export const callerLinesAccountedFor: Rule = (entries, options = {}) => {
 };
 
 /* -------------------------------------------------------------------------- */
+/*  14. Nothing starts on top of the caller                                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The receptionist does not start to speak while the caller is talking.
+ *
+ * A reply that is playing when the caller speaks up is the hold's business:
+ * it plays through a short sound and is paused for a longer one. This rule is
+ * for what begins after they have begun: a reply, or a filler, whose first
+ * audio is sent while the caller is mid-sentence, and which then goes on
+ * playing over them.
+ *
+ * In journal terms: an item's first `twilio media` is sent while the model
+ * hears the caller speaking (after `onSpeechStarted`, before
+ * `onSpeechStopped`), and after it the caller makes at least `overCallerMs`
+ * of sound (caller frames, `twilio media` in, at `voicedRms` or louder)
+ * before the line is cleared (`twilio clear`), the speech ends or the call is
+ * torn down. A reply that starts on the caller's last word is not caught:
+ * the model reports the end of speech some 500 ms after their last sound, and
+ * only sound counts. Nor is one that starts and is paused at once.
+ */
+export const nothingStartsOverTheCaller: Rule = (entries, options = {}) => {
+  const least = options.overCallerMs ?? DEFAULT_OVER_CALLER_MS;
+  const voiced = options.voicedRms ?? DEFAULT_VOICED_RMS;
+  const reading = read(entries);
+  const found: Violation[] = [];
+  let speaking: JournalEntry | null = null;
+  /** Items that began while the caller was speaking and have not been cleared: the sound the caller has made over each since. */
+  let begun: Array<{ item: Item; media: JournalEntry; started: JournalEntry; overMs: number; reported: boolean }> = [];
+
+  for (const entry of entries) {
+    if (reading.teardown && entry.seq >= reading.teardown.seq) break;
+    if (isIn(entry, 'model', 'onSpeechStarted')) speaking = entry;
+    else if (isIn(entry, 'model', 'onSpeechStopped')) {
+      speaking = null;
+      begun = [];
+    } else if (isOut(entry, 'twilio', 'clear')) begun = [];
+    else if (isIn(entry, 'twilio', 'media')) {
+      const data = fields(entry.data);
+      if ((number(data.rms) ?? 0) < voiced) continue;
+      for (const over of begun) {
+        over.overMs += (number(data.bytes) ?? 0) / BYTES_PER_MS;
+        if (over.overMs < least || over.reported) continue;
+        over.reported = true;
+        found.push(
+          violation('starts-over-caller', entry, `${called(over.item)} began while the caller was speaking, and played over ${Math.round(over.overMs)} ms of their speech without being paused`, [
+            over.started,
+            over.media,
+            entry,
+          ]),
+        );
+      }
+    } else if (speaking) {
+      const item = mediaItem(reading, entry);
+      if (item && item.firstMedia === entry) begun.push({ item, media: entry, started: speaking, overMs: 0, reported: false });
+    }
+  }
+  return found;
+};
+
+/* -------------------------------------------------------------------------- */
+/*  15. Heard to the end means played to the end                              */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * What the trail records as heard in full was played in full. The record is
+ * what a stopped question's ask is taken back on, what the model is told it
+ * said, and what the eval scores: a line cut short and recorded as heard is
+ * wrong in all three.
+ *
+ * Twilio plays what it is sent in order and at the speed of speech, and a
+ * `clear` drops whatever it has not played yet. So the journal says how much
+ * of each item was played without leaning on the marks, which are what the
+ * gateway's own count rests on and what this rule checks it against: audio
+ * sent at one moment starts when everything sent before it has played, lasts
+ * its length, and is played only as far as the next `clear` lets it.
+ *
+ * In journal terms, on a whole journal: for each AI_RESPONSE in the trail
+ * with no `stopped`, the audio of that item played by then, worked out so,
+ * is all the item holds, to within `HEARD_SLACK_MS`. An item holds what the
+ * model produced for it (`model onAudio`), or the length of its recording.
+ * A reply carried on after a pause is sent some of its audio twice, which
+ * only adds to what was played.
+ *
+ * The trail does not name the item a line belongs to. A filler is the nth
+ * filler played; a reply is placed by its words, as in `transcript-order`,
+ * among the items that had audio sent. An `itemId` in AI_RESPONSE would make
+ * the placing exact.
+ */
+export const heardInFullWasPlayed: Rule = (entries, options = {}) => {
+  if (options.complete === false) return [];
+  const reading = read(entries);
+  const found: Violation[] = [];
+
+  /** What each item holds, and what of it has been played, in bytes. */
+  const holds = new Map<string, number>();
+  const played = new Map<string, number>();
+  /** The `clear` that dropped audio of an item before it had played. */
+  const cut = new Map<string, JournalEntry>();
+  /** Audio sent since the latest `clear`, each piece with when Twilio plays it. */
+  let queue: Array<{ item: string; start: number; end: number; bytes: number }> = [];
+  let queueEnd = 0;
+  /** Counts what the queue has played by `now`, and takes those pieces out of it; `dropRest` for a `clear`. */
+  const settle = (now: number, dropRest: JournalEntry | null): void => {
+    const left: typeof queue = [];
+    for (const piece of queue) {
+      const share = piece.end <= now ? 1 : piece.start >= now ? 0 : (now - piece.start) / (piece.end - piece.start);
+      if (share >= 1 || dropRest) played.set(piece.item, (played.get(piece.item) ?? 0) + piece.bytes * share);
+      else left.push(piece);
+      if (share < 1 && dropRest) cut.set(piece.item, dropRest);
+    }
+    queue = dropRest ? [] : left;
+    if (dropRest) queueEnd = now;
+  };
+
+  const lines = new Map(reading.trail.filter((event) => event.type === 'AI_RESPONSE').map((event) => [event.entry.seq, event]));
+  const spoken = [...reading.items.values()].filter((item) => item.kind === 'reply').sort((a, b) => a.named.seq - b.named.seq);
+  const placed = new Set<string>();
+  let fillers = 0;
+  const wordsOf = (item: Item, before: number): string | undefined => {
+    const stop = Math.min(before, item.truncated?.seq ?? Infinity, reading.teardown?.seq ?? Infinity);
+    return item.texts.filter((said) => said.seq < stop).at(-1)?.text.trim();
+  };
+
+  for (const entry of entries) {
+    if (isIn(entry, 'model', 'onAudio')) {
+      const item = reading.items.get(text(fields(entry.data).itemId) ?? '');
+      if (item?.kind === 'reply') holds.set(item.id, (holds.get(item.id) ?? 0) + bytesOf(entry));
+    } else if (isOut(entry, 'twilio', 'clear')) {
+      settle(entry.t, entry);
+    } else if (isOut(entry, 'twilio', 'media')) {
+      const item = mediaItem(reading, entry);
+      if (!item) continue;
+      // A recording holds its clip; one whose length the journal does not give is not judged.
+      if (item.kind !== 'reply' && item.clipBytes !== undefined) holds.set(item.id, item.clipBytes);
+      const start = Math.max(queueEnd, entry.t);
+      queueEnd = start + bytesOf(entry) / BYTES_PER_MS;
+      queue.push({ item: item.id, start, end: queueEnd, bytes: bytesOf(entry) });
+    } else {
+      const line = lines.get(entry.seq);
+      if (!line) continue;
+      const whole = !line.payload.stopped;
+      let item: Item | undefined;
+      if (line.payload.filler === true) item = reading.items.get(`filler-${(fillers += 1)}`);
+      else if (line.payload.greeting === true && reading.items.get('greeting')?.kind === 'greeting') item = reading.items.get('greeting');
+      else {
+        const said = text(line.payload.text);
+        // A line heard in full had audio sent; one never played has its words and nothing else.
+        item = spoken.find((candidate) => !placed.has(candidate.id) && candidate.named.seq < entry.seq && wordsOf(candidate, entry.seq) === said && (!whole || candidate.firstMedia !== null));
+      }
+      if (!item) continue;
+      placed.add(item.id);
+      const held = holds.get(item.id) ?? 0;
+      if (!whole || held === 0) continue;
+      settle(entry.t, null);
+      const heard = played.get(item.id) ?? 0;
+      if (heard >= held - HEARD_SLACK_MS * BYTES_PER_MS) continue;
+      const dropped = cut.get(item.id);
+      found.push(
+        violation(
+          'heard-in-full',
+          entry,
+          `${called(item)} is recorded as heard to the end, but ${Math.round(heard / BYTES_PER_MS)} ms of its ${Math.round(held / BYTES_PER_MS)} ms had played${dropped ? ' when the line was cleared' : ''}`,
+          [item.firstMedia, dropped, entry],
+        ),
+      );
+    }
+  }
+  return found;
+};
+
+/* -------------------------------------------------------------------------- */
+/*  16. A quiet line is not left alone                                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * While the call is up, the gateway does not go quiet for good. With nothing
+ * said and nothing asked for, the caller is checked on after 7 s (25 s when
+ * they asked for a moment); with a reply owed, a filler covers the wait every
+ * 5 s and the call is ended as a failure at 30 s. So something always
+ * happens within half a minute, and a line where nothing does has been
+ * forgotten: its silence timer was never armed again, or it is waiting for
+ * something that will not come.
+ *
+ * In journal terms: before the line is closed (`twilio close` going out, or
+ * teardown), no stretch longer than `silentMs` passes without one of: audio
+ * sent to Twilio, a mark that reports audio played, the model hearing the
+ * caller start or stop speaking, a caller turn, a reply asked for, started or
+ * done. A journal that stops before the bound has passed decides nothing.
+ */
+export const quietLineNotLeftAlone: Rule = (entries, options = {}) => {
+  const bound = options.silentMs ?? DEFAULT_SILENT_MS;
+  const reading = read(entries);
+  const found: Violation[] = [];
+  let since: JournalEntry | null = null;
+  let speaking = false;
+
+  for (const entry of entries) {
+    if ((reading.teardown && entry.seq >= reading.teardown.seq) || isOut(entry, 'twilio', 'close')) break;
+    since ??= entry;
+    if (!speaking && entry.t - since.t > bound) {
+      found.push(violation('left-in-silence', entry, `nothing was said, heard or asked for on an open line for ${entry.t - since.t} ms (the bound is ${bound} ms)`, [since, entry]));
+      break;
+    }
+    if (isIn(entry, 'model', 'onSpeechStarted')) speaking = true;
+    else if (isIn(entry, 'model', 'onSpeechStopped')) speaking = false;
+    const alive =
+      isOut(entry, 'twilio', 'media') ||
+      reading.played.has(entry.seq) ||
+      requestOf(entry) !== null ||
+      (isIn(entry, 'model') && ['onSpeechStarted', 'onSpeechStopped', 'onCallerTurn', 'onResponseStarted', 'onResponseDone', 'onAudio'].includes(entry.name));
+    if (alive) since = entry;
+  }
+  return found;
+};
+
+/* -------------------------------------------------------------------------- */
+/*  17. The tenant's limit is kept                                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A call that reaches the tenant's maximum length ends there: the goodbye is
+ * asked for, and the line is closed once it has played, or 20 s later at the
+ * latest (GOODBYE_LIMIT_MS).
+ *
+ * In journal terms: once `timer limit` has fired, the line is closed (`twilio
+ * close` going out, or teardown) within `pastTheLimitMs`. A journal that
+ * stops before the bound has passed decides nothing. A call whose tenant sets
+ * no limit has no such timer, and nothing to keep.
+ */
+export const limitIsKept: Rule = (entries, options = {}) => {
+  const within = options.pastTheLimitMs ?? DEFAULT_PAST_THE_LIMIT_MS;
+  const reading = read(entries);
+  const fired = entries.find((entry) => isIn(entry, 'timer', 'limit'));
+  const last = entries.at(-1);
+  if (!fired || !last) return [];
+  const closed = entries.find((entry) => entry.seq > fired.seq && (isOut(entry, 'twilio', 'close') || entry === reading.teardown)) ?? null;
+  if ((closed?.t ?? Infinity) <= fired.t + within || last.t <= fired.t + within) return [];
+  const at = entries.find((entry) => entry.t > fired.t + within) ?? last;
+  return [violation('past-the-limit', at, `the call was still up ${within} ms after it reached the tenant's maximum length`, [fired, at])];
+};
+
+/* -------------------------------------------------------------------------- */
 /*  All of them                                                               */
 /* -------------------------------------------------------------------------- */
 
@@ -1331,6 +1628,10 @@ export const RULES = {
   'filler-ahead-of-reply': fillerNotAheadOfReply,
   'line-left-open': lineClosesAfterGoodbye,
   'caller-line-lost': callerLinesAccountedFor,
+  'starts-over-caller': nothingStartsOverTheCaller,
+  'heard-in-full': heardInFullWasPlayed,
+  'left-in-silence': quietLineNotLeftAlone,
+  'past-the-limit': limitIsKept,
 } as const satisfies Record<string, Rule>;
 
 export type RuleName = keyof typeof RULES;
