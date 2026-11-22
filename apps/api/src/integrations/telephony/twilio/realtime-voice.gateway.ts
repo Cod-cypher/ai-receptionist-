@@ -77,6 +77,7 @@ import { checkReply } from '../../../conversation/guardrails';
 import type { IntakeSnapshot } from '../../../conversation/intake';
 import { ASKED_AS_ONE, type NextActionPlan, type Topic } from '../../../conversation/next-action';
 import { checkReplyAgainstAction, questionsIn } from '../../../conversation/response-check';
+import { DEFAULT_FLOW_LIMITS } from '../../../conversation/types';
 import { BusinessConfigService } from '../../../modules/businesses/business-config.service';
 import { SpeechGauge, VoiceLevel, frameRms } from '../../audio/speech-gauge';
 import { CALL_JUDGE, type CallJudge } from '../../judgment/judgment.interface';
@@ -271,6 +272,8 @@ export const REPLY_STALL_LIMIT = 6;
 /** A reply OpenAI reports as failed is asked for again, this many times per caller turn. */
 const FAILED_REPLY_RETRIES = 2;
 const FAILED_REPLY_RETRY_MS = 1_500;
+/** Replies stopped for breaking a rule on one caller turn, past which the model is given up on and the call ends as a failure. */
+export const GUARDRAIL_STOPS_PER_TURN = 3;
 /**
  * How far back the live transcriber is read when the turn detector gave no
  * start for the speech a turn holds: longer than any one answer, so nothing
@@ -833,6 +836,8 @@ class RealtimeCallSession {
   goodbyeRequested = false;
 
   guardrailTrips = 0;
+  /** Replies stopped for breaking a rule since the caller's last turn. */
+  guardrailStopsThisTurn = 0;
   /** A configured pricing fact was given to the model, so it may repeat it. */
   pricingAllowed = false;
 
@@ -842,6 +847,14 @@ class RealtimeCallSession {
   ops: Promise<unknown> = Promise.resolve();
 
   noInputTimer: NodeJS.Timeout | null = null;
+  /**
+   * Silences in a row since the caller's last turn, as counted here. The
+   * backend's count is the one that decides; this one only stands in for it
+   * on a silence the backend could not count.
+   */
+  silences = 0;
+  /** The tenant's limit on silences in a row, past which the call ends. */
+  maxSilences: number = DEFAULT_FLOW_LIMITS.maxSilenceStreak;
   /** Closes a socket that never says which call it carries. */
   startTimer: NodeJS.Timeout | null = null;
   /** Ends the call at the tenant's maximum length. */
@@ -1238,6 +1251,10 @@ export class RealtimeVoiceGateway {
     if (typeof config.maxCallSeconds === 'number' && config.maxCallSeconds > 0) {
       session.limitTimer = this.timer(session, 'limit', config.maxCallSeconds * 1000, () => this.callTooLong(session, config.maxCallSeconds));
     }
+    // The backend counts the silences and ends the call on them. The limit
+    // is kept here too, for a silence it could not count (handleSilence).
+    const maxSilences: unknown = config.flow.maxSilenceStreak;
+    if (typeof maxSilences === 'number' && maxSilences > 0) session.maxSilences = maxSilences;
     // The tools act on this call and no other, and confirmations are checked
     // against the caller turns counted here; nothing the model says changes that.
     session.execute = createToolExecutor({
@@ -1401,6 +1418,17 @@ export class RealtimeVoiceGateway {
    */
   private numbered(session: RealtimeCallSession, request: ResponseRequest): ResponseRequest {
     if (isGoodbye(request.reason)) session.goodbyeRequested = true;
+    // A failed reply waiting to be asked for again is not wanted once a newer
+    // reply has been asked for: this one answers in its place. Only a reply
+    // starting used to clear the retry. On a simulated call the time limit
+    // asked for the goodbye 300 ms before a retry came due; the goodbye had
+    // not started, so the retry fired, asked for a second goodbye, and the
+    // caller heard both. (The retry's own request comes here with its timer
+    // already fired and forgotten.)
+    if (session.retryTimer) {
+      clearTimeout(session.retryTimer);
+      session.retryTimer = null;
+    }
     const numbered = { ...request, tag: String(++session.requestSeq) };
     session.lastRequested = numbered;
     session.timing?.replies.push({ reason: request.reason ?? 'unspecified', tag: numbered.tag, requestedAt: Date.now() });
@@ -1522,10 +1550,26 @@ export class RealtimeVoiceGateway {
       return;
     }
     this.owe(session);
+    // Any other reply can be asked for again with nothing but "retry": the
+    // pinned note says what to do. The greeting's words are in its one-off
+    // instructions and nowhere else, and no note is pinned yet. On a
+    // simulated call the greeting failed, was asked for again bare, and the
+    // model greeted the caller in words of its own ("Hello, how can I
+    // help?"), which were then written to the transcript beside the
+    // greeting the voice webhook had recorded.
+    const greeting = response.id === session.greetingResponseId ? session.greeting : null;
+    const turnBefore = session.callerTurn;
     if (session.retryTimer) clearTimeout(session.retryTimer);
     session.retryTimer = this.timer(session, 'retry', FAILED_REPLY_RETRY_MS, () => {
       session.retryTimer = null;
       if (session.closed) return;
+      // The greeting, asked for as it was the first time. Not once the
+      // caller has spoken: they are answered, not greeted.
+      if (greeting && !session.ending && session.callerTurn === turnBefore) {
+        session.awaitingGreeting = true;
+        this.respond(session, { instructions: greetingInstructions(greeting), toolChoice: 'none', reason: 'retry' });
+        return;
+      }
       // The plan changed while the failed reply was under way: ask under the fresh one.
       if (session.replanPending !== null && !session.ending) {
         const answered = session.replanPending;
@@ -1572,6 +1616,8 @@ export class RealtimeVoiceGateway {
     this.toTranscript(session, { type: 'caller.turn', key: itemId, turn: session.callerTurn });
     session.redirectedThisTurn = false;
     session.failedThisTurn = 0;
+    session.guardrailStopsThisTurn = 0;
+    session.silences = 0;
     session.turnEndedAt = Date.now();
     this.measureEndpoint(session, session.turnEndedAt);
     // The turn before is recorded once this one's state has been asked for:
@@ -2141,7 +2187,14 @@ export class RealtimeVoiceGateway {
       session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'end', reason: 'Call reached the maximum length before intake finished.' }),
     )
       .then((result) => {
-        if (!result || session.closed || session.ending) return;
+        if (session.closed || session.ending) return;
+        // The limit holds whatever the backend says. When ending the call
+        // failed there, nothing more used to be done: the timer had fired,
+        // and on a simulated call with a 20-second limit the call ran its
+        // full minute. The goodbye is said all the same and the line closes
+        // after it, or 20 s on if it never plays; what was saved goes to the
+        // towing team when the stream's close finalises the call.
+        if (!result) this.logger.error(`Call ${callId}: the backend could not end the call at its limit; saying goodbye and closing the line all the same.`);
         this.beginEnding(session.socket, session);
         this.respond(session, { instructions: TURN_LIMIT_GOODBYE_INSTRUCTIONS, toolChoice: 'none', reason: 'time-limit-goodbye' });
       })
@@ -2668,6 +2721,16 @@ export class RealtimeVoiceGateway {
 
       if (timed) timed.toolsMs = Date.now() - toolsStartedAt;
       if (ended) this.beginEnding(socket, session);
+      // The call is ending: by one of these tools, or it began to while they
+      // ran or before. Only `ended` was looked at. On a simulated call the
+      // turn limit ended the call while the reply under way was a save whose
+      // arguments could not be read; its result was an error, not "the call
+      // has ended", so an ordinary reply to the results was asked for. That
+      // reply was dropped when it started, after the goodbye, and stayed
+      // counted as owed: the line was held open until the 20-second limit.
+      // Once the call is ending, only the goodbye is asked for, whatever the
+      // results are; a save the backend failed on goes the same way.
+      const closing = ended || session.ending;
       const callerSpokeMeanwhile = session.turnDuringTools;
       session.turnDuringTools = false;
       if (!session.closed) {
@@ -2685,7 +2748,7 @@ export class RealtimeVoiceGateway {
         // The read-back is spoken word for word from the backend's summary:
         // it is what the caller is confirming, so the model may not rephrase it.
         const readBackLine =
-          latestState && !ended && latestState.nextAction === 'CONFIRM_DETAILS' && latestState.readBack
+          latestState && !closing && latestState.nextAction === 'CONFIRM_DETAILS' && latestState.readBack
             ? exactLineInstructions(renderReadBack(latestState.readBack))
             : undefined;
         const readBack = readBackLine ? this.rightNow(session, { instructions: readBackLine, toolChoice: 'none', reason: 'read-back' }) : undefined;
@@ -2699,7 +2762,7 @@ export class RealtimeVoiceGateway {
         // the vehicle?"). Their answer starts the next turn, under the fresh
         // plan. Safety advice and the read-back are never left for later, and
         // a caller who spoke while the tools ran is answered.
-        const question = !ended && !readBack && !callerSpokeMeanwhile ? questionWithSave(alreadySaid, latestState, session.activePlan) : null;
+        const question = !closing && !readBack && !callerSpokeMeanwhile ? questionWithSave(alreadySaid, latestState, session.activePlan) : null;
         // A stray question the caller has heard to the end is theirs to
         // answer: stopping it now stops nothing, and another after it is two in a row.
         const heardOut =
@@ -2730,10 +2793,11 @@ export class RealtimeVoiceGateway {
           ...(acked ? { acked: true } : {}),
           ...(words ? { callerJustSaid: words } : {}),
         };
-        const note = latestState && !ended ? buildActionNote(latestState, noteOptions) : undefined;
+        const note = latestState && !closing ? buildActionNote(latestState, noteOptions) : undefined;
         if (note && latestState) session.pinned = { state: latestState, options: noteOptions, turn: session.callerTurn };
-        // The reply to a tool that ended the call is the goodbye, unless it has been asked for already.
-        const asked = ended
+        // The reply to a tool that ended the call, or whose results came back
+        // once it was ending, is the goodbye, unless it has been asked for already.
+        const asked = closing
           ? session.goodbyeRequested
             ? null
             : goodbyeLine
@@ -2763,7 +2827,7 @@ export class RealtimeVoiceGateway {
           });
         }
         if (request) {
-          const oneOff = ended ? goodbyeLine : readBackLine;
+          const oneOff = closing ? goodbyeLine : readBackLine;
           const noSecondAck = !oneOff && request.instructions ? NO_SECOND_ACK_INSTRUCTIONS : undefined;
           this.logEvent(session, CallEventType.REPLY_REQUESTED, {
             reason: request.reason ?? 'tool-results',
@@ -3084,6 +3148,13 @@ export class RealtimeVoiceGateway {
   /**
    * Stops everything not yet heard: the response being generated, Twilio's
    * buffer, and the model's memory of the unheard part.
+   *
+   * `only`: that one item is given up and nothing else (a live check on a
+   * reply's words). Twilio cannot be cleared of one item alone: what it held
+   * of the other lines, the rest of a filler or of the reply before, goes
+   * with it. The playback machine sends that again behind the clear, so the
+   * caller hears those lines out and they are not counted as heard on the
+   * strength of marks Twilio echoes for audio it threw away.
    */
   private stopSpeaking(session: RealtimeCallSession, reason: StopReason, only?: string): ReplySettledEffect[] {
     if (session.responding) session.conversation?.cancelResponse();
@@ -3123,7 +3194,21 @@ export class RealtimeVoiceGateway {
       attempt,
     });
 
-    // First time, the model recovers in its own words. After that, a fixed line.
+    // A model that cannot say even the fixed line would be stopped and asked
+    // again for as long as the caller stayed. Past a few stops on one caller
+    // turn nothing more is asked of it: the call ends as a technical failure,
+    // so the caller is apologised to and the towing team gets a callback.
+    session.guardrailStopsThisTurn += 1;
+    if (session.guardrailStopsThisTurn > GUARDRAIL_STOPS_PER_TURN) {
+      this.fail(session, `${session.guardrailStopsThisTurn} replies on one caller turn were stopped for breaking a rule`);
+      return true;
+    }
+
+    // First time, the model recovers in its own words. After that, a fixed
+    // line, every time: the stops are counted over the whole call, and there
+    // was no branch for a third. On a simulated call the third reply to name
+    // a price was stopped and nothing was asked for in its place; the caller
+    // heard "That'll" and then nothing, until the check-in seven seconds on.
     // A goodbye that broke a rule is still the goodbye when it is said again.
     const suffix = session.ending ? '-goodbye' : '';
     if (violations[0]!.code === 'self_talk' && attempt <= 2) {
@@ -3133,7 +3218,7 @@ export class RealtimeVoiceGateway {
     } else if (attempt === 1) {
       this.note(session, 'guardrail_recovery', guardrailRecoveryInstructions(violations[0]!.detail, heard));
       this.request(session, { reason: `guardrail-recovery${suffix}` });
-    } else if (attempt === 2) {
+    } else {
       this.respond(session, {
         instructions: exactLineInstructions(SAFE_FALLBACK_LINE),
         toolChoice: 'none',
@@ -3233,12 +3318,23 @@ export class RealtimeVoiceGateway {
     const result = await this.enqueue(session, () =>
       session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'silence' }),
     );
-    if (!result || session.closed) return;
+    if (session.closed) return;
     // The caller spoke up while the silence was being counted: a check-in now
     // would land on top of their words, or just after the reply to them.
     if (session.callerTurn !== turnBefore || session.hold || session.responding || session.replyOwed || isPlaying(session.playback)) return;
 
-    if (result.ended) {
+    // A silence the backend could not count is a silence all the same. This
+    // used to return on the failure, with the timer fired and nothing to arm
+    // it again: on a simulated call the line stayed open with nothing said
+    // for half a minute, until the caller gave up. The caller is checked on
+    // as they would have been, and the tenant's limit on silences in a row
+    // is kept by the count made here, so the call still ends if they stay
+    // silent. The backend's own count decides whenever it answers.
+    session.silences += 1;
+    const ended = result ? result.ended : session.silences >= session.maxSilences;
+    if (!result) this.logger.error(`Call ${callId}: silence ${session.silences} in a row could not be counted by the backend; ${ended ? 'ending the call' : 'checking on the caller'} all the same.`);
+
+    if (ended) {
       this.beginEnding(socket, session);
       this.respond(session, { instructions: SILENCE_GOODBYE_INSTRUCTIONS, toolChoice: 'none', reason: 'silence-goodbye' });
     } else {

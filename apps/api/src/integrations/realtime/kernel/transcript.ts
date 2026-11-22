@@ -115,15 +115,16 @@
  *    records a `timeout`, and replaces the words in `callerText` with null.
  *  - A receptionist line has no time limit: one that never settles holds
  *    every later line until the call ends.
- *  - `inLatinScript` also tidies spacing and leading punctuation, so a line
- *    it only tidies ("Okay  then") is recorded as written in another script.
+ *
+ * One that was kept at first has since been put right: a line `inLatinScript`
+ * only tidied ("Okay  then") was recorded as written in another script.
  */
 
 import { CallEventType } from '@towai/shared';
 
 import type { Topic } from '../../../conversation/next-action';
 import { questionsIn } from '../../../conversation/response-check';
-import { inLatinScript, isAskingForTime } from '../caller-words';
+import { hasOtherScript, inLatinScript, isAskingForTime } from '../caller-words';
 import { heardPortion, type StopReason } from './playback';
 
 /** Why a receptionist line was stopped before it finished playing, as the playback ledger has it. */
@@ -495,16 +496,22 @@ function resolveLine(state: TranscriptState, key: string, given: string | null, 
     // What the transcriber wrote in another script is not what was said:
     // quoted to the model, it was saved as a location on a real call.
     const latin = text ? inLatinScript(text) : text;
-    const otherScript = Boolean(text) && latin !== text;
-    if (text && otherScript) {
-      effects.push(dropped({ reason: 'script', text, kept: latin ?? '', ...turn }));
-      text = latin;
-    }
+    // Recorded as another script only when something of another script was
+    // taken out. `inLatinScript` also tidies spacing and the punctuation in
+    // front of a line, and any difference from what it was given used to
+    // count: on a simulated call "- It's a  Honda Civic.", every letter of
+    // it Latin, went on the trail as written in another script. The tidied
+    // line is still the one passed on.
+    const otherScript = text ? hasOtherScript(text) : false;
+    if (text && otherScript) effects.push(dropped({ reason: 'script', text, kept: latin ?? '', ...turn }));
+    // Written, with not a letter or a digit in it ("..."): a line with no words, and recorded with what was written.
+    const noWords = text && !latin && !otherScript ? { text } : {};
+    text = latin;
     if (text && how.echo) {
       effects.push(dropped({ reason: 'echo', text, ...turn }));
       text = null;
     } else if (!text && !otherScript) {
-      effects.push(dropped({ reason: how.drop ?? 'failed', ...turn }));
+      effects.push(dropped({ reason: how.drop ?? 'failed', ...noWords, ...turn }));
     }
     callerText = { ...callerText, [key]: text };
     if (how.announce) effects.push({ type: 'caller.words', key, text, ...turn });

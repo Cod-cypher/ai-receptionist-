@@ -1306,19 +1306,83 @@ describe('purity', () => {
   });
 });
 
-describe('kept as the gateway has it', () => {
-  it('a stop of one item clears all of Twilio but forgets no marks: a filler ahead of it is then counted as heard', () => {
+describe('what the stop of one reply cuts off of the others', () => {
+  // Was kept as the gateway had it: the stop cleared all of Twilio and forgot
+  // no marks, so a filler ahead of the reply, thrown away with it, was
+  // counted as heard to the end when Twilio echoed its marks.
+  it('is not counted as heard when Twilio echoes its marks, and is sent again from where the caller heard it to', () => {
     const call = new Call();
     call.filler();
+    call.play(1); // the caller has heard its first 100 ms
     call.begin();
     call.words('a1', 'A tow is about $80');
     call.audio('a1');
-    call.stop('guardrail', 'a1');
-    expect(call.item('filler-1').stopped).toBeNull();
-    // Twilio threw the filler away with the reply, and echoes its marks all the same.
-    expect(of(call.play(), 'reply.settled')).toEqual([expect.objectContaining({ key: 'filler-1', stopped: null, heardMs: 200 })]);
+    const before = call.marksSent.length;
+
+    const effects = call.stop('guardrail', 'a1');
+    // The reply is stopped, Twilio is cleared, and the rest of the filler follows the clear.
+    expect(effects.slice(0, 2)).toEqual([{ type: 'model.truncate', key: 'a1', audioEndMs: 0 }, { type: 'audio.clear' }]);
+    expect(of(effects, 'reply.settled')).toEqual([expect.objectContaining({ key: 'a1', stopped: 'guardrail', heardMs: 0 })]);
+    expect(of(effects, 'audio.send')).toEqual(frames('filler-1', 800, 1600));
+    expect(of(effects, 'mark.send')).toEqual([{ type: 'mark.send', name: `p${before + 1}`, key: 'filler-1', bytes: 1600 }]);
+    expect(call.item('filler-1')).toMatchObject({ stopped: null, settled: false, bytesPlayed: 800, bytesSent: 1600 });
+    expect(call.playing).toBe(true);
+
+    // Twilio echoes the marks of what it threw away: the filler's second, and the reply's. Neither counts.
+    expect(call.play(before - 1)).toEqual([]);
+    expect(call.item('filler-1').bytesPlayed).toBe(800);
+    // The mark of what was sent again does: the filler has now been heard to its end.
+    expect(of(call.play(), 'reply.settled')).toEqual([expect.objectContaining({ key: 'filler-1', stopped: null, heardMs: 200, audioMs: 200 })]);
+    expect(call.playing).toBe(false);
   });
 
+  it('is the rest of the reply before, as much as of a filler, and no turn is taken to have been waiting for it', () => {
+    const call = new Call();
+    call.say('a1', 'If you are in danger, call 911 right now.', { chunks: 3 });
+    call.play(2);
+    // The caller's turn ends, and the reply to it names a price before any of its audio has come.
+    call.turnEndedAt = call.now;
+    call.lastSoundAt = call.now - 300;
+    call.begin();
+    const effects = call.words('a2', 'That will be $95');
+    expect(types(effects)).toEqual(['reply.expected', 'words.check']);
+
+    const stopped = call.stop('guardrail', 'a2');
+    expect(of(stopped, 'audio.send')).toEqual(frames('a1', 1600, 4800));
+    // Old audio: the turn is still waiting for its reply.
+    expect(of(stopped, 'timing.replyReached')).toEqual([]);
+    expect(call.turnEndedAt).not.toBeNull();
+    expect(call.item('a1').wait).toBeUndefined();
+
+    call.play();
+    expect(call.item('a1')).toMatchObject({ stopped: null, settled: true, bytesPlayed: 4800 });
+  });
+
+  it('waits for the end of the hold when playback is paused for the caller\'s speech', () => {
+    const call = new Call();
+    call.say('a1', 'Where exactly on I-95 are you?', { chunks: 2 });
+    call.play(1);
+    call.pause();
+    call.begin();
+    call.words('a2', 'A tow is about $80');
+
+    // Nothing is sent while the caller is speaking: the pause has wound the question back already.
+    expect(types(call.stop('guardrail', 'a2'))).toEqual(['model.truncate', 'audio.clear', 'audio.forget', 'reply.settled']);
+    expect(of(call.resume(), 'audio.send')).toEqual(frames('a1', 800, 3200));
+  });
+
+  it('sends nothing again when nothing else was waiting to be played', () => {
+    const call = new Call();
+    call.say('a1', 'Where is the vehicle?');
+    call.play();
+    call.begin();
+    call.words('a2', 'A tow is about $80');
+    call.audio('a2');
+    expect(types(call.stop('guardrail', 'a2'))).toEqual(['model.truncate', 'audio.clear', 'audio.forget', 'reply.settled']);
+  });
+});
+
+describe('kept as the gateway has it', () => {
   it('a stop that finds nothing to stop still clears Twilio', () => {
     const call = new Call();
     call.say('a1', 'Where is the vehicle?');
@@ -1474,10 +1538,13 @@ class GatewayPlayback {
     this.sendAudio(item, from, bytes, now);
   }
 
-  /** `from`: where in the item the audio handed to sendAudio begins, which the gateway holds as a buffer. */
-  private sendAudio(item: GatewayItem, from: number, length: number, now: number): void {
+  /**
+   * `from`: where in the item the audio handed to sendAudio begins, which the gateway holds as a buffer.
+   * `again`: audio a stop of another item threw out of Twilio, sent a second time: no turn was waiting for it.
+   */
+  private sendAudio(item: GatewayItem, from: number, length: number, now: number, again = false): void {
     if (length === 0) return;
-    if (!item.synthetic && this.turnEndedAt !== null) {
+    if (!item.synthetic && this.turnEndedAt !== null && !again) {
       const afterTurnMs = now - this.turnEndedAt;
       item.wait = { afterTurnMs };
       if (this.lastSoundAt !== null) {
@@ -1590,7 +1657,15 @@ class GatewayPlayback {
     this.out.push(`resumed ${Math.round(resumedMs)}`);
   }
 
-  stopSpeaking(reason: StopReason, only?: string): void {
+  /**
+   * Not as the gateway had it, on purpose. Its stop of one item cleared
+   * Twilio and left the marks and the other items as they were, so what the
+   * clear threw away of them was counted as heard when its marks came back.
+   * This is that method with what was decided in its place: the marks are
+   * forgotten, as in pausePlayback, and the other items are wound back and
+   * sent again from where the caller heard them to, unless playback is held.
+   */
+  stopSpeaking(reason: StopReason, only?: string, now = 0): void {
     const stopped: GatewayItem[] = [];
     const candidates = only !== undefined ? [this.items.get(only)].filter((item): item is GatewayItem => Boolean(item)) : [...this.items.values()];
     for (const item of candidates) {
@@ -1602,7 +1677,16 @@ class GatewayPlayback {
     this.out.push('clear');
     for (const item of stopped) this.settleItem(item);
     // An interruption: endHold has already set `session.hold = null`.
-    if (only === undefined) this.held = false;
+    if (only === undefined) {
+      this.held = false;
+      return;
+    }
+    this.marks.clear();
+    for (const item of this.items.values()) {
+      if (item.stopped || item.settled || item.bytesSent === item.bytesPlayed) continue;
+      item.bytesSent = item.bytesPlayed;
+      if (!this.held) this.sendAudio(item, item.bytesSent, item.bytesReceived - item.bytesSent, now, true);
+    }
   }
 
   private settleItem(item: GatewayItem): void {
@@ -1938,7 +2022,7 @@ function madeUpCall(seed: number, length: number) {
       const all = [...keys, 'filler-1', 'greeting', 'no-such-item'];
       const only = pick(all);
       const reason = pick(['guardrail', 'redirected'] as const);
-      both({ type: 'stop', reason, only }, () => gateway.stopSpeaking(reason, only));
+      both({ type: 'stop', reason, only }, () => gateway.stopSpeaking(reason, only, call.now));
     } else if (roll < 0.93) {
       if (openResponses.length > 0) {
         const id = pick(openResponses);

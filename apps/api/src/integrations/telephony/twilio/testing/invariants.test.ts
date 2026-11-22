@@ -764,6 +764,53 @@ describe('nothing after a stop', () => {
     expect(nothingAfterAStop(interrupted().entries)).toEqual([]);
   });
 
+  /** A question is half heard when the model starts a second reply by itself, which is stopped two words in: the clear takes the rest of the question with it. */
+  function stoppedBehindAQuestion(): Journal {
+    const j = greeted();
+    const [m1, m2] = replyUnderWay(j) as [string, string, string, string];
+    j.wait(500).played(m1);
+    j.wait(500).played(m2);
+    j.started('r2', undefined);
+    j.wait(50).says('a2', "That'll be about $95");
+    j.out('model', 'cancelResponse', { keepQueued: false });
+    j.out('model', 'truncate', { itemId: 'a2', audioEndMs: 0 });
+    j.clear();
+    return j;
+  }
+
+  it('lets the lines a stop of one reply cut off be sent again, when the trail records that reply as stopped by a live check', () => {
+    for (const stopped of ['guardrail', 'redirected']) {
+      const j = stoppedBehindAQuestion();
+      // The other half of the question, sent again behind the clear.
+      const rest = j.send('a1', 8_000);
+      j.event('AI_RESPONSE', { text: "That'll be about $95", stopped, heard: '', inReplyTo: 'not requested', turn: 1 });
+      j.wait(1_000).played(rest);
+      expect(nothingAfterAStop(j.entries), stopped).toEqual([]);
+    }
+  });
+
+  it('still catches old audio coming back after a clear when the only stop on record is an interruption, or none is', () => {
+    const cutOff = stoppedBehindAQuestion();
+    cutOff.send('a1', 8_000);
+    cutOff.event('AI_RESPONSE', { text: "That'll be about $95", stopped: 'interrupted', heard: '', inReplyTo: 'not requested', turn: 1 });
+    expect(nothingAfterAStop(cutOff.entries).map((found) => found.message)).toEqual([
+      'audio of reply item a1 came back after the line was cleared, and no decision to carry on is in the trail',
+    ]);
+
+    const unrecorded = stoppedBehindAQuestion();
+    unrecorded.send('a1', 8_000);
+    expect(nothingAfterAStop(unrecorded.entries)).toHaveLength(1);
+  });
+
+  it('never lets the stopped reply itself come back, whatever the trail records', () => {
+    const j = stoppedBehindAQuestion();
+    j.send('a1', 8_000);
+    j.event('AI_RESPONSE', { text: "That'll be about $95", stopped: 'guardrail', heard: '', inReplyTo: 'not requested', turn: 1 });
+    j.audio('a2', 4_000);
+    j.send('a2', 4_000);
+    expect(nothingAfterAStop(j.entries).map((found) => found.message)).toEqual(['audio of reply item a2 was sent after it was stopped']);
+  });
+
   it('catches a filler sent again after the trail recorded it as cut off', () => {
     const j = greeted();
     j.wait(1_000).turn('c1');

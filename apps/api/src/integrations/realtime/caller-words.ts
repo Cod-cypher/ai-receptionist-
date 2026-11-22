@@ -85,6 +85,20 @@ export function inLatinScript(text: string): string | null {
   return /[\p{L}\p{N}]/u.test(kept) ? kept : null;
 }
 
+/** One letter or mark of any script but the Latin one: what OTHER_SCRIPT takes out, looked for once. */
+const ANY_OTHER_SCRIPT = /(?!\p{Script=Latin})[\p{L}\p{M}]/u;
+
+/**
+ * Whether anything in a line is written in another script. `inLatinScript`
+ * also tidies a line's spacing and the punctuation in front of it, so a line
+ * that comes back from it changed is not, for that, a line it took anything
+ * out of: "Okay  then" with two spaces was recorded as written in another
+ * script.
+ */
+export function hasOtherScript(text: string): boolean {
+  return ANY_OTHER_SCRIPT.test(text);
+}
+
 /**
  * "Um", "uh", "hmm": a sound of thinking with no word in it. The caller has
  * not finished and has asked nothing; the turn detector ends their turn on

@@ -533,17 +533,29 @@ export const noDeadAir: Rule = (entries, options = {}) => {
 /**
  * What the receptionist was stopped from saying stays unsaid, and after the
  * line is cleared the only old audio that comes back is a paused reply
- * carrying on.
+ * carrying on, or the lines a stop of one reply cut off with it.
  *
  * In journal terms:
  *  (a) After `model truncate { itemId }` (the gateway stopping a reply: an
  *      interruption, a guardrail, a redirect), no `twilio media` is sent for
  *      that item.
  *  (b) After a `twilio clear`, audio of an item that had audio sent before
- *      the clear follows only as a resume: for each such clear the trail has
- *      a HOLD_RESUMED of its own (one that paused, not `playedThrough`),
- *      written after the clear. Checked on a whole journal only, since the
+ *      the clear follows only where something decided it should: for each
+ *      such clear the trail has a decision of its own, written after the
+ *      clear. Either a HOLD_RESUMED (one that paused, not `playedThrough`):
+ *      a resume. Or the record of one reply stopped by a live check
+ *      (AI_RESPONSE with `stopped` "guardrail" or "redirected"): the clear
+ *      that takes that reply out of Twilio takes out what Twilio held of
+ *      every other line too, and the gateway sends those again from where
+ *      the caller heard them to. Checked on a whole journal only, since the
  *      trail is written through the queue.
+ *
+ *      The second was not allowed at first, and the rule was wrong to hold
+ *      the gateway to that: the gateway then sent nothing again, and counted
+ *      what the clear had thrown away as heard (`heard-in-full` found the
+ *      safety line cut at a third and recorded as said). The stopped reply
+ *      itself is still held to (a), and an interruption, which stops
+ *      everything, leaves no such record and lets nothing come back.
  *  (c) After the trail records a recorded line as stopped (AI_RESPONSE with
  *      `stopped`, for the nth filler or the greeting), no audio is sent for it.
  *
@@ -554,6 +566,9 @@ export const noDeadAir: Rule = (entries, options = {}) => {
  * trail entry on and not from the clear. A `clear` that named what it
  * stopped (`{ stopped: [itemId] }`, empty for a pause) would close that.
  */
+/** Why a line is recorded as stopped when a live check stopped that one reply and nothing else (`stopSpeaking` with `only`). */
+const STOPPED_ALONE = ['guardrail', 'redirected'];
+
 export const nothingAfterAStop: Rule = (entries, options = {}) => {
   const reading = read(entries);
   const found: Violation[] = [];
@@ -603,7 +618,13 @@ export const nothingAfterAStop: Rule = (entries, options = {}) => {
   }
 
   if (options.complete !== false) {
-    const decisions = reading.trail.filter((event) => event.type === 'HOLD_RESUMED' && event.payload.playedThrough !== true).map((event) => event.entry);
+    const decisions = reading.trail
+      .filter(
+        (event) =>
+          (event.type === 'HOLD_RESUMED' && event.payload.playedThrough !== true) ||
+          (event.type === 'AI_RESPONSE' && STOPPED_ALONE.includes(text(event.payload.stopped) ?? '')),
+      )
+      .map((event) => event.entry);
     let next = 0;
     for (const resume of resumes) {
       while (next < decisions.length && decisions[next]!.seq < resume.clear.seq) next += 1;

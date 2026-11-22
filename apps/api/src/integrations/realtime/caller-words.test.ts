@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { type CallerWordsKind, NEEDS_REPLY, type YesNo, answersQuestion, classifyCallerWords, inLatinScript, isBackchannel, isHesitation, readYesNo } from './caller-words';
+import { type CallerWordsKind, NEEDS_REPLY, type YesNo, answersQuestion, classifyCallerWords, hasOtherScript, inLatinScript, isBackchannel, isHesitation, readYesNo } from './caller-words';
 
 describe('inLatinScript', () => {
   it('takes out what the transcriber wrote in another script, and keeps the rest', () => {
@@ -15,6 +15,28 @@ describe('inLatinScript', () => {
     for (const said of ["It's José, I'm at 3114 Holloway Street.", 'Yes.', 'I-95, mile marker 118!', 'Señora Muñoz — café on 5th']) {
       expect(inLatinScript(said), said).toBe(said);
     }
+  });
+});
+
+describe('hasOtherScript', () => {
+  it('is true only when something in the line is written in another script', () => {
+    for (const said of ['5522 ہائی وے', 'السلام علیکم', 'I am on 高速 near exit 12.', 'Привет, exit 42']) {
+      expect(hasOtherScript(said), said).toBe(true);
+    }
+  });
+
+  it('is false for a line inLatinScript only tidies: its spacing, the punctuation in front of it', () => {
+    for (const said of ['Okay  then', "- It's a  Honda Civic.", ' Yes. ', '...', "It's José, I'm at 3114 Holloway Street.", 'I-95, mile marker 118!']) {
+      expect(hasOtherScript(said), said).toBe(false);
+    }
+    // Tidied all the same.
+    expect(inLatinScript('Okay  then')).toBe('Okay then');
+    expect(inLatinScript("- It's a  Honda Civic.")).toBe("It's a Honda Civic.");
+  });
+
+  it('gives the same answer each time it is asked', () => {
+    // A pattern that remembers where it last matched would answer every other time.
+    expect([hasOtherScript('5522 ہائی وے'), hasOtherScript('5522 ہائی وے'), hasOtherScript('5522 ہائی وے')]).toEqual([true, true, true]);
   });
 });
 

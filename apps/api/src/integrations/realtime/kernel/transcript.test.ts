@@ -496,13 +496,45 @@ describe('late and repeated transcriptions, kept as the gateway has them', () =>
     expect(written(shell.send({ type: 'teardown' }))).toEqual(['caller: I need a tow', 'caller: Exit 12.']);
   });
 
-  it('records a line whose spacing was only tidied as written in another script', () => {
+});
+
+describe('a line that is only tidied', () => {
+  it('is not recorded as written in another script, and is passed on tidied', () => {
+    // Was kept as the gateway had it: any difference from what `inLatinScript`
+    // gave back counted as another script, and it also tidies spacing and
+    // the punctuation in front of a line.
     const shell = greeted();
     shell.send(turn('c1', 1));
-    const effects = shell.send(words('c1', 'Okay  then'));
+    const spaced = shell.send(words('c1', 'Okay  then'));
+    expect(dropped(spaced)).toEqual([]);
+    expect(spaced).toContainEqual({ type: 'caller.words', key: 'c1', text: 'Okay then', turn: 1 });
+    expect(written(spaced)).toEqual(['caller: Okay then']);
 
-    expect(dropped(effects)).toEqual([{ speaker: 'customer', reason: 'script', text: 'Okay  then', kept: 'Okay then', turn: 1 }]);
-    expect(written(effects)).toEqual(['caller: Okay then']);
+    shell.send(turn('c2', 2));
+    const dashed = shell.send(words('c2', "- It's a  Honda Civic."));
+    expect(dropped(dashed)).toEqual([]);
+    expect(written(dashed)).toEqual(["caller: It's a Honda Civic."]);
+    expect(callerWords(shell.state, 'c2')).toBe("It's a Honda Civic.");
+  });
+
+  it('is still recorded when something in another script was taken out of it as well', () => {
+    const shell = greeted();
+    shell.send(turn('c1', 1));
+    const effects = shell.send(words('c1', '- 5522  ہائی وے'));
+
+    expect(dropped(effects)).toEqual([{ speaker: 'customer', reason: 'script', text: '- 5522  ہائی وے', kept: '5522', turn: 1 }]);
+    expect(written(effects)).toEqual(['caller: 5522']);
+  });
+
+  it('is a line with no words when nothing but punctuation was written, recorded with what was written and not as another script', () => {
+    const shell = greeted();
+    shell.send(turn('c1', 1));
+    const effects = shell.send(words('c1', '...'));
+
+    expect(dropped(effects)).toEqual([{ speaker: 'customer', reason: 'failed', text: '...', turn: 1 }]);
+    expect(effects).toContainEqual({ type: 'caller.words', key: 'c1', text: null, turn: 1 });
+    expect(written(effects)).toEqual([]);
+    expect(transcribed(shell.state, 'c1')).toBe(true);
   });
 });
 

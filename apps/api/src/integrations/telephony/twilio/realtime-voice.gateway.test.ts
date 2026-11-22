@@ -15,6 +15,7 @@ import { alreadySaidNote } from '../../realtime/openai-realtime-conversation';
 import {
   BARGE_IN_VOICED_MS,
   FILLER_AFTER_REQUEST_MS,
+  GUARDRAIL_STOPS_PER_TURN,
   HOLD_RESUME_SILENCE_MS,
   PATIENT_NO_INPUT_MS,
   PLAY_THROUGH_VOICED_MS,
@@ -850,6 +851,21 @@ describe('what the transcript records', () => {
     const dropped = callSession.logCallEvent.mock.calls.filter(([, , type]) => type === CallEventType.TRANSCRIPT_DROPPED).map(([, , , p]) => p);
     expect(dropped).toEqual([expect.objectContaining({ reason: 'script', kept: '5522' }), expect.objectContaining({ reason: 'script', kept: '' })]);
   });
+
+  it('does not record a line as written in another script when it was only tidied', async () => {
+    // A simulated call: "- It's a  Honda Civic.", a dash in front and two
+    // spaces in it, every letter Latin, went on the trail as another script.
+    connect({ wordsWaitMs: 500 });
+    await greeted();
+    await callerTurn('c1', MIKE);
+    model.callbacks.onCallerTranscript('c1', "- It's a  Honda Civic.");
+    await settle();
+
+    expect(callSession.logCallEvent).not.toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.TRANSCRIPT_DROPPED, expect.anything());
+    // Passed on tidied, as before: to the model and to the transcript.
+    expect(model.lastNote()).toContain('THE CALLER JUST SAID: "It\'s a Honda Civic."');
+    expect(order).toEqual(["caller: It's a Honda Civic."]);
+  });
 });
 
 describe('tools', () => {
@@ -1466,6 +1482,99 @@ describe('guardrails on live speech', () => {
     );
   });
 
+  it('ask for the fixed line again when a third reply is stopped, and for every one after it', async () => {
+    // A simulated call: the model named a price on three turns. The third
+    // stop asked for nothing in its place, and the caller heard "That'll"
+    // and then silence, until "Still there?" seven seconds on.
+    await greeted();
+    model.say('a1', 'A tow is about $80', { finish: false });
+    await callerTurn('c1', MIKE);
+    model.say('a2', 'We have a truck available near you', { finish: false });
+    await callerTurn('c2', MIKE);
+    model.requestResponse.mockClear();
+
+    model.say('a3', 'A driver will be there in 20 minutes', { finish: false });
+    await settle();
+    expect(callSession.logCallEvent).toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.GUARDRAIL_TRIPPED, expect.objectContaining({ attempt: 3 }));
+    expect(model.requestResponse).toHaveBeenCalledTimes(1);
+    expect(model.lastRequest()).toEqual(
+      expect.objectContaining({ reason: 'guardrail-fallback', toolChoice: 'none', instructions: expect.stringContaining(SAFE_FALLBACK_LINE) }),
+    );
+
+    await callerTurn('c3', MIKE);
+    model.requestResponse.mockClear();
+    model.say('a4', 'That will be $95 for the tow', { finish: false });
+    await settle();
+    expect(model.requestResponse).toHaveBeenCalledTimes(1);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'guardrail-fallback', instructions: expect.stringContaining(SAFE_FALLBACK_LINE) }));
+    expect(socket.closed).toBe(false);
+  });
+
+  it('end the call as a technical failure when the model is stopped more than three times on one caller turn', async () => {
+    // A model that cannot say even the fixed line would otherwise be stopped
+    // and asked again for as long as the caller stayed on the line.
+    await greeted();
+    await callerTurn('c1', MIKE);
+    for (let i = 1; i <= GUARDRAIL_STOPS_PER_TURN; i += 1) model.say(`a${i}`, 'A tow is about $80', { finish: false });
+    await settle();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'guardrail-fallback' }));
+    expect(socket.closed).toBe(false);
+    model.requestResponse.mockClear();
+
+    model.say('a4', 'A tow is about $80', { finish: false });
+    await settle();
+
+    // Stopped like the others, and nothing more is asked of the model.
+    expect(model.truncate).toHaveBeenCalledWith('a4', 0);
+    expect(model.requestResponse).not.toHaveBeenCalled();
+    expect(callSession.logCallEvent).toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.PROVIDER_ERROR, expect.objectContaining({ stage: 'fatal' }));
+    expect(socket.closed).toBe(true);
+    expect(callSession.handleEvent).toHaveBeenCalledWith(
+      'biz-1',
+      'call-1',
+      { kind: 'PROVIDER_ERROR', message: expect.stringContaining('stopped for breaking a rule') },
+      expect.objectContaining({ phrase: false, trace: expect.objectContaining({ endedBy: 'failure' }) }),
+    );
+  });
+
+  it('send the rest of a question again when stopping the reply behind it cleared the line, and count none of what was cleared as heard', async () => {
+    // A simulated call: a question was still playing when the model started
+    // another reply by itself, which named a price. Stopping that reply
+    // cleared everything Twilio held, the rest of the question too; Twilio
+    // sent the question's marks back, each was counted as audio played, and
+    // the question was recorded and written to the transcript as said in full.
+    await greeted();
+    await callerTurn('c1', MIKE);
+    model.callbacks.onCallerTranscript('c1', 'I need a tow');
+    model.say('a1', 'Where exactly on I-95 are you?', { chunks: 3 });
+    socket.play(2); // the caller has heard 200 ms of its 600
+    await settle();
+    const framesBefore = socket.count('media');
+    const said = () => callSession.logCallEvent.mock.calls.filter(([, , type, p]) => type === CallEventType.AI_RESPONSE && p.text === 'Where exactly on I-95 are you?').map(([, , , p]) => p);
+
+    model.say('a2', 'A tow is about $80', { finish: false });
+    await settle();
+    expect(model.truncate).toHaveBeenCalledWith('a2', 0);
+    expect(socket.count('clear')).toBe(1);
+    // The other 400 ms of the question, twenty frames of it, sent again behind the clear; nothing of the stopped reply.
+    expect(socket.count('media')).toBe(framesBefore + 20);
+    const sinceClear = socket.sent.slice(socket.sent.findIndex((message) => message.event === 'clear') + 1);
+    expect(sinceClear.filter((message) => message.event === 'media')).toHaveLength(20);
+
+    // Twilio echoes the four marks of the audio it threw away. That audio was not heard.
+    socket.play(4);
+    await settle();
+    expect(said()).toEqual([]);
+    expect(order).toEqual(['caller: I need a tow']);
+
+    // Then the marks of what was sent again: now the caller has heard the question to its end.
+    socket.play();
+    await settle();
+    expect(said()).toEqual([expect.objectContaining({ stopped: null, heardMs: 600, audioMs: 600 })]);
+    // In speaking order: the question, and behind it the reply that was stopped.
+    expect(order).toEqual(['caller: I need a tow', 'ai: Where exactly on I-95 are you?', 'ai: A tow is about $80 [stopped]']);
+  });
+
   it('stop the model thinking aloud, and tell it again rather than play the fixed line', async () => {
     await greeted();
     // Location settled, movability known: before, this was stopped as a movability question.
@@ -2014,6 +2123,41 @@ describe('a reply that is owed', () => {
     );
   });
 
+  it('is asked for again with the greeting\'s own words when it is the greeting that failed', async () => {
+    // A simulated call: the greeting failed and was asked for again as a
+    // bare `retry`. Nothing had told the model what the greeting was but the
+    // instructions of the request that failed, so it made one up.
+    await startCall();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'greeting' }));
+    model.callbacks.onResponseStarted('g1', true, 'greeting');
+    model.callbacks.onResponseDone({ id: 'g1', status: 'failed', toolCalls: [], failure: 'server_error: try again' });
+    vi.advanceTimersByTime(1_600);
+    await settle();
+
+    expect(model.requestResponse).toHaveBeenCalledTimes(2);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'retry', toolChoice: 'none' }));
+    expect(model.lastRequest()?.instructions).toContain(greetingInstructions(GREETING));
+
+    // Said this time, it is the greeting: the voice webhook recorded it, and it is not written again.
+    model.say('greet', GREETING);
+    socket.play();
+    await settle();
+    expect(callSession.appendAiTranscriptLine).not.toHaveBeenCalled();
+  });
+
+  it('is asked for again as any other reply when the caller has spoken since the greeting failed', async () => {
+    await startCall();
+    model.callbacks.onResponseStarted('g1', true, 'greeting');
+    model.callbacks.onResponseDone({ id: 'g1', status: 'failed', toolCalls: [], failure: 'server_error: try again' });
+    // They speak before the retry is due, and the backend is slow with the state for their turn.
+    callSession.applyIntakeOperation.mockReturnValueOnce(deferred<unknown>().promise);
+    model.callbacks.onCallerTurn('c1');
+    vi.advanceTimersByTime(1_600);
+    await settle();
+
+    expect(model.lastRequest()).toEqual({ reason: 'retry', tag: expect.any(String) });
+  });
+
   it('is dropped unheard if it only arrives once the call is ending, and the goodbye is what closes the line', async () => {
     await greeted();
     await callerTurn('c1', MIKE); // the reply to this is asked for, and stalls
@@ -2093,6 +2237,65 @@ describe('silence', () => {
     expect(socket.closed).toBe(true);
   });
 
+  it('still checks on a quiet caller when the backend fails to count the silence, and ends the call if they stay silent', async () => {
+    // A simulated call: counting the silence failed, the check returned with
+    // its timer fired and nothing to arm it again, and the line stayed open
+    // with nothing said until the caller gave up, half a minute later.
+    await greeted();
+    callSession.applyIntakeOperation.mockRejectedValue(new Error('the database did not answer'));
+
+    vi.advanceTimersByTime(7_100);
+    await settle();
+    expect(callSession.applyIntakeOperation).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'silence' });
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'silence-check', toolChoice: 'none' }));
+    expect(model.lastRequest()?.instructions).toContain(exactLineInstructions(SILENCE_CHECK_LINE));
+
+    // Still nothing from them, and still no count from the backend: the
+    // tenant's limit of two silences in a row is kept all the same.
+    model.say('check', SILENCE_CHECK_LINE);
+    socket.play();
+    await settle();
+    vi.advanceTimersByTime(7_100);
+    await settle();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'silence-goodbye', toolChoice: 'none' }));
+    expect(model.lastRequest()?.instructions).toContain(SILENCE_GOODBYE_INSTRUCTIONS);
+
+    model.say('bye', 'The towing team will contact you. Goodbye.');
+    socket.play();
+    await settle();
+    expect(socket.closed).toBe(true);
+  });
+
+  it('leaves the count to the backend again once it answers, and starts its own afresh when the caller speaks', async () => {
+    await greeted();
+    callSession.applyIntakeOperation.mockRejectedValueOnce(new Error('the database did not answer'));
+
+    vi.advanceTimersByTime(7_100);
+    await settle();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'silence-check' }));
+    model.say('check1', SILENCE_CHECK_LINE);
+    socket.play();
+    await settle();
+
+    // The second silence is counted, as the backend's first: it says to check again, and that is what is done.
+    vi.advanceTimersByTime(7_100);
+    await settle();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'silence-check' }));
+    model.say('check2', SILENCE_CHECK_LINE);
+    socket.play();
+    await settle();
+
+    // They speak, and go quiet again: a silence the backend cannot count is then the first, not the third.
+    await callerTurn('c1', MIKE);
+    model.say('a1', 'Where exactly on I-95 are you?');
+    socket.play();
+    await settle();
+    callSession.applyIntakeOperation.mockRejectedValueOnce(new Error('the database did not answer'));
+    vi.advanceTimersByTime(7_100);
+    await settle();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'silence-check' }));
+  });
+
   it('gives a caller who asked for a moment longer before checking in', async () => {
     // "Hold on, let me find the exit number": a stranded caller walking to a
     // sign, checked on after seven seconds and hung up on after fourteen.
@@ -2144,6 +2347,88 @@ describe('limits on a call', () => {
     expect(socket.closed).toBe(true);
   });
 
+  /** The backend fails every operation of `kind`, and carries on for any other. */
+  function failsOn(kind: string) {
+    callSession.applyIntakeOperation.mockImplementation(async (_b: string, _c: string, op: { kind: string }) => {
+      if (op.kind === kind) throw new Error('the database did not answer');
+      return { output: { ok: true }, ended: false, outcome: null, plan: null };
+    });
+  }
+
+  it('keeps the tenant\'s limit when the backend fails to end the call: the goodbye is said and the line closes', async () => {
+    // A simulated call with a 20-second limit: ending it failed at the
+    // backend, nothing more was done about the limit, and the call ran on
+    // for as long as the caller stayed.
+    businessConfig.load.mockResolvedValueOnce({
+      flow: { facts: FACTS },
+      maxCallSeconds: 5,
+    });
+    await greeted();
+    failsOn('end');
+
+    vi.advanceTimersByTime(5_100);
+    await settle();
+    expect(callSession.applyIntakeOperation).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'end', reason: expect.stringContaining('maximum length') });
+    expect(model.lastNote()).toBe(ENDING_NOTE);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'time-limit-goodbye', toolChoice: 'none' }));
+
+    model.say('bye', 'The towing team will contact you. Goodbye.');
+    socket.play();
+    await settle();
+    expect(socket.closed).toBe(true);
+    // What was saved reaches the towing team as the stream's close finalises the call.
+    expect(callSession.handleEvent).toHaveBeenCalledWith(
+      'biz-1',
+      'call-1',
+      { kind: 'HANGUP' },
+      expect.objectContaining({ phrase: false, trace: expect.objectContaining({ endedBy: 'receptionist', goodbyeHeard: true }) }),
+    );
+  });
+
+  it('closes the line at the limit when the backend fails to end the call and no goodbye comes either', async () => {
+    businessConfig.load.mockResolvedValueOnce({
+      flow: { facts: FACTS },
+      maxCallSeconds: 5,
+    });
+    await greeted();
+    failsOn('end');
+
+    vi.advanceTimersByTime(5_100);
+    await settle();
+    expect(socket.closed).toBe(false);
+
+    vi.advanceTimersByTime(20_100); // the model never says the goodbye
+    await settle();
+    expect(socket.closed).toBe(true);
+  });
+
+  it('says one goodbye when a failed reply was waiting to be asked for again as the limit ended the call', async () => {
+    // A simulated call: a reply failed, and its retry was set for 1.5 s
+    // later. Inside that 1.5 s the time limit asked for the goodbye, which
+    // had not started when the retry came due: the retry asked for a second
+    // goodbye, and the caller heard both.
+    businessConfig.load.mockResolvedValueOnce({
+      flow: { facts: FACTS },
+      maxCallSeconds: 5,
+    });
+    await greeted();
+    await callerTurn('c1', MIKE);
+    vi.advanceTimersByTime(4_000);
+    model.callbacks.onResponseStarted('r1', true, 'caller-turn');
+    model.callbacks.onResponseDone({ id: 'r1', status: 'failed', toolCalls: [], failure: 'server_error: try again' });
+    await settle();
+    endsOn('end');
+
+    vi.advanceTimersByTime(1_100); // the limit, 400 ms before the retry is due
+    await settle();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'time-limit-goodbye' }));
+
+    vi.advanceTimersByTime(1_000); // the retry's time has come, and the goodbye has not started
+    await settle();
+    const asked = model.requestResponse.mock.calls.map(([request]) => request?.reason).filter((reason) => reason?.endsWith('goodbye') || reason?.startsWith('retry'));
+    expect(asked).toEqual(['time-limit-goodbye']);
+  });
+
   it('hangs up even when the turn-limit goodbye never plays', async () => {
     await greeted();
     endsOn('caller_speech');
@@ -2153,6 +2438,46 @@ describe('limits on a call', () => {
     expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'turn-limit-goodbye' }));
 
     vi.advanceTimersByTime(20_100); // no goodbye ever came
+    await settle();
+    expect(socket.closed).toBe(true);
+  });
+
+  it.each([
+    ['whose arguments cannot be read', '{"customerName":"Ali'],
+    ['that the backend fails to save', '{"customerName":"Ali"}'],
+  ])('asks for nothing but the goodbye after a save %s, once the call is ending', async (_what, args) => {
+    // A simulated call: the turn limit ended the call while the reply under
+    // way was a save that could not be used. Its result was an error and not
+    // "the call has ended", so an ordinary reply to the results was asked
+    // for: dropped when it started, and then counted as owed, which held the
+    // line open after the goodbye had played.
+    await greeted();
+    callSession.applyIntakeOperation.mockImplementation(async (_b: string, _c: string, op: { kind: string }) => {
+      if (op.kind === 'update') throw new Error('the database did not answer');
+      return op.kind === 'caller_speech'
+        ? { output: { callEnded: true }, ended: true, outcome: 'callback_created', plan: null }
+        : { output: { ok: true }, ended: false, outcome: null, plan: null };
+    });
+    await callerTurn('c1');
+    model.callbacks.onResponseStarted('r1', true, 'caller-turn');
+    model.callbacks.onCallerTranscript('c1', 'My name is Ali.'); // the backend ends the call on this line
+    await settle();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'turn-limit-goodbye' }));
+    const askedSoFar = model.requestResponse.mock.calls.length;
+
+    model.callbacks.onResponseDone({ id: 'r1', status: 'completed', toolCalls: [{ callId: 't1', name: 'update_call_information', arguments: args }] });
+    await settle();
+    // The results go back, as they must, and no reply is asked for with them: the goodbye has been.
+    expect(model.submitToolResults).toHaveBeenCalledTimes(1);
+    const [results, note, request] = model.submitToolResults.mock.calls[0]!;
+    expect(results).toEqual([{ callId: 't1', output: { error: expect.any(String) } }]);
+    expect(note).toBeUndefined();
+    expect(request).toBeNull();
+    expect(model.requestResponse).toHaveBeenCalledTimes(askedSoFar);
+
+    // Nothing is owed but the goodbye: once it has played, the line closes.
+    model.say('bye', 'The towing team will contact you. Goodbye.');
+    socket.play();
     await settle();
     expect(socket.closed).toBe(true);
   });

@@ -590,14 +590,20 @@ describe('what a simulated call can be asked for', () => {
   });
 
   it('has the caller wait out a reply that is cut off, when told to', async () => {
-    // A reply is stopped two words in and nothing is said in its place. The
-    // first callers written answer the question they heard the start of; a
-    // caller who waits, as a person does, is left in silence and checked on.
+    // A reply is stopped two words in. The first callers written answer the
+    // question they heard the start of; a caller who waits, as a person does,
+    // waits for what is said next. While the gateway asked for nothing in
+    // place of a third stopped reply, the caller who waited was left in
+    // silence and checked on ("Still there?"): that is what this call showed.
+    // The gateway now has the fixed line said in place of every stopped reply
+    // from the second on, so the caller who waits hears it, answers, and is
+    // not checked on. On this call the two callers now go the same way.
     const options = { seed: 9, misbehaviour: { guardrailLine: 0.35 }, limitMs: LIMIT_MS };
     const answers = await runSimulatedCall(PLAIN_TOW, options);
     const waits = await runSimulatedCall(PLAIN_TOW, { ...options, callerWaitsOutCutOffs: true });
     expect(saidInReplyTo(answers, 'silence-check')).toEqual([]);
-    expect(saidInReplyTo(waits, 'silence-check')).toEqual(['Still there?']);
+    expect(saidInReplyTo(waits, 'silence-check')).toEqual([]);
+    expect(saidInReplyTo(waits, 'guardrail-fallback')).toHaveLength(2);
   });
 
   it('goes the same way twice with everything switched on', async () => {

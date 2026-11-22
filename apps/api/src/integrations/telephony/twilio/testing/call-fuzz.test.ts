@@ -74,16 +74,6 @@ const OPEN_FAULTS: Array<{ rule: RuleName; key: string; what: string; applies: (
   },
   {
     rule: 'dead-air',
-    key: 'third-stop',
-    what: 'a third reply stopped for breaking a rule in one call is followed by no reply at all: silence until the check-in seven seconds later',
-    applies: (entries, violation) =>
-      spanOf(entries, violation).some((entry) => {
-        const args = dataOf(entry).args as { type?: string; payload?: { attempt?: number } } | undefined;
-        return isOut(entry, 'call', 'callSession.logCallEvent') && args?.type === 'GUARDRAIL_TRIPPED' && (args.payload?.attempt ?? 0) >= 3;
-      }),
-  },
-  {
-    rule: 'dead-air',
     key: 'tail-taken-for-reply',
     what: 'audio of the reply before, still arriving when the caller\'s turn ends, is taken for the reply to that turn: the wait is counted as over and the filler is cancelled, so nothing covers the wait for the real reply',
     applies: (entries, violation) => {
@@ -114,50 +104,6 @@ const OPEN_FAULTS: Array<{ rule: RuleName; key: string; what: string; applies: (
     // A reply did start inside the silence, or one was stopped: the clock that would have played a filler was not running.
     applies: (entries, violation) =>
       spanOf(entries, violation).some((entry) => isOut(entry, 'model', 'truncate') || (entry.dir === 'in' && entry.source === 'model' && entry.name === 'onResponseStarted')),
-  },
-  {
-    rule: 'heard-in-full',
-    key: 'stop-clears-the-rest',
-    what: 'stopping one reply clears everything Twilio holds but forgets no marks, so whatever else was still playing (a filler, the reply before) is cut off and then counted as heard to the end when Twilio sends its marks back',
-    applies: (entries, violation) => {
-      const cleared = violation.entries.find((entry) => isOut(entry, 'twilio', 'clear'));
-      return cleared !== undefined && isOut(entries[cleared.seq - 1], 'model', 'truncate');
-    },
-  },
-  {
-    rule: 'one-goodbye',
-    key: 'retry-goodbye',
-    what: 'a failed reply\'s retry that comes due after the goodbye has been asked for and before it starts asks for a second goodbye, and the caller hears both',
-    applies: (_entries, violation) => violation.message.includes('(retry-goodbye)'),
-  },
-  {
-    rule: 'asked-after-ending',
-    key: 'tool-error-after-ending',
-    what: 'a tool call that could not be used or saved (unreadable arguments, a backend failure), once the call has begun ending, is answered with a request for an ordinary reply, which is then counted as owed',
-    applies: (entries, violation) => {
-      const results = dataOf(entries[violation.at]!).results as Array<{ output?: Record<string, unknown> }> | undefined;
-      return isOut(entries[violation.at], 'model', 'submitToolResults') && Boolean(results?.some((result) => result.output && 'error' in result.output));
-    },
-  },
-  {
-    rule: 'past-the-limit',
-    key: 'limit-not-ended',
-    what: 'when ending the call at the tenant\'s maximum length fails at the backend, nothing more is done about the limit: the timer has fired, and the call runs on for as long as the caller stays',
-    applies: (entries, violation) =>
-      spanOf(entries, violation).some((entry) => {
-        const result = dataOf(entry);
-        return entry.dir === 'in' && entry.source === 'result' && typeof result.error === 'string' && typeof result.of === 'number' && opKind(entries[result.of]!) === 'end';
-      }),
-  },
-  {
-    rule: 'left-in-silence',
-    key: 'silence-count-failed',
-    what: 'when counting a silence fails at the backend, the silence timer is not armed again: the line stays open with nothing said until the caller hangs up',
-    applies: (entries, violation) =>
-      spanOf(entries, violation).some((entry) => {
-        const result = dataOf(entry);
-        return entry.dir === 'in' && entry.source === 'result' && typeof result.error === 'string' && typeof result.of === 'number' && opKind(entries[result.of]!) === 'silence';
-      }),
   },
 ];
 
@@ -274,6 +220,12 @@ function keep(seed: number, call: SimulatedCall): string | null {
   return file;
 }
 
+const scenarioNamed = (name: string): Scenario => ALL_SCENARIOS.find((scenario) => scenario.name === name)!;
+const trail = (call: SimulatedCall, type: string) => call.events.filter((event) => event.type === type).map((event) => event.payload as Record<string, unknown>);
+const isIn = (entry: JournalEntry, source: string, name: string) => entry.dir === 'in' && entry.source === source && entry.name === name;
+/** What a call breaks of the rules named, in the rules' own words, or nothing. */
+const breaks = (call: SimulatedCall, only: RuleName[]) => checkInvariants(call.journal!.entries, { only }).map(describeViolation).join('\n\n');
+
 /**
  * Faults the fuzzer found, each kept as the call that showed it. They ran
  * outside the seed numbering above (a scenario, a seed and a model chosen by
@@ -289,15 +241,133 @@ describe('faults the fuzzer found', () => {
     const broken = checkInvariants(call.journal!.entries, { only: ['one-goodbye', 'line-left-open', 'asked-after-ending'] });
     expect(broken.map(describeViolation).join('\n\n')).toBe('');
   });
+
+  it('says one goodbye when a failed reply\'s retry comes due just after the goodbye is asked for', async () => {
+    // A reply failed, and its retry was set for 1.5 s later. Inside that
+    // 1.5 s the tenant's time limit ended the call and the goodbye was asked
+    // for. Only a reply starting cleared the retry, and the goodbye had not
+    // started when it fired: it asked for a `retry-goodbye`, which was let
+    // through as a goodbye, and the caller was told goodbye twice. A retry
+    // is now dropped as soon as any newer reply is asked for.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 145, misbehaviour: { failedResponse: 0.25 }, maxCallSeconds: 30 });
+    expect(breaks(call, ['one-goodbye'])).toBe('');
+  });
+
+  it('replaces a third reply stopped for breaking a rule, as it does the first two (lead 4)', async () => {
+    // The model names a price, then an arrival time, then a price again. The
+    // first stop asked it to recover in its own words and the second for a
+    // fixed line; `checkGuardrails` had no third branch, so the third stopped
+    // the reply and asked for nothing. The caller heard "That'll" and then
+    // silence, until "Still there?" seven seconds on. The caller here waits
+    // out a reply that is cut off, as a person does; the first scripted
+    // callers answered the question they had heard two words of, which hid it.
+    // From the second stop on, the fixed line is now asked for every time.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 9, misbehaviour: { guardrailLine: 0.35 }, callerWaitsOutCutOffs: true });
+    const third = call.events.findIndex((event) => event.type === 'GUARDRAIL_TRIPPED' && Number((event.payload as Record<string, unknown>).attempt) >= 3);
+    expect(third).toBeGreaterThan(-1);
+    expect(call.events.slice(third).find((event) => event.type === 'REPLY_REQUESTED')?.payload).toMatchObject({ reason: 'guardrail-fallback' });
+    expect(breaks(call, ['dead-air'])).toBe('');
+  });
+
+  it('ends a call at the tenant\'s maximum length also when the backend fails to end it', async () => {
+    // The limit timer fires once. `callTooLong` asked the backend to end the
+    // call and, when that failed, returned: no goodbye, no hang-up, and no
+    // second try. A 20-second limit, and the call ran its full minute. The
+    // goodbye is now said and the line closed whatever the backend answers.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 1, maxCallSeconds: 20, backendFailure: 1, backendFailureOf: ['end'] });
+    expect(call.endedBy).toBe('receptionist');
+    expect(call.receptionist.filter((line) => line.inReplyTo === 'time-limit-goodbye').map((line) => line.stopped)).toEqual([null]);
+    expect(breaks(call, ['past-the-limit', 'line-left-open', 'one-goodbye', 'after-ending', 'asked-after-ending'])).toBe('');
+  });
+
+  it('goes on checking a quiet line after one silence could not be counted', async () => {
+    // The silence timer fired and the backend failed to count the silence.
+    // `handleSilence` returned on the failure without arming the timer
+    // again, and nothing else would: the line stayed open and silent until
+    // the caller gave up, half a minute later. The caller is now checked on
+    // all the same, and the call ends when they stay silent.
+    const call = await runSimulatedCall(scenarioNamed('no-answer'), { seed: 1, backendFailure: 0.5, backendFailureOf: ['silence'] });
+    const failed = call.journal!.entries.filter((entry) => isIn(entry, 'result', 'callSession.applyIntakeOperation') && typeof dataOf(entry).error === 'string');
+    expect(failed.length).toBeGreaterThan(0);
+    expect(call.receptionist.filter((line) => line.inReplyTo === 'silence-check').length).toBeGreaterThan(0);
+    expect(call.endedBy).toBe('receptionist');
+    expect(breaks(call, ['left-in-silence', 'line-left-open'])).toBe('');
+  });
+
+  it('asks for nothing but the goodbye once the call is ending, also after a tool call that could not be used (lead 12)', async () => {
+    // The turn limit ends the call while the reply to the last turn is a
+    // tool call whose arguments cannot be read. Its result is an error and
+    // not "the call has ended", so `runTools` asked for an ordinary
+    // `tool-results` reply: asked for after the ending, dropped when it
+    // started, and counted as owed, so the line stayed open for 14 s after
+    // the goodbye had played. A save the backend fails on went the same
+    // way; that one did not turn up in 600 seeds. Results that come back
+    // once the call is ending are now returned with no reply asked for.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 85, misbehaviour: { garbledToolCall: 0.4 }, flow: { maxTurns: 4 } });
+    const entries = call.journal!.entries;
+    const ending = entries.findIndex((entry) => isOut(entry, 'model', 'addNote') && String(dataOf(entry).text).startsWith('REQUIRED ACTION: CLOSE'));
+    const unusable = entries.filter(
+      (entry) => entry.seq > ending && isOut(entry, 'model', 'submitToolResults') && (dataOf(entry).results as Array<{ output?: Record<string, unknown> }>).some((result) => result.output && 'error' in result.output),
+    );
+    expect(ending).toBeGreaterThan(-1);
+    expect(unusable.map((entry) => dataOf(entry).request)).toEqual([null]);
+    expect(breaks(call, ['asked-after-ending', 'line-left-open', 'one-goodbye'])).toBe('');
+  });
+
+  it('asks again for a greeting that failed with the greeting\'s words (lead 5)', async () => {
+    // The greeting is asked for with one-off instructions that hold its
+    // words. The reply failed; 1.5 s later it was asked for again as a bare
+    // `retry`, with no instructions and no note pinned yet, and the model
+    // greeted the caller in words of its own. The retry of a greeting now
+    // carries the greeting's instructions, and what it says is the greeting.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 2, misbehaviour: UNRULY });
+    const entries = call.journal!.entries;
+    const requests = entries.filter((entry) => isOut(entry, 'model', 'requestResponse')).map((entry) => dataOf(entry).request as { reason?: string; instructions?: string });
+    const firstDone = entries.find((entry) => isIn(entry, 'model', 'onResponseDone'))!;
+    expect([requests[0]?.reason, (dataOf(firstDone).response as { status: string }).status, requests[1]?.reason]).toEqual(['greeting', 'failed', 'retry']);
+    expect(requests[1]!.instructions ?? '').toContain('Thanks for calling Liberty Towing. How can I help?');
+    expect(call.receptionist[0]).toMatchObject({ text: 'Thanks for calling Liberty Towing. How can I help?', greeting: true, stopped: null });
+  });
+
+  it('logs a line as written in another script only when it was (lead 8)', async () => {
+    // "- It's a  Honda Civic." has a dash in front and two spaces in it, and
+    // every letter of it is Latin. `inLatinScript` also tidies spacing and
+    // leading punctuation, and `resolveLine` took any difference from what
+    // it was given as another script. It now asks whether anything in
+    // another script was there to take out.
+    const call = await runSimulatedCall(scenarioNamed('heard-badly'), { seed: 1 });
+    const logged = trail(call, 'TRANSCRIPT_DROPPED').filter((dropped) => dropped.reason === 'script');
+    expect(logged.some((dropped) => /ہائی/.test(String(dropped.text)))).toBe(true);
+    expect(logged.filter((dropped) => !/(?!\p{Script=Latin})\p{L}/u.test(String(dropped.text)))).toEqual([]);
+    // The line goes on tidied all the same.
+    expect(call.ops.map((record) => record.op).filter((op) => op.kind === 'caller_speech').map((op) => (op as { text: string }).text)).toContain("It's a Honda Civic.");
+  });
+
+  it('does not record what one reply\'s stop cut off as heard to the end, and sends it again (lead 9)', async () => {
+    // A question is still playing when the model starts another reply by
+    // itself, which names a price. Stopping that reply (`stopSpeaking` with
+    // `only`) clears everything Twilio holds, the rest of the question too.
+    // It forgot no marks and did nothing about the question: Twilio sent the
+    // question's marks back, each was counted as audio played, and the
+    // question was recorded and written to the transcript as said in full,
+    // 0.6 s short of its end. The marks are now forgotten and the rest of
+    // the question is sent again behind the clear.
+    const call = await runSimulatedCall(scenarioNamed('hesitant-caller'), { seed: 3, misbehaviour: { guardrailLine: 0.3, speaksUnasked: 0.3 } });
+    const entries = call.journal!.entries;
+    // The stop this is about: a reply stopped while another item's audio was still waiting to play.
+    const stops = entries.filter((entry) => isOut(entry, 'twilio', 'clear') && isOut(entries[entry.seq - 1], 'model', 'truncate'));
+    const sentAgain = stops.filter((clear) => {
+      const next = entries[clear.seq + 1];
+      return next !== undefined && isOut(next, 'twilio', 'media') && dataOf(next).item !== dataOf(entries[clear.seq - 1]!).itemId && next.t === clear.t;
+    });
+    expect(sentAgain.length).toBeGreaterThan(0);
+    expect(breaks(call, ['heard-in-full', 'after-stop', 'said-twice', 'one-voice', 'marks'])).toBe('');
+  });
 });
 
 /* -------------------------------------------------------------------------- */
 /*  Faults reproduced, not yet fixed                                          */
 /* -------------------------------------------------------------------------- */
-
-const scenarioNamed = (name: string): Scenario => ALL_SCENARIOS.find((scenario) => scenario.name === name)!;
-const trail = (call: SimulatedCall, type: string) => call.events.filter((event) => event.type === type).map((event) => event.payload as Record<string, unknown>);
-const isIn = (entry: JournalEntry, source: string, name: string) => entry.dir === 'in' && entry.source === source && entry.name === name;
 
 /** What a call shows of one known fault: the broken rule's own account of it, or nothing. */
 function showing(call: SimulatedCall, key: string, options: { deadAirMs?: number } = {}): string {
@@ -398,32 +468,6 @@ describe('faults reproduced, not yet fixed', () => {
     }
   });
 
-  unfixed('replaces a third reply stopped for breaking a rule, as it does the first two (lead 4)', async () => {
-    // The model names a price, then an arrival time, then a price again. The
-    // first stop asks it to recover in its own words and the second for a
-    // fixed line; `checkGuardrails` has no third branch, so the third stops
-    // the reply and asks for nothing. The caller hears "That'll" and then
-    // silence, until "Still there?" seven seconds on. The caller here waits
-    // out a reply that is cut off, as a person does; the first scripted
-    // callers answered the question they had heard two words of, which hid it.
-    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 9, misbehaviour: { guardrailLine: 0.35 }, callerWaitsOutCutOffs: true });
-    if (!reached(trail(call, 'GUARDRAIL_TRIPPED').some((trip) => Number(trip.attempt) >= 3), 'no third reply is stopped any more')) return;
-    expect(showing(call, 'third-stop')).toBe('');
-  });
-
-  unfixed('asks again for a greeting that failed with the greeting\'s words (lead 5)', async () => {
-    // The greeting is asked for with one-off instructions that hold its
-    // words. The reply fails; 1.5 s later it is asked for again as a bare
-    // `retry`, with no instructions and no note pinned yet, and the model
-    // greets the caller in words of its own.
-    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 2, misbehaviour: UNRULY });
-    const entries = call.journal!.entries;
-    const requests = entries.filter((entry) => isOut(entry, 'model', 'requestResponse')).map((entry) => dataOf(entry).request as { reason?: string; instructions?: string });
-    const firstDone = entries.find((entry) => isIn(entry, 'model', 'onResponseDone'))!;
-    if (!reached(requests[0]?.reason === 'greeting' && (dataOf(firstDone).response as { status: string }).status === 'failed' && requests[1]?.reason === 'retry', 'the greeting no longer fails and is retried')) return;
-    expect(requests[1]!.instructions ?? '').toContain('Thanks for calling Liberty Towing. How can I help?');
-  });
-
   unfixed('keeps the words of a turn that were reported before the turn itself (lead 6; not an order OpenAI sends them in)', async () => {
     // The words reserve a line, are written at once without their turn, and
     // the line is gone when the turn arrives: the turn reserves a second one,
@@ -455,28 +499,6 @@ describe('faults reproduced, not yet fixed', () => {
     const entries = call.journal!.entries;
     if (!reached(call.lostMarks.length > 0 && callerSoundUnderPlaybackMs(entries) === 0, 'the caller now speaks over something, or no mark is lost')) return;
     expect(trail(call, 'AI_INTERRUPTED')).toEqual([]);
-  });
-
-  unfixed('logs a line as written in another script only when it was (lead 8)', async () => {
-    // "- It's a  Honda Civic." has a dash in front and two spaces in it, and
-    // every letter of it is Latin. `inLatinScript` also tidies spacing and
-    // leading punctuation, and `resolveLine` takes any difference from what
-    // it was given as another script.
-    const call = await runSimulatedCall(scenarioNamed('heard-badly'), { seed: 1 });
-    const logged = trail(call, 'TRANSCRIPT_DROPPED').filter((dropped) => dropped.reason === 'script');
-    if (!reached(logged.some((dropped) => /ہائی/.test(String(dropped.text))), 'the line that is in another script is no longer logged')) return;
-    expect(logged.filter((dropped) => !/(?!\p{Script=Latin})\p{L}/u.test(String(dropped.text)))).toEqual([]);
-  });
-
-  unfixed('does not record what one reply\'s stop cut off as heard to the end (lead 9)', async () => {
-    // A question is still playing when the model starts another reply by
-    // itself, which names a price. Stopping that reply (`stopSpeaking` with
-    // `only`) clears everything Twilio holds, the rest of the question too,
-    // but forgets no marks and stops no other item: Twilio sends the
-    // question's marks back, each is counted as audio played, and the
-    // question is recorded and written to the transcript as said in full.
-    const call = await runSimulatedCall(scenarioNamed('hesitant-caller'), { seed: 3, misbehaviour: { guardrailLine: 0.3, speaksUnasked: 0.3 } });
-    expect(showing(call, 'stop-clears-the-rest')).toBe('');
   });
 
   unfixed('keeps a record of every reply the model put words to, also one dropped as it started (lead 10)', async () => {
@@ -522,17 +544,6 @@ describe('faults reproduced, not yet fixed', () => {
     expect(waits.filter((wait) => wait.recorded !== wait.firstAudioAfterItsTurn)).toEqual([]);
   });
 
-  unfixed('asks for nothing but the goodbye once the call is ending, also after a tool call that could not be used (lead 12)', async () => {
-    // The turn limit ends the call while the reply to the last turn is a
-    // tool call whose arguments cannot be read. Its result is an error and
-    // not "the call has ended", so `runTools` asks for an ordinary
-    // `tool-results` reply: asked for after the ending, dropped when it
-    // starts, and counted as owed. A save the backend fails on goes the
-    // same way; that one did not turn up in 600 seeds.
-    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 85, misbehaviour: { garbledToolCall: 0.4 }, flow: { maxTurns: 4 } });
-    expect(showing(call, 'tool-error-after-ending')).toBe('');
-  });
-
   unfixed('opens one realtime session for a stream, also when its start arrives twice while the gate is looking the call up (lead 13; Twilio sends it once)', async () => {
     // The guard against a repeated start reads the call id, which is set
     // only once the gate has answered. A second start 2 ms after the first
@@ -540,33 +551,6 @@ describe('faults reproduced, not yet fixed', () => {
     // the first is never closed.
     const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 1, gate: true, repeatedStartAfterMs: 2 });
     expect([call.sessionsOpened, call.sessionsLeftOpen]).toEqual([1, 0]);
-  });
-
-  unfixed('says one goodbye when a failed reply\'s retry comes due just after the goodbye is asked for', async () => {
-    // A reply fails, and its retry is set for 1.5 s later. Inside that 1.5 s
-    // the tenant's time limit ends the call and the goodbye is asked for.
-    // Only a reply starting clears the retry, and the goodbye has not
-    // started when it fires: it asks for a `retry-goodbye`, which is let
-    // through as a goodbye, and the caller is told goodbye twice.
-    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 145, misbehaviour: { failedResponse: 0.25 }, maxCallSeconds: 30 });
-    expect(showing(call, 'retry-goodbye')).toBe('');
-  });
-
-  unfixed('goes on checking a quiet line after one silence could not be counted', async () => {
-    // The silence timer fires and the backend fails to count the silence.
-    // `handleSilence` returns on the failure without arming the timer again,
-    // and nothing else will: the line stays open and silent until the
-    // caller gives up, half a minute later.
-    const call = await runSimulatedCall(scenarioNamed('no-answer'), { seed: 1, backendFailure: 0.5, backendFailureOf: ['silence'] });
-    expect(showing(call, 'silence-count-failed')).toBe('');
-  });
-
-  unfixed('ends a call at the tenant\'s maximum length also when the backend fails to end it', async () => {
-    // The limit timer fires once. `callTooLong` asks the backend to end the
-    // call and, when that fails, returns: no goodbye, no hang-up, and no
-    // second try. A 20-second limit, and the call runs its full minute.
-    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 1, maxCallSeconds: 20, backendFailure: 1, backendFailureOf: ['end'] });
-    expect(showing(call, 'limit-not-ended')).toBe('');
   });
 
   unfixed('covers the wait for the reply to a turn that ended while the reply before it was still arriving (lead 11)', async () => {
