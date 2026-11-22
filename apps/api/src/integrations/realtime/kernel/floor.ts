@@ -21,9 +21,11 @@
  * reply can be measured from it), and the turns they spoke over a reply that
  * carried on, until the caller has heard the rest of it.
  *
- * It is not wired into the gateway yet. It does what the gateway's own code
- * does today, to the frame and the millisecond, the oddities included: see
- * KEPT AS THE GATEWAY HAS IT below.
+ * The voice gateway (realtime-voice.gateway.ts) is its shell: it holds the
+ * state and the timers, sends the events and carries out the effects. The
+ * machine took the place of the gateway's own barge-in code and does what
+ * that code did, to the frame and the millisecond, the oddities included: see
+ * KEPT AS THE GATEWAY HAD IT below.
  *
  *
  * WHERE THE FLOOR ENDS AND THE REPLY BEGINS
@@ -35,23 +37,22 @@
  *
  * A turn spoken over a reply that carried on is not answered at once: the
  * caller has to hear the rest first, and their words have to be known. That
- * waiting is the floor's (`answerDeferred` in the gateway, up to the line
- * where it takes the turns off its list): it is a question of who is still
+ * waiting is the floor's (`overlap.check`): it is a question of who is still
  * speaking and what has been heard, and it looks at no word the caller said.
  * When the wait is over the floor hands the turns on (`overlap.heard`), and
- * everything after that belongs to the reply machine: reading the words,
- * asking the judge or the word lists whether they need a reply
- * (`judgeOverlap`, `settleOverlap`), and asking for one or not
- * (`noReplyNeeded`, `startTurn`). An ordinary turn is handed on the moment it
- * ends (`turn.start`).
+ * everything after that belongs to the reply, which is still the gateway's:
+ * reading the words, asking the judge or the word lists whether they need a
+ * reply (`overlapHeard`, `judgeOverlap`, `settleOverlap`), and asking for one
+ * or not (`noReplyNeeded`, `startTurn`). An ordinary turn is handed on the
+ * moment it ends (`turn.start`).
  *
  *
  * THE SHELL COMES BACK, FOUR TIMES
  *
- * The gateway's methods call one another and read the call's fields as they
- * go. A step cannot: its effects are carried out after it, and whatever they
- * lead to reads the state the step left. So wherever the gateway changes a
- * field after calling out, or needs an answer from another concern in the
+ * The gateway's methods called one another and read the call's fields as
+ * they went. A step cannot: its effects are carried out after it, and whatever
+ * they lead to reads the state the step left. So wherever the gateway changed
+ * a field after calling out, or needed an answer from another concern in the
  * middle of a method, the work is two steps, and the shell comes back:
  *
  *  - `playback.resume` → the playback machine's `resume.done { resumedMs }`
@@ -62,10 +63,10 @@
  *    the event `stop.done { stopped }`. Only then is the interruption recorded
  *    (AI_INTERRUPTED carries what the caller heard of the reply it cut).
  *  - `settle.due` → `{ type: 'settle' }`. When the end of the caller's speech
- *    or of their turn ends a hold by resuming, the gateway drops the hold only
- *    after the resume and its idle check are done, and that idle check finds
- *    the hold still there (it is why an overlap waiting behind it is not
- *    answered then). So the hold stays in the state until `settle`.
+ *    or of their turn ended a hold by resuming, the gateway dropped the hold
+ *    only after the resume and its idle check were done, and that idle check
+ *    found the hold still there (it is why an overlap waiting behind it is
+ *    not answered then). So the hold stays in the state until `settle`.
  *  - `overlap.due { waited }` → `{ type: 'overlap.check', waited, ... }` with
  *    what the floor needs to know of the rest of the call. Always the last
  *    effect of its step.
@@ -75,194 +76,114 @@
  * a nested one included, from the stored state (the other machines ask the
  * same).
  *
- * A pause needs no second step, though the gateway pauses in the middle of
+ * A pause needs no second step, though the gateway paused in the middle of
  * its methods too. A player that reports marks from inside a `clear` (the
  * eval's and the simulator's do) can bring the idle check round while a
- * `playback.pause` is being carried out. In judgeHold the hold is marked
- * paused before playback is, so that check finds what the step left. In
- * interrupt the hold is made after the pause; but a hold begins with a pause
- * only while a reply is being generated and nothing is playing, and the idle
- * check stops at the reply being generated before it looks at the hold.
+ * `playback.pause` is being carried out. In judgeHold the hold was marked
+ * paused before playback was, so that check finds what the step left. At a
+ * speech onset and at `reply.begins` the gateway made the hold after the
+ * pause, and here it is in the state already. An onset pauses only while a
+ * reply is being generated and nothing is playing, and a reply's first audio
+ * comes while it is being generated: the idle check stops at the reply being
+ * generated before it looks at the hold. The one way round that is audio
+ * that comes under no response at all (the model does not send any), with
+ * everything else heard out inside the clear: the idle check then stops at
+ * the hold, where the gateway's found none yet and went on. It was looked for
+ * with a probe on the gateway's tests, the recorded calls and a thousand
+ * fuzzed ones, and did not happen once.
  *
  *
- * WIRING NOTES: what replaces what in realtime-voice.gateway.ts
+ * HOW THE GATEWAY USES IT (realtime-voice.gateway.ts)
  *
- * The playback and transcript machines are in the gateway already, each with
- * a method that sends an event and stores the state (`toPlayback`,
- * `toTranscript`) and one that carries out an effect (`afterPlayback`,
- * `afterTranscript`). The floor goes in the same way. The methods named below
- * are the gateway's as they stand with those two wired in.
- *
- * Fields of RealtimeCallSession that move into FloorState: `callerSpeaking`,
+ * The call's session holds one `FloorState`, beside the playback and
+ * transcript machines' states. `toFloor` sends an event and `afterFloor`
+ * carries out each effect, in the order given (a frame goes through
+ * `stepFloor`, with its event built whole). The gateway keeps the two timers'
+ * handles, by name (`floorTimers`), and nothing else of the floor: every
+ * field it used to hold for it is in the state (`callerSpeaking`,
  * `speechBeganAt`, `voice`, `ear`, `lastVoicedAt`, `lastSoundAt`,
  * `endpointMs`, `endpoints`, `hold`, `overlapPending`, `overlapUnheard`,
- * `deferredTurns`, `deferredTimer`, `pauses`. (`unheardTurn` stays with the
- * reply.) Of `Hold`, `gauge` is a `GaugeState` and `timer`
- * says only whether the timer is running: the shell keeps the handles, by
- * name (`hold`, `deferred`, the names the gateway's timers already have).
+ * `deferredTurns`, `deferredTimer`, `pauses`). `unheardTurn` stayed with the
+ * gateway: it is the reply's.
  *
- * handleMessage, the media branch
- *   The frame is measured, journalled and passed to the model and the live
- *   transcriber as now. Its last three lines become
- *   `{ type: 'frame', rms, ms: frame.length / BYTES_PER_MS, playing: isPlaying(session.playback) }`.
- *   Effects: those of judgeHold, below. None on most frames.
+ * The events, and where each is sent from:
+ *   frame              handleMessage, for each media frame, once it has been
+ *                      measured, journalled and passed to the model and the
+ *                      live transcriber. `playing` is the playback machine's
+ *                      `isPlaying`, which is a count and not a walk.
+ *   speech.started     the model's onSpeechStarted, with `isPlaying` and
+ *                      whether a reply is being generated.
+ *   speech.stopped     the model's onSpeechStopped, with its measure of the
+ *                      speech.
+ *   reply.begins       forwardAudio, before the audio goes to the playback
+ *                      machine: when `isCallerTalking` and not `isHeld`, the
+ *                      call is not closed, the response under way has not
+ *                      been dropped, and the playback machine has no audio of
+ *                      the message yet (`itemOf(...)?.bytesReceived`, read as
+ *                      none for a message it does not know).
+ *   reply.sent         afterPlayback, on `audio.send`, while
+ *                      `spokeOverSilence` and for a message of the model's.
+ *   caller.turn        callerTurn, last, stamped with the turn's end
+ *                      (`turnEndedAt`), once the turn is counted and its line
+ *                      has its place in the transcript.
+ *   timer.fired        a timer armed for `timer.arm`, which the shell forgets
+ *                      as it fires.
+ *   resume.done        after `playback.resume`: what the playback machine's
+ *                      `resume` answered (`resume.done { resumedMs }`).
+ *   stop.done          after `playback.stop`: the `reply.settled` effects of
+ *                      the stop, in order, each with whether its response read
+ *                      the details back and the ask it was counted as.
+ *   settle             on `settle.due`.
+ *   overlap.check      answerDeferred: on `overlap.due`; from checkIdle, when
+ *                      `overlapsWaiting`; and when the transcript machine
+ *                      gives the words of a turn that `isOverlap` (read
+ *                      before anything else is done about the words).
+ *                      `wordsKnown` is the transcript's `transcribed` for
+ *                      every one of `overlapKeys`.
+ *   wait.over          afterPlayback, on a `timing.replyReached` that was
+ *                      measured from the last sound; stillThinking;
+ *                      nothingSaid. Not noReplyNeeded, which leaves it.
+ *   teardown           finish, with the call's other timers let go.
  *
- * onSpeechStarted, interrupt
- *   `{ type: 'speech.started', playing: isPlaying(session.playback), responding: session.responding }`.
- *   Effects, in the gateway's order:
- *     quiet.clear        `this.clearNoInputTimer(session)`.
- *     timer.clear        the shell's timers, by name.
- *     playback.pause     `this.pausePlayback(session)`: the playback machine's
- *                        `pause`, and its `rewind` once Twilio is cleared,
- *                        which is between the gateway and that machine.
- *     timer.arm          `this.timer(session, name, ms, ...)`, sending
- *                        `{ type: 'timer.fired', name }` when it goes off. The
- *                        shell forgets a timer as it fires.
+ * The effects, and what the gateway does for each:
+ *   quiet.clear        `clearNoInputTimer`.
+ *   timer.arm          `this.timer(session, name, ms, ...)`: the firing is
+ *                      journalled under the name, as the gateway's own was.
+ *   timer.clear        clears the timer of that name and forgets it.
+ *   playback.pause     `pausePlayback`: the playback machine's `pause`, and
+ *                      its `rewind` once Twilio is cleared, which is between
+ *                      the gateway and that machine.
+ *   playback.resume    the playback machine's `resume`, with the call's
+ *                      `turnEndedAt` and `turnReplies`; then `resume.done`.
+ *   playback.stop      `stopSpeaking(session, 'interrupted')`, which cancels a
+ *                      reply under way and sends the playback machine its
+ *                      `stop`; then `stop.done`.
+ *   trail              `logEvent`, which stamps the caller turn. The log
+ *                      lines that went with HOLD_RESUMED and TALKED_OVER are
+ *                      written from the payload.
+ *   operation          `applyIntakeOperation(businessId, callId, op)`, in the
+ *                      call's queue.
+ *   ask.unheard        `takeBack`. Whether it was taken back already is
+ *                      takeBack's to know.
+ *   idle.check         `checkIdle`.
+ *   turn.measured      starts the turn's timing with the last sound, and has
+ *                      the turn before recorded.
+ *   settle.due         sends `settle`.
+ *   overlap.due        answerDeferred. For a turn just ended (`waited` false)
+ *                      the filler armed for the turn before is let go first.
+ *   overlap.heard      `overlapHeard`: the words are read, and the judge or
+ *                      the word lists say whether they need a reply.
+ *   turn.start         `startTurn`. With `unheard`, the turn is first noted
+ *                      as one that ended over a reply never heard
+ *                      (`unheardTurn`).
  *
- * forwardAudio, beginsOverCaller
- *   Before the audio goes to the playback machine, when
- *   `isCallerSpeaking(floor)`, the call is not closed, the response under way
- *   has not been dropped, and the message has no audio yet and is not stopped
- *   (`itemOf(session.playback, itemId)`): `{ type: 'reply.begins' }`. Whether
- *   the caller is talking, and whether a hold is already judging them, is the
- *   floor's to say. Effects: `timer.clear`, `playback.pause`, `timer.arm`,
- *   as for a speech onset that finds a reply being generated.
+ * The gateway returned from callerTurn before the hold when the call was
+ * closed or had no ids. The floor knows the first from `teardown`. The second
+ * cannot happen: the model's callbacks exist only once the call has its ids.
  *
- * afterPlayback, on `audio.send`
- *   While `spokeOverSilence(floor)`, for a message of the model's
- *   (`itemOf(...)?.synthetic === false`): `{ type: 'reply.sent' }`. No
- *   effects.
- *
- * playFiller
- *   Its new guard, `this.callerTalking(session)`, is `isCallerTalking(floor)`.
- *
- * onSpeechStopped, speechStopped
- *   `{ type: 'speech.stopped', durationMs }`. Effects: those of endHold, then
- *   `settle.due` when it resumed; or `trail` TALKED_OVER. The log line that
- *   goes with TALKED_OVER can be written from its payload.
- *
- * judgeHold
- *   Gone: the inside of `frame`.
- *
- * holdExpired
- *   `{ type: 'timer.fired', name: 'hold' }`. Effects: those of endHold.
- *
- * endHold
- *   Gone: the inside of `step`, in two halves.
- *   An interruption gives `timer.clear`, then
- *     playback.stop      `this.stopSpeaking(session, 'interrupted')`, which
- *                        cancels a reply under way, sends the playback
- *                        machine its `stop` and returns that step's
- *                        `reply.settled` effects, in order. With everything
- *                        the stop asked for carried out, send
- *                        `{ type: 'stop.done', stopped }`, each of them as
- *                        `{ text, bytesPlayed, bytesReceived,
- *                           readBack: Boolean(responseId && session.readBacks.has(responseId)),
- *                           ask: responseId ? session.asks.get(responseId) : undefined }`
- *                        (`ask` left out when there is none).
- *   and `stop.done` gives
- *     trail              `this.logEvent(session, effect.event, effect.payload)`.
- *                        logEvent still stamps the caller turn.
- *     operation          `enqueue(applyIntakeOperation(businessId, callId, effect.op))`,
- *                        with no fourth argument, as now.
- *     ask.unheard        `this.takeBack(session, effect.action, effect.turn)`.
- *                        Whether it was taken back already is takeBack's to know.
- *   A resume gives `timer.clear`, then
- *     playback.resume    `this.toPlayback(session, { type: 'resume',
- *                           turnEndedAt: session.turnEndedAt, lastSoundAt: effect.lastSoundAt,
- *                           replies: session.turnReplies })`.
- *                        The last effect it returns is `resume.done { resumedMs }`:
- *                        send `{ type: 'resume.done', resumedMs }` back.
- *   and `resume.done` gives `trail` HOLD_RESUMED, then
- *     idle.check         `this.checkIdle(socket, session)`.
- *   The two log lines of a resume can be written from the HOLD_RESUMED payload
- *   (`pausedMs` and `resumedMs`, or `voicedMs` when it has `playedThrough`).
- *
- * pausePlayback
- *   Stays, as what the effect `playback.pause` calls.
- *
- * measureEndpoint
- *   Gone: the inside of `caller.turn`.
- *
- * callerTurn
- *   Everything down to `session.turnEndedAt = Date.now()` stays, with
- *   `speechBeganAt(floor)` read where `session.speechBeganAt` was (the floor
- *   forgets it in the step that follows, and nothing in between reads it).
- *   Then `{ type: 'caller.turn', key: itemId }`, in the place of
- *   measureEndpoint. Effects:
- *     turn.measured      `session.timing = { turn, endedAt, lastSoundAt: effect.lastSoundAt, replies: [], fillers: 0 }`
- *                        and the record of the turn before, as now. First, so
- *                        the timing has the last sound before a resume spends it.
- *     timer.clear, playback.resume, settle.due
- *                        a hold the turn found still judging: resumed, then
- *                        dropped. `settle.due`: send `{ type: 'settle' }`.
- *     overlap.due        the turn was spoken over a reply that carried on:
- *                        send `overlap.check` (answerDeferred, below). The
- *                        gateway also lets go of the filler armed for the
- *                        turn before, here.
- *     turn.start         an ordinary turn: `this.startTurn(session)`. With
- *                        `unheard`, `session.unheardTurn = session.callerTurn`
- *                        first: the turn ended over a reply never heard.
- *   The gateway returns before the hold when the call is closed or has no
- *   ids. The floor knows the first from `teardown`. The second cannot happen:
- *   the model's callbacks exist only once the call has its ids.
- *
- * answerDeferred(socket, session, waited)
- *   `{ type: 'overlap.check', waited, playing: isPlaying(session.playback),
- *      responding: session.responding, toolsRunning: session.toolsRunning,
- *      wordsKnown: overlapKeys(floor).every((key) => transcribed(session.transcript, key)) }`
- *   from each place that calls it: on `overlap.due`; from checkIdle; and on
- *   the transcript machine's `caller.words`, when `isOverlap(floor, key)` (read
- *   before anything else is done about the words, as the gateway reads it).
- *   The timer's own call is `{ type: 'timer.fired', name: 'deferred' }`, which
- *   answers `overlap.due { waited: true }`. Effects: `timer.arm`,
- *   `timer.clear`, and
- *     overlap.heard      the rest of answerDeferred, which is the reply's:
- *                          const said = effect.keys.map((key) => callerWords(transcript, key))
- *                            .filter((text): text is string => Boolean(text)).join(' ').trim();
- *                          if (effect.known && said && session.services.judge) this.judgeOverlap(...)
- *                          else this.settleOverlap(socket, session, said, effect.known);
- *
- * judgeOverlap, settleOverlap, noReplyNeeded
- *   Not here: the reply machine's. They read nothing of the floor.
- *
- * afterPlayback, on `timing.replyReached`; stillThinking; nothingSaid
- *   `{ type: 'wait.over' }` wherever `session.lastSoundAt = null` is: where
- *   the reply to the turn goes out, and in stillThinking and nothingSaid. Not
- *   in noReplyNeeded, which leaves it.
- *
- * finish (teardown)
- *   `{ type: 'teardown' }` where the hold and its timer were let go. Effects:
- *   `timer.clear` for whichever of the two timers is running.
- *
- * Readers of the old fields use the selectors at the foot of this file:
- *   session.callerSpeaking          → isCallerSpeaking(state)
- *                                     moreNeverCame, wordsWaitOver,
- *                                     liveWordsHeard, wordsKnown,
- *                                     ackSilentSave, followBareAck
- *   session.hold (set or not)       → isHolding(state)
- *                                     playFiller, moreNeverCame,
- *                                     wordsWaitOver, liveWordsHeard,
- *                                     wordsKnown, followBareAck, judged,
- *                                     handleSilence
- *   hold && !hold.resumed           → isHeld(state): checkIdle
- *   hold?.paused && !hold.resumed   → the playback machine's own `isPaused`
- *                                     (forwardAudio); `holdsPlayback(state)`
- *                                     says the same from here
- *   session.speechBeganAt           → speechBeganAt(state): callerTurn
- *   session.lastSoundAt             → lastSoundAt(state): forwardAudio, for
- *                                     the playback machine's `audio.received`
- *                                     (a `playback.resume` carries it itself)
- *   session.endpointMs              → endpointMs(state): askForReply
- *   session.endpoints, .pauses      → endpoints(state), pauses(state): finish
- *   deferredTurns.length > 0        → overlapsWaiting(state)
- *                                     ackSilentSave, followBareAck, checkIdle
- *   deferredTurns.includes(key)     → isOverlap(state, key)
- *                                     turnWords, resolveLine
- *   session.voice.minVoicedRms      → voiceBar(state): no reader outside the
- *                                     floor today
- *   this.callerTalking(session)     → isCallerTalking(state): playFiller
- *   session.overlapUnheard          → spokeOverSilence(state): afterPlayback
+ * What the rest of the call reads, it reads through the selectors at the
+ * foot of this file; each says which field of the gateway's it was. On the
+ * path of a frame nothing is read but `isPlaying`.
  *
  * What the floor is told by the other concerns, all of it on its events:
  *   playback      `isPlaying`; `resume.done`; the `reply.settled` effects of a
@@ -274,11 +195,24 @@
  *                 (`wait.over`); the idle check as a moment to look again.
  *
  *
- * KEPT AS THE GATEWAY HAS IT
+ * WHAT A FRAME COSTS
  *
- * Each of these looks like a fault and is what the gateway does today. They
- * are kept so the machine can replace the gateway's code without changing a
- * recorded call, and each has a test that names it.
+ * A frame comes 50 times a second, and takes no walk over anything that
+ * grows with the call: the noise floor is read from the last 50 quiet frames
+ * and the caller's level from the last 250 they spoke alone, as the gateway's
+ * gauges read them. The gauges' arithmetic is the same code as before
+ * (speech-gauge.ts). What is new is that the state is not written into: each
+ * frame makes its event, a copy of the top of the state, the step's result
+ * and its list of effects, and one more copy for a hold while one is on. Four
+ * or five small objects that do not outlive the frame.
+ *
+ *
+ * KEPT AS THE GATEWAY HAD IT
+ *
+ * Each of these looks like a fault and is what the gateway did before the
+ * machine took its place. They were kept so that it could, without changing a
+ * recorded call, and each has a test that names it. The names in brackets
+ * are the gateway's methods as they were.
  *
  *  - `overlapPending` is set by every resume and cleared only by the next
  *    caller turn. A caller who is paused for, judged brief, and then keeps
@@ -311,6 +245,12 @@
  *  - `lastSoundAt` is spent when the reply goes out or the turn is found to
  *    be a noise or a sound of thinking, not when an overlap is found to need
  *    no reply. It then stays until the next turn is measured. (noReplyNeeded)
+ *  - A message stopped before any of its audio came (its words ran ahead and
+ *    broke a rule, or the caller took the floor) still begins a hold when its
+ *    first audio arrives late over a caller who is talking: Twilio is cleared
+ *    and the hold is judged, though none of that message will play. The shell
+ *    passes over a message whose response was dropped, not one that was
+ *    stopped. (forwardAudio)
  *
  * Three that were kept at first have since been put right, in the gateway and
  * here in step:
@@ -344,11 +284,19 @@ import { bytesToMs, heardPortion } from './playback';
 /**
  * Voiced caller audio, after speech onset, that makes an interruption real.
  * "Yes, yes" is about 600 ms; a caller taking the floor keeps going past it.
- * The gateway has its own copy of each of these; those go when this machine
- * is wired in.
+ * (The gateway hands this one and the next two on from here, where its own
+ * copies were.)
  */
 export const BARGE_IN_VOICED_MS = 650;
-/** Voiced caller audio, after speech onset, before playback is paused at all: a person talks straight through a shorter sound. */
+/**
+ * Voiced caller audio, after speech onset, before playback is paused at all.
+ * A person talks straight through a shorter sound: on a real call (5176f4be)
+ * 200 ms of it put a 605 ms hole in the middle of the safety line. The pause
+ * comes here, and not only at an interruption, because on a speakerphone the
+ * receptionist's own voice can come back as caller speech: pausing stops the
+ * echo, and the reply then carries on. Played through all the way to
+ * BARGE_IN_VOICED_MS, the receptionist would cut itself off.
+ */
 export const PLAY_THROUGH_VOICED_MS = 300;
 /** Quiet after a shorter burst that lets the receptionist carry on. */
 export const HOLD_RESUME_SILENCE_MS = 300;
@@ -363,7 +311,8 @@ export const TALKED_OVER_MS = 1_500;
 /**
  * The longest a turn can take to be ended after the caller's last sound and
  * still be measured. Past this the last sound heard was not the end of this
- * turn's speech, and the figure would be wrong rather than large.
+ * turn's speech (a caller too quiet for the gauge), and the figure would be
+ * wrong rather than large.
  */
 export const ENDPOINT_MAX_MS = 10_000;
 /** Once the caller has heard the rest, how long a brief overlap waits for its words before it is handed on anyway. */
@@ -373,6 +322,8 @@ export const OVERLAP_TRANSCRIPT_WAIT_MS = 1_500;
 export const HOLD_TIMER = 'hold';
 /** The timer that gives up waiting for the words of an overlap. */
 export const DEFERRED_TIMER = 'deferred';
+/** The timers this machine arms, each by the name its firing comes back under. */
+export type FloorTimer = typeof HOLD_TIMER | typeof DEFERRED_TIMER;
 
 /**
  * Caller speech began while the receptionist was talking. The reply plays on
@@ -543,9 +494,9 @@ export type FloorEvent =
 /** What the shell must do, in the order given. */
 export type FloorEffect =
   /** Start a timer that sends `timer.fired` with this name after `ms`. */
-  | { type: 'timer.arm'; name: string; ms: number }
+  | { type: 'timer.arm'; name: FloorTimer; ms: number }
   /** Stop that timer: it must not fire. */
-  | { type: 'timer.clear'; name: string }
+  | { type: 'timer.clear'; name: FloorTimer }
   /** The caller is making a sound: the quiet on the line is no longer being timed. */
   | { type: 'quiet.clear' }
   /** For the playback machine, as its `pause`: stop where the caller has heard to, and keep the rest. */
@@ -789,7 +740,10 @@ const talking = (state: Pick<FloorState, 'callerSpeaking' | 'ear'>): boolean => 
 /**
  * A reply's first audio has come while the caller is talking. They began
  * before it did, so no speech onset found it playing or being generated, and
- * no hold was made: it used to start on top of them and play to its end. It
+ * no hold was made: it used to start on top of them and play to its end. On a
+ * simulated call the caller said "Uh-huh." over a question and went on to
+ * answer it; the reply to the "uh-huh" started 650 ms into their sentence and
+ * asked, for five seconds, what they were telling it. It
  * is taken for a reply they started talking over at its first instant: held
  * back from that instant, and from there under the rules of any hold on a
  * reply being heard. The quiet they have already kept counts: if that was
@@ -1105,7 +1059,7 @@ export function isHolding(state: FloorState): boolean {
 /**
  * Whether a hold is still being judged: the line is not idle, whatever is or
  * is not playing.
- * Was `session.hold && !session.hold.resumed`: checkIdle.
+ * Was `session.hold && !session.hold.resumed`: checkIdle, forwardAudio.
  */
 export function isHeld(state: FloorState): boolean {
   return state.hold !== null && !state.hold.resumed;
@@ -1125,8 +1079,8 @@ export function holdsPlayback(state: FloorState): boolean {
  * Where a hold stands. `watching`: the reply plays on through the sound.
  * `paused`: playback is stopped while the sound is judged. `resumed`: judged
  * brief, the reply carried on, and the caller is watched in case they carry
- * on too. Null when no hold is on. No reader in the gateway today, which has
- * the three as two flags: for the rules a simulated call is checked against.
+ * on too. Null when no hold is on. No reader in the gateway, which had the
+ * three as two flags: for the rules a simulated call is checked against.
  */
 export function holdPhase(state: FloorState): 'watching' | 'paused' | 'resumed' | null {
   const hold = state.hold;

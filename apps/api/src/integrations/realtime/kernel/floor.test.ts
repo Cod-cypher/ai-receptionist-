@@ -54,13 +54,14 @@ import {
 /**
  * The floor machine: events in, effects out. Most of these mirror a test of
  * the gateway (realtime-voice.gateway.test.ts), which is the record of what
- * the gateway's barge-in code does today; each says which. The last block
+ * the gateway's barge-in code did before the machine took its place, and of
+ * what the gateway does with the machine now; each says which. The last block
  * runs long made-up calls through the machine and through the gateway's own
- * methods, copied out below, and holds the two together.
+ * methods as they were, copied out below, and holds the two together.
  *
  * The floor asks things of playback and is told things back, so it is driven
- * here the way the gateway will drive it: by a shell that carries its effects
- * to the playback machine itself, the real one, and comes back with the
+ * here the way the gateway drives it: by a shell that carries its effects to
+ * the playback machine itself, the real one, and comes back with the
  * answers.
  */
 
@@ -415,9 +416,10 @@ class Call {
   }
 
   audio(key: string, bytes = 1600): void {
-    // forwardAudio: a message that begins while OpenAI hears the caller speaking.
-    const item = itemOf(this.playback, key);
-    if (isCallerSpeaking(this.floor) && !this.closed && !item?.stopped && (item?.bytesReceived ?? 0) === 0) this.send({ type: 'reply.begins' });
+    // forwardAudio: a message that begins while the caller is talking, with no hold judging them.
+    if (isCallerTalking(this.floor) && !isHeld(this.floor)) {
+      if (!this.closed && (itemOf(this.playback, key)?.bytesReceived ?? 0) === 0) this.send({ type: 'reply.begins' });
+    }
     this.play({
       type: 'audio.received',
       key,
@@ -1769,6 +1771,36 @@ describe('kept as the gateway has it', () => {
     call.callerTurn('c2');
     expect(lastSoundAt(call.floor)).toBeNull();
   });
+
+  it('a message stopped before any of its audio came still begins a hold when that audio arrives late over a caller who is talking', () => {
+    const call = greeted();
+    // Nothing is playing or being generated as they begin: no hold.
+    call.speechStarted();
+    call.callerAudio(LOUD, 200);
+    expect(holdPhase(call.floor)).toBeNull();
+    // A reply begins; its words run ahead of its audio and it is stopped on them, as a live check stops it.
+    call.begin();
+    call.words('a1', 'That will be ninety dollars.');
+    call.play({ type: 'stop', reason: 'guardrail', only: 'a1' });
+    expect(itemOf(call.playback, 'a1')?.stopped).toBe('guardrail');
+    const sent = call.count('media');
+    const cleared = call.count('clear');
+
+    // Its first audio comes all the same. The shell looks at whether the
+    // response was dropped, not at whether the message was stopped: a hold is
+    // begun, and Twilio cleared for it, though none of this will ever play.
+    const before = call.log.length;
+    call.audio('a1');
+    expect(types(call.log.slice(before))).toEqual(['playback.pause', 'timer.arm']);
+    expect(holdPhase(call.floor)).toBe('paused');
+    expect(call.floor.hold?.begunOver).toBe(true);
+    expect(call.count('clear')).toBe(cleared + 1);
+    expect(call.count('media')).toBe(sent);
+    // The rest of it begins nothing more: the message has audio now.
+    const then = call.log.length;
+    call.audio('a1');
+    expect(call.log.slice(then)).toEqual([]);
+  });
 });
 
 describe('put right since, in step with the gateway', () => {
@@ -1971,12 +2003,13 @@ interface GatewayHold {
 }
 
 /**
- * The floor of realtime-voice.gateway.ts, copied out method by method with
- * its sockets taken away: the media frame handler, interrupt, pausePlayback,
- * holdExpired, judgeHold, speechStopped, endHold, stopSpeaking,
- * measureEndpoint, answerDeferred, checkIdle, and the parts of callerTurn,
- * resolveLine and finish that touch them. Its gauges are the gateway's own
- * classes. The playback it leans on (forwardAudio, sendAudio, handleMark,
+ * The floor of realtime-voice.gateway.ts as it was before the machine took
+ * its place (commit d94a260), copied out method by method with its sockets
+ * taken away: the media frame handler, interrupt, beginsOverCaller,
+ * pausePlayback, holdExpired, judgeHold, speechStopped, endHold,
+ * stopSpeaking, measureEndpoint, answerDeferred, checkIdle, and the parts of
+ * callerTurn, resolveLine and finish that touch them. Its gauges are the
+ * gateway's own classes. The playback it leans on (forwardAudio, sendAudio, handleMark,
  * settleItem) is copied out with it, every item kept in one map, so the two
  * sides share no code but the gauges' arithmetic, which speech-gauge.test.ts
  * holds to what it was. What it would send and record is written to `out` as
@@ -2187,9 +2220,9 @@ class Gateway {
   }
 
   forwardAudio(itemId: string, bytes: number): void {
-    const known = this.items.get(itemId);
-    if (this.callerSpeaking && this.callerTalking() && !(this.hold && !this.hold.resumed)) {
-      if (!this.closed && !known?.stopped && (known?.bytesReceived ?? 0) === 0) this.beginsOverCaller();
+    // The gateway also passes over a message of a response it has dropped (`staleResponses`); none is dropped here.
+    if (this.callerTalking() && !(this.hold && !this.hold.resumed)) {
+      if (!this.closed && (this.items.get(itemId)?.bytesReceived ?? 0) === 0) this.beginsOverCaller();
     }
     const item = this.item(itemId);
     const from = item.bytesReceived;

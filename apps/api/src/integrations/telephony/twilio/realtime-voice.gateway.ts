@@ -58,15 +58,18 @@
  * `journal/call-journal.ts`). The journal only watches: a call is handled
  * the same with one as without.
  *
- * Two parts of a call's logic are kept by pure machines in `realtime/kernel`,
+ * Three parts of a call's logic are kept by pure machines in `realtime/kernel`,
  * each a `step(state, event)` that gives the next state and what to do about
  * it: the playback ledger (`playback.ts`: what was sent to the caller and
- * what they heard) and the transcript (`transcript.ts`: the lines, in
- * speaking order). This gateway is their shell. It holds the two states,
- * sends the events (`toPlayback`, `toTranscript`) and carries out the effects
- * (`afterPlayback`, `afterTranscript`). Each new state is stored before any
- * of its effects is carried out, because carrying one out can lead to another
- * step, and that step must start from the stored state.
+ * what they heard), the transcript (`transcript.ts`: the lines, in speaking
+ * order) and the floor (`floor.ts`: who is speaking, and whether caller
+ * speech over a reply is talked through, paused for or an interruption).
+ * This gateway is their shell. It holds the three states, the sockets, the
+ * timers and the audio, sends the events (`toPlayback`, `toTranscript`,
+ * `toFloor`) and carries out the effects (`afterPlayback`, `afterTranscript`,
+ * `afterFloor`). Each new state is stored before any of its effects is
+ * carried out, because carrying one out can lead to another step, and that
+ * step must start from the stored state.
  */
 
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
@@ -81,12 +84,34 @@ import { ASKED_AS_ONE, type NextActionPlan, type Topic } from '../../../conversa
 import { checkReplyAgainstAction, questionsIn } from '../../../conversation/response-check';
 import { DEFAULT_FLOW_LIMITS } from '../../../conversation/types';
 import { BusinessConfigService } from '../../../modules/businesses/business-config.service';
-import { SpeechGauge, VoiceLevel, frameRms } from '../../audio/speech-gauge';
+import { frameRms } from '../../audio/speech-gauge';
 import { CALL_JUDGE, type CallJudge } from '../../judgment/judgment.interface';
 import { OVERLAP_ACKNOWLEDGEMENT_CEILING, OVERLAP_ANSWER_FLOOR } from '../../judgment/typesafe-questions';
 import { NEEDS_REPLY, answersQuestion, classifyCallerWords, inLatinScript, readYesNo, type CallerWordsKind } from '../../realtime/caller-words';
 import { RealtimeFillerBank, type Filler, type FillerKind, type FillerPicker } from '../../realtime/filler-bank';
 import { CALL_JOURNAL_SINK, CallJournal, type JournalInputSource, type JournalSettings, type JournalSink } from '../../realtime/journal/call-journal';
+import {
+  endpointMs,
+  endpoints,
+  initialFloor,
+  isCallerSpeaking,
+  isCallerTalking,
+  isHeld,
+  isHolding,
+  isOverlap,
+  lastSoundAt,
+  overlapKeys,
+  overlapsWaiting,
+  pauses,
+  speechBeganAt,
+  spokeOverSilence,
+  step as floorStep,
+  type FloorEffect,
+  type FloorEvent,
+  type FloorState,
+  type FloorTimer,
+  type StoppedReply,
+} from '../../realtime/kernel/floor';
 import {
   BYTES_PER_MS,
   RECORDED_GREETING,
@@ -180,6 +205,8 @@ export const STREAM_START_TIMEOUT_MS = 10_000;
 // in the kernel. They are still to be had from here, where they always were.
 export { heardPortion } from '../../realtime/kernel/playback';
 export { transcriptLine } from '../../realtime/kernel/transcript';
+// So are the thresholds of a hold, which the floor machine keeps.
+export { BARGE_IN_VOICED_MS, HOLD_RESUME_SILENCE_MS, PLAY_THROUGH_VOICED_MS } from '../../realtime/kernel/floor';
 
 /** Silence after the receptionist finishes speaking before it checks in. */
 const NO_INPUT_MS = 7_000;
@@ -187,31 +214,6 @@ const NO_INPUT_MS = 7_000;
 export const PATIENT_NO_INPUT_MS = 25_000;
 /** Longest wait for the goodbye to be spoken and played once the call has ended. */
 const GOODBYE_LIMIT_MS = 20_000;
-/**
- * Voiced caller audio, after speech onset, that makes an interruption real.
- * "Yes, yes" is about 600 ms; a caller taking the floor keeps going past it.
- */
-export const BARGE_IN_VOICED_MS = 650;
-/**
- * Voiced caller audio, after speech onset, before playback is paused at all.
- * A person talks straight through a shorter sound: on a real call (5176f4be)
- * 200 ms of it put a 605 ms hole in the middle of the safety line. The pause
- * comes here, and not only at an interruption, because on a speakerphone the
- * receptionist's own voice can come back as caller speech: pausing stops the
- * echo, and the reply then carries on. Played through all the way to
- * BARGE_IN_VOICED_MS, the receptionist would cut itself off.
- */
-export const PLAY_THROUGH_VOICED_MS = 300;
-/** Quiet after a shorter burst that lets the receptionist carry on. */
-export const HOLD_RESUME_SILENCE_MS = 300;
-/** Longest the receptionist stays paused while the caller's speech is being judged. */
-const HOLD_MAX_MS = 1_200;
-/**
- * OpenAI's measure of caller speech, past which a reply that carried on is
- * recorded as having talked over them. It counts the padding before speech
- * and the silence after it, near 800 ms together: a "yes" measures about 1 s.
- */
-const TALKED_OVER_MS = 1_500;
 /** Silence after the caller's turn before a filler line ("Mm-hm.") covers the wait for the reply. */
 const FILLER_AFTER_MS = 1_100;
 /**
@@ -224,13 +226,6 @@ const FILLER_AFTER_MS = 1_100;
  * filler was meant to shorten.
  */
 export const FILLER_AFTER_REQUEST_MS = 1_200;
-/**
- * The longest a turn can take to be ended after the caller's last sound and
- * still be measured. Past this the last sound heard was not the end of this
- * turn's speech (a caller too quiet for the gauge), and the figure would be
- * wrong rather than large.
- */
-const ENDPOINT_MAX_MS = 10_000;
 /**
  * The longest the first reply to a turn waits for the caller's words, counted
  * from the end of the turn. On the real call of 12 October (6d1304af) they
@@ -257,8 +252,6 @@ export function readWordsWait(value: unknown): number {
   const ms = Number(value);
   return Number.isFinite(ms) && ms >= 0 ? Math.min(Math.round(ms), WORDS_WAIT_MAX_MS) : WORDS_WAIT_MS;
 }
-/** Once the caller has heard the rest, how long a brief overlap waits for its words before it is answered anyway. */
-const OVERLAP_TRANSCRIPT_WAIT_MS = 1_500;
 /** A caller line this long that matches the receptionist's own words is echo, or a transcriber's invention. */
 const ECHO_MIN_WORDS = 4;
 /**
@@ -370,7 +363,7 @@ const ENTERED: Record<JournalInputSource, (name: string) => string> = {
 type Timeless<E> = E extends unknown ? Omit<E, 'at'> : never;
 
 /** Median and maximum of a list of durations. */
-export function summarise(values: number[]): { count: number; medianMs: number; maxMs: number } | null {
+export function summarise(values: readonly number[]): { count: number; medianMs: number; maxMs: number } | null {
   if (values.length === 0) return null;
   const sorted = [...values].sort((a, b) => a - b);
   return { count: sorted.length, medianMs: sorted[Math.floor(sorted.length / 2)]!, maxMs: sorted[sorted.length - 1]! };
@@ -511,41 +504,6 @@ interface UnfinishedLine {
   reply: TurnReply;
   words: CallerJustSaid;
   timer: NodeJS.Timeout | null;
-}
-
-/**
- * Caller speech began while the receptionist was talking. The reply plays on
- * through a short sound; once the sound has gone on, playback is paused until
- * it is judged.
- */
-interface Hold {
-  startedAt: number;
-  gauge: SpeechGauge;
-  timer: NodeJS.Timeout | null;
-  /**
-   * Playback was stopped for this speech: it went on past
-   * PLAY_THROUGH_VOICED_MS, or the caller had heard nothing of the reply.
-   * Until then the hold only watches, and the reply is sent as it arrives.
-   */
-  paused: boolean;
-  /** When playback was stopped, so the trail gives the length of the gap the caller heard and not of the whole watch. */
-  pausedAt: number | null;
-  /** Judged brief and the reply carried on; the gauge now watches for the caller carrying on after all. */
-  resumed: boolean;
-  /**
-   * The caller had heard nothing of the reply when they spoke: it was still
-   * being generated. Then there is nothing to interrupt. Cancelling it would
-   * only lengthen the silence they are already reacting to ("Hello?"), so the
-   * reply is kept and played once they stop, and their words answered after.
-   */
-  nothingHeard: boolean;
-  /**
-   * The hold was made as a reply's first audio came, with the caller already
-   * talking (beginsOverCaller). It is judged as a hold on a reply being
-   * heard, by the gauge alone: OpenAI's measure of their speech began before
-   * the reply did, and says nothing of how long they talked over it.
-   */
-  begunOver?: boolean;
 }
 
 /** The timers a call arms, each by the name its firing is journalled under. */
@@ -708,27 +666,22 @@ class RealtimeCallSession {
   /** The caller turn on which a reply that was only an ack was followed up, so it is once per turn. */
   ackFollowedTurn = 0;
 
-  hold: Hold | null = null;
-  /** OpenAI hears the caller speaking: from speech onset to the end of their speech. */
-  callerSpeaking = false;
-  /** How loudly this caller speaks, so a quiet voice still counts when they talk over a reply. */
-  readonly voice = new VoiceLevel();
-  /** The last hold ended with the reply carrying on, paused for or played through: the caller turn that commits next was that brief overlap. */
-  overlapPending = false;
   /**
-   * That hold was on a reply the caller had heard nothing of, and nothing of
-   * it had come to send when it ended: so far they have spoken over silence.
-   * Until audio of a reply goes out. A turn that ends first was no overlap.
+   * Who is speaking, kept by its machine (kernel/floor): whether OpenAI hears
+   * the caller, how loudly they speak and when they last made a sound, the
+   * hold on a reply they are speaking over, and the turns they spoke over a
+   * reply that carried on, until they have heard the rest of it. Read through
+   * the machine's selectors.
    */
-  overlapUnheard = false;
+  floor: FloorState = initialFloor();
+  /** The timers the floor machine has asked for, by the name it gave each: the one that ends a hold, and the wait for an overlap's words. */
+  readonly floorTimers = new Map<FloorTimer, NodeJS.Timeout>();
   /**
-   * The caller turn that ended that way, until a reply to it is asked for:
-   * that reply takes the place of the one the caller never heard. 0 for none.
+   * The caller turn that ended over a reply they had heard nothing of, with
+   * nothing of it there to send, until a reply to it is asked for: that reply
+   * takes the place of the one the caller never heard. 0 for none.
    */
   unheardTurn = 0;
-  /** Brief overlaps waiting for playback to end and their transcript to arrive, before deciding on a reply. */
-  readonly deferredTurns: string[] = [];
-  deferredTimer: NodeJS.Timeout | null = null;
   /**
    * The transcript, kept in speaking order by its machine (kernel/transcript):
    * the lines not yet written, what the caller said on each line once it is
@@ -746,8 +699,6 @@ class RealtimeCallSession {
    * own transcript comes about half a second later.
    */
   readonly liveText = new Map<string, string>();
-  /** When the caller began the speech their next turn will hold; null once that turn has ended. */
-  speechBeganAt: number | null = null;
   /** From when the live transcriber's words belong to the caller's latest turn. */
   liveSince = 0;
   /** The audio item of the caller's latest turn: the line whose words the reply to it may still be waiting on. */
@@ -795,23 +746,8 @@ class RealtimeCallSession {
   fillers: FillerPicker | null = null;
   /** Caller turn end to first reply audio, per turn. */
   readonly latencies: number[] = [];
-  /**
-   * Listens to the caller for the whole call, so the wait can be measured
-   * from their last sound. The turn's end is OpenAI's, and comes some time
-   * after they stop: that time is part of what the caller waits.
-   */
-  readonly ear = new SpeechGauge();
-  /** When the caller last made a sound while OpenAI heard them speaking. */
-  lastVoicedAt: number | null = null;
-  /** The last sound of the turn being answered, until its reply reaches Twilio. */
-  lastSoundAt: number | null = null;
-  /** The caller's last sound to the end of their turn, for the turn being answered and for every turn. */
-  endpointMs: number | null = null;
-  readonly endpoints: number[] = [];
   /** The caller's last sound to the moment the reply starts playing, per turn. */
   readonly heardAfter: number[] = [];
-  /** Times the receptionist stopped mid-reply for a brief sound and carried on. */
-  pauses = 0;
   /** Where the wait on the caller's latest turn is going, until the next turn or the end of the call records it. */
   timing: TurnTiming | null = null;
   /** Per turn: the end of the turn to the backend's state; per reply: asked for to first audio; per turn: to the last reply. */
@@ -1198,12 +1134,11 @@ export class RealtimeVoiceGateway {
           session.journal?.input('twilio', 'media', { bytes: frame.length, rms });
           session.conversation?.appendAudio(frame);
           session.liveWords?.write(frame);
-          // Every frame shapes the line's noise floor; only sound while OpenAI
-          // hears speech is taken for the caller's.
-          if (session.ear.feedLevel(rms, frame.length / BYTES_PER_MS, session.voice.minVoicedRms) && session.callerSpeaking) session.lastVoicedAt = Date.now();
-          if (session.hold) this.judgeHold(socket, session, rms, frame.length / BYTES_PER_MS);
-          // Their own voice, with none of the receptionist's in the line.
-          else if (session.callerSpeaking && !isPlaying(session.playback)) session.voice.feedLevel(rms);
+          // The floor hears every frame: the line's noise, the caller's own
+          // level, their last sound and, while a hold is on, whether this is
+          // an interruption yet. 50 times a second: the event is built whole
+          // here, and on most frames the floor asks for nothing.
+          this.stepFloor(session, { type: 'frame', at: Date.now(), rms, ms: frame.length / BYTES_PER_MS, playing: isPlaying(session.playback) });
         }
         return;
       }
@@ -1309,16 +1244,11 @@ export class RealtimeVoiceGateway {
       // No vocabulary prompt for the transcriber: on the first real call it
       // turned line noise into "Hello, this is Liberty Towing", twice.
       callbacks: this.fromModel(session, {
-        onSpeechStarted: () => {
-          session.callerSpeaking = true;
-          session.speechBeganAt ??= Date.now();
-          this.interrupt(socket, session);
-        },
-        onSpeechStopped: (durationMs) => {
-          session.callerSpeaking = false;
-          this.speechStopped(socket, session, durationMs);
-        },
-        onCallerTurn: (itemId) => this.callerTurn(socket, session, itemId),
+        // Fires on every speech onset: a hold begins if a reply is playing or being generated.
+        onSpeechStarted: () => this.toFloor(session, { type: 'speech.started', playing: isPlaying(session.playback), responding: session.responding }),
+        // OpenAI's own verdict on how long the caller spoke, which ends a hold still judging.
+        onSpeechStopped: (durationMs) => this.toFloor(session, { type: 'speech.stopped', durationMs }),
+        onCallerTurn: (itemId) => this.callerTurn(session, itemId),
         onCallerTranscript: (itemId, text) => this.callerTranscript(session, itemId, text),
         onResponseStarted: (responseId, requested, reason, tag) => {
           session.responseReasons.set(responseId, reason ?? (requested ? 'requested' : 'not requested'));
@@ -1676,15 +1606,14 @@ export class RealtimeVoiceGateway {
   /* ------------------------------------------------------------------------ */
 
   /** The caller's turn ended and its audio is in the conversation. */
-  private callerTurn(socket: MediaSocket, session: RealtimeCallSession, itemId: string): void {
+  private callerTurn(session: RealtimeCallSession, itemId: string): void {
     session.turnKey = itemId;
     // They spoke again before the reply that asked the next question first
     // was done: that reply's save is not asked for on its own, and this turn
     // goes the ordinary way, with the detail still shown as missing.
     if (session.spokenFirst && !session.savePending) session.spokenFirst = null;
     // The speech this turn holds began at the first onset since the last turn.
-    session.liveSince = session.speechBeganAt ?? Date.now() - LIVE_WORDS_LOOKBACK_MS;
-    session.speechBeganAt = null;
+    session.liveSince = speechBeganAt(session.floor) ?? Date.now() - LIVE_WORDS_LOOKBACK_MS;
     this.takeLiveWords(session, itemId);
     // They went on with a sentence they had broken off: this turn finishes it.
     if (session.unfinished) session.carried = { key: itemId, text: session.unfinished.words.text };
@@ -1707,52 +1636,15 @@ export class RealtimeVoiceGateway {
     // one of its own (owe). A clock counting a reply that has still not
     // started goes on counting, as it always did.
     if (!session.stallCounts) this.stopStallClock(session);
-    this.measureEndpoint(session, session.turnEndedAt);
-    // The turn before is recorded once this one's state has been asked for:
-    // written first, its event would sit in the operations queue ahead of
-    // the state read, and the record of the wait would add to the wait.
-    const finished = session.timing;
-    session.timing = { turn: session.callerTurn, endedAt: session.turnEndedAt, lastSoundAt: session.lastSoundAt, replies: [], fillers: 0 };
-    if (finished) queueMicrotask(() => this.protect(session, "recording a turn's timing", () => this.recordTiming(session, finished)));
-    if (session.closed || !session.businessId || !session.callId) return;
-
-    // Speech that ended before the receptionist was cut off was brief.
-    if (session.hold) {
-      if (!session.hold.resumed) this.endHold(socket, session, 'resume', 'turn_ended');
-      session.hold = null;
-    }
-    session.unheardTurn = 0;
-    if (session.overlapPending) {
-      session.overlapPending = false;
-      const unheard = session.overlapUnheard;
-      session.overlapUnheard = false;
-      if (!unheard) {
-        // A reply still held for the last turn's words stays held, and is still
-        // asked for: this line may need no reply at all, and is judged after it.
-        session.deferredTurns.push(itemId);
-        // The filler armed for the turn before is not for this one: they are
-        // hearing the reply they spoke over. It used to be cancelled by that
-        // reply's audio being taken for the reply to this turn.
-        if (session.fillerTimer) {
-          clearTimeout(session.fillerTimer);
-          session.fillerTimer = null;
-        }
-        this.answerDeferred(socket, session);
-        return;
-      }
-      // They spoke over nothing: none of the reply had reached them, and none
-      // of it was there to send when they stopped. This is an ordinary turn.
-      // Put aside as an overlap, it waited for that reply and whatever
-      // followed it to be over, with no state read, no filler and no ack: on
-      // a simulated call the caller gave their address while their first line
-      // was still being saved, and heard nothing for five seconds after it,
-      // then the next question twice. The reply they never heard is given up
-      // once this turn's own reply is asked for (askForReply), and not before:
-      // a turn that turns out to be a noise gets no reply, and then the one
-      // on its way is still the one to say.
-      session.unheardTurn = session.callerTurn;
-    }
-    this.startTurn(session);
+    // Whichever turn ended over a reply never heard, it is not known to be this one yet.
+    if (!session.closed) session.unheardTurn = 0;
+    // The rest is the floor's. It measures the end of the turn against the
+    // caller's last sound (`turn.measured`); speech that ended before the
+    // receptionist was cut off was brief, so a hold still judging is ended by
+    // carrying on; and the turn is handed on, put aside as an overlap of the
+    // reply they spoke over (`overlap.due`) or to be answered (`turn.start`).
+    // All of it is carried out in afterFloor.
+    this.toFloor(session, { type: 'caller.turn', key: itemId }, session.turnEndedAt);
   }
 
   /**
@@ -1786,20 +1678,6 @@ export class RealtimeVoiceGateway {
     session.takenBack.add(key);
     const { businessId, callId } = session;
     void this.enqueue(session, () => session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'ask_unheard', action }, { callerTurn: turn }));
-  }
-
-  /**
-   * How long the turn took to be ended after the caller's last sound. The
-   * reply's own latency is counted from the end of the turn, so without this
-   * the turn detector's share of the caller's wait is in no figure at all.
-   */
-  private measureEndpoint(session: RealtimeCallSession, turnEndedAt: number): void {
-    const last = session.lastVoicedAt;
-    session.lastVoicedAt = null;
-    const measured = last !== null && turnEndedAt - last <= ENDPOINT_MAX_MS;
-    session.lastSoundAt = measured ? last : null;
-    session.endpointMs = measured ? turnEndedAt - last : null;
-    if (session.endpointMs !== null) session.endpoints.push(session.endpointMs);
   }
 
   /**
@@ -1928,11 +1806,12 @@ export class RealtimeVoiceGateway {
     const toolChoice = quoted && NEEDS_REPLY.includes(quoted.kind) ? ({ toolChoice: 'none' } as const) : {};
     // Words from the live transcriber, used before the session's own transcript was here.
     const live = quoted !== undefined && session.turnKey !== null && !transcribed(session.transcript, session.turnKey) && session.liveText.has(session.turnKey);
+    const endedAfterMs = endpointMs(session.floor);
     const detail = {
       ...(quoted ? { said: quoted.text, kind: quoted.kind } : {}),
       ...(live ? { live: true } : {}),
       ...(waitedMs !== undefined ? { waitedMs } : {}),
-      ...(reason === 'caller-turn' && session.callerTurn === callerTurn && session.endpointMs !== null ? { endpointMs: session.endpointMs } : {}),
+      ...(reason === 'caller-turn' && session.callerTurn === callerTurn && endedAfterMs !== null ? { endpointMs: endedAfterMs } : {}),
     };
     // What to do about the caller's words also goes with the reply itself
     // (see replyInstructions): the note alone was not followed.
@@ -1986,7 +1865,7 @@ export class RealtimeVoiceGateway {
     }
     // Talking again: what they say becomes a turn when they stop, and that
     // turn takes this line with it. If no turn comes of it, they are asked.
-    if (session.callerSpeaking || session.hold) {
+    if (isCallerSpeaking(session.floor) || isHolding(session.floor)) {
       line.timer = this.timer(session, 'unfinished', UNFINISHED_RECHECK_MS, () => this.moreNeverCame(session, line));
       return;
     }
@@ -2015,7 +1894,7 @@ export class RealtimeVoiceGateway {
       session.fillerTimer = null;
     }
     session.turnEndedAt = null;
-    session.lastSoundAt = null;
+    this.toFloor(session, { type: 'wait.over' });
     this.checkIdle(session.socket, session);
   }
 
@@ -2063,7 +1942,7 @@ export class RealtimeVoiceGateway {
     if (session.wordsWait !== wait) return;
     if (wait.timer) clearTimeout(wait.timer);
     wait.timer = null;
-    if (session.callerSpeaking || session.hold) {
+    if (isCallerSpeaking(session.floor) || isHolding(session.floor)) {
       // Quiet while they talk is not a stalled reply: its clock waits too, and owe() starts it again.
       if (session.stallTimer) {
         clearTimeout(session.stallTimer);
@@ -2124,7 +2003,7 @@ export class RealtimeVoiceGateway {
       session.fillerTimer = null;
     }
     session.turnEndedAt = null;
-    session.lastSoundAt = null;
+    this.toFloor(session, { type: 'wait.over' });
     this.checkIdle(session.socket, session);
   }
 
@@ -2144,7 +2023,7 @@ export class RealtimeVoiceGateway {
    */
   private turnWords(session: RealtimeCallSession): CallerJustSaid | undefined {
     const key = session.turnKey;
-    if (!key || session.deferredTurns.includes(key)) return undefined;
+    if (!key || isOverlap(session.floor, key)) return undefined;
     return this.wordsOf(session, key);
   }
 
@@ -2188,7 +2067,7 @@ export class RealtimeVoiceGateway {
    */
   private liveWordsHeard(session: RealtimeCallSession): void {
     const wait = session.wordsWait;
-    if (!wait || session.closed || session.ending || session.callerSpeaking || session.hold) return;
+    if (!wait || session.closed || session.ending || isCallerSpeaking(session.floor) || isHolding(session.floor)) return;
     if (this.takeLiveWords(session, wait.key)) this.wordsWaitOver(session, wait);
   }
 
@@ -2220,7 +2099,7 @@ export class RealtimeVoiceGateway {
     // The tool results go back with a note that quotes these words (runTools).
     if (session.toolsRunning) return;
     // The caller is talking again: their next turn is the one to answer.
-    if (session.hold || session.callerSpeaking) return;
+    if (isHolding(session.floor) || isCallerSpeaking(session.floor)) return;
     // Said over the receptionist: the overlap path quotes and answers it.
     if (deferred) return;
     // The turn's words, with the start of the sentence in front when this turn finishes one they had broken off.
@@ -2354,10 +2233,10 @@ export class RealtimeVoiceGateway {
    */
   private playFiller(session: RealtimeCallSession, stalled = false, kind?: FillerKind): string | null {
     const socket = session.socket;
-    if (session.closed || session.ending || isPlaying(session.playback) || session.hold) return null;
+    if (session.closed || session.ending || isPlaying(session.playback) || isHolding(session.floor)) return null;
     // Nor on top of the caller. With nothing playing as they began there is
     // no hold to say so, and a filler that came due used to play over them.
-    if (this.callerTalking(session)) return null;
+    if (isCallerTalking(session.floor)) return null;
     if (!stalled && session.turnEndedAt === null) return null;
     if (!session.streamSid || socket.readyState !== socket.OPEN) return null;
     const filler = session.fillers?.next(stalled ? 'stall' : (kind ?? this.fillerKind(session)));
@@ -2392,7 +2271,7 @@ export class RealtimeVoiceGateway {
    * and never ahead of a goodbye. Returns what was said, or null.
    */
   private ackSilentSave(session: RealtimeCallSession): string | null {
-    if (session.turnEndedAt === null || session.callerSpeaking || session.deferredTurns.length > 0) return null;
+    if (session.turnEndedAt === null || isCallerSpeaking(session.floor) || overlapsWaiting(session.floor)) return null;
     const said = this.playFiller(session, false, 'detail');
     if (said === null) return null;
     if (session.timing) session.timing.ackAt = Date.now();
@@ -2432,31 +2311,34 @@ export class RealtimeVoiceGateway {
   }
 
   /**
-   * Something brief was said while the receptionist was talking. Once the
-   * caller has heard the rest and the words are known: an acknowledgement
+   * Something brief was said while the receptionist was talking. Whether it
+   * can be answered yet is the floor's to say (`overlap.check`): once the
+   * caller has heard the rest and the words are known. Transcription can lag
+   * by seconds, and the caller is waiting: after a moment it is answered
+   * without the words rather than leave a long silence (`waited`: that moment
+   * has passed). The floor is told what it needs to know of the rest of the
+   * call, and asks for the wait's timer or hands the turns on (`overlap.heard`).
+   */
+  private answerDeferred(session: RealtimeCallSession, waited = false): void {
+    this.toFloor(session, {
+      type: 'overlap.check',
+      waited,
+      playing: isPlaying(session.playback),
+      responding: session.responding,
+      toolsRunning: session.toolsRunning,
+      wordsKnown: overlapKeys(session.floor).every((key) => transcribed(session.transcript, key)),
+    });
+  }
+
+  /**
+   * The caller has heard the rest of what they spoke over: an acknowledgement
    * ("okay", "uh-huh") gets no reply, since replying would repeat the
    * question; anything else — or anything after a question — is answered.
+   * `keys`: the turns they spoke, in order. `known`: each was transcribed.
    */
-  private answerDeferred(socket: MediaSocket, session: RealtimeCallSession, waited = false): void {
-    if (session.deferredTurns.length === 0 || session.closed) return;
-    if (session.hold || isPlaying(session.playback) || session.responding || session.toolsRunning) return;
-    if (!waited && !session.deferredTurns.every((id) => transcribed(session.transcript, id))) {
-      // Transcription can lag by seconds. The caller is waiting: answer
-      // without the words rather than leave a long silence.
-      session.deferredTimer ??= this.timer(session, 'deferred', OVERLAP_TRANSCRIPT_WAIT_MS, () => {
-        session.deferredTimer = null;
-        this.answerDeferred(socket, session, true);
-      });
-      return;
-    }
-    if (session.deferredTimer) {
-      clearTimeout(session.deferredTimer);
-      session.deferredTimer = null;
-    }
-
-    const known = session.deferredTurns.every((id) => transcribed(session.transcript, id));
-    const ids = session.deferredTurns.splice(0);
-    const said = ids
+  private overlapHeard(session: RealtimeCallSession, keys: readonly string[], known: boolean): void {
+    const socket = session.socket;
+    const said = keys
       .map((id) => callerWords(session.transcript, id))
       .filter((text): text is string => Boolean(text))
       .join(' ')
@@ -2605,7 +2487,7 @@ export class RealtimeVoiceGateway {
         session.latencies.push(effect.afterTurnMs);
         if (effect.afterLastSoundMs !== undefined) {
           session.heardAfter.push(effect.afterLastSoundMs);
-          session.lastSoundAt = null;
+          this.toFloor(session, { type: 'wait.over' });
         }
         session.turnEndedAt = null;
         // The reply is here: no filler needed for this turn.
@@ -2625,7 +2507,7 @@ export class RealtimeVoiceGateway {
           else this.stopStallClock(session);
         }
         // The reply they spoke over the silence of is reaching them after all.
-        if (session.overlapUnheard && itemOf(session.playback, effect.key)?.synthetic === false) session.overlapUnheard = false;
+        if (spokeOverSilence(session.floor) && itemOf(session.playback, effect.key)?.synthetic === false) this.toFloor(session, { type: 'reply.sent' });
         const frame = this.audioOf(session, effect.key, effect.from, effect.to);
         session.journal?.output('twilio', 'media', { item: effect.key, bytes: frame.length });
         socket.send(JSON.stringify({ event: 'media', streamSid: session.streamSid, media: { payload: frame.toString('base64') } }));
@@ -2672,7 +2554,7 @@ export class RealtimeVoiceGateway {
         return;
 
       case 'resume.done':
-        // For endHold, which reads it from what `toPlayback` returns.
+        // For the floor, which asked for the resume: read from what `toPlayback` returns (afterFloor).
         return;
     }
   }
@@ -2713,11 +2595,14 @@ export class RealtimeVoiceGateway {
    */
   private forwardAudio(socket: MediaSocket, session: RealtimeCallSession, itemId: string, audio: Buffer): void {
     // A message that begins while the caller is talking, with no hold
-    // watching them: one is made now, as if they had started to talk over it
-    // at its first instant (beginsOverCaller).
-    if (this.callerTalking(session) && !(session.hold && !session.hold.resumed)) {
+    // judging them: the floor is told before the audio goes anywhere, and
+    // makes one now, as if they had started to talk over it at its first
+    // instant (`reply.begins`). Whether they are talking and whether a hold
+    // is judging them is the floor's to say; it is asked here first, so that
+    // on most chunks nothing more is looked at.
+    if (isCallerTalking(session.floor) && !isHeld(session.floor)) {
       const stale = session.currentResponseId !== null && session.staleResponses.has(session.currentResponseId);
-      if (!stale && !session.closed && (itemOf(session.playback, itemId)?.bytesReceived ?? 0) === 0) this.beginsOverCaller(socket, session);
+      if (!stale && !session.closed && (itemOf(session.playback, itemId)?.bytesReceived ?? 0) === 0) this.toFloor(session, { type: 'reply.begins' });
     }
     this.toPlayback(
       session,
@@ -2728,7 +2613,7 @@ export class RealtimeVoiceGateway {
         bytes: audio.length,
         open: !session.closed && Boolean(session.streamSid) && socket.readyState === socket.OPEN,
         turnEndedAt: session.turnEndedAt,
-        lastSoundAt: session.lastSoundAt,
+        lastSoundAt: lastSoundAt(session.floor),
         replies: session.turnReplies,
       },
       audio,
@@ -3017,7 +2902,7 @@ export class RealtimeVoiceGateway {
     const pinned = session.pinned;
     if (!pinned || pinned.turn !== session.callerTurn || !ONLY_THE_MODEL_SAVES.test(pinned.state.nextAction)) return false;
     // The caller is talking again, has asked for a moment, or something else is about to answer the turn.
-    if (session.hold || session.callerSpeaking || isPatient(session.transcript) || session.wordsWait || session.replanPending !== null || session.deferredTurns.length > 0) return false;
+    if (isHolding(session.floor) || isCallerSpeaking(session.floor) || isPatient(session.transcript) || session.wordsWait || session.replanPending !== null || overlapsWaiting(session.floor)) return false;
     const said = saidBy(session.playback, responseId);
     if (!said || said.includes('?') || said.split(/\s+/).length > BARE_ACK_MAX_WORDS) return false;
     const words = this.turnWords(session);
@@ -3113,80 +2998,174 @@ export class RealtimeVoiceGateway {
   /* ------------------------------------------------------------------------ */
 
   /**
-   * The caller started talking. A reply they are hearing plays on: the hold
-   * only watches, and playback is paused once the sound has gone on past
-   * PLAY_THROUGH_VOICED_MS (judgeHold). Stopped at every onset, a 200 ms
-   * sound put a 605 ms hole in the safety line on a real call (5176f4be).
-   * The reply is kept either way until it is clear whether they are taking
-   * the floor or just acknowledging. Fires on every speech onset, so it must
-   * be cheap.
+   * Sends the floor machine an event, and does what it asks, in the order it
+   * asks. The new state is stored before anything is done about it: doing it
+   * can come back here (a resume sends audio, and audio going out ends a
+   * wait; the idle check finds an overlap waiting), and that step must start
+   * from this one's state. `at`: when it happened, where the call has already
+   * read the clock for it.
    */
-  private interrupt(socket: MediaSocket, session: RealtimeCallSession): void {
-    this.clearNoInputTimer(session);
-    if (session.closed || (session.hold && !session.hold.resumed)) return;
-    if (!isPlaying(session.playback) && !session.responding) return;
+  private toFloor(session: RealtimeCallSession, event: Timeless<FloorEvent>, at = Date.now()): void {
+    this.stepFloor(session, { ...event, at } as FloorEvent);
+  }
 
-    if (session.hold?.timer) clearTimeout(session.hold.timer);
-    const nothingHeard = !isPlaying(session.playback);
-    // A reply the caller has heard none of has no sentence to cut a hole in,
-    // and must not start on top of them: it is held back from the first sound.
-    if (nothingHeard) this.pausePlayback(session);
-    const startedAt = Date.now();
-    session.hold = {
-      startedAt,
-      gauge: new SpeechGauge(undefined, session.voice.minVoicedRms),
-      timer: this.timer(session, 'hold', HOLD_MAX_MS, () => this.holdExpired(socket, session)),
-      paused: nothingHeard,
-      pausedAt: nothingHeard ? startedAt : null,
-      resumed: false,
-      nothingHeard,
-    };
+  /** One step of the floor machine, for an event that is already whole: a frame of the caller's audio is, 50 times a second. */
+  private stepFloor(session: RealtimeCallSession, event: FloorEvent): void {
+    const { state, effects } = floorStep(session.floor, event);
+    session.floor = state;
+    for (let i = 0; i < effects.length; i += 1) this.afterFloor(session, effects[i]!);
   }
 
   /**
-   * Whether the caller is talking now, as a hold means it: OpenAI hears
-   * speech, and their last sound was less than HOLD_RESUME_SILENCE_MS ago.
-   * OpenAI's word alone will not do: it goes on hearing speech through the
-   * turn detector's silence, about half a second after they have finished,
-   * and a reply that comes in that silence is not to be held up for it.
+   * Carries out one thing the floor machine asked for. Four of them come back
+   * to it with an answer, each as a step of its own: how much a resume sent
+   * (`resume.done`), what a stop stopped (`stop.done`), that everything ahead
+   * of dropping a hold is done (`settle`), and what the rest of the call looks
+   * like when an overlap may be answered (`overlap.check`).
    */
-  private callerTalking(session: RealtimeCallSession): boolean {
-    return session.callerSpeaking && session.ear.trailingSilenceMs < HOLD_RESUME_SILENCE_MS;
-  }
+  private afterFloor(session: RealtimeCallSession, effect: FloorEffect): void {
+    switch (effect.type) {
+      case 'quiet.clear':
+        // The caller is making a sound: the quiet on the line is not theirs to be timed.
+        this.clearNoInputTimer(session);
+        return;
 
-  /**
-   * A reply's first audio has come while the caller is talking. They began
-   * before it did, so no speech onset found it playing or being generated,
-   * and no hold was made: it used to start on top of them and play to its
-   * end. On a simulated call the caller said "Uh-huh." over a question and
-   * went on to answer it; the reply to the "uh-huh" started 650 ms into
-   * their sentence and asked, for five seconds, what they were telling it.
-   *
-   * It is taken for a reply they started talking over at its first instant:
-   * held back from that instant, and from there under the rules of any hold
-   * on a reply being heard. If they go quiet soon it plays; if they go on
-   * talking it is given up, and their turn is answered. How long they talked
-   * is the gauge's to say, from here on: OpenAI's measure of their speech
-   * began before the reply did (`begunOver`).
-   */
-  private beginsOverCaller(socket: MediaSocket, session: RealtimeCallSession): void {
-    if (session.hold?.timer) clearTimeout(session.hold.timer);
-    this.pausePlayback(session);
-    const startedAt = Date.now();
-    // The quiet they have already kept counts: if that was their last word,
-    // the reply goes HOLD_RESUME_SILENCE_MS after it, not after this.
-    const gauge = new SpeechGauge(undefined, session.voice.minVoicedRms);
-    if (session.ear.trailingSilenceMs > 0) gauge.feedLevel(Math.min(session.ear.floor, gauge.minVoicedRms - 1), session.ear.trailingSilenceMs);
-    session.hold = {
-      startedAt,
-      gauge,
-      timer: this.timer(session, 'hold', HOLD_MAX_MS, () => this.holdExpired(socket, session)),
-      paused: true,
-      pausedAt: startedAt,
-      resumed: false,
-      nothingHeard: false,
-      begunOver: true,
-    };
+      case 'timer.arm': {
+        const { name } = effect;
+        session.floorTimers.set(
+          name,
+          this.timer(session, name, effect.ms, () => {
+            // Forgotten as it fires: a timer that has fired is never cleared.
+            session.floorTimers.delete(name);
+            this.toFloor(session, { type: 'timer.fired', name });
+          }),
+        );
+        return;
+      }
+
+      case 'timer.clear': {
+        const timer = session.floorTimers.get(effect.name);
+        if (timer) clearTimeout(timer);
+        session.floorTimers.delete(effect.name);
+        return;
+      }
+
+      case 'playback.pause':
+        this.pausePlayback(session);
+        return;
+
+      case 'playback.resume': {
+        // Brief: what was held back, or sent and thrown away, goes out, each
+        // item from where the caller stopped hearing it. A sound too short to
+        // pause for stopped nothing, so nothing is sent again.
+        const resumed = this.toPlayback(session, { type: 'resume', turnEndedAt: session.turnEndedAt, lastSoundAt: effect.lastSoundAt, replies: session.turnReplies });
+        const resumedMs = resumed.find((done): done is Extract<PlaybackEffect, { type: 'resume.done' }> => done.type === 'resume.done')?.resumedMs ?? 0;
+        // Only now can the resume be recorded: how much went out says whether what they spoke over has reached them.
+        this.toFloor(session, { type: 'resume.done', resumedMs });
+        return;
+      }
+
+      case 'playback.stop': {
+        // The caller has the floor. What was stopped goes back to the floor
+        // with what the call knows of each reply: whether it read the details
+        // back, and the ask it was counted as.
+        const stopped = this.stopSpeaking(session, effect.reason).map((item): StoppedReply => {
+          const ask = item.responseId ? session.asks.get(item.responseId) : undefined;
+          return {
+            text: item.text,
+            bytesPlayed: item.bytesPlayed,
+            bytesReceived: item.bytesReceived,
+            readBack: Boolean(item.responseId && session.readBacks.has(item.responseId)),
+            ...(ask ? { ask } : {}),
+          };
+        });
+        this.toFloor(session, { type: 'stop.done', stopped });
+        return;
+      }
+
+      case 'trail': {
+        const { payload } = effect;
+        if (effect.event === CallEventType.HOLD_RESUMED) {
+          if (payload.pausedMs !== undefined) {
+            this.logger.log(`Call ${session.callId}: paused ${String(payload.pausedMs)}ms for brief caller speech, resumed ${String(payload.resumedMs)}ms of reply`);
+          } else {
+            this.logger.log(`Call ${session.callId}: played through ${String(payload.voicedMs)}ms of brief caller speech`);
+          }
+        } else if (effect.event === CallEventType.TALKED_OVER) {
+          this.logger.warn(`Call ${session.callId}: talked over ${String(payload.spokenMs)}ms of caller speech after judging it brief`);
+        }
+        this.logEvent(session, effect.event, payload);
+        return;
+      }
+
+      case 'operation': {
+        // A read-back the caller spoke over has not been heard: the backend is told how much of it was.
+        if (!session.businessId || !session.callId) return;
+        const { businessId, callId } = session;
+        const { op } = effect;
+        void this.enqueue(session, () => session.services.callSession.applyIntakeOperation(businessId, callId, op));
+        return;
+      }
+
+      case 'ask.unheard':
+        // A question stopped before the caller heard it was not asked.
+        this.takeBack(session, effect.action, effect.turn);
+        return;
+
+      case 'idle.check':
+        this.checkIdle(session.socket, session);
+        return;
+
+      case 'turn.measured': {
+        // The turn before is recorded once this one's state has been asked for:
+        // written first, its event would sit in the operations queue ahead of
+        // the state read, and the record of the wait would add to the wait.
+        const finished = session.timing;
+        // The turn's end was set as the turn was counted (callerTurn), just before the floor was told of it.
+        session.timing = { turn: session.callerTurn, endedAt: session.turnEndedAt ?? Date.now(), lastSoundAt: effect.lastSoundAt, replies: [], fillers: 0 };
+        if (finished) queueMicrotask(() => this.protect(session, "recording a turn's timing", () => this.recordTiming(session, finished)));
+        return;
+      }
+
+      case 'settle.due':
+        // The resume and its idle check are done, with the hold still in their way: it is dropped now.
+        this.toFloor(session, { type: 'settle' });
+        return;
+
+      case 'overlap.due':
+        // A turn spoken over a reply that carried on (or its words have been
+        // waited for long enough). A reply still held for the last turn's
+        // words stays held, and is still asked for: this line may need no
+        // reply at all, and is judged after it. The filler armed for the turn
+        // before is not for this one: they are hearing the reply they spoke
+        // over. It used to be cancelled by that reply's audio being taken for
+        // the reply to this turn.
+        if (!effect.waited && session.fillerTimer) {
+          clearTimeout(session.fillerTimer);
+          session.fillerTimer = null;
+        }
+        this.answerDeferred(session, effect.waited);
+        return;
+
+      case 'overlap.heard':
+        this.overlapHeard(session, effect.keys, effect.known);
+        return;
+
+      case 'turn.start':
+        // An ordinary turn. `unheard`: they spoke over nothing. None of the
+        // reply had reached them, and none of it was there to send when they
+        // stopped. Put aside as an overlap, such a turn waited for that reply
+        // and whatever followed it to be over, with no state read, no filler
+        // and no ack: on a simulated call the caller gave their address while
+        // their first line was still being saved, and heard nothing for five
+        // seconds after it, then the next question twice. The reply they
+        // never heard is given up once this turn's own reply is asked for
+        // (askForReply), and not before: a turn that turns out to be a noise
+        // gets no reply, and then the one on its way is still the one to say.
+        if (effect.unheard) session.unheardTurn = session.callerTurn;
+        this.startTurn(session);
+        return;
+    }
   }
 
   /** Stops playback where the caller has heard it to. What they have not heard is kept, to be sent again or dropped. */
@@ -3194,171 +3173,6 @@ export class RealtimeVoiceGateway {
     // Twilio drops what it holds, and then the marks of that audio are
     // forgotten: Twilio echoes them, and they must not count as heard.
     this.toPlayback(session, { type: 'pause' });
-  }
-
-  /** The caller is still talking after the longest pause allowed: decide now. */
-  private holdExpired(socket: MediaSocket, session: RealtimeCallSession): void {
-    const hold = session.hold;
-    if (!hold) return;
-    hold.timer = null;
-    // Paused for them, and they are still making sound a second later, with
-    // OpenAI still hearing speech: they have the floor, however much of that
-    // second counted as voice. On a real call (8b6ae0a9) a caller's sentence
-    // measured 540 ms voiced when the timer ran out; the reply carried on and
-    // talked over the other three seconds of it.
-    const stillTalking = hold.paused && session.callerSpeaking && hold.gauge.trailingSilenceMs < HOLD_RESUME_SILENCE_MS;
-    if (hold.gauge.voicedMs < BARGE_IN_VOICED_MS && !(stillTalking && !hold.nothingHeard)) this.endHold(socket, session, 'resume', 'timer');
-    else if (!hold.nothingHeard) this.endHold(socket, session, 'interrupt', 'timer');
-    // else: keep holding an unheard reply until the caller's turn ends.
-  }
-
-  /** Every frame of caller audio while a hold is on: is this more than a short sound, and is it an interruption yet? */
-  private judgeHold(socket: MediaSocket, session: RealtimeCallSession, rms: number, ms: number): void {
-    const hold = session.hold;
-    if (!hold) return;
-    hold.gauge.feedLevel(rms, ms);
-
-    if (hold.gauge.voicedMs >= BARGE_IN_VOICED_MS) {
-      if (!hold.nothingHeard) this.endHold(socket, session, 'interrupt', 'gauge');
-    } else if (hold.gauge.trailingSilenceMs >= HOLD_RESUME_SILENCE_MS) {
-      if (!hold.resumed) this.endHold(socket, session, 'resume', 'gauge');
-      // Watching after a resume: a new burst starts from zero, so "Hello.
-      // ... Hello." never adds up to an interruption.
-      else if (hold.gauge.voicedMs > 0) hold.gauge = new SpeechGauge(hold.gauge.floor, hold.gauge.minVoicedRms);
-    } else if (!hold.paused && !hold.resumed && hold.gauge.voicedMs >= PLAY_THROUGH_VOICED_MS) {
-      // More than a short sound: stop talking over it while it is judged.
-      hold.paused = true;
-      hold.pausedAt = Date.now();
-      this.pausePlayback(session);
-    } else if (hold.resumed && hold.gauge.voicedMs >= PLAY_THROUGH_VOICED_MS && isPlaying(session.playback)) {
-      // They carried on after all, and the reply is playing over them: it is
-      // paused again and judged afresh. Left to reach an interruption in one
-      // unbroken burst, a slow speaker's sentence never did: on a real call
-      // (09ba2f2a) the reply talked over four of them, each two seconds long.
-      if (hold.timer) clearTimeout(hold.timer);
-      hold.resumed = false;
-      hold.paused = true;
-      hold.nothingHeard = false;
-      hold.startedAt = Date.now();
-      hold.pausedAt = hold.startedAt;
-      hold.timer = this.timer(session, 'hold', HOLD_MAX_MS, () => this.holdExpired(socket, session));
-      this.pausePlayback(session);
-    }
-  }
-
-  /** OpenAI's own verdict on how long the caller spoke, once their turn ends. */
-  private speechStopped(socket: MediaSocket, session: RealtimeCallSession, durationMs: number): void {
-    const hold = session.hold;
-    if (!hold) return;
-    if (!hold.resumed) {
-      const interrupt = durationMs >= BARGE_IN_VOICED_MS && !hold.nothingHeard && !hold.begunOver;
-      this.endHold(socket, session, interrupt ? 'interrupt' : 'resume', 'speech_stopped', durationMs);
-    } else if (durationMs >= TALKED_OVER_MS && !hold.begunOver) {
-      // The reply carried on, and OpenAI heard the caller speaking all along:
-      // the receptionist talked over them. Recorded, so a call shows it.
-      this.logger.warn(`Call ${session.callId}: talked over ${durationMs}ms of caller speech after judging it brief`);
-      this.logEvent(session, CallEventType.TALKED_OVER, {
-        spokenMs: durationMs,
-        voicedMs: Math.round(hold.gauge.voicedMs),
-        loudestRms: Math.round(hold.gauge.loudestRms),
-        minVoicedRms: hold.gauge.minVoicedRms,
-      });
-    }
-    session.hold = null;
-  }
-
-  /**
-   * `via`: what decided: the caller's voiced audio so far (`gauge`), the
-   * longest pause allowed (`timer`), OpenAI's measure of the turn
-   * (`speech_stopped`, with `spokenMs`), or the turn ending first.
-   */
-  private endHold(
-    socket: MediaSocket,
-    session: RealtimeCallSession,
-    outcome: 'interrupt' | 'resume',
-    via: 'gauge' | 'timer' | 'speech_stopped' | 'turn_ended',
-    spokenMs?: number,
-  ): void {
-    const hold = session.hold;
-    if (!hold) return;
-    if (hold.timer) clearTimeout(hold.timer);
-    const holdMs = Date.now() - hold.startedAt;
-    const decided = {
-      holdMs,
-      voicedMs: Math.round(hold.gauge.voicedMs),
-      ...(spokenMs !== undefined ? { spokenMs } : {}),
-      via,
-      // How loud the caller came through, against what counted as their voice.
-      loudestRms: Math.round(hold.gauge.loudestRms),
-      minVoicedRms: hold.gauge.minVoicedRms,
-      ...(hold.begunOver ? { begunOver: true } : {}),
-    };
-
-    if (outcome === 'interrupt') {
-      session.hold = null;
-      const stopped = this.stopSpeaking(session, 'interrupted');
-      if (stopped.length > 0) {
-        const cut = stopped[0]!;
-        this.logEvent(session, CallEventType.AI_INTERRUPTED, {
-          heardMs: cut.heardMs,
-          text: cut.text,
-          heard: heardPortion(cut.text, cut.bytesPlayed, cut.bytesReceived),
-          ...decided,
-        });
-      }
-      // A read-back the caller spoke over has not been heard. The backend has
-      // it finished once, after what they said is answered; without this it
-      // would wait for a yes to details the caller never heard.
-      const readBack = stopped.find((item) => item.responseId && session.readBacks.has(item.responseId));
-      if (readBack && session.businessId && session.callId) {
-        const { businessId, callId } = session;
-        const heard = heardPortion(readBack.text, readBack.bytesPlayed, readBack.bytesReceived);
-        void this.enqueue(session, () => session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'read_back_cut', heard }));
-      }
-      // A question stopped before the caller heard it was not asked. On a
-      // real call "Where is the vehicle right now?", cut with nothing heard,
-      // was one of the three asks after which the location was given up.
-      const ask = stopped.find((item) => item.responseId && session.asks.has(item.responseId));
-      if (ask && session.businessId && session.callId && ask.text.includes('?')) {
-        const heard = heardPortion(ask.text, ask.bytesPlayed, ask.bytesReceived);
-        const { action, turn } = session.asks.get(ask.responseId!)!;
-        if (!heard.includes('?')) this.takeBack(session, action, turn);
-      }
-      return;
-    }
-
-    // Brief: carry on from where the caller stopped hearing, and keep watching
-    // in case they were only drawing breath before taking the floor. A sound
-    // too short to pause for stopped nothing, so nothing is sent again; it is
-    // still a turn of the caller's, and one that may need no reply.
-    hold.timer = null;
-    hold.resumed = true;
-    // A reply that began as they were finishing, and over which they made no
-    // sound at all, was not spoken over: their turn is an ordinary one.
-    const spokenOver = !(hold.begunOver && hold.gauge.voicedMs === 0);
-    hold.gauge = new SpeechGauge(hold.gauge.floor, hold.gauge.minVoicedRms);
-    if (spokenOver) session.overlapPending = true;
-    if (hold.paused && !hold.nothingHeard && !hold.begunOver) session.pauses += 1;
-    // What was held back, or sent and thrown away, goes out: each item from where the caller stopped hearing it.
-    const resumed = this.toPlayback(session, { type: 'resume', turnEndedAt: session.turnEndedAt, lastSoundAt: session.lastSoundAt, replies: session.turnReplies });
-    const resumedMs = resumed.find((effect): effect is Extract<PlaybackEffect, { type: 'resume.done' }> => effect.type === 'resume.done')?.resumedMs ?? 0;
-    // Nothing to carry on with: what they spoke over has still not reached them.
-    session.overlapUnheard = hold.nothingHeard && resumedMs === 0;
-    // `holdMs` runs from the onset of the sound; the gap the caller heard in
-    // the reply began only when playback stopped.
-    const pausedMs = hold.pausedAt === null ? null : Date.now() - hold.pausedAt;
-    if (pausedMs !== null) {
-      this.logger.log(`Call ${session.callId}: paused ${pausedMs}ms for brief caller speech, resumed ${resumedMs}ms of reply`);
-    } else {
-      this.logger.log(`Call ${session.callId}: played through ${decided.voicedMs}ms of brief caller speech`);
-    }
-    this.logEvent(session, CallEventType.HOLD_RESUMED, {
-      ...decided,
-      resumedMs,
-      nothingHeard: hold.nothingHeard,
-      ...(pausedMs !== null ? { pausedMs } : { playedThrough: true }),
-    });
-    this.checkIdle(socket, session);
   }
 
   /**
@@ -3497,14 +3311,15 @@ export class RealtimeVoiceGateway {
     if (session.closed || session.responding || session.toolsRunning || isPlaying(session.playback)) return;
     // The receptionist owes the caller a reply: the line is not idle, it is waiting on us.
     if (session.replyOwed) return;
-    if (session.hold && !session.hold.resumed) return;
+    // A hold still judging the caller: the line is not idle, whatever is or is not playing.
+    if (isHeld(session.floor)) return;
 
     if (session.ending) {
       if (session.responsesSinceEnding > 0) this.hangUp(session);
       return;
     }
-    if (session.deferredTurns.length > 0) {
-      this.answerDeferred(socket, session);
+    if (overlapsWaiting(session.floor)) {
+      this.answerDeferred(session);
       return;
     }
     // Nothing is on its way to the caller: the quiet is theirs now.
@@ -3539,7 +3354,7 @@ export class RealtimeVoiceGateway {
     if (session.closed) return;
     // The caller spoke up while the silence was being counted: a check-in now
     // would land on top of their words, or just after the reply to them.
-    if (session.callerTurn !== turnBefore || session.hold || session.responding || session.replyOwed || isPlaying(session.playback)) return;
+    if (session.callerTurn !== turnBefore || isHolding(session.floor) || session.responding || session.replyOwed || isPlaying(session.playback)) return;
 
     // A silence the backend could not count is a silence all the same. This
     // used to return on the failure, with the timer fired and nothing to arm
@@ -3689,8 +3504,8 @@ export class RealtimeVoiceGateway {
     // The reply held for these words goes now, quoting them (without them, if they failed).
     if (session.wordsWait?.key === key) this.wordsWaitOver(session, session.wordsWait);
     // Read first: the overlap path can start the turn's reply at once.
-    const deferred = session.deferredTurns.includes(key);
-    if (deferred) this.answerDeferred(session.socket, session);
+    const deferred = isOverlap(session.floor, key);
+    if (deferred) this.answerDeferred(session);
     if (text && turn !== undefined && turn === session.callerTurn) this.wordsKnown(session, text, deferred);
   }
 
@@ -3803,7 +3618,7 @@ export class RealtimeVoiceGateway {
     const plan = result.plan;
     if (!plan || !session.activePlan || plan.action === session.activePlan.action) return;
     // The tool results' reply carries the fresh state; a caller still talking will start a turn of their own.
-    if (session.toolsRunning || session.hold) return;
+    if (session.toolsRunning || isHolding(session.floor)) return;
 
     if (session.responding) {
       // Under way, perhaps already playing, perhaps the tool call that saves
@@ -3922,12 +3737,11 @@ export class RealtimeVoiceGateway {
     if (session.startTimer) clearTimeout(session.startTimer);
     if (session.limitTimer) clearTimeout(session.limitTimer);
     if (session.endTimer) clearTimeout(session.endTimer);
-    if (session.deferredTimer) clearTimeout(session.deferredTimer);
     if (session.fillerTimer) clearTimeout(session.fillerTimer);
     if (session.stallTimer) clearTimeout(session.stallTimer);
     if (session.retryTimer) clearTimeout(session.retryTimer);
-    if (session.hold?.timer) clearTimeout(session.hold.timer);
-    session.hold = null;
+    // The floor lets go of the hold and of its two timers; from here it begins no hold and hands no overlap on.
+    this.toFloor(session, { type: 'teardown' });
     this.dropWordsWait(session);
     session.conversation?.close();
     session.liveWords?.close();
@@ -3949,12 +3763,12 @@ export class RealtimeVoiceGateway {
       }
       // What the caller waited, from their last sound: the turn detector's
       // share, then the whole wait until the reply began to play.
-      const endpoint = summarise(session.endpoints);
+      const endpoint = summarise(endpoints(session.floor));
       const heardAfter = summarise(session.heardAfter);
       if (heardAfter) {
         this.logger.log(
           `Call ${callId}: reply began playing ${heardAfter.medianMs}ms after the caller's last sound (median of ${heardAfter.count}, max ${heardAfter.maxMs}ms)` +
-            `${endpoint ? `; their turn was ended ${endpoint.medianMs}ms after it` : ''}; ${fillersPlayed(session.playback)} fillers and ${session.pauses} pauses in ${session.callerTurn} caller turns`,
+            `${endpoint ? `; their turn was ended ${endpoint.medianMs}ms after it` : ''}; ${fillersPlayed(session.playback)} fillers and ${pauses(session.floor)} pauses in ${session.callerTurn} caller turns`,
         );
       }
       if (session.usage.responses > 0) {
@@ -3970,7 +3784,7 @@ export class RealtimeVoiceGateway {
           ...(summarise(session.lastReplyTimes) ? { lastSoundToLastReplyMs: summarise(session.lastReplyTimes) } : {}),
           callerTurns: session.callerTurn,
           fillers: fillersPlayed(session.playback),
-          pauses: session.pauses,
+          pauses: pauses(session.floor),
         });
       }
       // A call that lost its model is a technical failure, and the backend
