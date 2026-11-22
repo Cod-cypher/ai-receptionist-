@@ -741,6 +741,29 @@ describe('the same question, turn after turn', () => {
     expect(stateAt(unheard(twice, 2), 3).context.asked?.ASK_SERVICE_TYPE).toEqual({ count: 2, turn: 3 });
   });
 
+  it('gives safety advice the caller talked over again on their next turn, in other words, and not a third time', () => {
+    const inDanger: ConversationContext = { ...fresh(), safety: { hazard: 'an accident', issuedAtTurn: null } };
+    const unheard = (ctx: ConversationContext, callerTurn: number) =>
+      applyIntake(ctx, { kind: 'ask_unheard', action: 'HANDLE_SAFETY' }, CONFIG, { callerTurn }).context;
+
+    const first = stateAt(inDanger, 1);
+    expect(state(first).nextAction).toBe('HANDLE_SAFETY');
+    // Heard: the intake moves on with their next turn, as it always did.
+    expect(state(stateAt(first.context, 2)).nextAction).not.toBe('HANDLE_SAFETY');
+    // Not the turn it was given on: nothing is taken back.
+    expect(unheard(first.context, 2).safety?.issuedAtTurn).toBe(1);
+
+    // Talked over: due again on the turn their talking began, in the second wording.
+    const second = stateAt(unheard(first.context, 1), 2);
+    expect(state(second).nextAction).toBe('HANDLE_SAFETY');
+    expect(state(second).ask).not.toBe(state(first).ask);
+    expect(second.context.safety?.issuedAtTurn).toBe(2);
+
+    // Talked over again: there are no more words for it, and the call goes on.
+    const third = stateAt(unheard(second.context, 2), 3);
+    expect(state(third).nextAction).not.toBe('HANDLE_SAFETY');
+  });
+
   it('takes back a request for more of the location too, which is given up after two', () => {
     const asked: ConversationContext = {
       ...fresh(),

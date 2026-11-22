@@ -430,6 +430,16 @@ export interface FloorState {
   readonly closing: { readonly turn: string | null } | null;
 }
 
+/** The backend's action for safety advice (`HANDLE_SAFETY` in next-action.ts). */
+export const SAFETY_ACTION = 'HANDLE_SAFETY';
+/**
+ * How much of the end of safety advice a caller may miss and still have
+ * heard it. The line ends "... call 911 right now": what is lost in the last
+ * 300 ms is not the number. It allows for the marks of the last audio not
+ * being back yet when a caller answers the moment the line ends.
+ */
+export const ADVICE_TAIL_MS = 300;
+
 /** A reply that was stopped when the caller took the floor: what the playback ledger and the reply machine know of it. */
 export interface StoppedReply {
   /** Everything the model said in it, or the recording's words. */
@@ -970,9 +980,16 @@ function stopDone(draft: Draft, effects: FloorEffect[], stopped: readonly Stoppe
   // call "Where is the vehicle right now?", cut with nothing heard, was one
   // of the three asks after which the location was given up.
   const asked = stopped.find((reply) => reply.ask !== undefined);
-  if (asked?.ask && asked.text.includes('?') && !heardOf(asked).includes('?')) {
-    effects.push({ type: 'ask.unheard', action: asked.ask.action, turn: asked.ask.turn });
-  }
+  if (!asked?.ask) return;
+  // Safety advice is the sentence after its question ("If anyone's hurt, call
+  // 911 right now."), so a question heard is not the advice heard: it was not
+  // given unless they heard it to the end, bar a last moment of it. When in
+  // doubt it is given again, on their next turn and in other words.
+  const unheard =
+    asked.ask.action === SAFETY_ACTION
+      ? asked.bytesReceived === 0 || bytesToMs(asked.bytesReceived - asked.bytesPlayed) > ADVICE_TAIL_MS
+      : asked.text.includes('?') && !heardOf(asked).includes('?');
+  if (unheard) effects.push({ type: 'ask.unheard', action: asked.ask.action, turn: asked.ask.turn });
 }
 
 /**

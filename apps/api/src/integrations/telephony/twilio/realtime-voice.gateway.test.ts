@@ -207,13 +207,13 @@ async function callerTurn(itemId: string, values: SlotValues | null = null) {
  * `values`. Not the next operation of any kind: an ask the caller never
  * heard is taken back just before the state is read.
  */
-function nextStateIs(values: SlotValues) {
+function nextStateIs(values: SlotValues, result: ReturnType<typeof backend> = backend(values)) {
   const previous = callSession.applyIntakeOperation.getMockImplementation()!;
   let used = false;
   callSession.applyIntakeOperation.mockImplementation(async (b: string, c: string, op: { kind: string }, meta?: unknown) => {
     if (!used && op.kind === 'state') {
       used = true;
-      return backend(values);
+      return result;
     }
     return previous(b, c, op, meta);
   });
@@ -1017,6 +1017,71 @@ describe('barge-in', () => {
 
     expect(callSession.logCallEvent).toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.AI_INTERRUPTED, expect.objectContaining({ heard: 'Where on I-95?' }));
     expect(callSession.applyIntakeOperation).not.toHaveBeenCalledWith('biz-1', 'call-1', expect.objectContaining({ kind: 'ask_unheard' }), expect.anything());
+  });
+
+  describe('safety advice', () => {
+    // The advice is due on one caller turn. Talked over, it was never due
+    // again: the caller's talking began the next turn, the intake moved on,
+    // and the lead said the advice had been given.
+    const ADVICE = "First, is everyone okay and off the road? If anyone's hurt or in danger, call 911 right now.";
+    const takenBack = () =>
+      callSession.applyIntakeOperation.mock.calls.filter(([, , op]) => (op as { kind: string }).kind === 'ask_unheard').map(([, , op, meta]) => [op, meta]);
+
+    /** The backend's view of a call whose caller may be in danger: the advice is the required action. */
+    function inDanger() {
+      const ctx = { ...initialContext({ customerPhone: '+18174098408', ...MIKE }), safety: { hazard: 'an accident', issuedAtTurn: null } };
+      const plan = determineNextAction(ctx, { emergencyNumber: '911', callerTurn: 1 });
+      expect(plan.action).toBe('HANDLE_SAFETY');
+      return { output: { state: describeIntake(ctx, plan) }, ended: false, outcome: null, plan };
+    }
+
+    async function adviceDue() {
+      await greeted();
+      nextStateIs(MIKE, inDanger());
+      await callerTurn('c1');
+    }
+
+    it('is reported as not given when the caller spoke over it after its question, before the number to call', async () => {
+      await adviceDue();
+      model.say('a1', ADVICE, { chunks: 10, finish: false });
+      socket.play(12); // the question heard, "call 911" not
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, BARGE_IN_VOICED_MS);
+      await settle();
+
+      const cut = callSession.logCallEvent.mock.calls.find(([, , type]) => type === CallEventType.AI_INTERRUPTED)![3] as { heard: string };
+      expect(cut.heard).toContain('?');
+      expect(cut.heard).not.toContain('911');
+      expect(takenBack()).toEqual([[{ kind: 'ask_unheard', action: 'HANDLE_SAFETY' }, { callerTurn: 1 }]]);
+    });
+
+    it('is taken as given when the caller spoke over no more than its last moment', async () => {
+      await adviceDue();
+      model.say('a1', ADVICE, { chunks: 10, finish: false });
+      socket.play(19); // all but the last 200 ms at most
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, BARGE_IN_VOICED_MS);
+      await settle();
+
+      expect(callSession.logCallEvent).toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.AI_INTERRUPTED, expect.anything());
+      expect(takenBack()).toEqual([]);
+    });
+
+    it('is taken as given once the caller has heard it out', async () => {
+      await adviceDue();
+      model.say('a1', ADVICE, { chunks: 10 });
+      socket.play();
+      await callerTurn('c2', MIKE);
+      expect(takenBack()).toEqual([]);
+    });
+
+    it('is reported as not given when the reply on its turn said something else', async () => {
+      await adviceDue();
+      model.say('a1', 'Okay.', { chunks: 2 });
+      socket.play();
+      await callerTurn('c2', MIKE);
+      expect(takenBack()).toEqual([[{ kind: 'ask_unheard', action: 'HANDLE_SAFETY' }, { callerTurn: 1 }]]);
+    });
   });
 
   it('talks straight through a short sound, and cuts no hole in its own sentence', async () => {
@@ -2532,6 +2597,26 @@ describe('a reply that has started and says nothing', () => {
     // The model is at work: nothing has stalled, and the quiet is not the caller's.
     expect(stalled()).toEqual([]);
     expect(silences()).toBe(0);
+  });
+
+  it('is given up on after as long as a reply that never starts: the call ends with the apology and a callback', async () => {
+    // It used to be covered with "One moment." every five seconds for as long as it ran.
+    await saving();
+    const failed = () => callSession.logCallEvent.mock.calls.filter(([, , type, payload]) => type === CallEventType.PROVIDER_ERROR && payload.stage === 'fatal');
+    for (let i = 1; i < REPLY_STALL_LIMIT; i += 1) {
+      vi.advanceTimersByTime(REPLY_STALL_MS);
+      socket.play();
+      await settle();
+    }
+    expect(fillers.next).toHaveBeenCalledTimes(REPLY_STALL_LIMIT - 1);
+    expect(failed()).toEqual([]);
+
+    vi.advanceTimersByTime(REPLY_STALL_MS);
+    await settle();
+    expect(fillers.next).toHaveBeenCalledTimes(REPLY_STALL_LIMIT - 1);
+    expect(failed()).toHaveLength(1);
+    // Nothing had stalled in the old sense: the reply had started.
+    expect(stalled()).toEqual([]);
   });
 
   it('goes on being covered through the reply to the save\'s results, until the caller hears it', async () => {

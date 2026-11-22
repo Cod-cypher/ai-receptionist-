@@ -816,8 +816,22 @@ function run(
   }
 }
 
+/** Caller turns on which safety advice is given, when the caller did not hear it the time before. One for each wording of it (`HANDLE_SAFETY` in next-action.ts). */
+export const SAFETY_ADVICE_TRIES = 2;
+
 /** Takes back the ask counted for `action` on `turn`, if that is the last one counted. */
 function unask(ctx: ConversationContext, action: string, turn: number): ConversationContext {
+  // Safety advice is due on one caller turn, the one it is issued on. A
+  // caller who talked over it never heard it, and their talking began the
+  // next turn: the advice was not due any more, the intake moved on, and the
+  // lead said it had been given. It becomes due again instead. The count is
+  // kept, so it is said in other words, and it is tried no more often than
+  // there are words for it: someone who talks over it twice is not asked a
+  // third time.
+  if (action === 'HANDLE_SAFETY') {
+    const tries = ctx.asked?.HANDLE_SAFETY?.count ?? 0;
+    return ctx.safety && ctx.safety.issuedAtTurn === turn && tries < SAFETY_ADVICE_TRIES ? { ...ctx, safety: { ...ctx.safety, issuedAtTurn: null } } : ctx;
+  }
   const asked = ctx.asked?.[action];
   if (!asked || asked.turn !== turn) return ctx;
   const { [action]: _counted, ...rest } = ctx.asked!;

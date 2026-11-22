@@ -308,8 +308,14 @@ function withoutState(result: { callId: string; output: unknown }): { callId: st
 /** Replies that end the call are requested with a reason ending in "goodbye". */
 const isGoodbye = (reason: string | undefined) => Boolean(reason?.endsWith('goodbye'));
 
-/** Plans whose asks are counted, and given up on after `MAX_ASKS`. */
-const COUNTED_ASK = /^(?:ASK_|CONFIRM_CALLBACK_NUMBER$)/;
+/**
+ * Plans whose asks are counted, and given up on after `MAX_ASKS`: an ask the
+ * caller never heard is taken back. Safety advice is among them for that
+ * reason only. Talked over, or never said, it is due again on their next turn
+ * (`unask` in intake.ts); it used to be given up for good, and the lead said
+ * it had been given.
+ */
+const COUNTED_ASK = /^(?:ASK_|CONFIRM_CALLBACK_NUMBER$|HANDLE_SAFETY$)/;
 
 /** Plans that put a question to the caller, whose answer starts the next turn. */
 const PUTS_A_QUESTION = /^(?:ASK_|CLARIFY_FIELD$|CONFIRM_CALLBACK_NUMBER$)/;
@@ -769,6 +775,14 @@ class RealtimeCallSession {
    */
   stallCounts = false;
   stalls = 0;
+  /**
+   * Times in a row the stall clock has run out without the caller hearing a
+   * reply, whether the reply had started or not. A reply that starts and
+   * never says anything is given up on after as long as one that never
+   * starts (REPLY_STALL_LIMIT); it used to be covered with "One moment."
+   * every five seconds for as long as it ran.
+   */
+  unheardStalls = 0;
   /** Replies OpenAI reported as failed since the caller's last turn. */
   failedThisTurn = 0;
   retryTimer: NodeJS.Timeout | null = null;
@@ -1505,6 +1519,7 @@ export class RealtimeVoiceGateway {
    * its own), or nothing is on its way to them.
    */
   private stopStallClock(session: RealtimeCallSession): void {
+    session.unheardStalls = 0;
     if (!session.stallTimer) return;
     clearTimeout(session.stallTimer);
     session.stallTimer = null;
@@ -1525,10 +1540,19 @@ export class RealtimeVoiceGateway {
       // It came to nothing, with nothing asked for in its place: the quiet
       // is the caller's from here, and checkIdle times it.
       if (!session.replyOwed && !session.responding && !session.toolsRunning) return;
+      session.unheardStalls += 1;
+      if (session.unheardStalls >= REPLY_STALL_LIMIT) {
+        // Started, and nothing of it has reached the caller in all this
+        // time: no more is coming than from a reply that never starts.
+        session.replyOwed = false;
+        this.fail(session, `The caller has heard no reply for ${(session.unheardStalls * REPLY_STALL_MS) / 1000}s, though one had started`);
+        return;
+      }
       this.playFiller(session, true);
       this.armStallTimer(session, session.replyOwed);
       return;
     }
+    session.unheardStalls += 1;
     session.stalls += 1;
     const waited = session.stalls * REPLY_STALL_MS;
     this.logger.warn(`Call ${session.callId}: the reply has not started ${waited}ms after it was asked for`);
@@ -1536,7 +1560,7 @@ export class RealtimeVoiceGateway {
       void this.enqueue(session, () => this.recordProviderError(session, 'reply_stalled', `No reply had started ${waited}ms after it was requested`));
     }
 
-    if (session.stalls >= REPLY_STALL_LIMIT) {
+    if (session.stalls >= REPLY_STALL_LIMIT || session.unheardStalls >= REPLY_STALL_LIMIT) {
       // Nothing is coming. A receptionist that cannot speak hands the caller
       // to a person: the call ends as a failure, with an apology and a callback.
       session.replyOwed = false;
@@ -2503,6 +2527,7 @@ export class RealtimeVoiceGateway {
         // If another reply has been asked for meanwhile and has not started,
         // the clock is that one's from here, and counts its stalls.
         if (session.stallTimer && !session.stallCounts && this.mayAnswer(session, effect.key)) {
+          session.unheardStalls = 0;
           if (session.replyOwed) this.armStallTimer(session, true);
           else this.stopStallClock(session);
         }
