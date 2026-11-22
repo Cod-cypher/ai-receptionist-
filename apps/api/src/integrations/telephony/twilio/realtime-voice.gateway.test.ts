@@ -1413,6 +1413,267 @@ describe('barge-in', () => {
     expect(model.requestResponse).not.toHaveBeenCalled();
   });
 
+  describe('a turn finished over a reply that had not reached the caller, and had nothing to send them yet', () => {
+    // A simulated call: "Hi, I need a tow. My car won't start." and, a second
+    // later, "I'm at 3114 Holloway Street." The first line was still being
+    // saved, in a reply that says nothing. The second was put aside as a brief
+    // overlap of that reply: no state was read, no filler armed, no ack
+    // played, and the caller heard nothing for five seconds after it, then
+    // the next question twice.
+    const resumes = () => callSession.logCallEvent.mock.calls.filter(([, , type]) => type === CallEventType.HOLD_RESUMED).map(([, , , payload]) => payload);
+    const states = () => callSession.applyIntakeOperation.mock.calls.filter(([, , op]) => op.kind === 'state').map(([, , , meta]) => meta);
+
+    /** The reply to the first turn is being generated, with nothing of it heard, and the caller speaks through it. */
+    async function spokenOverSilence(wordsWaitMs = 0) {
+      connect({ wordsWaitMs });
+      await greeted();
+      await callerTurn('c1', MIKE);
+      model.callbacks.onCallerTranscript('c1', 'My truck broke down on I-95.');
+      await settle();
+      model.callbacks.onResponseStarted('r1', true, 'caller-turn', model.lastRequest()?.tag);
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, BARGE_IN_VOICED_MS + 200);
+      // The save begins while they talk: no ack over them.
+      model.callbacks.onToolCallStarted?.('r1', 'update_call_information');
+      model.callbacks.onSpeechStopped?.(1_300);
+      fillers.next.mockClear();
+      model.requestResponse.mockClear();
+      model.cancelResponse.mockClear();
+    }
+
+    it('is answered in the ordinary way: state read, the wait covered, and the reply they never heard given up for its own', async () => {
+      await spokenOverSilence();
+      await callerTurn('c2', MIKE);
+
+      expect(resumes()).toEqual([expect.objectContaining({ nothingHeard: true, via: 'speech_stopped', resumedMs: 0 })]);
+      expect(states()).toContainEqual({ callerTurn: 2 });
+      expect(model.requestResponse).toHaveBeenCalledTimes(1);
+      expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'caller-turn' }));
+      // The reply still being generated is replaced by the one just asked for.
+      expect(model.cancelResponse).toHaveBeenCalledTimes(1);
+      expect(model.cancelResponse).toHaveBeenCalledWith({ keepQueued: true });
+
+      // The turn's own filler covers the wait, as on any turn.
+      vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS);
+      await settle();
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+
+      // Whatever still comes of the reply given up goes nowhere.
+      const sent = socket.count('media');
+      model.callbacks.onSpokenText('a1', 'Got it. Where exactly on I-95 are you?');
+      model.callbacks.onAudio('a1', Buffer.alloc(1600, 0xff));
+      expect(socket.count('media')).toBe(sent);
+    });
+
+    it('has the recorded ack for a save that ends just after it, where it was refused while the turn was put aside', async () => {
+      await spokenOverSilence(WORDS_WAIT_MS);
+      await callerTurn('c2', MIKE);
+      // The save is done before the caller's words are: its results' reply covers the turn.
+      callSession.applyIntakeOperation.mockResolvedValueOnce(backend({ ...MIKE, location: 'I-95, exit 42' }));
+      model.callbacks.onResponseDone({
+        id: 'r1',
+        status: 'completed',
+        toolCalls: [{ callId: 'fc1', name: 'update_call_information', arguments: JSON.stringify({ location: 'I-95, exit 42' }) }],
+      });
+      await settle();
+
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+      expect(fillers.next).toHaveBeenLastCalledWith('detail');
+      expect(model.submitToolResults.mock.calls.at(-1)![2]).toEqual(expect.objectContaining({ reason: 'tool-results' }));
+      // Nothing was given up, and no second reply is asked for.
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+      expect(model.requestResponse).not.toHaveBeenCalled();
+    });
+
+    it('keeps the reply on its way when the turn was only a sound of thinking: it is still the one to say', async () => {
+      await spokenOverSilence(WORDS_WAIT_MS);
+      await callerTurn('c2', MIKE);
+      model.callbacks.onCallerTranscript('c2', 'Um...');
+      await settle();
+
+      expect(model.requestResponse).not.toHaveBeenCalled();
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+      const sent = socket.count('media');
+      model.callbacks.onSpokenText('a1', 'Got it. Where exactly on I-95 are you?');
+      model.callbacks.onAudio('a1', Buffer.alloc(1600, 0xff));
+      expect(socket.count('media')).toBe(sent + 10);
+    });
+
+    it('is still a brief overlap when the reply reaches them before their turn ends', async () => {
+      await spokenOverSilence();
+      // Its audio comes once they have stopped, before the turn detector ends their turn: they hear it.
+      model.callbacks.onSpokenText('a1', 'Got it. Where exactly on I-95 are you?');
+      model.callbacks.onAudio('a1', Buffer.alloc(1600, 0xff));
+      model.callbacks.onCallerTurn('c2');
+      model.callbacks.onResponseDone({ id: 'r1', status: 'completed', toolCalls: [] });
+      socket.play();
+      model.callbacks.onCallerTranscript('c2', 'Hello?');
+      await settle();
+
+      expect(states()).not.toContainEqual({ callerTurn: 2 });
+      expect(model.requestResponse).not.toHaveBeenCalled();
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('a reply that begins while the caller is already talking', () => {
+    // A simulated call: the caller said "Uh-huh." over a question and went on
+    // to answer it. The reply to the "uh-huh" had been asked for and had not
+    // started, so nothing was playing or being generated when their speech
+    // was reported and no hold was made. It started 650 ms into their
+    // sentence and played to its end, five seconds, asking what they were
+    // telling it.
+    const trail = (type: CallEventType) => callSession.logCallEvent.mock.calls.filter(([, , t]) => t === type).map(([, , , payload]) => payload);
+    const states = () => callSession.applyIntakeOperation.mock.calls.filter(([, , op]) => op.kind === 'state').map(([, , , meta]) => meta);
+
+    /** A reply has been asked for and has not started; the caller begins to speak. Nothing is playing or being generated: no hold. */
+    async function talkingBeforeTheReply(ms = 200) {
+      await greeted();
+      await callerTurn('c1', MIKE);
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, ms);
+      expect(socket.count('clear')).toBe(0);
+    }
+
+    it('is held back from its first instant, and given up when they go on talking: their turn is then answered', async () => {
+      await talkingBeforeTheReply();
+      const sent = socket.count('media');
+      model.say('a1', 'Where exactly on I-95 are you?', { chunks: 3, finish: false });
+      expect(socket.count('media')).toBe(sent);
+      expect(socket.count('clear')).toBe(1);
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+
+      // Counted from the reply's first instant, as for a reply they were hearing.
+      callerAudio(LOUD, BARGE_IN_VOICED_MS - 20);
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+      callerAudio(LOUD, 20);
+      await settle();
+      expect(model.cancelResponse).toHaveBeenCalledTimes(1);
+      expect(model.truncate).toHaveBeenCalledWith('a1', 0);
+      expect(socket.count('media')).toBe(sent);
+      expect(trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ heard: '', heardMs: 0, via: 'gauge', begunOver: true })]);
+
+      model.callbacks.onSpeechStopped?.(1_600);
+      model.requestResponse.mockClear();
+      await callerTurn('c2', MIKE);
+      expect(states()).toContainEqual({ callerTurn: 2 });
+      expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'caller-turn' }));
+    });
+
+    it('plays once they go quiet, when what they said over it was brief, and their turn is put aside as a brief overlap of it', async () => {
+      await talkingBeforeTheReply();
+      const sent = socket.count('media');
+      model.say('a1', 'Where exactly on I-95 are you?', { chunks: 2, finish: false });
+      callerAudio(LOUD, 200);
+      expect(socket.count('media')).toBe(sent);
+      callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+      await settle();
+
+      expect(socket.count('media')).toBe(sent + 20);
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+      expect(trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, nothingHeard: false, via: 'gauge', voicedMs: 200, resumedMs: 400 })]);
+      // Held back, not stopped mid-reply: no pause is counted for it.
+      model.callbacks.onSpeechStopped?.(900);
+      model.callbacks.onCallerTurn('c2');
+      await settle();
+      expect(states()).not.toContainEqual({ callerTurn: 2 });
+    });
+
+    it('is not held for speech OpenAI measured before it began: only what they say from its first instant counts', async () => {
+      await talkingBeforeTheReply(1_000);
+      const sent = socket.count('media');
+      model.say('a1', 'Where exactly on I-95 are you?', { chunks: 2, finish: false });
+      expect(socket.count('media')).toBe(sent);
+      // That was their last word. OpenAI reports the end of 1.5 s of speech, nearly all of it before the reply.
+      callerAudio(QUIET, 100);
+      model.callbacks.onSpeechStopped?.(1_500);
+      await settle();
+
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+      expect(socket.count('media')).toBe(sent + 20);
+      expect(trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, via: 'speech_stopped', voicedMs: 0 })]);
+      expect(trail(CallEventType.TALKED_OVER)).toEqual([]);
+      // They made no sound over it: their turn is an ordinary one, answered at once.
+      await callerTurn('c2', MIKE);
+      expect(states()).toContainEqual({ callerTurn: 2 });
+    });
+
+    it('goes as soon as their last sound is 300 ms old, when it came in the quiet after it', async () => {
+      await talkingBeforeTheReply();
+      callerAudio(QUIET, 200);
+      const sent = socket.count('media');
+      model.say('a1', 'Where exactly on I-95 are you?', { chunks: 2, finish: false });
+      // 200 ms after their last sound: they may only be drawing breath.
+      expect(socket.count('media')).toBe(sent);
+      callerAudio(QUIET, 80);
+      expect(socket.count('media')).toBe(sent);
+      callerAudio(QUIET, 20);
+      expect(socket.count('media')).toBe(sent + 20);
+    });
+
+    it('is not held at all once they have in fact finished, though OpenAI still hears speech', async () => {
+      await talkingBeforeTheReply(400);
+      // The turn detector's silence: OpenAI goes on hearing speech for about half a second after their last sound.
+      callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+      const sent = socket.count('media');
+      model.say('a1', 'Where exactly on I-95 are you?', { chunks: 2, finish: false });
+
+      expect(socket.count('media')).toBe(sent + 20);
+      expect(socket.count('clear')).toBe(0);
+      expect(trail(CallEventType.HOLD_RESUMED)).toEqual([]);
+    });
+
+    it('is held under the hold already watching them, when there is one', async () => {
+      // The reply was being generated as they began: the hold made then keeps it, as before.
+      await greeted();
+      await callerTurn('c1', MIKE);
+      model.callbacks.onResponseStarted('r1', true, 'caller-turn', model.lastRequest()?.tag);
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, 200);
+      model.callbacks.onSpokenText('a1', 'Where exactly on I-95 are you?');
+      model.callbacks.onAudio('a1', Buffer.alloc(1600, 0xff));
+      callerAudio(LOUD, BARGE_IN_VOICED_MS);
+      await settle();
+
+      expect(socket.count('clear')).toBe(1);
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('a filler that comes due while the caller is talking', () => {
+    it('is not played over them, when nothing was playing as they began and so no hold is watching', async () => {
+      await greeted();
+      await callerTurn('c1', MIKE);
+      fillers.next.mockClear();
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, 400);
+      const sent = socket.count('media');
+
+      vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS);
+      await settle();
+      expect(fillers.next).not.toHaveBeenCalled();
+      // Nor the line for a stalled reply, though the stall is still counted.
+      vi.advanceTimersByTime(REPLY_STALL_MS);
+      await settle();
+      expect(fillers.next).not.toHaveBeenCalled();
+      expect(socket.count('media')).toBe(sent);
+      expect(callSession.logCallEvent).toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.PROVIDER_ERROR, expect.objectContaining({ stage: 'reply_stalled' }));
+    });
+
+    it('is played once they have in fact finished, though OpenAI still hears speech', async () => {
+      await greeted();
+      await callerTurn('c1', MIKE);
+      fillers.next.mockClear();
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, 400);
+      callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+
+      vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS);
+      await settle();
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('does not add up separate short bursts after a resume into an interruption', async () => {
     await greeted();
     model.say('a1', 'So that is a Honda Civic at exit 12, and the number is the one you are calling from.', { chunks: 6, finish: false });
@@ -2010,6 +2271,57 @@ describe('a slow reply', () => {
     expect(model.truncate).not.toHaveBeenCalled();
     expect(callSession.appendAiTranscriptLine).not.toHaveBeenCalledWith('biz-1', 'call-1', expect.stringContaining('One moment'));
   });
+
+  it('is still covered when the reply before was still arriving as the turn ended: that audio is no reply to the turn', async () => {
+    // A simulated call: the caller's turn ended while a question was still
+    // arriving from the model. The next piece of it was taken for the reply
+    // to the turn and cancelled the turn's filler, and once the question had
+    // played out the caller heard nothing for five seconds.
+    await greeted();
+    await callerTurn('c1', MIKE);
+    const question = model.say('a1', 'Where exactly on I-95 are you?', { finish: false });
+    socket.play();
+    await callerTurn('c2', MIKE);
+    fillers.next.mockClear();
+
+    model.callbacks.onAudio('a1', Buffer.alloc(1600, 0xff));
+    socket.play();
+    model.callbacks.onResponseDone({ id: question, status: 'completed', toolCalls: [] });
+    await settle();
+    vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS);
+    await settle();
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+
+    // The reply asked for after the turn is the one that ends its wait.
+    socket.play();
+    model.say('a2', 'Which exit are you nearest to?');
+    const sent = socket.count('media');
+    vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS * 2);
+    await settle();
+    expect(socket.count('media')).toBe(sent);
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+  });
+
+  it('is not covered for a turn put aside as a brief overlap of a reply that then plays: the caller is hearing it', async () => {
+    // The reply to the turn before was held back while they spoke and is
+    // sent as their turn ends. It is no reply to this turn, and it used to be
+    // what cancelled the filler armed for the turn before.
+    await greeted();
+    await callerTurn('c1', MIKE);
+    model.callbacks.onResponseStarted('r1', true, 'caller-turn', model.lastRequest()?.tag);
+    model.callbacks.onSpeechStarted();
+    model.callbacks.onSpokenText('a1', 'Where exactly on I-95 are you?');
+    model.callbacks.onAudio('a1', Buffer.alloc(1600, 0xff));
+    fillers.next.mockClear();
+    model.callbacks.onCallerTurn('c2');
+    model.callbacks.onResponseDone({ id: 'r1', status: 'completed', toolCalls: [] });
+    socket.play();
+    await settle();
+
+    vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS);
+    await settle();
+    expect(fillers.next).not.toHaveBeenCalled();
+  });
 });
 
 describe('a reply that is owed', () => {
@@ -2183,6 +2495,199 @@ describe('a reply that is owed', () => {
     await settle();
     expect(socket.closed).toBe(true);
     expect(order).toEqual(['caller: My name is Ali', 'ai: The towing team will contact you. Goodbye.']);
+  });
+});
+
+describe('a reply that has started and says nothing', () => {
+  // The stall clock used to stop when a reply started. On a simulated call the
+  // model took four seconds over a save: the recorded ack played as the save
+  // began, and the caller then heard nothing for over five seconds.
+  const SAVE = [{ callId: 'fc1', name: 'update_call_information', arguments: JSON.stringify({ location: 'I-95, exit 42' }) }];
+  const stalled = () => callSession.logCallEvent.mock.calls.filter(([, , type, payload]) => type === CallEventType.PROVIDER_ERROR && payload.stage === 'reply_stalled');
+  const silences = () => callSession.applyIntakeOperation.mock.calls.filter(([, , op]) => op.kind === 'silence').length;
+
+  /** The caller's turn has ended, the reply to it has started, and it has begun a save: the recorded ack has played. */
+  async function saving() {
+    await greeted();
+    await callerTurn('c1', MIKE);
+    model.callbacks.onResponseStarted('r1', true, 'caller-turn', model.lastRequest()?.tag);
+    model.callbacks.onToolCallStarted?.('r1', 'update_call_information');
+    socket.play();
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+    expect(fillers.next).toHaveBeenLastCalledWith('detail');
+    fillers.next.mockClear();
+  }
+
+  it('is covered by a filler once the caller has heard nothing for the stall interval, and is not recorded as a stalled reply', async () => {
+    await saving();
+    vi.advanceTimersByTime(REPLY_STALL_MS - 1);
+    await settle();
+    expect(fillers.next).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    socket.play();
+    await settle();
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+    expect(fillers.next).toHaveBeenLastCalledWith('stall');
+    // The model is at work: nothing has stalled, and the quiet is not the caller's.
+    expect(stalled()).toEqual([]);
+    expect(silences()).toBe(0);
+  });
+
+  it('goes on being covered through the reply to the save\'s results, until the caller hears it', async () => {
+    await saving();
+    vi.advanceTimersByTime(3_000);
+    callSession.applyIntakeOperation.mockResolvedValueOnce(backend({ ...MIKE, location: 'I-95, exit 42' }));
+    model.callbacks.onResponseDone({ id: 'r1', status: 'completed', toolCalls: SAVE });
+    await settle();
+    expect(model.submitToolResults.mock.calls.at(-1)![2]).toEqual(expect.objectContaining({ reason: 'tool-results' }));
+
+    // Asked for 3 s into the silence, and it starts at once: the clock is the caller's, not this reply's.
+    model.callbacks.onResponseStarted('r2', true, 'tool-results', model.submitToolResults.mock.calls.at(-1)![2].tag);
+    vi.advanceTimersByTime(2_000);
+    socket.play();
+    await settle();
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+    expect(fillers.next).toHaveBeenLastCalledWith('stall');
+
+    // They hear the reply: nothing more covers it, however long it goes on being generated.
+    model.callbacks.onSpokenText('a1', 'Thanks for bearing with me.');
+    model.callbacks.onAudio('a1', Buffer.alloc(1600, 0xff));
+    socket.play();
+    vi.advanceTimersByTime(REPLY_STALL_MS * 2);
+    await settle();
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+    expect(stalled()).toEqual([]);
+  });
+
+  it('is covered from the caller\'s last sound when it fails and is asked for again, not from the retry', async () => {
+    await greeted();
+    await callerTurn('c1', MIKE);
+    model.callbacks.onResponseStarted('r1', true, 'caller-turn', model.lastRequest()?.tag);
+    vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS); // the usual filler for a slow reply
+    socket.play();
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(2_000);
+    model.callbacks.onResponseDone({ id: 'r1', status: 'failed', toolCalls: [], failure: 'server_error: try again' });
+    await settle();
+    // 5 s after the filler, 3 s after the failure: the retry has been asked for and has not started.
+    vi.advanceTimersByTime(3_000);
+    await settle();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'retry' }));
+    expect(fillers.next).toHaveBeenCalledTimes(2);
+    expect(fillers.next).toHaveBeenLastCalledWith('stall');
+    // The retry had been owed for 3 s, not for the whole interval: it has not stalled.
+    expect(stalled()).toEqual([]);
+
+    // Still not started a whole interval later: now it has.
+    socket.play();
+    vi.advanceTimersByTime(REPLY_STALL_MS);
+    await settle();
+    expect(fillers.next).toHaveBeenCalledTimes(3);
+    expect(stalled()).toHaveLength(1);
+  });
+
+  it('is left alone once it has come to nothing: the quiet is the caller\'s again', async () => {
+    await greeted();
+    await callerTurn('c1', MIKE);
+    fillers.next.mockClear();
+    // A reply with no words and no tool call.
+    model.callbacks.onResponseStarted('r1', true, 'caller-turn', model.lastRequest()?.tag);
+    model.callbacks.onResponseDone({ id: 'r1', status: 'completed', toolCalls: [] });
+    await settle();
+
+    vi.advanceTimersByTime(REPLY_STALL_MS + 100);
+    await settle();
+    expect(fillers.next.mock.calls.filter(([kind]) => kind === 'stall')).toEqual([]);
+    vi.advanceTimersByTime(2_100);
+    await settle();
+    expect(silences()).toBe(1);
+  });
+
+  it('starts the clock again with the caller\'s next turn: what covered the wait before is not counted against it', async () => {
+    await saving();
+    vi.advanceTimersByTime(4_000);
+    // They speak again while the save is still under way.
+    await callerTurn('c2', MIKE);
+    vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS);
+    socket.play();
+    await settle();
+    // The turn's own filler, 1.2 s after it; no stall filler 1 s after it.
+    expect(fillers.next.mock.calls.map(([kind]) => kind)).not.toContain('stall');
+  });
+
+  it('is not covered when it is the save that follows a question the caller has already heard', async () => {
+    const ASKING: SlotValues = { serviceType: 'tow', location: '3114 Holloway Street' };
+    connect({ wordsWaitMs: WORDS_WAIT_MS, speakFirst: true });
+    await greeted();
+    await callerTurn('c1', ASKING);
+    model.callbacks.onCallerTranscript('c1', "It's a Honda Civic.");
+    await settle();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'speak-first' }));
+    model.say('a1', "Okay, a Civic. What's wrong with it?");
+    socket.play();
+    await settle();
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'save-after' }));
+    fillers.next.mockClear();
+
+    // The save starts, and the model is slow over it. The caller has their question.
+    model.callbacks.onResponseStarted('resp-save', true, 'save-after', model.lastRequest()?.tag);
+    vi.advanceTimersByTime(REPLY_STALL_MS * 2);
+    await settle();
+    expect(fillers.next).not.toHaveBeenCalled();
+  });
+
+  describe('when the caller speaks again while a save is being made', () => {
+    // Their turn waits on the save's results, and nothing was said to them
+    // meanwhile: on a simulated call the save that follows a question took
+    // four seconds, and the caller, who had answered the question, heard
+    // nothing for five.
+    const ASKING: SlotValues = { serviceType: 'tow', location: '3114 Holloway Street' };
+
+    /** The question has been asked and heard, and the save of the answer before it has been asked for. */
+    async function savingAfterTheQuestion() {
+      connect({ wordsWaitMs: WORDS_WAIT_MS, speakFirst: true });
+      await greeted();
+      await callerTurn('c1', ASKING);
+      model.callbacks.onCallerTranscript('c1', "It's a Honda Civic.");
+      await settle();
+      model.say('a1', "Okay, a Civic. What's wrong with it?");
+      socket.play();
+      await settle();
+      expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'save-after' }));
+      fillers.next.mockClear();
+    }
+
+    it('covers the wait for a turn that ends once the save has started', async () => {
+      await savingAfterTheQuestion();
+      model.callbacks.onResponseStarted('resp-save', true, 'save-after', model.lastRequest()?.tag);
+      vi.advanceTimersByTime(1_000);
+      await callerTurn('c2', ASKING);
+
+      vi.advanceTimersByTime(REPLY_STALL_MS - 1);
+      await settle();
+      expect(fillers.next).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      await settle();
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+      expect(fillers.next).toHaveBeenLastCalledWith('stall');
+      expect(stalled()).toEqual([]);
+    });
+
+    it('goes on covering it when the save starts only after their turn', async () => {
+      await savingAfterTheQuestion();
+      await callerTurn('c2', ASKING);
+      vi.advanceTimersByTime(2_000);
+      // The save starts: no longer owed, and the caller is waiting on it.
+      model.callbacks.onResponseStarted('resp-save', true, 'save-after', model.lastRequest()?.tag);
+      vi.advanceTimersByTime(3_000);
+      await settle();
+
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+      expect(fillers.next).toHaveBeenLastCalledWith('stall');
+      expect(stalled()).toEqual([]);
+    });
   });
 });
 
@@ -2622,6 +3127,36 @@ describe('transcript and usage', () => {
     const replies = callSession.logCallEvent.mock.calls.filter(([, , t]) => t === CallEventType.AI_RESPONSE).map(([, , , payload]) => payload);
     // 1,300 ms until it was sent, and the filler's 200 ms to be heard out first.
     expect(replies).toContainEqual(expect.objectContaining({ text: 'Where are you right now?', afterTurnMs: 1_300, afterLastSoundMs: 1_500 }));
+  });
+
+  it("measures a reply's wait from the turn it answers, and not from a turn that ended while it was still arriving", async () => {
+    // A simulated call: the caller said "Okay." a few seconds into the
+    // read-back, which played on. The next piece of it was taken for the
+    // reply to that turn, and the read-back's wait was recorded as 10 ms.
+    await greeted();
+    let now = 3_000_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      await callerTurn('c1', MIKE);
+      now += 500;
+      const first = model.say('a1', 'Where exactly on I-95 are you?', { finish: false });
+      now += 2_000;
+      await callerTurn('c2', MIKE);
+      now += 10;
+      model.callbacks.onAudio('a1', Buffer.alloc(1600, 0xff));
+      model.callbacks.onResponseDone({ id: first, status: 'completed', toolCalls: [] });
+      now += 890;
+      model.say('a2', 'Which exit are you nearest to?');
+      await settle();
+    } finally {
+      clock.mockRestore();
+    }
+    socket.play();
+    await settle();
+
+    const replies = callSession.logCallEvent.mock.calls.filter(([, , t]) => t === CallEventType.AI_RESPONSE).map(([, , , payload]) => payload);
+    expect(replies).toContainEqual(expect.objectContaining({ text: 'Where exactly on I-95 are you?', afterTurnMs: 500 }));
+    expect(replies).toContainEqual(expect.objectContaining({ text: 'Which exit are you nearest to?', afterTurnMs: 900 }));
   });
 });
 

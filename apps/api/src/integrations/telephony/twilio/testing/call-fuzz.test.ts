@@ -50,8 +50,6 @@ const NO_FILLER_DEAD_AIR_MS = 30_500;
 
 const isOut = (entry: JournalEntry | undefined, target: string, name: string) => entry !== undefined && entry.dir === 'out' && entry.source === target && entry.name === name;
 const dataOf = (entry: JournalEntry) => (entry.data ?? {}) as Record<string, unknown>;
-/** The entries a violation spans: from the first it shows to the one it was found at. A journal's entries sit at their `seq`. */
-const spanOf = (entries: readonly JournalEntry[], violation: Violation) => entries.slice(violation.entries[0]?.seq ?? violation.at, violation.at + 1);
 /** The backend operation a `callSession.applyIntakeOperation` entry carries, by kind. */
 const opKind = (entry: JournalEntry) => (isOut(entry, 'call', 'callSession.applyIntakeOperation') ? ((dataOf(entry).args as { op?: { kind?: string } }).op?.kind ?? null) : null);
 
@@ -65,47 +63,7 @@ const opKind = (entry: JournalEntry) => (isOut(entry, 'call', 'callSession.apply
  * `applies` says whether a broken rule is this fault and no other, from the
  * journal: a rule broken some other way still fails the run.
  */
-const OPEN_FAULTS: Array<{ rule: RuleName; key: string; what: string; applies: (entries: readonly JournalEntry[], violation: Violation) => boolean }> = [
-  {
-    rule: 'starts-over-caller',
-    key: 'starts-over-caller',
-    what: 'a reply or a filler that starts while the caller is already talking is not held back: a hold is only made when something is playing or being generated as they begin, so one asked for and not yet started, or a filler whose timer runs out, plays over them',
-    applies: () => true,
-  },
-  {
-    rule: 'dead-air',
-    key: 'tail-taken-for-reply',
-    what: 'audio of the reply before, still arriving when the caller\'s turn ends, is taken for the reply to that turn: the wait is counted as over and the filler is cancelled, so nothing covers the wait for the real reply',
-    applies: (entries, violation) => {
-      const turn = violation.entries[0]!;
-      const begunBefore = new Set<string>();
-      for (const entry of entries.slice(0, turn.seq)) if (isOut(entry, 'twilio', 'media')) begunBefore.add(String(dataOf(entry).item));
-      // A reply of the model's, not a recording: only that ends the wait.
-      return spanOf(entries, violation).some((entry) => isOut(entry, 'twilio', 'media') && begunBefore.has(String(dataOf(entry).item)) && !/^filler-|^greeting$/.test(String(dataOf(entry).item)));
-    },
-  },
-  {
-    rule: 'dead-air',
-    key: 'turn-put-aside',
-    what: 'a turn the caller finished while a reply they had heard nothing of was being generated (a silent save, a slow start) is put aside as a brief overlap: no state is read, no filler is armed and no recorded ack is played until that reply and whatever follows it are done',
-    applies: (entries, violation) => {
-      const turn = violation.entries[0]!;
-      const heldUnheard = entries.slice(Math.max(0, turn.seq - 12), turn.seq).some((entry) => {
-        const args = dataOf(entry).args as { type?: string; payload?: { nothingHeard?: boolean } } | undefined;
-        return isOut(entry, 'call', 'callSession.logCallEvent') && args?.type === 'HOLD_RESUMED' && args.payload?.nothingHeard === true;
-      });
-      return heldUnheard && !spanOf(entries, violation).some((entry) => opKind(entry) === 'state');
-    },
-  },
-  {
-    rule: 'dead-air',
-    key: 'started-and-silent',
-    what: 'the wait is covered once per turn (a filler, or the recorded ack) and after that only while a reply has not started: a reply that starts and says nothing (a save the model is slow over, a failure, a stop) stops the five-second clock, so the caller hears "Alright." and then nothing for longer than any timer allows',
-    // A reply did start inside the silence, or one was stopped: the clock that would have played a filler was not running.
-    applies: (entries, violation) =>
-      spanOf(entries, violation).some((entry) => isOut(entry, 'model', 'truncate') || (entry.dir === 'in' && entry.source === 'model' && entry.name === 'onResponseStarted')),
-  },
-];
+const OPEN_FAULTS: Array<{ rule: RuleName; key: string; what: string; applies: (entries: readonly JournalEntry[], violation: Violation) => boolean }> = [];
 
 /** Where the journal of a call that broke a rule is written. */
 const OUT_DIR = join(tmpdir(), 'call-fuzz');
@@ -363,6 +321,131 @@ describe('faults the fuzzer found', () => {
     expect(sentAgain.length).toBeGreaterThan(0);
     expect(breaks(call, ['heard-in-full', 'after-stop', 'said-twice', 'one-voice', 'marks'])).toBe('');
   });
+
+  it('measures a reply\'s wait from the turn it answers (lead 11)', async () => {
+    // The caller says "Okay." a few seconds into the read-back, which plays
+    // on. Its audio was still arriving from the model when that "Okay." turn
+    // ended, and the next piece of it was taken for the reply to the turn
+    // (`sendAudio` read only that a turn was waiting): the read-back's wait
+    // was recorded as 10 ms, and the turn's own wait as over. Only a reply
+    // begun since the turn ended, and not asked for before it, now ends the
+    // turn's wait and carries its figure.
+    const call = await runSimulatedCall(scenarioNamed('uh-huh-over-replies'), { seed: 1 });
+    const entries = call.journal!.entries;
+    const turns = entries.filter((entry) => isIn(entry, 'model', 'onCallerTurn'));
+    const waits = trail(call, 'AI_RESPONSE')
+      .filter((line) => !line.filler && typeof line.afterTurnMs === 'number')
+      .map((line) => {
+        const named = entries.find((entry) => isIn(entry, 'model', 'onSpokenText') && String(line.text).startsWith(String(dataOf(entry).text)))!;
+        const first = entries.find((entry) => isOut(entry, 'twilio', 'media') && dataOf(entry).item === dataOf(named).itemId)!;
+        const turn = turns.findLast((ended) => ended.seq < first.seq)!;
+        return { said: String(line.text).slice(0, 40), recorded: line.afterTurnMs, firstAudioAfterItsTurn: first.t - turn.t };
+      });
+    expect(waits.length).toBeGreaterThanOrEqual(6);
+    expect(waits.filter((wait) => wait.recorded !== wait.firstAudioAfterItsTurn)).toEqual([]);
+  });
+
+  it('covers the wait for the reply to a turn that ended while the reply before it was still arriving (lead 11)', async () => {
+    // What lead 11 cost the caller. They spoke over a question that played
+    // on; when their turn ended, more of that question's audio arrived and
+    // was taken for the reply to the turn. The turn's wait was closed and its
+    // filler cancelled, so nothing covered the wait for the real reply: five
+    // seconds of silence once the question had played out. Found by the
+    // fuzzer, with a model and a backend that both misbehave. The question's
+    // audio no longer ends the wait, and the stall clock, which used to stop
+    // when the real reply started, now runs until the caller hears it.
+    const call = await runSimulatedCall(scenarioNamed('wants-a-callback'), { seed: 453, misbehaviour: HARSH, speakFirst: true, judge: 'rules', backendFailure: 0.03 });
+    expect(breaks(call, ['dead-air'])).toBe('');
+  });
+
+  it('covers the wait on a turn the caller finished while a reply they had heard none of was on its way', async () => {
+    // "Hi, I need a tow. My car won't start." A second later, without
+    // waiting to be asked: "I'm at 3114 Holloway Street." The first line was
+    // still being saved (a reply that says nothing, and the model is slow
+    // over it), so the second sentence started a hold on a reply the caller
+    // had heard none of, and when it ended it was taken for a brief overlap
+    // of that reply: the turn was put aside. No state was read for it, no
+    // filler armed, and the recorded ack refused while a turn was put aside:
+    // the caller heard nothing for 5 s after their second sentence, 8 s
+    // after their first, and then the next question twice. A turn that ends
+    // with nothing of that reply heard, and nothing of it there to send, is
+    // now an ordinary turn.
+    const call = await runSimulatedCall(scenarioNamed('keeps-talking'), { seed: 1, misbehaviour: { lateToolCall: 1 } });
+    const entries = call.journal!.entries;
+    const unheard = entries.filter((entry) => {
+      const args = dataOf(entry).args as { type?: string; payload?: { nothingHeard?: boolean; resumedMs?: number } } | undefined;
+      return isOut(entry, 'call', 'callSession.logCallEvent') && args?.type === 'HOLD_RESUMED' && args.payload?.nothingHeard === true && args.payload.resumedMs === 0;
+    });
+    expect(unheard.length).toBeGreaterThan(0);
+    // The turn that ends such a hold has its state read at once, as any turn has.
+    for (const resumed of unheard) {
+      const turn = entries.find((entry) => entry.seq > resumed.seq && isIn(entry, 'model', 'onCallerTurn'))!;
+      const read = entries.find((entry) => entry.seq > turn.seq && opKind(entry) === 'state');
+      expect(read && read.t - turn.t).toBeLessThan(50);
+    }
+    expect(breaks(call, ['dead-air'])).toBe('');
+    // And the question after the address is asked once.
+    expect(call.receptionist.filter((line) => /What are you driving\?/.test(line.text) && !line.stopped)).toHaveLength(1);
+  });
+
+  it('holds back a reply that starts once the caller is already talking (lead 1)', async () => {
+    // An obedient model, the usual timings. The caller says "Uh-huh." over a
+    // question and then begins their answer while the reply to the "uh-huh"
+    // is asked for and not started. Nothing was playing when their speech was
+    // reported, so no hold was made (`interrupt` returns), and when the reply
+    // started 650 ms into their sentence nothing held it back: it played to
+    // its end over them. A reply whose first audio comes while the caller is
+    // talking is now held from that instant, as one they began to talk over,
+    // and given up when they go on: here 650 ms later, with none of it heard.
+    const call = await runSimulatedCall(scenarioNamed('uh-huh-over-replies'), { seed: 7 });
+    expect(breaks(call, ['starts-over-caller'])).toBe('');
+    const given = trail(call, 'AI_INTERRUPTED').filter((cut) => cut.begunOver === true);
+    expect(given).toEqual([expect.objectContaining({ heard: '', via: 'gauge' })]);
+    // Their answer is saved and the next question asked, once.
+    expect(call.finalContext.values).toMatchObject({ location: '3114 Holloway Street' });
+    expect(call.receptionist.filter((line) => /What are you driving\?/.test(line.text) && !line.stopped)).toHaveLength(1);
+  });
+
+  it('begins no ending on a call that is already over, when a save is reported done just after the caller hangs up', async () => {
+    // The caller hangs up 322 ms into a save; the reply that holds it is
+    // reported done 3 ms later, as the session closes. The save still went to
+    // the backend behind the hang-up, the backend answered that the call had
+    // ended, and the ending was begun on a call already torn down: the closing
+    // note pinned on a closed session, and the end timer going off 20 s after
+    // the call. `beginEnding` now does nothing on a closed session. Found by
+    // the fuzzer at 1,000 seeds (seed 422).
+    const call = await runSimulatedCall(scenarioNamed('keeps-talking'), {
+      seed: 422,
+      misbehaviour: HARSH,
+      timings: WIDE_TIMINGS,
+      fillers: true,
+      recordedGreeting: true,
+      slowSaves: 0.6,
+      callerWaitsOutCutOffs: true,
+      gate: true,
+    });
+    const entries = call.journal!.entries;
+    const hungUp = entries.find((entry) => isIn(entry, 'twilio', 'stop'));
+    // The call still reaches the fault's path: a reply reported done after the hang-up.
+    expect(hungUp && entries.some((entry) => entry.seq > hungUp.seq && isIn(entry, 'model', 'onResponseDone'))).toBe(true);
+    expect(breaks(call, ['after-teardown'])).toBe('');
+  });
+
+  it('covers the wait for a reply that has started and is saying nothing', async () => {
+    // The model takes four seconds over a save. The recorded "Alright." was
+    // played as the tool call began, and after it the caller heard nothing
+    // for over five seconds: the stall clock that would play "One moment."
+    // ran only while a reply had not started, and this one had. It now runs
+    // until the caller hears the reply: here "One moment." is played five
+    // seconds after the "Alright.", just ahead of the question.
+    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 16, misbehaviour: UNRULY });
+    expect(breaks(call, ['dead-air'])).toBe('');
+    // The filler that covers it is a stall line, on the turn the save was made on.
+    const entries = call.journal!.entries;
+    const save = entries.find((entry) => isIn(entry, 'model', 'onToolCallStarted') && entry.t - entries[0]!.t > 22_000)!;
+    const next = entries.filter((entry) => entry.seq > save.seq && isOut(entry, 'call', 'fillers.next')).map((entry) => (dataOf(entry).args as { kind: string }).kind);
+    expect(next.slice(0, 2)).toEqual(['detail', 'stall']);
+  });
 });
 
 /* -------------------------------------------------------------------------- */
@@ -423,16 +506,6 @@ function callerSoundUnderPlaybackMs(entries: readonly JournalEntry[], from = 0, 
 const unfixed = process.env.CALL_FUZZ_SHOW_FAULTS === '1' ? it : it.fails;
 
 describe('faults reproduced, not yet fixed', () => {
-  unfixed('holds back a reply that starts once the caller is already talking (lead 1)', async () => {
-    // An obedient model, the usual timings. The caller says "Uh-huh." over a
-    // question and then begins their answer while the reply to the "uh-huh"
-    // is asked for and not started. Nothing is playing when their speech is
-    // reported, so no hold is made (`interrupt` returns), and when the reply
-    // starts 650 ms into their sentence nothing holds it back.
-    const call = await runSimulatedCall(scenarioNamed('uh-huh-over-replies'), { seed: 7 });
-    expect(showing(call, 'starts-over-caller')).toBe('');
-  });
-
   it('gives a caller who broke off mid-sentence a moment to go on, when their words arrive within the wait for them', async () => {
     const call = await runSimulatedCall(scenarioNamed('hesitant-caller'), { seed: 2 });
     expect(trail(call, 'OVERLAP_DECIDED').filter((decided) => decided.unfinished === true)).toHaveLength(1);
@@ -523,27 +596,6 @@ describe('faults reproduced, not yet fixed', () => {
     expect(trail(call, 'AI_RESPONSE').filter((line) => !line.filler)).toHaveLength(worded.size);
   });
 
-  unfixed('measures a reply\'s wait from the turn it answers (lead 11)', async () => {
-    // The caller says "Okay." a few seconds into the read-back, which plays
-    // on. Its audio is still arriving from the model when that "Okay." turn
-    // ends, and the next piece of it is taken for the reply to the turn
-    // (`sendAudio` reads only that a turn is waiting): the read-back's wait
-    // is recorded as 10 ms, and the turn's own wait as over.
-    const call = await runSimulatedCall(scenarioNamed('uh-huh-over-replies'), { seed: 1 });
-    const entries = call.journal!.entries;
-    const turns = entries.filter((entry) => isIn(entry, 'model', 'onCallerTurn'));
-    const waits = trail(call, 'AI_RESPONSE')
-      .filter((line) => !line.filler && typeof line.afterTurnMs === 'number')
-      .map((line) => {
-        const named = entries.find((entry) => isIn(entry, 'model', 'onSpokenText') && String(line.text).startsWith(String(dataOf(entry).text)))!;
-        const first = entries.find((entry) => isOut(entry, 'twilio', 'media') && dataOf(entry).item === dataOf(named).itemId)!;
-        const turn = turns.findLast((ended) => ended.seq < first.seq)!;
-        return { said: String(line.text).slice(0, 40), recorded: line.afterTurnMs, firstAudioAfterItsTurn: first.t - turn.t };
-      });
-    if (!reached(waits.length >= 6, 'the replies no longer carry their waits')) return;
-    expect(waits.filter((wait) => wait.recorded !== wait.firstAudioAfterItsTurn)).toEqual([]);
-  });
-
   unfixed('opens one realtime session for a stream, also when its start arrives twice while the gate is looking the call up (lead 13; Twilio sends it once)', async () => {
     // The guard against a repeated start reads the call id, which is set
     // only once the gate has answered. A second start 2 ms after the first
@@ -553,40 +605,6 @@ describe('faults reproduced, not yet fixed', () => {
     expect([call.sessionsOpened, call.sessionsLeftOpen]).toEqual([1, 0]);
   });
 
-  unfixed('covers the wait for the reply to a turn that ended while the reply before it was still arriving (lead 11)', async () => {
-    // What lead 11 costs the caller. They speak over a question that plays
-    // on; when their turn ends, more of that question's audio arrives and is
-    // taken for the reply to the turn. The turn's wait is closed and its
-    // filler cancelled, so nothing covers the wait for the real reply: here
-    // five seconds of silence once the question has played out. Found by
-    // the fuzzer, with a model and a backend that both misbehave.
-    const call = await runSimulatedCall(scenarioNamed('wants-a-callback'), { seed: 453, misbehaviour: HARSH, speakFirst: true, judge: 'rules', backendFailure: 0.03 });
-    expect(showing(call, 'tail-taken-for-reply')).toBe('');
-  });
-
-  unfixed('covers the wait on a turn the caller finished while a reply they had heard none of was on its way', async () => {
-    // "Hi, I need a tow. My car won't start." A second later, without
-    // waiting to be asked: "I'm at 3114 Holloway Street." The first line is
-    // still being saved (a reply that says nothing, and the model is slow
-    // over it), so the second sentence starts a hold on a reply the caller
-    // has heard none of, and when it ends it is taken for a brief overlap of
-    // that reply: the turn is put aside. The first turn's filler comes due
-    // during the hold and is not played; for the second, no state is read,
-    // no filler is armed, and the recorded ack is refused while a turn is
-    // put aside. The caller hears nothing for 5 s after their second
-    // sentence, 8 s after their first. Found by the fuzzer.
-    const call = await runSimulatedCall(scenarioNamed('keeps-talking'), { seed: 1, misbehaviour: { lateToolCall: 1 } });
-    expect(showing(call, 'turn-put-aside')).toBe('');
-  });
-
-  unfixed('covers the wait for a reply that has started and is saying nothing', async () => {
-    // The model takes four seconds over a save. The recorded "Alright." is
-    // played as the tool call begins, and after it the caller hears nothing
-    // for over five seconds: the stall clock that would play "One moment."
-    // runs only while a reply has not started, and this one has.
-    const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 16, misbehaviour: UNRULY });
-    expect(showing(call, 'started-and-silent')).toBe('');
-  });
 });
 
 /**

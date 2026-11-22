@@ -95,8 +95,9 @@
  *
  * Fields of RealtimeCallSession that move into FloorState: `callerSpeaking`,
  * `speechBeganAt`, `voice`, `ear`, `lastVoicedAt`, `lastSoundAt`,
- * `endpointMs`, `endpoints`, `hold`, `overlapPending`, `deferredTurns`,
- * `deferredTimer`, `pauses`. Of `Hold`, `gauge` is a `GaugeState` and `timer`
+ * `endpointMs`, `endpoints`, `hold`, `overlapPending`, `overlapUnheard`,
+ * `deferredTurns`, `deferredTimer`, `pauses`. (`unheardTurn` stays with the
+ * reply.) Of `Hold`, `gauge` is a `GaugeState` and `timer`
  * says only whether the timer is running: the shell keeps the handles, by
  * name (`hold`, `deferred`, the names the gateway's timers already have).
  *
@@ -117,6 +118,23 @@
  *     timer.arm          `this.timer(session, name, ms, ...)`, sending
  *                        `{ type: 'timer.fired', name }` when it goes off. The
  *                        shell forgets a timer as it fires.
+ *
+ * forwardAudio, beginsOverCaller
+ *   Before the audio goes to the playback machine, when
+ *   `isCallerSpeaking(floor)`, the call is not closed, the response under way
+ *   has not been dropped, and the message has no audio yet and is not stopped
+ *   (`itemOf(session.playback, itemId)`): `{ type: 'reply.begins' }`. Whether
+ *   the caller is talking, and whether a hold is already judging them, is the
+ *   floor's to say. Effects: `timer.clear`, `playback.pause`, `timer.arm`,
+ *   as for a speech onset that finds a reply being generated.
+ *
+ * afterPlayback, on `audio.send`
+ *   While `spokeOverSilence(floor)`, for a message of the model's
+ *   (`itemOf(...)?.synthetic === false`): `{ type: 'reply.sent' }`. No
+ *   effects.
+ *
+ * playFiller
+ *   Its new guard, `this.callerTalking(session)`, is `isCallerTalking(floor)`.
  *
  * onSpeechStopped, speechStopped
  *   `{ type: 'speech.stopped', durationMs }`. Effects: those of endHold, then
@@ -151,7 +169,8 @@
  *                        Whether it was taken back already is takeBack's to know.
  *   A resume gives `timer.clear`, then
  *     playback.resume    `this.toPlayback(session, { type: 'resume',
- *                           turnEndedAt: session.turnEndedAt, lastSoundAt: effect.lastSoundAt })`.
+ *                           turnEndedAt: session.turnEndedAt, lastSoundAt: effect.lastSoundAt,
+ *                           replies: session.turnReplies })`.
  *                        The last effect it returns is `resume.done { resumedMs }`:
  *                        send `{ type: 'resume.done', resumedMs }` back.
  *   and `resume.done` gives `trail` HOLD_RESUMED, then
@@ -178,8 +197,12 @@
  *                        a hold the turn found still judging: resumed, then
  *                        dropped. `settle.due`: send `{ type: 'settle' }`.
  *     overlap.due        the turn was spoken over a reply that carried on:
- *                        send `overlap.check` (answerDeferred, below).
- *     turn.start         an ordinary turn: `this.startTurn(session)`.
+ *                        send `overlap.check` (answerDeferred, below). The
+ *                        gateway also lets go of the filler armed for the
+ *                        turn before, here.
+ *     turn.start         an ordinary turn: `this.startTurn(session)`. With
+ *                        `unheard`, `session.unheardTurn = session.callerTurn`
+ *                        first: the turn ended over a reply never heard.
  *   The gateway returns before the hold when the call is closed or has no
  *   ids. The floor knows the first from `teardown`. The second cannot happen:
  *   the model's callbacks exist only once the call has its ids.
@@ -238,6 +261,8 @@
  *                                     turnWords, resolveLine
  *   session.voice.minVoicedRms      → voiceBar(state): no reader outside the
  *                                     floor today
+ *   this.callerTalking(session)     → isCallerTalking(state): playFiller
+ *   session.overlapUnheard          → spokeOverSilence(state): afterPlayback
  *
  * What the floor is told by the other concerns, all of it on its events:
  *   playback      `isPlaying`; `resume.done`; the `reply.settled` effects of a
@@ -283,13 +308,32 @@
  *  - An overlap whose 1.5 s wait for its words runs out while the reply is
  *    still playing is not answered then, and the wait is forgotten: the next
  *    look starts another 1.5 s. (answerDeferred)
- *  - A turn that ends a hold still judging has the audio held back sent as
- *    its own reply: the shell's `turnEndedAt` is that instant, so the playback
- *    machine records a wait of 0 ms, and the last sound just measured is
- *    spent. (callerTurn, endHold, sendAudio)
  *  - `lastSoundAt` is spent when the reply goes out or the turn is found to
  *    be a noise or a sound of thinking, not when an overlap is found to need
  *    no reply. It then stays until the next turn is measured. (noReplyNeeded)
+ *
+ * Three that were kept at first have since been put right, in the gateway and
+ * here in step:
+ *
+ *  - A turn that ended a hold still judging had the audio held back sent as
+ *    its own reply, 0 ms after it. The playback machine now takes only a reply
+ *    begun since the turn ended for the one it waits for (`replies`).
+ *  - A turn the caller finished over a reply they had heard nothing of, with
+ *    nothing of it there to send when they stopped, was put aside as a brief
+ *    overlap of it: no state read, no filler, no ack, until that reply and
+ *    whatever followed it were over. It is handed on as an ordinary turn
+ *    (`turn.start { unheard }`), unless audio of the reply went out before the
+ *    turn ended (`reply.sent`). When the reply had audio to send as they
+ *    stopped, it is sent and the turn is still an overlap of it: "Hello?" was
+ *    the caller reacting to the silence, and hearing the reply answers it.
+ *  - A reply whose first audio came while the caller was already talking was
+ *    not held: no speech onset had found it playing or being generated. A
+ *    hold is now made as it begins (`reply.begins`, `begunOver`), held back
+ *    from that instant and judged by the gauge as a hold on a reply being
+ *    heard: it plays when they go quiet and is given up when they go on.
+ *    OpenAI's measure of their speech, which began before the reply, decides
+ *    nothing for such a hold, and a reply over which they made no sound at
+ *    all leaves their turn an ordinary one.
  */
 
 import { CallEventType } from '@towai/shared';
@@ -359,6 +403,13 @@ export interface HoldState {
    * played once they stop, and their words answered after.
    */
   readonly nothingHeard: boolean;
+  /**
+   * The hold was made as a reply's first audio came, with the caller already
+   * talking (`reply.begins`). It is judged as a hold on a reply being
+   * heard, by the gauge alone: OpenAI's measure of their speech began before
+   * the reply did, and says nothing of how long they talked over it.
+   */
+  readonly begunOver: boolean;
 }
 
 /** What decided the end of a hold: the caller's voiced audio so far, the longest pause allowed, OpenAI's measure of the speech, or the turn ending first. */
@@ -374,6 +425,8 @@ export interface Decided {
   /** How loud the caller came through, against what counted as their voice. */
   readonly loudestRms: number;
   readonly minVoicedRms: number;
+  /** The hold was made as the reply began, with the caller already talking. */
+  readonly begunOver?: true;
 }
 
 /** Playback has been asked to carry on or to stop, and has not answered yet: what is recorded once it has. */
@@ -401,6 +454,13 @@ export interface FloorState {
   readonly hold: HoldState | null;
   /** The last hold ended with the reply carrying on, paused for or played through: the caller turn that ends next was that brief overlap. */
   readonly overlapPending: boolean;
+  /**
+   * That hold was on a reply the caller had heard nothing of, and nothing of
+   * it had come to send when it ended: so far they have spoken over silence.
+   * Until audio of a reply goes out (`reply.sent`). A turn that ends first
+   * was no overlap, and is handed on as an ordinary turn.
+   */
+  readonly overlapUnheard: boolean;
   /** Brief overlaps waiting for playback to end and their words to arrive, by the audio item of each turn, in the order spoken. */
   readonly deferredTurns: readonly string[];
   /** The `deferred` timer is running. */
@@ -446,6 +506,16 @@ export type FloorEvent =
   | { type: 'frame'; at: number; rms: number; ms: number; playing: boolean }
   /** OpenAI hears the caller begin to speak. `playing` as for a frame; `responding`: a reply is being generated. */
   | { type: 'speech.started'; at: number; playing: boolean; responding: boolean }
+  /**
+   * The first audio of one of the model's messages has come, and has not been
+   * sent on yet: the shell sends this before it hands the audio to playback,
+   * while OpenAI hears the caller speaking, for a message that is not stopped
+   * or dropped. If the caller is talking and no hold is judging them, one is
+   * made now, as if they had begun to talk over the reply at its first instant.
+   */
+  | { type: 'reply.begins'; at: number }
+  /** Audio of one of the model's messages has gone out to the caller. The shell sends it while `spokeOverSilence` says so. */
+  | { type: 'reply.sent'; at: number }
   /** OpenAI hears the caller stop. `durationMs`: its measure of how long they spoke. */
   | { type: 'speech.stopped'; at: number; durationMs: number }
   /** The caller's turn ended and its audio is in the conversation. `key`: the turn's audio item. */
@@ -498,8 +568,13 @@ export type FloorEffect =
   | { type: 'idle.check' }
   /** The turn's end has been measured against the caller's last sound. First in its step. */
   | { type: 'turn.measured'; lastSoundAt: number | null; endpointMs: number | null }
-  /** An ordinary turn: the reply to it is the reply machine's to start. */
-  | { type: 'turn.start'; key: string }
+  /**
+   * An ordinary turn: the reply to it is the reply machine's to start.
+   * `unheard`: it ended over a reply the caller had heard nothing of, with
+   * nothing of it there to send. When this turn gets a reply of its own, that
+   * one is given up for it.
+   */
+  | { type: 'turn.start'; key: string; unheard?: true }
   /** Everything before this has been carried out: send `{ type: 'settle' }` now. */
   | { type: 'settle.due' }
   /** Send `overlap.check` now, with this `waited`. Always the last effect of a step. */
@@ -528,6 +603,7 @@ export function initialFloor(): FloorState {
     endpoints: [],
     hold: null,
     overlapPending: false,
+    overlapUnheard: false,
     deferredTurns: [],
     deferredTimer: false,
     pauses: 0,
@@ -549,6 +625,12 @@ export function step(state: FloorState, event: FloorEvent): FloorStep {
       break;
     case 'speech.stopped':
       speechStopped(draft, effects, event.at, event.durationMs);
+      break;
+    case 'reply.begins':
+      replyBegins(draft, effects, event.at);
+      break;
+    case 'reply.sent':
+      draft.overlapUnheard = false;
       break;
     case 'caller.turn':
       callerTurn(draft, effects, event.at, event.key);
@@ -691,6 +773,45 @@ function speechStarted(draft: Draft, effects: FloorEffect[], event: Extract<Floo
     pausedAt: nothingHeard ? event.at : null,
     resumed: false,
     nothingHeard,
+    begunOver: false,
+  };
+  effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: HOLD_MAX_MS });
+}
+
+/**
+ * Whether the caller is talking now, as a hold means it: OpenAI hears speech,
+ * and their last sound was less than HOLD_RESUME_SILENCE_MS ago. OpenAI's
+ * word alone will not do: it goes on hearing speech through the turn
+ * detector's silence, about half a second after they have finished.
+ */
+const talking = (state: Pick<FloorState, 'callerSpeaking' | 'ear'>): boolean => state.callerSpeaking && state.ear.trailingSilenceMs < HOLD_RESUME_SILENCE_MS;
+
+/**
+ * A reply's first audio has come while the caller is talking. They began
+ * before it did, so no speech onset found it playing or being generated, and
+ * no hold was made: it used to start on top of them and play to its end. It
+ * is taken for a reply they started talking over at its first instant: held
+ * back from that instant, and from there under the rules of any hold on a
+ * reply being heard. The quiet they have already kept counts: if that was
+ * their last word, the reply goes HOLD_RESUME_SILENCE_MS after it.
+ */
+function replyBegins(draft: Draft, effects: FloorEffect[], at: number): void {
+  const watching = draft.hold;
+  if (draft.closed || !talking(draft) || (watching && !watching.resumed)) return;
+
+  if (watching?.timer) effects.push({ type: 'timer.clear', name: HOLD_TIMER });
+  effects.push({ type: 'playback.pause' });
+  const fresh = newGauge(undefined, draft.voice.minVoicedRms);
+  const quiet = draft.ear.trailingSilenceMs;
+  draft.hold = {
+    startedAt: at,
+    gauge: quiet > 0 ? feedGauge(fresh, Math.min(gaugeFloor(draft.ear), fresh.minVoicedRms - 1), quiet).gauge : fresh,
+    timer: true,
+    paused: true,
+    pausedAt: at,
+    resumed: false,
+    nothingHeard: false,
+    begunOver: true,
   };
   effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: HOLD_MAX_MS });
 }
@@ -702,7 +823,7 @@ function speechStopped(draft: Draft, effects: FloorEffect[], at: number, duratio
   if (!hold) return;
 
   if (!hold.resumed) {
-    const interrupt = durationMs >= BARGE_IN_VOICED_MS && !hold.nothingHeard;
+    const interrupt = durationMs >= BARGE_IN_VOICED_MS && !hold.nothingHeard && !hold.begunOver;
     endHold(draft, effects, at, interrupt ? 'interrupt' : 'resume', 'speech_stopped', durationMs);
     // Resumed: the hold is dropped once the resume and its idle check are done.
     if (!interrupt) {
@@ -711,7 +832,7 @@ function speechStopped(draft: Draft, effects: FloorEffect[], at: number, duratio
     }
     return;
   }
-  if (durationMs >= TALKED_OVER_MS) {
+  if (durationMs >= TALKED_OVER_MS && !hold.begunOver) {
     // The reply carried on, and OpenAI heard the caller speaking all along:
     // the receptionist talked over them. Recorded, so a call shows it.
     effects.push({
@@ -760,8 +881,18 @@ function callerTurn(draft: Draft, effects: FloorEffect[], at: number, key: strin
 function placeTurn(draft: Draft, effects: FloorEffect[], key: string): void {
   if (draft.overlapPending) {
     draft.overlapPending = false;
-    draft.deferredTurns = [...draft.deferredTurns, key];
-    effects.push({ type: 'overlap.due', waited: false });
+    const unheard = draft.overlapUnheard;
+    draft.overlapUnheard = false;
+    if (!unheard) {
+      draft.deferredTurns = [...draft.deferredTurns, key];
+      effects.push({ type: 'overlap.due', waited: false });
+      return;
+    }
+    // They spoke over nothing: none of the reply had reached them, and none
+    // of it was there to send when they stopped. Put aside as an overlap,
+    // the turn waited for that reply and whatever followed it to be over,
+    // with no state read, no filler and no ack.
+    effects.push({ type: 'turn.start', key, unheard: true });
     return;
   }
   effects.push({ type: 'turn.start', key });
@@ -820,6 +951,7 @@ function endHold(draft: Draft, effects: FloorEffect[], at: number, outcome: 'int
     via,
     loudestRms: Math.round(hold.gauge.loudestRms),
     minVoicedRms: hold.gauge.minVoicedRms,
+    ...(hold.begunOver ? { begunOver: true as const } : {}),
   };
 
   if (outcome === 'interrupt') {
@@ -830,8 +962,10 @@ function endHold(draft: Draft, effects: FloorEffect[], at: number, outcome: 'int
   }
 
   draft.hold = { ...hold, timer: false, resumed: true, gauge: newGauge(gaugeFloor(hold.gauge), hold.gauge.minVoicedRms) };
-  draft.overlapPending = true;
-  if (hold.paused && !hold.nothingHeard) draft.pauses += 1;
+  // A reply that began as they were finishing, and over which they made no
+  // sound at all, was not spoken over: their turn is an ordinary one.
+  if (!(hold.begunOver && hold.gauge.voicedMs === 0)) draft.overlapPending = true;
+  if (hold.paused && !hold.nothingHeard && !hold.begunOver) draft.pauses += 1;
   // `holdMs` runs from the onset of the sound; the gap the caller heard in
   // the reply began only when playback stopped.
   draft.awaiting = { kind: 'resume', decided, nothingHeard: hold.nothingHeard, pausedMs: hold.pausedAt === null ? null : at - hold.pausedAt };
@@ -843,6 +977,8 @@ function resumeDone(draft: Draft, effects: FloorEffect[], resumedMs: number): vo
   const awaiting = draft.awaiting;
   if (!awaiting || awaiting.kind !== 'resume') return;
   draft.awaiting = null;
+  // Nothing to carry on with: what they spoke over has still not reached them.
+  draft.overlapUnheard = awaiting.nothingHeard && resumedMs === 0;
   effects.push({
     type: 'trail',
     event: CallEventType.HOLD_RESUMED,
@@ -932,6 +1068,27 @@ function teardown(draft: Draft, effects: FloorEffect[]): void {
  */
 export function isCallerSpeaking(state: FloorState): boolean {
   return state.callerSpeaking;
+}
+
+/**
+ * Whether the caller is talking now, as a hold means it: OpenAI hears speech,
+ * and their last sound was less than HOLD_RESUME_SILENCE_MS ago. No filler is
+ * started while they are, and a reply that begins while they are is held
+ * (`reply.begins`).
+ * Was `callerTalking(session)`: playFiller, forwardAudio.
+ */
+export function isCallerTalking(state: FloorState): boolean {
+  return talking(state);
+}
+
+/**
+ * Whether the caller's last sound over the receptionist was over a reply that
+ * has still not reached them: the shell then says when audio of a reply goes
+ * out (`reply.sent`).
+ * Was `session.overlapUnheard`: afterPlayback, on `audio.send`.
+ */
+export function spokeOverSilence(state: FloorState): boolean {
+  return state.overlapUnheard;
 }
 
 /**

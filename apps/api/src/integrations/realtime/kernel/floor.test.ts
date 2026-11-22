@@ -20,6 +20,7 @@ import {
   holdsPlayback,
   initialFloor,
   isCallerSpeaking,
+  isCallerTalking,
   isHeld,
   isHolding,
   isOverlap,
@@ -28,6 +29,7 @@ import {
   overlapsWaiting,
   pauses,
   speechBeganAt,
+  spokeOverSilence,
   step,
   voiceBar,
   type FloorEffect,
@@ -41,6 +43,7 @@ import {
   initialPlayback,
   isPaused,
   isPlaying,
+  itemOf,
   step as playbackStep,
   type PlaybackEffect,
   type PlaybackEvent,
@@ -143,6 +146,8 @@ class Call {
   /** The response under way. */
   response: string | null = null;
   turnEndedAt: number | null = null;
+  /** The responses begun since the caller's latest turn ended (the gateway's `turnReplies`): only one of these can be its reply. */
+  turnReplies: string[] = [];
   callerTurns = 0;
   /** The quiet on the line is being timed (the gateway's `noInputTimer`). */
   quietTimed = false;
@@ -196,7 +201,7 @@ class Call {
         this.play({ type: 'pause' });
         break;
       case 'playback.resume': {
-        const done = this.play({ type: 'resume', turnEndedAt: this.turnEndedAt, lastSoundAt: effect.lastSoundAt }).at(-1);
+        const done = this.play({ type: 'resume', turnEndedAt: this.turnEndedAt, lastSoundAt: effect.lastSoundAt, replies: this.turnReplies }).at(-1);
         expect(done?.type).toBe('resume.done');
         if (done?.type === 'resume.done') this.send({ type: 'resume.done', resumedMs: done.resumedMs });
         break;
@@ -238,7 +243,7 @@ class Call {
         this.out.push(`measured ${JSON.stringify([effect.lastSoundAt, effect.endpointMs])}`);
         break;
       case 'turn.start':
-        this.out.push(`startTurn ${effect.key}`);
+        this.out.push(`startTurn ${effect.key}${effect.unheard ? ' unheard' : ''}`);
         break;
       case 'settle.due':
         this.send({ type: 'settle' });
@@ -274,6 +279,8 @@ class Call {
           );
           break;
         case 'audio.send':
+          // afterPlayback: the reply they spoke over the silence of is reaching them after all.
+          if (spokeOverSilence(this.floor) && itemOf(this.playback, effect.key)?.synthetic === false) this.send({ type: 'reply.sent' });
           this.out.push(`send ${effect.key} ${effect.from} ${effect.to}`);
           break;
         case 'mark.send':
@@ -380,6 +387,7 @@ class Call {
   callerTurn(key: string): FloorEffect[] {
     this.callerTurns += 1;
     this.turnEndedAt = this.now;
+    this.turnReplies = [];
     return this.send({ type: 'caller.turn', key });
   }
 
@@ -396,6 +404,7 @@ class Call {
     const id = `resp-${++this.responses}`;
     this.responding = true;
     this.response = id;
+    this.turnReplies.push(id);
     this.replyOwed = false;
     this.quietTimed = false;
     return id;
@@ -406,6 +415,9 @@ class Call {
   }
 
   audio(key: string, bytes = 1600): void {
+    // forwardAudio: a message that begins while OpenAI hears the caller speaking.
+    const item = itemOf(this.playback, key);
+    if (isCallerSpeaking(this.floor) && !this.closed && !item?.stopped && (item?.bytesReceived ?? 0) === 0) this.send({ type: 'reply.begins' });
     this.play({
       type: 'audio.received',
       key,
@@ -414,6 +426,7 @@ class Call {
       open: !this.closed,
       turnEndedAt: this.turnEndedAt,
       lastSoundAt: lastSoundAt(this.floor),
+      replies: this.turnReplies,
     });
   }
 
@@ -435,9 +448,11 @@ class Call {
     return id;
   }
 
-  /** A filler line the gateway plays from a recording. */
-  filler(text: string, bytes: number): void {
+  /** A filler line the gateway plays from a recording. Never on top of the caller (playFiller). */
+  filler(text: string, bytes: number): boolean {
+    if (isPlaying(this.playback) || isHolding(this.floor) || isCallerTalking(this.floor)) return false;
     this.play({ type: 'recording.played', kind: 'filler', text, bytes });
+    return true;
   }
 
   /** Twilio reporting that playback reached the next `n` marks (all by default). */
@@ -1706,7 +1721,10 @@ describe('kept as the gateway has it', () => {
     expect(of(call.log, 'overlap.heard')).toEqual([{ type: 'overlap.heard', keys: ['c1'], known: false }]);
   });
 
-  it('a turn that ends a hold still judging has the audio held back sent as its own reply, 0 ms after it, and its last sound spent', () => {
+  it('a turn that ends a hold still judging has the audio held back sent, and not as its own reply: its wait and its last sound are kept', () => {
+    // It was sent as the reply to the turn that had just ended, 0 ms after
+    // it: the playback machine now takes only a reply begun since the turn
+    // ended for the one it waits for.
     const call = greeted();
     call.callerTurn('c1');
     call.begin();
@@ -1720,11 +1738,11 @@ describe('kept as the gateway has it', () => {
     const effects = call.callerTurn('c2');
     expect(effects[0]).toEqual({ type: 'turn.measured', lastSoundAt: last, endpointMs: 200 });
     expect(of(effects, 'playback.resume')).toEqual([{ type: 'playback.resume', lastSoundAt: last }]);
-    // The reply to the turn before, counted as the reply to this one.
-    expect(call.out).toContain(`reached a1 ${JSON.stringify({ afterTurnMs: 0, afterLastSoundMs: 200 })}`);
-    expect(call.turnEndedAt).toBeNull();
-    expect(lastSoundAt(call.floor)).toBeNull();
-    // The turn's timing was given the last sound before it was spent.
+    // The reply to the turn before: heard now, and no reply to this one.
+    expect(call.count('media')).toBeGreaterThan(0);
+    expect(call.out.filter((line) => line.startsWith('reached a1'))).toEqual([]);
+    expect(call.turnEndedAt).not.toBeNull();
+    expect(lastSoundAt(call.floor)).toBe(last);
     expect(call.timing).toEqual({ lastSoundAt: last, endpointMs: 200 });
   });
 
@@ -1750,6 +1768,171 @@ describe('kept as the gateway has it', () => {
     call.advance(3_000);
     call.callerTurn('c2');
     expect(lastSoundAt(call.floor)).toBeNull();
+  });
+});
+
+describe('put right since, in step with the gateway', () => {
+  /** The reply to the first turn is being generated, with nothing of it heard, and the caller speaks through it and stops. */
+  function spokenOverSilence(): Call {
+    const call = greeted();
+    call.callerTurn('c1');
+    call.begin();
+    call.speechStarted();
+    call.callerAudio(LOUD, BARGE_IN_VOICED_MS + 200);
+    call.speechStopped(1_300);
+    return call;
+  }
+
+  it('hands a turn on as an ordinary one when it ended over a reply never heard, with nothing of it there to send', () => {
+    // Gateway: 'is answered in the ordinary way: state read, the wait covered, and the reply they never heard given up for its own'.
+    const call = spokenOverSilence();
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ nothingHeard: true, via: 'speech_stopped', resumedMs: 0 })]);
+    expect(spokeOverSilence(call.floor)).toBe(true);
+
+    const effects = call.callerTurn('c2');
+    expect(of(effects, 'turn.start')).toEqual([{ type: 'turn.start', key: 'c2', unheard: true }]);
+    expect(of(effects, 'overlap.due')).toEqual([]);
+    expect(overlapsWaiting(call.floor)).toBe(false);
+    expect([call.floor.overlapPending, spokeOverSilence(call.floor)]).toEqual([false, false]);
+    // The turn after it is an ordinary one, and no more.
+    expect(of(call.callerTurn('c3'), 'turn.start')).toEqual([{ type: 'turn.start', key: 'c3' }]);
+  });
+
+  it('keeps such a turn a brief overlap when the reply reaches the caller before their turn ends', () => {
+    // Gateway: 'is still a brief overlap when the reply reaches them before their turn ends'.
+    const call = spokenOverSilence();
+    call.words('a1', 'Got it. Where exactly on I-95 are you?');
+    call.audio('a1');
+    expect(spokeOverSilence(call.floor)).toBe(false);
+
+    const effects = call.callerTurn('c2');
+    expect(of(effects, 'turn.start')).toEqual([]);
+    expect(overlapKeys(call.floor)).toEqual(['c2']);
+  });
+
+  it('and when the reply had audio to send as they stopped: it is sent, and their turn is an overlap of it', () => {
+    // Gateway: 'keeps a reply the caller has not heard yet, however long they talk over its silence'.
+    const call = greeted();
+    call.callerTurn('c1');
+    call.begin();
+    call.speechStarted();
+    call.words('a1', 'Where exactly on I-95 are you?');
+    call.audio('a1');
+    call.callerAudio(LOUD, BARGE_IN_VOICED_MS + 100);
+    const effects = call.callerTurn('c2');
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ nothingHeard: true, via: 'turn_ended', resumedMs: 200 })]);
+    expect(of(effects, 'turn.start')).toEqual([]);
+    expect(overlapKeys(call.floor)).toEqual(['c2']);
+  });
+
+  /** A reply has been asked for and has not started; the caller begins to speak. Nothing is playing or being generated: no hold. */
+  function talkingBeforeTheReply(ms = 200): Call {
+    const call = greeted();
+    call.callerTurn('c1');
+    call.replyOwed = true;
+    call.speechStarted();
+    call.callerAudio(LOUD, ms);
+    expect(isHolding(call.floor)).toBe(false);
+    return call;
+  }
+
+  it('holds a reply that begins while the caller is already talking, and gives it up when they go on', () => {
+    // Gateway: 'is held back from its first instant, and given up when they go on talking: their turn is then answered'.
+    const call = talkingBeforeTheReply();
+    const sent = call.count('media');
+    call.begin();
+    call.words('a1', 'Where exactly on I-95 are you?');
+    call.audio('a1');
+    expect(call.count('media')).toBe(sent);
+    expect(call.count('clear')).toBe(1);
+    expect(holdPhase(call.floor)).toBe('paused');
+    expect(call.floor.hold).toMatchObject({ begunOver: true, nothingHeard: false, timer: true });
+
+    call.callerAudio(LOUD, BARGE_IN_VOICED_MS - 20);
+    expect(call.count('cancel')).toBe(0);
+    call.callerAudio(LOUD, 20);
+    expect(call.count('cancel')).toBe(1);
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ heard: '', heardMs: 0, via: 'gauge', begunOver: true })]);
+    call.speechStopped(1_600);
+    expect(of(call.callerTurn('c2'), 'turn.start')).toEqual([{ type: 'turn.start', key: 'c2' }]);
+  });
+
+  it('plays such a reply once they go quiet, without counting a pause, and puts their turn aside as an overlap of it', () => {
+    // Gateway: 'plays once they go quiet, when what they said over it was brief, and their turn is put aside as a brief overlap of it'.
+    const call = talkingBeforeTheReply();
+    const sent = call.count('media');
+    call.begin();
+    call.words('a1', 'Where exactly on I-95 are you?');
+    call.audio('a1');
+    call.callerAudio(LOUD, 200);
+    call.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+    expect(call.count('media')).toBe(sent + 10);
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, nothingHeard: false, via: 'gauge', voicedMs: 200 })]);
+    expect(pauses(call.floor)).toBe(0);
+    call.speechStopped(900);
+    expect(of(call.callerTurn('c2'), 'turn.start')).toEqual([]);
+  });
+
+  it("does not take OpenAI's measure of speech that began before the reply for talking over it, and leaves a turn nothing was said over an ordinary one", () => {
+    // Gateway: 'is not held for speech OpenAI measured before it began: only what they say from its first instant counts'.
+    const call = talkingBeforeTheReply(1_000);
+    call.begin();
+    call.words('a1', 'Where exactly on I-95 are you?');
+    call.audio('a1');
+    call.callerAudio(QUIET, 100);
+    call.speechStopped(1_500);
+    expect(call.count('cancel')).toBe(0);
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, via: 'speech_stopped', voicedMs: 0 })]);
+    expect(call.trail(CallEventType.TALKED_OVER)).toEqual([]);
+    expect(of(call.callerTurn('c2'), 'turn.start')).toEqual([{ type: 'turn.start', key: 'c2' }]);
+  });
+
+  it('sends a reply that came in the quiet after their last sound as soon as that sound is 300 ms old', () => {
+    // Gateway: 'goes as soon as their last sound is 300 ms old, when it came in the quiet after it'.
+    const call = talkingBeforeTheReply();
+    call.callerAudio(QUIET, 200);
+    const sent = call.count('media');
+    call.begin();
+    call.audio('a1');
+    expect(call.count('media')).toBe(sent);
+    call.callerAudio(QUIET, 80);
+    expect(call.count('media')).toBe(sent);
+    call.callerAudio(QUIET, 20);
+    expect(call.count('media')).toBe(sent + 10);
+  });
+
+  it('holds nothing once they have in fact finished, though OpenAI still hears speech: talking is sound less than 300 ms old', () => {
+    // Gateway: 'is not held at all once they have in fact finished, though OpenAI still hears speech'.
+    const call = talkingBeforeTheReply(400);
+    expect(isCallerTalking(call.floor)).toBe(true);
+    call.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS - 20);
+    expect(isCallerTalking(call.floor)).toBe(true);
+    call.callerAudio(QUIET, 20);
+    expect([isCallerSpeaking(call.floor), isCallerTalking(call.floor)]).toEqual([true, false]);
+
+    const sent = call.count('media');
+    call.begin();
+    call.audio('a1');
+    expect(call.count('media')).toBe(sent + 10);
+    expect(isHolding(call.floor)).toBe(false);
+    // And a filler may be played then, as it may not while they talk.
+    const other = talkingBeforeTheReply(400);
+    expect(other.filler('Mm-hm.', 1600)).toBe(false);
+    other.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+    expect(other.filler('Mm-hm.', 1600)).toBe(true);
+  });
+
+  it('leaves a hold that is already judging them alone when a reply begins', () => {
+    const call = greeted();
+    call.callerTurn('c1');
+    call.begin();
+    call.speechStarted();
+    call.callerAudio(LOUD, 200);
+    const before = call.floor.hold;
+    call.words('a1', 'Where exactly on I-95 are you?');
+    call.audio('a1');
+    expect(call.floor.hold).toBe(before);
+    expect(call.floor.hold).toMatchObject({ nothingHeard: true, begunOver: false });
   });
 });
 
@@ -1784,6 +1967,7 @@ interface GatewayHold {
   pausedAt: number | null;
   resumed: boolean;
   nothingHeard: boolean;
+  begunOver?: boolean;
 }
 
 /**
@@ -1817,11 +2001,13 @@ class Gateway {
   callerSpeaking = false;
   readonly voice = new VoiceLevel();
   overlapPending = false;
+  overlapUnheard = false;
   readonly deferredTurns: string[] = [];
   deferredTimer: GatewayTimer | null = null;
   readonly callerText = new Map<string, string | null>();
   speechBeganAt: number | null = null;
   turnEndedAt: number | null = null;
+  turnReplies: string[] = [];
   readonly ear = new SpeechGauge();
   lastVoicedAt: number | null = null;
   lastSoundAt: number | null = null;
@@ -1896,6 +2082,7 @@ class Gateway {
   }
 
   onResponseStarted(responseId: string): void {
+    this.turnReplies.push(responseId);
     this.responding = true;
     this.currentResponseId = responseId;
     this.replyOwed = false;
@@ -1907,6 +2094,7 @@ class Gateway {
     this.speechBeganAt = null;
     this.callerTurn += 1;
     this.turnEndedAt = this.now;
+    this.turnReplies = [];
     this.measureEndpoint(this.turnEndedAt);
     this.out.push(`measured ${JSON.stringify([this.lastSoundAt, this.endpointMs])}`);
     if (this.closed) return;
@@ -1917,8 +2105,14 @@ class Gateway {
     }
     if (this.overlapPending) {
       this.overlapPending = false;
-      this.deferredTurns.push(itemId);
-      this.answerDeferred();
+      const unheard = this.overlapUnheard;
+      this.overlapUnheard = false;
+      if (!unheard) {
+        this.deferredTurns.push(itemId);
+        this.answerDeferred();
+        return;
+      }
+      this.out.push(`startTurn ${itemId} unheard`);
       return;
     }
     this.out.push(`startTurn ${itemId}`);
@@ -1993,6 +2187,10 @@ class Gateway {
   }
 
   forwardAudio(itemId: string, bytes: number): void {
+    const known = this.items.get(itemId);
+    if (this.callerSpeaking && this.callerTalking() && !(this.hold && !this.hold.resumed)) {
+      if (!this.closed && !known?.stopped && (known?.bytesReceived ?? 0) === 0) this.beginsOverCaller();
+    }
     const item = this.item(itemId);
     const from = item.bytesReceived;
     item.bytesReceived += bytes;
@@ -2004,7 +2202,9 @@ class Gateway {
   /** `from`: where in the item the audio handed to sendAudio begins, which the gateway holds as a buffer. */
   private sendAudio(item: GatewayItem, from: number, length: number): void {
     if (length === 0) return;
-    if (!item.synthetic && this.turnEndedAt !== null) {
+    // afterPlayback, on the first frame sent: every item here is a message of the model's.
+    this.overlapUnheard = false;
+    if (!item.synthetic && this.turnEndedAt !== null && item.responseId !== null && this.turnReplies.includes(item.responseId)) {
       const now = this.now;
       const wait: { afterTurnMs: number; afterLastSoundMs?: number } = { afterTurnMs: now - this.turnEndedAt };
       if (this.lastSoundAt !== null) {
@@ -2108,6 +2308,28 @@ class Gateway {
     };
   }
 
+  callerTalking(): boolean {
+    return this.callerSpeaking && this.ear.trailingSilenceMs < 300;
+  }
+
+  private beginsOverCaller(): void {
+    if (this.hold?.timer) this.clearTimeout(this.hold.timer);
+    this.pausePlayback();
+    const startedAt = this.now;
+    const gauge = new SpeechGauge(undefined, this.voice.minVoicedRms);
+    if (this.ear.trailingSilenceMs > 0) gauge.feedLevel(Math.min(this.ear.floor, gauge.minVoicedRms - 1), this.ear.trailingSilenceMs);
+    this.hold = {
+      startedAt,
+      gauge,
+      timer: this.timer('hold', 1_200, () => this.holdExpired()),
+      paused: true,
+      pausedAt: startedAt,
+      resumed: false,
+      nothingHeard: false,
+      begunOver: true,
+    };
+  }
+
   private pausePlayback(): void {
     this.out.push('clear');
     this.marks.clear();
@@ -2155,9 +2377,9 @@ class Gateway {
     const hold = this.hold;
     if (!hold) return;
     if (!hold.resumed) {
-      const interrupt = durationMs >= 650 && !hold.nothingHeard;
+      const interrupt = durationMs >= 650 && !hold.nothingHeard && !hold.begunOver;
       this.endHold(interrupt ? 'interrupt' : 'resume', 'speech_stopped', durationMs);
-    } else if (durationMs >= 1_500) {
+    } else if (durationMs >= 1_500 && !hold.begunOver) {
       this.logEvent('TALKED_OVER', {
         spokenMs: durationMs,
         voicedMs: Math.round(hold.gauge.voicedMs),
@@ -2180,6 +2402,7 @@ class Gateway {
       via,
       loudestRms: Math.round(hold.gauge.loudestRms),
       minVoicedRms: hold.gauge.minVoicedRms,
+      ...(hold.begunOver ? { begunOver: true } : {}),
     };
 
     if (outcome === 'interrupt') {
@@ -2210,15 +2433,17 @@ class Gateway {
 
     hold.timer = null;
     hold.resumed = true;
+    const spokenOver = !(hold.begunOver && hold.gauge.voicedMs === 0);
     hold.gauge = new SpeechGauge(hold.gauge.floor, hold.gauge.minVoicedRms);
-    this.overlapPending = true;
-    if (hold.paused && !hold.nothingHeard) this.pauses += 1;
+    if (spokenOver) this.overlapPending = true;
+    if (hold.paused && !hold.nothingHeard && !hold.begunOver) this.pauses += 1;
     let resumedMs = 0;
     for (const item of this.items.values()) {
       if (item.stopped || item.settled) continue;
       resumedMs += (item.bytesReceived - item.bytesSent) / 8;
       this.sendUnheard(item);
     }
+    this.overlapUnheard = hold.nothingHeard && Math.round(resumedMs) === 0;
     const pausedMs = hold.pausedAt === null ? null : this.now - hold.pausedAt;
     this.logEvent('HOLD_RESUMED', {
       ...decided,
@@ -2329,6 +2554,7 @@ function ours(call: Call) {
       pausedAt: hold.pausedAt,
       resumed: hold.resumed,
       nothingHeard: hold.nothingHeard,
+      begunOver: hold.begunOver,
       gauge: [hold.gauge.voicedMs, hold.gauge.totalMs, hold.gauge.trailingSilenceMs, hold.gauge.loudestRms, hold.gauge.minVoicedRms, gaugeFloor(hold.gauge)],
     },
     ear: [floor.ear.voicedMs, floor.ear.totalMs, floor.ear.trailingSilenceMs, floor.ear.loudestRms, gaugeFloor(floor.ear)],
@@ -2340,6 +2566,8 @@ function ours(call: Call) {
     endpoints: endpoints(floor),
     pauses: pauses(floor),
     overlapPending: floor.overlapPending,
+    overlapUnheard: spokeOverSilence(floor),
+    callerTalking: isCallerTalking(floor),
     overlapsWaiting: overlapsWaiting(floor),
     overlapKeys: overlapKeys(floor),
     closed: floor.closed,
@@ -2365,6 +2593,7 @@ function theirs(gateway: Gateway): ReturnType<typeof ours> {
       pausedAt: hold.pausedAt,
       resumed: hold.resumed,
       nothingHeard: hold.nothingHeard,
+      begunOver: Boolean(hold.begunOver),
       gauge: [hold.gauge.voicedMs, hold.gauge.totalMs, hold.gauge.trailingSilenceMs, hold.gauge.loudestRms, hold.gauge.minVoicedRms, hold.gauge.floor],
     },
     ear: [gateway.ear.voicedMs, gateway.ear.totalMs, gateway.ear.trailingSilenceMs, gateway.ear.loudestRms, gateway.ear.floor],
@@ -2376,6 +2605,8 @@ function theirs(gateway: Gateway): ReturnType<typeof ours> {
     endpoints: gateway.endpoints,
     pauses: gateway.pauses,
     overlapPending: gateway.overlapPending,
+    overlapUnheard: gateway.overlapUnheard,
+    callerTalking: gateway.callerTalking(),
     overlapsWaiting: gateway.deferredTurns.length > 0,
     overlapKeys: gateway.deferredTurns,
     closed: gateway.closed,
@@ -2450,6 +2681,9 @@ function madeUpCall(seed: number, length: number) {
       if (line.startsWith('trail TALKED_OVER')) seen.talkedOver += 1;
       if (line.startsWith('overlap ')) seen.overlaps += 1;
       if (line.startsWith('startTurn c')) seen.turns += 1;
+      if (/^startTurn c\d+ unheard$/.test(line)) kinds.add('a turn that ended over a reply never heard, handed on as an ordinary turn');
+      if (line.startsWith('trail HOLD_RESUMED') && line.includes('"begunOver":true')) kinds.add(line.includes('"voicedMs":0,') ? 'a reply that began as they were finishing, sent with nothing said over it' : 'a reply that began over the caller, played once they went quiet');
+      if (line.startsWith('trail AI_INTERRUPTED') && line.includes('"begunOver":true')) kinds.add('a reply that began over the caller, given up as they went on');
 
       // Which ways of ending a hold, and what came of them, the call went through.
       const [, event, via] = /^trail (\w+) .*"via":"(\w+)"/.exec(line) ?? [];
@@ -2804,8 +3038,12 @@ describe('long made-up calls', () => {
         'HOLD_RESUMED timer',
         'HOLD_RESUMED turn_ended',
         'a read-back cut',
+        'a reply that began as they were finishing, sent with nothing said over it',
+        'a reply that began over the caller, given up as they went on',
+        'a reply that began over the caller, played once they went quiet',
         'a reply they had heard none of, paused again once it was playing',
         'a reply they had heard none of, carried on',
+        'a turn that ended over a reply never heard, handed on as an ordinary turn',
         'a sound paused for',
         'a sound played through',
         'an ask taken back',

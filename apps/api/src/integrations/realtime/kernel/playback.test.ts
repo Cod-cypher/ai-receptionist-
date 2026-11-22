@@ -94,8 +94,10 @@ class Call {
   response: string | null = null;
   open = true;
   /** The caller turn waiting for its reply, as the gateway holds it. */
-  turnEndedAt: number | null = null;
+  private waitingSince: number | null = null;
   lastSoundAt: number | null = null;
+  /** The responses begun since that turn ended, as the gateway holds them (`turnReplies`): only one of these can be its reply. */
+  replies: string[] = [];
   /** The marks sent to Twilio, in order, and how many of them it has echoed. */
   readonly marksSent: string[] = [];
   private echoed = 0;
@@ -103,6 +105,16 @@ class Call {
   private readonly kept = new Map<string, Array<[number, number]>>();
   /** What the player does from inside a `clear`, for a test in which it answers at once, as a fake one does. Once. */
   insideClear: (() => void) | null = null;
+
+  get turnEndedAt(): number | null {
+    return this.waitingSince;
+  }
+
+  /** A caller turn ends, or its wait does. Whatever began before a turn ended is no reply to it. */
+  set turnEndedAt(at: number | null) {
+    this.waitingSince = at;
+    if (at !== null) this.replies = [];
+  }
 
   /**
    * Sends an event, stamped with the time, and returns the effects carried
@@ -163,14 +175,15 @@ class Call {
     }
   }
 
-  /** The model starts a response. */
+  /** The model starts a response: one that may be the reply to the turn that is waiting. */
   begin(): string {
     this.response = `resp-${++this.responses}`;
+    this.replies.push(this.response);
     return this.response;
   }
 
   audio(key: string, bytes = 1600): PlaybackEffect[] {
-    return this.send({ type: 'audio.received', key, responseId: this.response, bytes, open: this.open, turnEndedAt: this.turnEndedAt, lastSoundAt: this.lastSoundAt });
+    return this.send({ type: 'audio.received', key, responseId: this.response, bytes, open: this.open, turnEndedAt: this.turnEndedAt, lastSoundAt: this.lastSoundAt, replies: [...this.replies] });
   }
 
   words(key: string, text: string): PlaybackEffect[] {
@@ -210,7 +223,7 @@ class Call {
   }
 
   resume(): PlaybackEffect[] {
-    return this.send({ type: 'resume', turnEndedAt: this.turnEndedAt, lastSoundAt: this.lastSoundAt });
+    return this.send({ type: 'resume', turnEndedAt: this.turnEndedAt, lastSoundAt: this.lastSoundAt, replies: [...this.replies] });
   }
 
   stop(reason: StopReason, only?: string): PlaybackEffect[] {
@@ -373,8 +386,43 @@ describe('the wait for a reply', () => {
 
     call.turnEndedAt = call.now;
     call.now += 400;
+    call.begin();
     expect(of(call.audio('a2'), 'timing.replyReached')).toEqual([{ type: 'timing.replyReached', key: 'a2', at: call.now, afterTurnMs: 400 }]);
     expect(call.item('a2').wait).toEqual({ afterTurnMs: 400 });
+  });
+
+  it('is not ended by the tail of the reply before, still arriving as the turn ends', () => {
+    // It was: on a simulated call the caller spoke over a question that
+    // played on, the rest of the question was taken for the reply to their
+    // turn, and the real reply was recorded as having taken 10 ms.
+    const call = new Call();
+    call.say('a1', 'Where exactly on I-95 are you?', { finish: false });
+    call.turnEndedAt = call.now;
+    call.now += 40;
+    const tail = call.audio('a1');
+    expect(of(tail, 'audio.send')).toHaveLength(10);
+    expect(of(tail, 'timing.replyReached')).toEqual([]);
+    expect(call.item('a1').wait).toBeUndefined();
+    expect(call.turnEndedAt).not.toBeNull();
+
+    // The reply that began after the turn ended is the one it was waiting for.
+    call.done('resp-1');
+    call.now += 800;
+    call.begin();
+    expect(of(call.audio('a2'), 'timing.replyReached')).toEqual([{ type: 'timing.replyReached', key: 'a2', at: call.now, afterTurnMs: 840 }]);
+    expect(call.item('a2').wait).toEqual({ afterTurnMs: 840 });
+  });
+
+  it('is not ended by a paused reply carrying on, when that reply began before the turn ended', () => {
+    const call = new Call();
+    call.say('a1', 'Where exactly on I-95 are you?', { chunks: 2, finish: false });
+    call.play(1);
+    call.pause();
+    call.turnEndedAt = call.now;
+    const resumed = call.resume();
+    expect(of(resumed, 'audio.send').length).toBeGreaterThan(0);
+    expect(of(resumed, 'timing.replyReached')).toEqual([]);
+    expect(call.turnEndedAt).not.toBeNull();
   });
 });
 
@@ -1442,15 +1490,6 @@ describe('kept as the gateway has it', () => {
     expect(of(call.resume(), 'audio.send')).toEqual(frames('a1', 1600, 3200));
   });
 
-  it('the tail of the reply before, still arriving as a turn ends, is taken for the reply to that turn', () => {
-    const call = new Call();
-    call.say('a1', 'Where exactly on I-95 are you?', { finish: false });
-    call.turnEndedAt = call.now;
-    call.now += 40;
-    expect(of(call.audio('a1'), 'timing.replyReached')).toEqual([expect.objectContaining({ key: 'a1', afterTurnMs: 40 })]);
-    expect(call.item('a1').wait).toEqual({ afterTurnMs: 40 });
-  });
-
   it('a recording of no bytes is not settled before the call ends', () => {
     const call = new Call();
     expect(types(call.filler('One moment.', 0))).toEqual(['reply.expected']);
@@ -1496,6 +1535,8 @@ class GatewayPlayback {
   held = false;
   turnEndedAt: number | null = null;
   lastSoundAt: number | null = null;
+  /** `session.turnReplies`: the responses begun since the waiting turn ended. */
+  turnReplies: string[] = [];
   out: string[] = [];
 
   get playing(): boolean {
@@ -1544,7 +1585,7 @@ class GatewayPlayback {
    */
   private sendAudio(item: GatewayItem, from: number, length: number, now: number, again = false): void {
     if (length === 0) return;
-    if (!item.synthetic && this.turnEndedAt !== null && !again) {
+    if (!item.synthetic && this.turnEndedAt !== null && !again && item.responseId !== null && this.turnReplies.includes(item.responseId)) {
       const afterTurnMs = now - this.turnEndedAt;
       item.wait = { afterTurnMs };
       if (this.lastSoundAt !== null) {
@@ -1966,7 +2007,7 @@ function madeUpCall(seed: number, length: number) {
     call.open = open;
     received.set(key, (received.get(key) ?? 0) + bytes);
     both(
-      { type: 'audio.received', key, responseId: call.response, bytes, open, turnEndedAt: call.turnEndedAt, lastSoundAt: call.lastSoundAt },
+      { type: 'audio.received', key, responseId: call.response, bytes, open, turnEndedAt: call.turnEndedAt, lastSoundAt: call.lastSoundAt, replies: [...call.replies] },
       () => gateway.forwardAudio(key, bytes, call.response, open, call.now),
     );
   };
@@ -1995,6 +2036,7 @@ function madeUpCall(seed: number, length: number) {
       // The model starts a response; now and then one is dropped as it starts.
       if (openResponses.length < 2) {
         const id = call.begin();
+        gateway.turnReplies.push(id);
         openResponses.push(id);
         allResponses.push(id);
         if (chance(0.1)) both({ type: 'response.dropped', responseId: id }, () => gateway.dropResponse(id));
@@ -2015,7 +2057,7 @@ function madeUpCall(seed: number, length: number) {
     } else if (roll < 0.8) {
       both({ type: 'pause' }, () => gateway.pausePlayback());
     } else if (roll < 0.85) {
-      both({ type: 'resume', turnEndedAt: call.turnEndedAt, lastSoundAt: call.lastSoundAt }, () => gateway.resume(call.now));
+      both({ type: 'resume', turnEndedAt: call.turnEndedAt, lastSoundAt: call.lastSoundAt, replies: [...call.replies] }, () => gateway.resume(call.now));
     } else if (roll < 0.88) {
       both({ type: 'stop', reason: 'interrupted' }, () => gateway.stopSpeaking('interrupted'));
     } else if (roll < 0.91) {
@@ -2039,6 +2081,7 @@ function madeUpCall(seed: number, length: number) {
       call.lastSoundAt = chance(0.7) ? call.now - Math.floor(next() * 900) : null;
       gateway.turnEndedAt = call.turnEndedAt;
       gateway.lastSoundAt = call.lastSoundAt;
+      gateway.turnReplies = [];
     }
   }
 
