@@ -7,7 +7,19 @@ import { initialContext, type ConversationContext } from './types';
 
 const CALLER = '+18174098408';
 
+/**
+ * The vehicle's make and model, and its year, are each asked for once. Most
+ * of these calls are past both, so that a test about the name or the number
+ * is not met with them first; the tests of those two questions use `fresh`.
+ */
+const VEHICLE_ASKED = { ASK_VEHICLE_DETAIL: { count: 1, turn: 0 }, ASK_VEHICLE_YEAR: { count: 1, turn: 0 } };
+
 function ctx(values: SlotValues, extra: Partial<ConversationContext> = {}): ConversationContext {
+  return { ...initialContext({ customerPhone: CALLER, ...values }), ...extra, asked: { ...VEHICLE_ASKED, ...extra.asked } };
+}
+
+/** A call on which nothing has been asked yet: the vehicle's make and model, and its year, are still to ask. */
+function fresh(values: SlotValues, extra: Partial<ConversationContext> = {}): ConversationContext {
   return { ...initialContext({ customerPhone: CALLER, ...values }), ...extra };
 }
 
@@ -355,6 +367,8 @@ describe('the question named for once this one is answered', () => {
   const sample = (ask: string) => /Say it like: "(.*)"$/.exec(ask)?.[1];
   const followUp = (c: ConversationContext, turn?: number) => determineNextAction(c, { callerTurn: turn, emergencyNumber: '911' }).ifAnswered;
 
+  // The follow-up of the vehicle is the one for an answer with a make and
+  // model in it; see "names the question to follow the vehicle" below.
   it('after the vehicle is what is wrong with it, or the first thing after that not yet known', () => {
     expect(followUp(ctx(HERE))).toEqual({ action: 'ASK_VEHICLE_CONDITION', topic: 'condition', sample: askPhrasing('ASK_VEHICLE_CONDITION', 0) });
     expect(followUp(ctx({ ...HERE, vehicleCondition: 'overheated' }))).toEqual({
@@ -689,7 +703,11 @@ describe('how each ask is said', () => {
   it('asks about the read-back in other words than the read-back\'s own question', () => {
     const waits = [0, 1, 2, 3].map((count) =>
       determineNextAction(
-        { ...ready, pendingConfirmation: { kind: 'details', fieldVersion: 4, callerTurn: 7 }, ...(count > 0 ? asked('AWAIT_CONFIRMATION', count, 7 + count) : {}) },
+        {
+          ...ready,
+          pendingConfirmation: { kind: 'details', fieldVersion: 4, callerTurn: 7 },
+          ...(count > 0 ? { asked: { ...ready.asked, ...asked('AWAIT_CONFIRMATION', count, 7 + count).asked } } : {}),
+        },
         { callerTurn: 8 + count },
       ),
     );
@@ -702,5 +720,204 @@ describe('how each ask is said', () => {
     const readBack = determineNextAction(ready);
     expect(readBack.ask).toContain('word for word');
     expect(readBack.ask).not.toContain('Say it like');
+  });
+});
+
+describe('the make and model, and the year: each asked for by name, the last two once', () => {
+  // Real call 42eea36e: "What are you driving?" - "I'm driving a Civic", and
+  // the make, the model and the year were never asked for by name.
+  const HERE: SlotValues = { serviceType: 'tow', location: 'exit 42 on I-95' };
+  const CIVIC: SlotValues = { ...HERE, vehicleMake: 'Honda', vehicleModel: 'Civic' };
+  /** Everything a lead needs but the callback number: the year is the last thing before that. */
+  const SETTLED: SlotValues = { ...CIVIC, vehicleCondition: "won't start", vehicleMovable: false, customerName: 'Ali' };
+  const sample = (ask: string) => /Say it like: "(.*)"$/.exec(ask)?.[1];
+  const next = (c: ConversationContext, turn?: number) => determineNextAction(c, { callerTurn: turn, emergencyNumber: '911' });
+
+  it('asks for the make and model by name', () => {
+    const plan = next(fresh(HERE), 3);
+    expect(plan.action).toBe('ASK_VEHICLE');
+    expect(sample(plan.ask)).toBe("What's the make and model?");
+    expect(plan.ask).toContain('make and model');
+    expect(Object.values(ASK_PHRASINGS).flat()).not.toContain('What are you driving?');
+  });
+
+  it('asks a caller who gave only the kind of vehicle for its make and model, straight after it', () => {
+    // Said in passing, before the vehicle was ever asked about: the kind is named, so they know what is meant.
+    const inPassing = next(fresh({ ...HERE, vehicleType: 'Semi Truck' }), 3);
+    expect(inPassing.action).toBe('ASK_VEHICLE_DETAIL');
+    expect(inPassing.topic).toBe('vehicle');
+    expect(sample(inPassing.ask)).toBe("What's the make and model of the semi truck?");
+    expect(sample(next(fresh({ ...HERE, vehicleType: 'Suv' }), 3).ask)).toBe("What's the make and model of the SUV?");
+    // Saved as the kind, and not one: it is not said back as if it were.
+    expect(sample(next(fresh({ ...HERE, vehicleType: 'Red Honda' }), 3).ask)).toBe("What's the make and model of the vehicle?");
+    // About the vehicle, so the vehicle is neither off limits nor settled; everything after it still waits.
+    expect(inPassing.doNotAsk).not.toContain('vehicle');
+    expect(inPassing.settled).not.toContain('vehicle');
+    expect(inPassing.doNotAsk).toEqual(expect.arrayContaining(['condition', 'movable', 'name', 'callback_number']));
+
+    // Said in answer to "What's the make and model?": other words, since they have just heard those.
+    const asAnswer = next(fresh({ ...HERE, vehicleType: 'pickup' }, { asked: { ASK_VEHICLE: { count: 2, turn: 4 } } }), 4);
+    expect(asAnswer.action).toBe('ASK_VEHICLE_DETAIL');
+    expect(sample(asAnswer.ask)).toBe('Do you know the make and model?');
+  });
+
+  it('asks that once: whatever they say to it, the call moves on as it did', () => {
+    const put = fresh({ ...HERE, vehicleType: 'pickup' }, { asked: { ASK_VEHICLE: { count: 2, turn: 4 }, ASK_VEHICLE_DETAIL: { count: 1, turn: 4 } } });
+    // Still the question for the rest of the turn it is put on.
+    expect(next(put, 4).action).toBe('ASK_VEHICLE_DETAIL');
+    // The caller has spoken since ("I don't know", or nothing of use): never again.
+    for (const turn of [5, 6, 12]) expect(next(put, turn).action).toBe('ASK_VEHICLE_CONDITION');
+  });
+
+  it('does not ask the year until everything a lead needs is settled, the name included', () => {
+    // Asked straight after the vehicle, it put one more exchange before the
+    // name: in 1,000 simulated calls, 16 fewer of those cut short left a lead.
+    const order: Array<[SlotValues, string]> = [
+      [CIVIC, 'ASK_VEHICLE_CONDITION'],
+      [{ ...CIVIC, vehicleCondition: 'overheated' }, 'ASK_VEHICLE_MOVABLE'],
+      [{ ...CIVIC, vehicleCondition: 'overheated', vehicleMovable: true }, 'ASK_CUSTOMER_NAME'],
+      [{ ...CIVIC, vehicleCondition: 'overheated', vehicleMovable: true, customerName: 'Ali' }, 'ASK_VEHICLE_YEAR'],
+    ];
+    for (const [values, action] of order) expect(next(fresh(values), 5).action, JSON.stringify(values)).toBe(action);
+    // A location still too vague to drive to comes first too.
+    expect(next(fresh({ ...SETTLED, location: 'I-95' }), 5).action).toBe('ASK_LOCATION_DETAIL');
+  });
+
+  it('asks the year before the callback number, with the vehicle named again', () => {
+    const plan = next(fresh(SETTLED, { asked: { ASK_VEHICLE: { count: 2, turn: 3 }, ASK_CUSTOMER_NAME: { count: 2, turn: 5 } } }), 5);
+    expect(plan.action).toBe('ASK_VEHICLE_YEAR');
+    expect(plan.topic).toBe('vehicle');
+    // The vehicle was named turns ago: "it" would be the caller's name.
+    expect(sample(plan.ask)).toBe('What year is the Civic?');
+    expect(plan.ask).toContain('vehicleYear');
+    expect(plan.doNotAsk).not.toContain('vehicle');
+    expect(plan.settled).not.toContain('vehicle');
+    // The number waits for it, and nothing already said is asked again.
+    expect(plan.doNotAsk).toEqual(expect.arrayContaining(['callback_number', 'condition', 'movable', 'name', 'service', 'location']));
+    expect(plan.because[0]).toContain('everything before the number is settled');
+
+    // A make filled in from a well-known model name is a make: "a Civic" is asked its year, not its make.
+    expect(next(fresh(SETTLED, { fieldSources: { vehicleMake: 'inferred' } }), 5).action).toBe('ASK_VEHICLE_YEAR');
+  });
+
+  it('says "it" only where the vehicle is what the caller has just been asked about', () => {
+    // The vehicle was the last thing missing, and its question the one put on this turn.
+    const last = next(fresh(SETTLED, { asked: { ASK_CUSTOMER_NAME: { count: 2, turn: 3 }, ASK_VEHICLE: { count: 2, turn: 5 } } }), 5);
+    expect(sample(last.ask)).toBe('And what year is it?');
+    // Or its make and model were asked for on the turn before, and have just been given.
+    const afterDetail = next(fresh({ ...SETTLED, vehicleType: 'car' }, { asked: { ASK_VEHICLE_DETAIL: { count: 1, turn: 4 } } }), 5);
+    expect(afterDetail.action).toBe('ASK_VEHICLE_YEAR');
+    expect(sample(afterDetail.ask)).toBe('And what year is it?');
+    // The vehicle question a turn ago, and the name since: named.
+    const since = next(fresh(SETTLED, { asked: { ASK_VEHICLE: { count: 2, turn: 4 } } }), 5);
+    expect(sample(since.ask)).toBe('What year is the Civic?');
+  });
+
+  it('never asks the year a second time, of a caller who said it, or of a vehicle with no make and model', () => {
+    const put = fresh(SETTLED, { asked: { ASK_VEHICLE_YEAR: { count: 1, turn: 5 } } });
+    // Due for the rest of the turn it is put on.
+    expect(next(put, 5).action).toBe('ASK_VEHICLE_YEAR');
+    // "I don't know", no answer, or an answer about something else: the number is next.
+    for (const turn of [6, 7, 12]) expect(next(put, turn).action).toBe('CONFIRM_CALLBACK_NUMBER');
+
+    expect(next(fresh(SETTLED, { vehicleYear: '2016' }), 5).action).toBe('CONFIRM_CALLBACK_NUMBER');
+    // Only a kind, its make and model asked for and not known: no year of a vehicle with no name.
+    const { vehicleMake: _make, vehicleModel: _model, ...unnamed } = SETTLED;
+    expect(next(fresh({ ...unnamed, vehicleType: 'pickup' }, { asked: { ASK_VEHICLE_DETAIL: { count: 1, turn: 2 } } }), 5).action).toBe('CONFIRM_CALLBACK_NUMBER');
+    // The vehicle itself given up on after three asks: nothing to ask the year of.
+    expect(next(fresh(unnamed, { asked: { ASK_VEHICLE: { count: 3, turn: 4 } } }), 6).action).toBe('CONFIRM_CALLBACK_NUMBER');
+  });
+
+  it('is asked again when the caller never heard it: the ask taken back leaves it due', () => {
+    // The gateway takes back an ask whose reply was stopped before the question (`ask_unheard`).
+    expect(next(fresh(SETTLED), 6).action).toBe('ASK_VEHICLE_YEAR');
+  });
+
+  it('comes before the read-back also when the number is already settled, and after a detail given one last try', () => {
+    expect(next(fresh(SETTLED, { phoneConfirmed: true }), 5).action).toBe('ASK_VEHICLE_YEAR');
+    expect(next(fresh(SETTLED, { phoneConfirmed: true, vehicleYear: '2016' }), 5).action).toBe('CONFIRM_DETAILS');
+    // What is wrong was given up on, and the caller has answered since: that last try comes first.
+    const { vehicleCondition: _wrong, ...rest } = SETTLED;
+    const lastTry = fresh(rest, { asked: { ASK_VEHICLE_CONDITION: { count: 3, turn: 4 }, ASK_CUSTOMER_NAME: { count: 1, turn: 5 } } });
+    expect(next(lastTry, 6).action).toBe('ASK_VEHICLE_CONDITION');
+  });
+
+  it('names the question to follow the vehicle, for an answer with a make and model in it', () => {
+    // The answer the question asks for. A caller who gives only a kind is
+    // asked for the make and model instead: the note says which answer the
+    // follow-up is for, and the gateway takes only that answer for one.
+    const vehicle = next(fresh(HERE, { asked: { ASK_VEHICLE: { count: 1, turn: 3 } } }), 4);
+    expect(vehicle.action).toBe('ASK_VEHICLE');
+    expect(vehicle.ifAnswered).toEqual({ action: 'ASK_VEHICLE_CONDITION', topic: 'condition', sample: askPhrasing('ASK_VEHICLE_CONDITION', 0) });
+    // Nothing of the stand-in answer is left in the plan.
+    expect(JSON.stringify(vehicle)).not.toMatch(/"make"|"model"|vehicleMake=/);
+  });
+
+  it('names nothing to follow the vehicle when the year would be next, nor to follow either question asked once', () => {
+    // The vehicle is the last thing missing: what follows a make and model is the year, which the caller may say with them.
+    const { vehicleMake: _make, vehicleModel: _model, ...unnamed } = SETTLED;
+    const last = next(fresh(unnamed, { asked: { ASK_VEHICLE: { count: 1, turn: 4 } } }), 5);
+    expect(last.action).toBe('ASK_VEHICLE');
+    expect(last).not.toHaveProperty('ifAnswered');
+    // The make and model asked for once: what follows depends on whether they are given.
+    expect(next(fresh({ ...HERE, vehicleType: 'pickup' }), 4)).not.toHaveProperty('ifAnswered');
+    // The year: what follows it is the number, which is never named beforehand.
+    expect(next(fresh(SETTLED), 5)).not.toHaveProperty('ifAnswered');
+  });
+
+  it('names no question to follow on the turn the caller answers the make and model asked once', () => {
+    // They were asked for on turn 4. On turn 5 the caller is answering that,
+    // and the plan is already the question after it, which they have not
+    // heard: told "if it answers your question, save it and ask ...", the
+    // model would save the make and model and skip this question.
+    const known = { ...HERE, vehicleType: 'pickup', vehicleMovable: false };
+    const answering = fresh(known, { asked: { ASK_VEHICLE: { count: 2, turn: 4 }, ASK_VEHICLE_DETAIL: { count: 1, turn: 4 } } });
+    const plan = next(answering, 5);
+    expect(plan.action).toBe('ASK_VEHICLE_CONDITION');
+    expect(plan).not.toHaveProperty('ifAnswered');
+
+    // A turn later that question has been put, and its follow-up is named as ever.
+    const put = fresh(known, { asked: { ...answering.asked, ASK_VEHICLE_CONDITION: { count: 1, turn: 5 } } });
+    expect(next(put, 6).ifAnswered).toEqual({ action: 'ASK_CUSTOMER_NAME', topic: 'name', sample: askPhrasing('ASK_CUSTOMER_NAME', 0) });
+  });
+
+  it('says in the reasons that the year is saved', () => {
+    expect(next(fresh(CIVIC, { vehicleYear: '2016' }), 4).because.join(' ')).toContain('vehicleYear=2016');
+  });
+});
+
+describe('what is read back', () => {
+  const ALL: SlotValues = {
+    ...EVERYTHING,
+    vehicleMake: 'Hyundai',
+    vehicleModel: 'Sonata',
+    vehicleType: undefined,
+    destination: "Joe's Garage",
+    additionalNotes: 'Gate code is 4412.',
+  };
+
+  it('is only what a dispatcher needs confirmed: the help, the vehicle, where it is, and the number', () => {
+    // Real call 42eea36e: the name, "it can't move" and "the problem is crashed" made a read-back of ten seconds.
+    const lines = readBack(ctx(ALL, { phoneConfirmed: true, fieldSources: { customerPhone: 'caller_id' } }));
+    expect(lines).toEqual([
+      { label: 'Service', value: 'vehicle towing' },
+      { label: 'Location', value: 'I-95 near exit 42' },
+      { label: 'Destination', value: "Joe's Garage" },
+      { label: 'Vehicle', value: 'Hyundai Sonata' },
+      { label: 'Callback caller ID', value: CALLER },
+    ]);
+    expect(lines.map((line) => line.label)).not.toEqual(expect.arrayContaining(['Name']));
+    for (const left of ['Name', 'Vehicle movable', 'Condition', 'Notes']) expect(lines.some((line) => line.label === left), left).toBe(false);
+  });
+
+  it('has the year with the vehicle when the caller said it', () => {
+    const lines = readBack(ctx(ALL, { phoneConfirmed: true, vehicleYear: '2016' }));
+    expect(lines.slice(3, 5)).toEqual([
+      { label: 'Vehicle year', value: '2016' },
+      { label: 'Vehicle', value: 'Hyundai Sonata' },
+    ]);
+    // No vehicle saved (asked three times, never given): no year on its own.
+    const { vehicleMake: _make, vehicleModel: _model, ...noVehicle } = ALL;
+    expect(readBack(ctx(noVehicle, { vehicleYear: '2016' })).some((line) => line.label === 'Vehicle year')).toBe(false);
   });
 });

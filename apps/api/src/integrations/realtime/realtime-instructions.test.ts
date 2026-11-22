@@ -134,6 +134,37 @@ describe('the receptionist\'s instructions', () => {
     expect(said).not.toMatch(/\bthank|\bI understand\b/i);
   });
 
+  it('ask for the make and model by name, and save the year in its own field without asking it twice', () => {
+    // Real call 42eea36e: "What are you driving?", "a Civic", and no make, model or year asked for by name.
+    expect(instructions).not.toMatch(/what are you driving/i);
+    expect(goodAfter('Exit 12.')).toBe('Good: "Exit 12, got it. What\'s the make and model?"');
+
+    // The year is asked by the backend, once, after the name: the model only has to save the answer.
+    const at = lines.findIndex((line) => line.startsWith('Caller: "It\'s a 2016."'));
+    expect(lines[at]).toBe('Caller: "It\'s a 2016." (you\'d asked what year the Civic is)');
+    expect(lines[at + 1]).toBe(`Good: ${TOOL.UPDATE} with vehicleYear "2016". The year never goes in vehicleModel.`);
+    expect(lines[at + 2]).toBe("Bad: asking the year again when they don't know it.");
+    // A make filled in from a well-known model name is still fine, marked as filled in.
+    expect(goodAfter("It's a Mustang, I had a blowout.")).toContain('inferredFields ["vehicleMake"]');
+  });
+
+  it('keep sympathy to the reply that follows what happened, and off the caller\'s name', () => {
+    // Real call 42eea36e: "Sorry, Michael- is this the best number to reach
+    // you on?", five turns after the crash was told, with nothing to be sorry
+    // for. The rule said "once, early", and every early reply had been a line
+    // said word for word; the one sample with a name in it was "Sorry to hear
+    // that, Mike."
+    expect(instructions).toContain("- Say you're sorry about what happened once, right after they tell you; then just help.");
+    expect(instructions).not.toContain('once, early');
+    expect(goodAfter('My name is Mike and my semi truck broke down on I-95.')).toContain(
+      '"Sorry to hear that. Where on I-95 are you, the nearest exit or a mile marker?"',
+    );
+    // No sample pairs an apology with a name.
+    expect(instructions).not.toMatch(/sorry[^."]*,\s+(?:Mike|Michael)\b/i);
+    // Not a ban: a complaint is still met with one.
+    expect(instructions).toContain('A complaint about the call ("I asked you something else"): a short sorry and that you\'re listening.');
+  });
+
   it('still save first and say nothing when the note gives no next question', () => {
     // Saving is never optional, whichever way the reply goes.
     expect(instructions).toContain(`- When the caller gives any detail, always save it: call ${TOOL.UPDATE} with every detail they gave.`);
@@ -281,6 +312,8 @@ describe('the receptionist\'s instructions', () => {
     // been taken out yet, since removals wait for a live evaluation. The
     // rule and two examples for a caller who is only talking came after a
     // real call (8b6ae0a9) where each such line got a stock line or a question.
+    // The example for the year (real call 42eea36e) took most of the room left
+    // under the same limit: the next addition needs something taken out.
     expect(instructions.split(/\s+/).length).toBeLessThan(1950);
   });
 

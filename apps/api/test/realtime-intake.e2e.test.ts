@@ -93,7 +93,18 @@ describe('realtime intake tools', () => {
       callId,
       {
         kind: 'update',
-        slots: { serviceType: 'towing', location: 'I-95 near exit 42', vehicleType: 'semi truck', vehicleCondition: 'broke down', vehicleMovable: false, customerName: 'Mike' },
+        // The vehicle in full, year included: neither of the questions asked once about it comes before the number.
+        slots: {
+          serviceType: 'towing',
+          location: 'I-95 near exit 42',
+          vehicleMake: 'Freightliner',
+          vehicleModel: 'Cascadia',
+          vehicleType: 'semi truck',
+          vehicleCondition: 'broke down',
+          vehicleMovable: false,
+          customerName: 'Mike',
+        },
+        vehicleYear: '2019',
         callerIdConfirmed: true,
         inferred: [],
       },
@@ -129,6 +140,9 @@ describe('realtime intake tools', () => {
     expect(leads).toHaveLength(1);
     expect(leads[0]).toMatchObject({ customerName: 'Mike', location: 'I-95 near exit 42', vehicleType: 'Semi Truck', vehicleMovable: false, priority: 'high' });
     expect(leads[0]!.additionalNotes).toContain('URGENT');
+    // The lead has no column for the year: it reaches the towing team as a line of the notes.
+    expect(leads[0]).toMatchObject({ vehicleMake: 'Freightliner', vehicleModel: 'Cascadia' });
+    expect(leads[0]!.additionalNotes).toContain('Vehicle year: 2019.');
     expect(notifications.some((n) => n.leadId === leads[0]!.id)).toBe(true);
     expect(call).toMatchObject({ status: 'completed', outcome: 'lead_created' });
   });

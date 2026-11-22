@@ -5,8 +5,18 @@ import { ASK_PHRASINGS, determineNextAction, topicOfSlot, type NextAction, type 
 import { checkReplyAgainstAction, questionsIn } from './response-check';
 import { initialContext } from './types';
 
+/**
+ * The vehicle's make and model, and its year, are each asked for once. The
+ * calls of `planFor` are past both, so that a test about another question is
+ * not met with them first; `freshPlanFor` is a call on which nothing has
+ * been asked yet.
+ */
+const VEHICLE_ASKED = { ASK_VEHICLE_DETAIL: { count: 1, turn: 0 }, ASK_VEHICLE_YEAR: { count: 1, turn: 0 } };
+
 const planFor = (values: SlotValues, extra = {}) =>
-  determineNextAction({ ...initialContext({ customerPhone: '+18174098408', ...values }), ...extra });
+  determineNextAction({ ...initialContext({ customerPhone: '+18174098408', ...values }), asked: VEHICLE_ASKED, ...extra });
+
+const freshPlanFor = (values: SlotValues, extra = {}) => determineNextAction({ ...initialContext({ customerPhone: '+18174098408', ...values }), ...extra });
 
 const MIKE = { serviceType: 'vehicle towing', customerName: 'Mike', vehicleType: 'semi truck', vehicleCondition: 'broke down', location: 'I-95' };
 
@@ -31,7 +41,20 @@ const SUGGESTED: Array<[Topic, string[]]> = [
       "Where's the car?",
     ],
   ],
-  ['vehicle', ['What are you driving?', 'What kind of car is it, make and model if you know it?', 'Did you say Honda Civic?']],
+  [
+    'vehicle',
+    [
+      "What's the make and model?",
+      'What kind of car is it, make and model if you know it?',
+      "What's the make and model of the semi truck?",
+      'Do you know the make and model?',
+      'And what year is it?',
+      'What year is the Civic?',
+      // No longer suggested, and still a question about the vehicle when the model asks it.
+      'What are you driving?',
+      'Did you say Honda Civic?',
+    ],
+  ],
   [
     'condition',
     [
@@ -52,6 +75,9 @@ const SUGGESTED: Array<[Topic, string[]]> = [
     'details',
     [
       'Did I get all that right?',
+      // The read-back as it is said now: two sentences, then the question.
+      "A tow for the 2016 Honda Civic at 3114 Holloway Street. We'll call you back on this number. Did I get all that right?",
+      "A tow for the Ford F-150 pickup on Highway 10, near exit 42, going to Joe's Garage. We'll call you back on 8 1 7, 4 0 9, 8 4 0 8. Did I get all that right?",
       // The older line, still used by older pipelines.
       'Is that all correct?',
       "Okay, let me make sure I've got this right. Mike, you need a tow; the car is at I-95, exit 42; it can't move; and we'll call you back on 8 1 7, 4 0 9, 8 4 0 8. Did I get all that right?",
@@ -114,6 +140,8 @@ const TOPIC_OF_ACTION: Record<NextAction, Topic | null> = {
   ASK_LOCATION: 'location',
   ASK_LOCATION_DETAIL: 'location',
   ASK_VEHICLE: 'vehicle',
+  ASK_VEHICLE_DETAIL: 'vehicle',
+  ASK_VEHICLE_YEAR: 'vehicle',
   ASK_VEHICLE_CONDITION: 'condition',
   ASK_VEHICLE_MOVABLE: 'movable',
   ASK_CUSTOMER_NAME: 'name',
@@ -149,6 +177,7 @@ const fill = (line: string, topic: Topic | null) =>
     if (name === 'road') return 'I-95';
     if (name === 'number') return '911';
     if (name === 'value') return (topic && SAMPLE_VALUE[topic]) ?? "Joe's Garage";
+    if (name === 'vehicle') return 'semi truck';
     return placeholder;
   });
 
@@ -321,7 +350,7 @@ describe('checkReplyAgainstAction', () => {
       expect(checkReplyAgainstAction("A Civic, got it. What's wrong with it?", vehicle).deviation).toBeNull();
       // To a caller the same question, as when it is the one required.
       expect(checkReplyAgainstAction("A Civic, got it. What's going on with it?", vehicle).deviation).toBeNull();
-      expect(checkReplyAgainstAction('What are you driving?', vehicle).deviation).toBeNull();
+      expect(checkReplyAgainstAction("What's the make and model?", vehicle).deviation).toBeNull();
     });
 
     it('lets nothing else through', () => {
@@ -337,6 +366,53 @@ describe('checkReplyAgainstAction', () => {
       // Without the follow-up, the same plan stops the same reply.
       const { ifAnswered: _named, ...alone } = vehicle;
       expect(checkReplyAgainstAction("A Civic, got it. What's wrong with it?", alone).deviation?.asked).toBe('condition');
+    });
+
+    it('is named for the vehicle on a call where nothing has been asked yet, as on `vehicle` above', () => {
+      // The year is asked after the name, so what follows a make and model is what is wrong with it.
+      const asked = freshPlanFor({ serviceType: 'tow', location: 'exit 42 on I-95' });
+      expect(asked.action).toBe('ASK_VEHICLE');
+      expect(asked.ifAnswered?.topic).toBe('condition');
+      expect(checkReplyAgainstAction("A Civic, got it. What's wrong with it?", asked).deviation).toBeNull();
+      // The year has to wait for the name, but it is a question about the vehicle: asked now, it is not stopped.
+      expect(checkReplyAgainstAction('A Civic, got it. And what year is it?', asked).deviation).toBeNull();
+    });
+
+    it('is not named for the vehicle when the year would follow it', () => {
+      // The vehicle is the last thing missing: the caller may say the year with it.
+      const last = freshPlanFor({ serviceType: 'tow', location: 'exit 42 on I-95', vehicleCondition: 'flat tire', vehicleMovable: false, customerName: 'Ali' });
+      expect(last.action).toBe('ASK_VEHICLE');
+      expect(last.ifAnswered).toBeUndefined();
+      expect(checkReplyAgainstAction('Is this the best number to reach you on?', last).deviation?.asked).toBe('callback_number');
+    });
+  });
+
+  describe('the make and model, and the year, each asked once', () => {
+    const HERE = { serviceType: 'tow', location: 'exit 42 on I-95' };
+    const SETTLED = { ...HERE, vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: 'flat tire', vehicleMovable: false, customerName: 'Ali' };
+
+    it('lets the question through while it is the one required', () => {
+      const detail = freshPlanFor({ ...HERE, vehicleType: 'pickup' });
+      expect(detail.action).toBe('ASK_VEHICLE_DETAIL');
+      expect(checkReplyAgainstAction("A pickup, got it. What's the make and model of the pickup?", detail).deviation).toBeNull();
+      expect(checkReplyAgainstAction('Do you know the make and model?', detail).deviation).toBeNull();
+      // Everything after the vehicle still waits.
+      expect(checkReplyAgainstAction("What's wrong with it?", detail).deviation?.asked).toBe('condition');
+
+      // The year: once the name is saved, and before the number.
+      const year = freshPlanFor(SETTLED);
+      expect(year.action).toBe('ASK_VEHICLE_YEAR');
+      expect(checkReplyAgainstAction('What year is the Civic?', year).deviation).toBeNull();
+      expect(checkReplyAgainstAction('And what year is it?', year).deviation).toBeNull();
+      expect(checkReplyAgainstAction('Is this the best number to reach you on?', year).deviation?.asked).toBe('callback_number');
+      expect(checkReplyAgainstAction('And who am I speaking with?', year).deviation?.asked).toBe('name');
+    });
+
+    it('stops it once it has been put: neither is asked a second time', () => {
+      const moved = planFor(SETTLED);
+      expect(moved.action).toBe('CONFIRM_CALLBACK_NUMBER');
+      expect(checkReplyAgainstAction('What year is the Civic?', moved).deviation?.asked).toBe('vehicle');
+      expect(checkReplyAgainstAction('Do you know the make and model?', moved).deviation?.asked).toBe('vehicle');
     });
   });
 

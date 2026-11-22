@@ -385,7 +385,7 @@ describe('faults the fuzzer found', () => {
     }
     expect(breaks(call, ['dead-air'])).toBe('');
     // And the question after the address is asked once.
-    expect(call.receptionist.filter((line) => /What are you driving\?/.test(line.text) && !line.stopped)).toHaveLength(1);
+    expect(call.receptionist.filter((line) => /What's the make and model\?/.test(line.text) && !line.stopped)).toHaveLength(1);
   });
 
   it('holds back a reply that starts once the caller is already talking (lead 1)', async () => {
@@ -403,7 +403,7 @@ describe('faults the fuzzer found', () => {
     expect(given).toEqual([expect.objectContaining({ heard: '', via: 'gauge' })]);
     // Their answer is saved and the next question asked, once.
     expect(call.finalContext.values).toMatchObject({ location: '3114 Holloway Street' });
-    expect(call.receptionist.filter((line) => /What are you driving\?/.test(line.text) && !line.stopped)).toHaveLength(1);
+    expect(call.receptionist.filter((line) => /What's the make and model\?/.test(line.text) && !line.stopped)).toHaveLength(1);
   });
 
   it('begins no ending on a call that is already over, when a save is reported done just after the caller hangs up', async () => {
@@ -444,8 +444,10 @@ describe('faults the fuzzer found', () => {
     const call = await runSimulatedCall(scenarioNamed('plain-tow'), { seed: 16, misbehaviour: UNRULY });
     expect(breaks(call, ['dead-air'])).toBe('');
     // The filler that covers it is a stall line, on the turn the save was made on.
+    // The slow save on this call is now the one that begins 51 s in (it was the one 22 s in): the questions are
+    // worded otherwise and there is one more of them, the year, so the same seed draws its delays for other replies.
     const entries = call.journal!.entries;
-    const save = entries.find((entry) => isIn(entry, 'model', 'onToolCallStarted') && entry.t - entries[0]!.t > 22_000)!;
+    const save = entries.find((entry) => isIn(entry, 'model', 'onToolCallStarted') && entry.t - entries[0]!.t > 51_000)!;
     const next = entries.filter((entry) => entry.seq > save.seq && isOut(entry, 'call', 'fillers.next')).map((entry) => (dataOf(entry).args as { kind: string }).kind);
     expect(next.slice(0, 2)).toEqual(['detail', 'stall']);
   });

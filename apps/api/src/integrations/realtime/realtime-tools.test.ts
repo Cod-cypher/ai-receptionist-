@@ -48,6 +48,26 @@ describe('realtime tools', () => {
     });
   });
 
+  it('take the year of the vehicle in a field of its own, as text or as a number', () => {
+    // Not one of the saved values: the backend keeps it with the call (`ConversationContext.vehicleYear`).
+    expect(toIntakeOperation(TOOL.UPDATE, JSON.stringify({ vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleYear: '2016' }))).toEqual({
+      kind: 'update',
+      slots: { vehicleMake: 'Honda', vehicleModel: 'Civic' },
+      callerIdConfirmed: null,
+      vehicleYear: '2016',
+    });
+    expect(toIntakeOperation(TOOL.UPDATE, JSON.stringify({ vehicleYear: 2016 }))).toMatchObject({ slots: {}, vehicleYear: '2016' });
+    expect(toIntakeOperation(TOOL.UPDATE, JSON.stringify({ slots: { vehicleYear: ' 2016 ' } }))).toMatchObject({ vehicleYear: '2016' });
+    // Left out, null or blank: no year on the operation.
+    for (const args of [{}, { vehicleYear: null }, { vehicleYear: '  ' }]) expect(toIntakeOperation(TOOL.UPDATE, JSON.stringify(args))).not.toHaveProperty('vehicleYear');
+
+    const properties = REALTIME_TOOLS.find((t) => t.name === TOOL.UPDATE)!.parameters.properties as unknown as Record<string, { description: string }>;
+    expect(properties.vehicleYear!.description).toContain('four digits');
+    // Real call 61fb40a9: the model was told to send the year with the model, and "Sonata 2016" was read back.
+    expect(properties.vehicleModel!.description).toContain('the year goes in vehicleYear');
+    expect(properties.vehicleModel!.description).not.toContain('Sonata 2016');
+  });
+
   it('ask for the caller\'s exact wording of the problem, in US spelling', () => {
     const update = REALTIME_TOOLS.find((t) => t.name === TOOL.UPDATE)!;
     const condition = (update.parameters.properties as unknown as Record<string, { description: string }>).vehicleCondition!.description;

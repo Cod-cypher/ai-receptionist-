@@ -435,6 +435,9 @@ export const say = (text: string, extra: Partial<Omit<SayStep, 'kind' | 'text'>>
 export const save = (args: Record<string, unknown>): ScriptedToolCall[] => [{ tool: TOOL.UPDATE, args }];
 export const confirm: ScriptedToolCall[] = [{ tool: TOOL.COMPLETE, args: { callerConfirmed: true } }];
 
+/** The answer to "What year is the Civic?", asked after the name of a caller who gave a make and model without one. */
+export const A_2016: SayStep = say("It's a 2016.", { calls: save({ vehicleYear: '2016' }) });
+
 /** A plain tow call, from the greeting to a confirmed lead. */
 export const PLAIN_TOW: Scenario = {
   name: 'plain-tow',
@@ -443,6 +446,7 @@ export const PLAIN_TOW: Scenario = {
     say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
     say("It's a Honda Civic.", { calls: save({ vehicleMake: 'Honda', vehicleModel: 'Civic' }) }),
     say('My name is Ali.', { calls: save({ customerName: 'Ali' }) }),
+    A_2016,
     say('Yes, it is.', { calls: save({ callerIdConfirmed: true }) }),
     say("Yes, that's right.", { calls: confirm }),
   ],
@@ -456,6 +460,7 @@ export const CORRECTION_OVER_READ_BACK: Scenario = {
     say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
     say("It's a Honda Civic.", { calls: save({ vehicleMake: 'Honda', vehicleModel: 'Civic' }) }),
     say('My name is Ali.', { calls: save({ customerName: 'Ali' }) }),
+    A_2016,
     say('Yes, it is.', { calls: save({ callerIdConfirmed: true }) }),
     say("No, wait, it's a Honda Accord, not a Civic.", {
       when: { at: 'over-reply', intoMs: { min: 2_500, max: 5_000 } },
@@ -468,7 +473,9 @@ export const CORRECTION_OVER_READ_BACK: Scenario = {
 /**
  * A caller who is slow to get going: goes quiet once and is checked on,
  * breaks off mid-sentence, and gives the location in two parts (the road,
- * then where on it).
+ * then where on it). They said only "my truck": asked once for its make and
+ * model they give them, and asked its year, after their name, they do not
+ * know it.
  */
 export const HESITANT_CALLER: Scenario = {
   name: 'hesitant-caller',
@@ -479,8 +486,10 @@ export const HESITANT_CALLER: Scenario = {
     say('Highway 10.', { when: { at: 'after-pause', pauseMs: { min: 700, max: 1_500 } }, calls: save({ location: 'Highway 10' }) }),
     say("Yes, I'm on the shoulder."),
     say('Near exit 42, by the Shell station.', { calls: save({ location: 'Highway 10, near exit 42, by the Shell station' }) }),
+    say("It's a Ford F-150.", { calls: save({ vehicleMake: 'Ford', vehicleModel: 'F-150' }) }),
     say("No, it's stuck.", { calls: save({ vehicleMovable: false }) }),
     say("It's Dana.", { calls: save({ customerName: 'Dana' }) }),
+    say("I don't know."),
     say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
     say("Yes, that's all correct.", { calls: confirm }),
   ],
@@ -564,6 +573,8 @@ const READ_BACK_LINE = /^To (?:read the details back|finish the read-back), say 
 const SAMPLE_LINE = /Say it like: "(.*)"$/m;
 /** The question to ask in the same reply as the save (`saveAndAsk` in action-note.ts). */
 const FOLLOW_UP_LINE = /in the same reply, [^"\n]*ask: "(.*)"$/m;
+/** That question, named only for an answer with a make and model in it: the vehicle question's (`nextQuestion` in action-note.ts). */
+const FOR_A_MAKE_AND_MODEL = /[Ii]f it's a make and model: save it/;
 /** What to say to a caller cut off mid-sentence (`callerJustSaidRule`). */
 const FINISH_LINE = /Ask them to finish, like: "(.*)" Say only that/;
 /** The question asked before the answer is saved (`speakFirstInstructions`). */
@@ -702,9 +713,11 @@ class Brain {
     if (mayCall && (this.pending.length > 0 || required)) {
       // Told to save, the real model has also said "Got it." and saved nothing.
       if (!required && roll.bareAck < m.bareAck) return { say: ack };
+      // The question named for a make and model is not asked of a caller who gave only a kind of vehicle.
+      const answersIt = !FOR_A_MAKE_AND_MODEL.test(this.directive ?? '') || this.pending.some((call) => Boolean(call.args.vehicleMake && call.args.vehicleModel));
       const tools = this.toolCalls();
       const followUp = FOLLOW_UP_LINE.exec(this.directive ?? '')?.[1];
-      if (!required && followUp !== undefined && roll.withSave < m.speaksWithSave) return { say: join(ack, followUp), tools };
+      if (!required && followUp !== undefined && answersIt && roll.withSave < m.speaksWithSave) return { say: join(ack, followUp), tools };
       return { tools };
     }
 

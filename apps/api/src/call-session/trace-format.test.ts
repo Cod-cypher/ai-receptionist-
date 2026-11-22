@@ -22,6 +22,15 @@ describe('formatEvent', () => {
     ]);
   });
 
+  it('shows what was refused with the value, where the backend kept it', () => {
+    // Real call 42eea36e: the caller's answer to the safety check, sent as their note.
+    expect(
+      formatEvent('FIELD_REJECTED', { field: 'additionalNotes', value: "Yeah. Okay. And they're safe.", reason: "only the caller's answer to a question, with nothing to pass on: not kept as a note" }),
+    ).toBe(`rejected additionalNotes "Yeah. Okay. And they're safe.": only the caller's answer to a question, with nothing to pass on: not kept as a note`);
+    expect(formatEvent('FIELD_REJECTED', { field: 'customerPhone', reason: 'not a valid phone number' })).toBe('rejected customerPhone: not a valid phone number');
+    expect(formatEvent('FIELD_EXTRACTED', { field: 'vehicleYear', value: '2016' })).toBe('saved vehicleYear = 2016');
+  });
+
   it('shows a stopped reply with every word and how much was heard', () => {
     expect(
       formatEvent('AI_RESPONSE', { text: "Okay. What's my next move?", stopped: 'guardrail', heard: 'Okay.', heardMs: 300, audioMs: 1400, inReplyTo: 'tool-results' }),

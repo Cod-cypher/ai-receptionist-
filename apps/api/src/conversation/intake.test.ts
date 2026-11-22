@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { CallEventType, EMPTY_EXTRACTION, type BusinessFacts } from '@towai/shared';
 
 import type { CallJudgments } from '../integrations/judgment/judgment.interface';
-import { applyIntake, describeIntake, previewLocation, problemIn, type IntakeOperation } from './intake';
+import { applyIntake, describeIntake, onlyAnAnswer, previewLocation, problemIn, type IntakeOperation } from './intake';
 import { buildLeadNotes } from './lead-notes';
 import { ETA_ANSWER, PRICE_ANSWER } from './ready-answers';
 import { reduce } from './state-machine';
+import { renderReadBack } from '../integrations/realtime/spoken-lines';
 import { initialContext, type ConversationContext, type Effect, type FlowConfig } from './types';
 
 const FACTS: BusinessFacts = {
@@ -57,18 +58,29 @@ function run(ctx: ConversationContext, ...steps: Array<IntakeOperation | [Intake
 const fresh = () => initialContext({ customerPhone: '+18174098408' });
 const state = (result: { output: Record<string, unknown> }) => result.output.state as ReturnType<typeof describeIntake>;
 
-/** Every detail, at a precise off-highway address, so no safety step interleaves. */
+/**
+ * Every detail, at a precise off-highway address, so no safety step
+ * interleaves. The vehicle with its make, model and year, so that neither of
+ * the questions asked once about it comes before the number.
+ */
 const everything: IntakeOperation = {
   kind: 'update',
   slots: {
     serviceType: 'towing',
     location: '123 Main Street',
+    vehicleMake: 'Freightliner',
+    vehicleModel: 'Cascadia',
     vehicleType: 'semi truck',
     vehicleCondition: 'broke down',
     vehicleMovable: false,
     customerName: 'Mike',
   },
+  vehicleYear: '2019',
 };
+
+/** A vehicle given in full, for a call that is about something else: nothing more is asked about it. */
+const A_PICKUP = { vehicleMake: 'Ford', vehicleModel: 'F-150', vehicleType: 'pickup truck' };
+const ITS_YEAR = '2015';
 
 describe('update_call_information', () => {
   it('saves several details at once and reports what is missing, in order', () => {
@@ -192,22 +204,31 @@ describe('update_call_information', () => {
 describe('the question after this one', () => {
   it('is on the snapshot with its line, where the plan names one, and is not where it does not', () => {
     // Real call 5176f4be: a reply to save and a second to ask made every answer cost two round trips.
-    const vehicle = run(fresh(), [{ kind: 'update', slots: { serviceType: 'towing', location: '123 Main Street' } }, 1]);
-    expect(state(vehicle.last).nextAction).toBe('ASK_VEHICLE');
-    expect(vehicle.last.plan.ifAnswered).toEqual({ action: 'ASK_VEHICLE_CONDITION', topic: 'condition', sample: "What's wrong with it?" });
-    expect(state(vehicle.last).ifAnswered).toEqual({ topic: 'condition', sample: "What's wrong with it?" });
+    const condition = run(fresh(), [
+      { kind: 'update', slots: { serviceType: 'towing', location: '123 Main Street', ...A_PICKUP, vehicleMovable: false }, vehicleYear: ITS_YEAR },
+      1,
+    ]);
+    expect(state(condition.last).nextAction).toBe('ASK_VEHICLE_CONDITION');
+    expect(condition.last.plan.ifAnswered).toEqual({ action: 'ASK_CUSTOMER_NAME', topic: 'name', sample: 'And who am I speaking with?' });
+    expect(state(condition.last).ifAnswered).toEqual({ topic: 'name', sample: 'And who am I speaking with?' });
 
     // What follows the location waits on a judgment of what was said.
     const location = run(fresh(), [{ kind: 'update', slots: { serviceType: 'towing' } }, 1]);
     expect(state(location.last).nextAction).toBe('ASK_LOCATION');
     expect(state(location.last)).not.toHaveProperty('ifAnswered');
+
+    // What follows the vehicle is named for an answer with a make and model in it: the year waits until after the name.
+    const vehicle = run(fresh(), [{ kind: 'update', slots: { serviceType: 'towing', location: '123 Main Street' } }, 1]);
+    expect(state(vehicle.last).nextAction).toBe('ASK_VEHICLE');
+    expect(vehicle.last.plan.ifAnswered).toEqual({ action: 'ASK_VEHICLE_CONDITION', topic: 'condition', sample: "What's wrong with it?" });
+    expect(state(vehicle.last).ifAnswered).toEqual({ topic: 'condition', sample: "What's wrong with it?" });
   });
 
   it('is the question the save then asks for', () => {
     // The note pinned when the caller's turn ends, then the save on that same turn.
     const pinned = run(
       fresh(),
-      [{ kind: 'update', slots: { serviceType: 'towing', location: '123 Main Street', vehicleType: 'sedan', vehicleCondition: 'overheated' } }, 1],
+      [{ kind: 'update', slots: { serviceType: 'towing', location: '123 Main Street', ...A_PICKUP, vehicleCondition: 'overheated' }, vehicleYear: ITS_YEAR }, 1],
       [{ kind: 'state' }, 2],
     );
     expect(state(pinned.last).nextAction).toBe('ASK_VEHICLE_MOVABLE');
@@ -468,7 +489,8 @@ describe('safety and urgency', () => {
 describe('what the caller has already said', () => {
   const stuck: IntakeOperation = {
     kind: 'update',
-    slots: { serviceType: 'tow', location: '123 Main Street', vehicleType: 'pickup truck', vehicleCondition: "won't start" },
+    slots: { serviceType: 'tow', location: '123 Main Street', ...A_PICKUP, vehicleCondition: "won't start" },
+    vehicleYear: ITS_YEAR,
   };
 
   it("does not ask whether a vehicle that won't start can move, and marks the answer inferred", () => {
@@ -607,6 +629,73 @@ describe('notes', () => {
     const { context } = run(fresh(), { kind: 'update', slots: { customerName: 'Mike', additionalNotes: 'Caller sounds stressed.' } });
     expect(context.values.customerName).toBe('Mike');
     expect(context.values.additionalNotes).toBeUndefined();
+  });
+
+  it.each([
+    // Real call 42eea36e: the caller's answer to the safety check, saved as their note and sent out on the lead.
+    "Yeah. Okay. And they're safe.",
+    "They're safe.",
+    'Everyone is fine, nobody is hurt.',
+    "We're all out of the car and safe",
+    // The same call, to "a house number or a cross street?".
+    "No. That's it.",
+    "That's it.",
+    'Okay.',
+    'Yes',
+    "I don't know",
+    'Not sure, sorry',
+  ])('does not keep "%s" as a note: it only answers a question, with nothing to pass on', (answer) => {
+    expect(onlyAnAnswer(answer)).toBe(true);
+    const { context, last, effects } = run(fresh(), { kind: 'update', slots: { additionalNotes: answer } });
+    expect(context.values.additionalNotes).toBeUndefined();
+    // Dropped without a word to the model: told a detail was refused, it asks for it again.
+    expect(last.output.rejected).toEqual([]);
+    expect(last.output.saved).toEqual({});
+    expect(last.output.note).toContain('Nothing new was saved');
+    // The trail still says what happened to it.
+    expect(payloads(effects, CallEventType.FIELD_REJECTED)).toEqual([expect.objectContaining({ field: 'additionalNotes', value: answer, reason: expect.stringContaining("only the caller's answer") })]);
+    expect(buildLeadNotes(context) ?? '').not.toContain(answer);
+  });
+
+  it.each([
+    'the car is in a parking garage, level 2',
+    "We're okay, the car is in a parking garage, level 2",
+    'Yes, the keys are in the glovebox',
+    'Asked about the ETA.',
+    'Wants to know the ETA',
+    'Gate code is 4412, call when outside.',
+    'Call when you arrive',
+    "That's it, the blue house on the corner",
+  ])('still keeps "%s": there is something in it for the driver', (note) => {
+    expect(onlyAnAnswer(note)).toBe(false);
+    const { context, last } = run(fresh(), { kind: 'update', slots: { additionalNotes: note } });
+    expect(context.values.additionalNotes).toBe(note);
+    expect(last.output.rejected).toEqual([]);
+    expect(buildLeadNotes(context)).toContain(note);
+  });
+
+  it('leaves a note that describes the caller to the rule for commentary, as before', () => {
+    // "caller asked about the ETA" is not an answer to a question. It was
+    // already refused, and still is, as the model's own observation: that
+    // the caller asked how soon is on the lead from what they said (`callerAsked`).
+    expect(onlyAnAnswer('caller asked about the ETA')).toBe(false);
+    const { last } = run(fresh(), { kind: 'update', slots: { additionalNotes: 'caller asked about the ETA' } });
+    expect(last.output.rejected).toEqual([expect.objectContaining({ field: 'additionalNotes', reason: expect.stringContaining('observation') })]);
+    const asked = run(fresh(), [{ kind: 'caller_speech', text: 'How long until someone gets here?' }, 1]);
+    expect(buildLeadNotes(asked.context)).toContain('Caller asked how long it will take');
+  });
+
+  it('saves the rest of an update whose note was only an answer, and does not take it for the only thing sent', () => {
+    const { context, last } = run(fresh(), { kind: 'update', slots: { customerName: 'Mike', additionalNotes: 'Okay.' } });
+    expect(context.values.customerName).toBe('Mike');
+    expect(context.values.additionalNotes).toBeUndefined();
+    expect(last.output.saved).toEqual({ customerName: 'Mike' });
+    expect(last.output).not.toHaveProperty('note');
+  });
+
+  it('does not let an answer replace a note already saved', () => {
+    const { context } = run(fresh(), { kind: 'update', slots: { additionalNotes: 'Gate code is 4412.' } }, { kind: 'update', slots: { additionalNotes: "That's it." } });
+    expect(context.values.additionalNotes).toBe('Gate code is 4412.');
   });
 });
 
@@ -783,7 +872,7 @@ describe('the same question, turn after turn', () => {
     // nothing saved again by the model.
     let ctx = applyIntake(
       fresh(),
-      { kind: 'update', slots: { serviceType: 'tow', location: '12 Ocean Drive', vehicleType: 'car', vehicleCondition: 'broke down' }, unsure: ['location'] },
+      { kind: 'update', slots: { serviceType: 'tow', location: '12 Ocean Drive', ...A_PICKUP, vehicleCondition: 'broke down' }, vehicleYear: ITS_YEAR, unsure: ['location'] },
       CONFIG,
       { callerTurn: 1 },
     ).context;
@@ -809,18 +898,36 @@ describe('a year is not a model', () => {
     );
 
     expect(context.values.vehicleModel).toBeUndefined();
-    expect(context.values.additionalNotes).toBe('Vehicle year: 2022.');
+    // Kept as the year, with the call: the lead's notes say it, and the caller's own notes are left alone.
+    expect(context.vehicleYear).toBe('2022');
+    expect(context.values.additionalNotes).toBeUndefined();
+    expect(buildLeadNotes(context)).toContain('Vehicle year: 2022.');
     expect(last.output.rejected).toEqual([expect.objectContaining({ field: 'vehicleModel', reason: expect.stringContaining('2022 is the year') })]);
     expect(state(last).nextAction).toBe('ASK_VEHICLE');
   });
 
-  it('keeps what the caller asked to pass on when it adds the year', () => {
-    const { context } = run(
+  it('takes a year sent as the model for the year alone, once the model is saved', () => {
+    // Asked "What year is the Civic?", the model sends the answer as the model again.
+    const { context, last } = run(
       fresh(),
-      { kind: 'update', slots: { additionalNotes: 'Gate code is 4412.' } },
-      { kind: 'update', slots: { vehicleModel: '1998' } },
+      { kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street', vehicleMake: 'Honda', vehicleModel: 'Civic' } },
+      { kind: 'update', slots: { vehicleModel: '2016' } },
     );
-    expect(context.values.additionalNotes).toBe('Gate code is 4412. Vehicle year: 1998.');
+    expect(context.values.vehicleModel).toBe('Civic');
+    expect(context.vehicleYear).toBe('2016');
+    expect(last.output.rejected).toEqual([]);
+    expect(last.output.saved).toEqual({ vehicleYear: '2016' });
+  });
+
+  it('keeps what the caller asked to pass on beside the year, whichever came first', () => {
+    const noteFirst = run(fresh(), { kind: 'update', slots: { additionalNotes: 'Gate code is 4412.' } }, { kind: 'update', slots: { vehicleModel: '1998' } });
+    expect(noteFirst.context.values.additionalNotes).toBe('Gate code is 4412.');
+    expect(buildLeadNotes(noteFirst.context)).toContain('Vehicle year: 1998.\nGate code is 4412.');
+
+    // The year used to be a sentence of the notes, and a note saved after it replaced it.
+    const yearFirst = run(fresh(), { kind: 'update', slots: { vehicleModel: '1998' } }, { kind: 'update', slots: { additionalNotes: 'Gate code is 4412.' } });
+    expect(yearFirst.context.vehicleYear).toBe('1998');
+    expect(buildLeadNotes(yearFirst.context)).toContain('Vehicle year: 1998.\nGate code is 4412.');
   });
 
   it.each([
@@ -836,14 +943,219 @@ describe('a year is not a model', () => {
     );
 
     expect(context.values.vehicleModel).toBe(model);
-    expect(context.values.additionalNotes).toBe(`Vehicle year: ${year}.`);
+    expect(context.vehicleYear).toBe(year);
+    expect(context.values.additionalNotes).toBeUndefined();
+    expect(buildLeadNotes(context)).toContain(`Vehicle year: ${year}.`);
     expect(last.output.rejected).toEqual([]);
-    expect(state(last).nextAction).not.toBe('ASK_VEHICLE');
+    // Neither the vehicle nor its year: the caller has said both.
+    expect(state(last).nextAction).toBe('ASK_VEHICLE_CONDITION');
+  });
+
+  it('takes it out of the make as well', () => {
+    const { context } = run(fresh(), { kind: 'update', slots: { vehicleMake: '2016 Hyundai', vehicleModel: 'Sonata' } });
+    expect(context.values.vehicleMake).toBe('Hyundai');
+    expect(context.vehicleYear).toBe('2016');
   });
 
   it('leaves a model with a number in it alone', () => {
     const { context } = run(fresh(), { kind: 'update', slots: { vehicleMake: 'Mazda', vehicleModel: '3' } }, { kind: 'update', slots: { vehicleModel: 'F-150' } });
     expect(context.values.vehicleModel).toBe('F-150');
+    expect(context.vehicleYear).toBeUndefined();
+  });
+});
+
+describe('the year of the vehicle', () => {
+  // Real call 42eea36e: "I'm driving a Civic", and the year was never asked for.
+  const HERE: IntakeOperation = { kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street' } };
+  const A_CIVIC: IntakeOperation = { kind: 'update', slots: { vehicleMake: 'Honda', vehicleModel: 'Civic' } };
+  const WONT_START: IntakeOperation = { kind: 'update', slots: { vehicleCondition: "won't start" } };
+  const SARAH: IntakeOperation = { kind: 'update', slots: { customerName: 'Sarah' } };
+  /** The call as far as its name: a detail a turn, and nothing said of the year. The name is asked on turn 3. */
+  const beforeTheName = () => run(fresh(), [HERE, 1], [{ kind: 'state' }, 2], [A_CIVIC, 2], [{ kind: 'state' }, 3], [WONT_START, 3]);
+  /** And as far as "What year is the Civic?", asked on turn 4, once the name is saved. */
+  const askedTheYear = () => run(beforeTheName().context, [{ kind: 'state' }, 4], [SARAH, 4]);
+
+  it('is saved from its own field, shown as saved, and logged', () => {
+    const { context, last, effects } = run(fresh(), [HERE, 1], [{ ...A_CIVIC, vehicleYear: '2016' }, 2]);
+    expect(context.vehicleYear).toBe('2016');
+    expect(last.output.saved).toEqual({ vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleYear: '2016' });
+    expect(state(last).vehicleYear).toBe('2016');
+    expect(payloads(effects, CallEventType.FIELD_EXTRACTED)).toContainEqual({ field: 'vehicleYear', value: '2016' });
+    expect(state(last).nextAction).toBe('ASK_VEHICLE_CONDITION');
+    // Said with the vehicle, it is not asked for: after the name comes the number.
+    const named = run(context, [{ kind: 'state' }, 3], [WONT_START, 3], [{ kind: 'state' }, 4], [SARAH, 4]);
+    expect(state(named.last).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+  });
+
+  it.each([
+    ['2016', '2016'],
+    ['a 2016', '2016'],
+    ['1998', '1998'],
+    ["'08", '2008'],
+    ['98', '1998'],
+  ])('reads "%s" as %s', (sent, year) => {
+    expect(run(fresh(), { ...A_CIVIC, vehicleYear: sent }).context.vehicleYear).toBe(year);
+  });
+
+  it.each(['not sure', "I don't know", '2016 or 2017', 'twenty sixteen', '3', 'about 10 years old'])('saves nothing for "%s", and refuses nothing', (sent) => {
+    const { context, last } = run(fresh(), { ...A_CIVIC, vehicleYear: sent });
+    expect(context.vehicleYear).toBeUndefined();
+    expect(last.output.rejected).toEqual([]);
+  });
+
+  it('is not asked straight after the vehicle: what is wrong with it, whether it moves and the name come first', () => {
+    // Asked there, it stood between the caller and their name, and a call cut short left no lead.
+    const civic = run(fresh(), [HERE, 1], [{ kind: 'state' }, 2], [A_CIVIC, 2]);
+    expect(state(civic.last).nextAction).toBe('ASK_VEHICLE_CONDITION');
+    expect(state(beforeTheName().last).nextAction).toBe('ASK_CUSTOMER_NAME');
+    expect(beforeTheName().context.asked?.ASK_VEHICLE_YEAR).toBeUndefined();
+  });
+
+  it('is asked once, as its own question, after the name and before the callback number', () => {
+    const asked = askedTheYear();
+    expect(state(asked.last).nextAction).toBe('ASK_VEHICLE_YEAR');
+    // The car was named two turns ago: it is named again.
+    expect(state(asked.last).ask).toContain('Say it like: "What year is the Civic?"');
+    expect(state(asked.last).doNotAsk).toContain('callback_number');
+    expect(asked.context.asked?.ASK_VEHICLE_YEAR).toEqual({ count: 1, turn: 4 });
+    // The name was asked and answered: its count is not taken back for the year that follows it.
+    expect(asked.context.asked?.ASK_CUSTOMER_NAME).toEqual({ count: 2, turn: 4 });
+    // A lead needs nothing more: the year is not one of the details it waits for.
+    expect(state(asked.last).missing).toEqual(['customerPhone']);
+  });
+
+  it('is never asked a second time: "I don\'t know", or no answer at all, and the number is next', () => {
+    let { context } = askedTheYear();
+    // The caller has spoken since: the plan is the number, whether or not anything is saved for the year.
+    const actions: string[] = [];
+    for (const turn of [5, 6, 7]) {
+      const opened = run(context, [{ kind: 'state' }, turn], [{ kind: 'update', slots: {} }, turn]);
+      actions.push(state(opened.last).nextAction);
+      context = opened.context;
+    }
+    expect(actions).toEqual(['CONFIRM_CALLBACK_NUMBER', 'CONFIRM_CALLBACK_NUMBER', 'CONFIRM_CALLBACK_NUMBER']);
+    expect(context.asked?.ASK_VEHICLE_YEAR).toEqual({ count: 1, turn: 4 });
+    expect(context.vehicleYear).toBeUndefined();
+  });
+
+  it('names no question to follow it, and a yes said with the year does not confirm the number', () => {
+    const asked = askedTheYear();
+    expect(state(asked.last)).not.toHaveProperty('ifAnswered');
+    // Turn 5 opens with the number question, which the caller has not heard: "Yes, a 2016." answers the year.
+    const answer = run(asked.context, [{ kind: 'state' }, 5], [{ kind: 'update', slots: {}, vehicleYear: '2016', callerIdConfirmed: true }, 5]);
+    expect(state(answer.last)).not.toHaveProperty('ifAnswered');
+    expect(answer.context.vehicleYear).toBe('2016');
+    expect(answer.context.phoneConfirmed).toBe(false);
+    expect(state(answer.last).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+    expect(state(answer.last).ask).toContain('Say it like: "Is this the best number to reach you on?"');
+    // Turn 6: the yes to the number.
+    const yes = run(answer.context, [{ kind: 'state' }, 6], [{ kind: 'update', slots: {}, callerIdConfirmed: true }, 6]);
+    expect(yes.context.phoneConfirmed).toBe(true);
+    expect(state(yes.last).nextAction).toBe('CONFIRM_DETAILS');
+    expect(state(yes.last).readBack).toContainEqual({ label: 'Vehicle year', value: '2016' });
+  });
+
+  it("is taken from the caller's own answer, when the model saves nothing for it", () => {
+    const { context } = askedTheYear();
+    const heard = run(context, [{ kind: 'caller_speech', text: "It's a 2016." }, 5]);
+    expect(heard.context.vehicleYear).toBe('2016');
+    expect(payloads(heard.effects, CallEventType.FIELD_EXTRACTED)).toContainEqual(expect.objectContaining({ field: 'vehicleYear', value: '2016', source: expect.stringContaining("It's a 2016.") }));
+
+    // The model then sends it too: it was a detail, and is not called nothing new.
+    const sent = run(heard.context, [{ kind: 'update', slots: {}, vehicleYear: '2016' }, 5]);
+    expect(sent.last.output.saved).toEqual({ vehicleYear: '2016' });
+    expect(sent.last.output).not.toHaveProperty('note');
+  });
+
+  it.each([
+    ['two years', '2016 or 2017, not sure', 5],
+    ['a number beside it', "I'm at 2016 Holloway Street, unit 4", 5],
+    ['a house number', "Oh, and I'm actually at 2016 Holloway Street.", 5],
+    ['no year at all', "I don't know.", 5],
+    ['a year said two turns later', "It's a 2016.", 6],
+  ])("is not taken from the caller's words with %s", (_name, text, turn) => {
+    const { context } = askedTheYear();
+    expect(run(context, [{ kind: 'caller_speech', text }, turn]).context.vehicleYear).toBeUndefined();
+  });
+
+  it("is not taken from the caller's words when it was never asked for", () => {
+    const { context } = run(fresh(), [HERE, 1], [{ kind: 'caller_speech', text: 'I have been at 2016 since noon.' }, 2]);
+    expect(context.vehicleYear).toBeUndefined();
+  });
+
+  it('is asked again when the caller never heard the question', () => {
+    const { context } = askedTheYear();
+    // The gateway: the reply was stopped before the question was heard.
+    const back = applyIntake(context, { kind: 'ask_unheard', action: 'ASK_VEHICLE_YEAR' }, CONFIG, { callerTurn: 4 }).context;
+    expect(back.asked?.ASK_VEHICLE_YEAR).toBeUndefined();
+    expect(state(run(back, [{ kind: 'state' }, 5]).last).nextAction).toBe('ASK_VEHICLE_YEAR');
+  });
+
+  it('is with the vehicle in the read-back, and a line of the lead\'s notes', () => {
+    const confirmed = run(fresh(), [everything, 1], [{ kind: 'update', slots: {}, callerIdConfirmed: true }, 2]);
+    expect(state(confirmed.last).nextAction).toBe('CONFIRM_DETAILS');
+    const lines = state(confirmed.last).readBack!;
+    const at = lines.findIndex((line) => line.label === 'Vehicle year');
+    expect(lines.slice(at, at + 2)).toEqual([
+      { label: 'Vehicle year', value: '2019' },
+      { label: 'Vehicle', value: 'Freightliner Cascadia (Semi Truck)' },
+    ]);
+    expect(buildLeadNotes(confirmed.context)).toContain('Vehicle year: 2019.');
+  });
+
+  it('makes a read-back already given stale when it changes', () => {
+    const readBack = run(fresh(), [everything, 1], [{ kind: 'update', slots: {}, callerIdConfirmed: true }, 2]);
+    const changed = run(readBack.context, [{ kind: 'update', slots: {}, vehicleYear: '2021' }, 3], [{ kind: 'complete', callerConfirmed: true }, 3]);
+    expect(changed.context.vehicleYear).toBe('2021');
+    expect(payloads(changed.effects, CallEventType.FIELD_CORRECTED)).toContainEqual({ field: 'vehicleYear', from: '2019', to: '2021' });
+    expect(has(changed.effects, 'CREATE_LEAD')).toBe(false);
+    expect(state(changed.last).nextAction).toBe('CONFIRM_DETAILS');
+    expect(state(changed.last).readBack).toContainEqual({ label: 'Vehicle year', value: '2021' });
+    // The same year sent again changes nothing.
+    const same = run(readBack.context, [{ kind: 'update', slots: {}, vehicleYear: '2019' }, 3]);
+    expect(same.context.fieldVersion).toBe(readBack.context.fieldVersion);
+  });
+});
+
+describe('the make and model of a vehicle the caller gave only the kind of', () => {
+  const A_PICKUP_ONLY: IntakeOperation = { kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street', vehicleType: 'pickup' } };
+
+  it('are asked for once, and the call moves on as before if they are not given', () => {
+    const asked = run(fresh(), [A_PICKUP_ONLY, 1]);
+    expect(state(asked.last).nextAction).toBe('ASK_VEHICLE_DETAIL');
+    expect(state(asked.last).ask).toContain('Say it like: "What\'s the make and model of the pickup?"');
+    // "I don't know": nothing is saved, and the next question is what is wrong with it. No year of a vehicle with no name.
+    const actions = [2, 3, 4].map((turn) => state(run(asked.context, [{ kind: 'state' }, turn]).last).nextAction);
+    expect(actions).toEqual(['ASK_VEHICLE_CONDITION', 'ASK_VEHICLE_CONDITION', 'ASK_VEHICLE_CONDITION']);
+    expect(state(asked.last).missing).not.toContain('vehicle');
+  });
+
+  it('are asked in other words of a caller who has just heard "What\'s the make and model?"', () => {
+    const { last } = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street' } }, 1], [{ kind: 'state' }, 2], [
+      { kind: 'update', slots: { vehicleType: 'pickup' } },
+      2,
+    ]);
+    expect(state(last).nextAction).toBe('ASK_VEHICLE_DETAIL');
+    expect(state(last).ask).toContain('Say it like: "Do you know the make and model?"');
+  });
+
+  it('are followed, when they are given, by the question the turn opened with: the year waits for the name', () => {
+    const asked = run(fresh(), [A_PICKUP_ONLY, 1]);
+    // The turn opens with the next question, since the one asked once has been put...
+    const opened = run(asked.context, [{ kind: 'state' }, 2]);
+    expect(state(opened.last).nextAction).toBe('ASK_VEHICLE_CONDITION');
+    // ...with nothing named to follow it: the caller is answering the question before it.
+    expect(state(opened.last)).not.toHaveProperty('ifAnswered');
+    // They give the make and model. What is wrong with it is asked, as it would have been.
+    const given = run(opened.context, [{ kind: 'update', slots: { vehicleMake: 'Ford', vehicleModel: 'F-150' } }, 2]);
+    expect(state(given.last).nextAction).toBe('ASK_VEHICLE_CONDITION');
+    expect(state(given.last).ask).toBe('Ask what\'s wrong with the vehicle: what happened to it, in their words. Say it like: "What\'s wrong with it?"');
+    expect(given.context.asked?.ASK_VEHICLE_CONDITION).toEqual({ count: 1, turn: 2 });
+    expect(given.context.asked?.ASK_VEHICLE_YEAR).toBeUndefined();
+    // The year comes once the rest is saved, with the vehicle named.
+    const named = run(given.context, [{ kind: 'state' }, 3], [{ kind: 'update', slots: { vehicleCondition: "won't start", customerName: 'Dana' } }, 3]);
+    expect(state(named.last).nextAction).toBe('ASK_VEHICLE_YEAR');
+    expect(state(named.last).ask).toContain('Say it like: "What year is the F-150?"');
   });
 });
 
@@ -994,7 +1306,7 @@ describe('what is wrong with the vehicle', () => {
     applyIntake(ctx, { kind: 'judgment', text, judgments }, CONFIG, { callerTurn });
 
   it('is asked after the vehicle and before whether it moves, and counted as missing until then', () => {
-    const { last } = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street', vehicleType: 'pickup truck' } }, 1]);
+    const { last } = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street', ...A_PICKUP }, vehicleYear: ITS_YEAR }, 1]);
     expect(state(last).nextAction).toBe('ASK_VEHICLE_CONDITION');
     expect(state(last).ask).toContain('Say it like: "What\'s wrong with it?"');
     expect(state(last).missing).toEqual(['vehicleCondition', 'vehicleMovable', 'customerName', 'customerPhone']);
@@ -1011,7 +1323,7 @@ describe('what is wrong with the vehicle', () => {
       expect.arrayContaining([expect.objectContaining({ field: 'vehicleCondition', source: `what is wrong, in the caller's words, from "${text}"` })]),
     );
 
-    const later = run(judged.context, [{ kind: 'update', slots: { location: '123 Main Street', vehicleType: 'pickup truck' } }, 2]);
+    const later = run(judged.context, [{ kind: 'update', slots: { location: '123 Main Street', ...A_PICKUP }, vehicleYear: ITS_YEAR }, 2]);
     expect(state(later.last).nextAction).toBe('ASK_VEHICLE_MOVABLE');
   });
 
@@ -1046,7 +1358,7 @@ describe('what is wrong with the vehicle', () => {
 
   it('skips whether it moves when the answer says it cannot', () => {
     // Asked "what's wrong with it?", the caller says "it won't start": asking next whether it moves is not listening.
-    const asked = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street', vehicleType: 'car' } }, 1]);
+    const asked = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street', ...A_PICKUP }, vehicleYear: ITS_YEAR }, 1]);
     expect(state(asked.last).nextAction).toBe('ASK_VEHICLE_CONDITION');
 
     const answered = run(asked.context, [{ kind: 'update', slots: { vehicleCondition: "it won't start" } }, 2]);
@@ -1375,5 +1687,119 @@ describe('the backend acts on a clear yes the model did not save', () => {
     const again = applyIntake(done, { kind: 'complete', callerConfirmed: true }, CONFIG, { callerTurn: 3 });
     expect(again.ended).toBe(true);
     expect(again.effects.some((e) => e.type === 'CREATE_LEAD')).toBe(false);
+  });
+});
+
+describe('a question the turn opened with, when the year takes its place', () => {
+  // Everything but the make and model, which are asked for once on turn 1.
+  const asked = () =>
+    run(fresh(), [
+      { kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street', vehicleType: 'pickup', vehicleCondition: 'broke down', vehicleMovable: false, customerName: 'Mike' } },
+      1,
+    ]);
+
+  it('is not left pending: a yes to the year does not confirm the number', () => {
+    expect(state(asked().last).nextAction).toBe('ASK_VEHICLE_DETAIL');
+    // Turn 2 opens with the number question, since the make and model have been asked for...
+    const opened = run(asked().context, [{ kind: 'state' }, 2]);
+    expect(state(opened.last).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+    expect(opened.context.pendingConfirmation).toMatchObject({ kind: 'callback_number', callerTurn: 2 });
+    // ...and the caller gives them. The year is asked, and the number question was never heard.
+    const given = run(opened.context, [{ kind: 'update', slots: { vehicleMake: 'Ford', vehicleModel: 'F-150' } }, 2]);
+    expect(state(given.last).nextAction).toBe('ASK_VEHICLE_YEAR');
+    expect(given.context.pendingConfirmation).toBeNull();
+    expect(given.context.asked?.CONFIRM_CALLBACK_NUMBER).toBeUndefined();
+
+    // Turn 3: "Yes, a 2015." The number question is put for the first time, in its first words, after it.
+    const year = run(given.context, [{ kind: 'state' }, 3], [{ kind: 'update', slots: {}, vehicleYear: '2015', callerIdConfirmed: true }, 3]);
+    expect(year.context.vehicleYear).toBe('2015');
+    expect(year.context.phoneConfirmed).toBe(false);
+    expect(year.last.output.rejected).toEqual([expect.objectContaining({ field: 'callerIdConfirmed' })]);
+    expect(state(year.last).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+    expect(state(year.last).ask).toContain('Say it like: "Is this the best number to reach you on?"');
+    // Turn 4: now the yes is to the number.
+    const yes = run(year.context, [{ kind: 'state' }, 4], [{ kind: 'update', slots: {}, callerIdConfirmed: true }, 4]);
+    expect(yes.context.phoneConfirmed).toBe(true);
+    expect(state(yes.last).nextAction).toBe('CONFIRM_DETAILS');
+  });
+});
+
+describe('real call 42eea36e, as the backend takes it now', () => {
+  // 22 November 2026. The owner found it worse than the call before: the
+  // vehicle question was "What are you driving?" and the make, model and year
+  // were never asked for by name; the answer to the safety check went out as
+  // the caller's note; and the read-back took ten seconds, the caller hung up
+  // six seconds in, and the lead went out unconfirmed. The model's tool calls
+  // are the ones it made on that call, turn for turn, up to the vehicle.
+  const speech = (text: string, turn: number): [IntakeOperation, number] => [{ kind: 'caller_speech', text }, turn];
+  const opened = (turn: number): [IntakeOperation, number] => [{ kind: 'state' }, turn];
+  const saved = (slots: Record<string, unknown>, turn: number, extra: Partial<Extract<IntakeOperation, { kind: 'update' }>> = {}): [IntakeOperation, number] => [
+    { kind: 'update', slots, callerIdConfirmed: null, ...extra },
+    turn,
+  ];
+
+  const upToTheVehicle = () =>
+    run(
+      fresh(),
+      opened(1),
+      speech("Hi, how's it going?", 1),
+      opened(2),
+      saved({ serviceType: 'tow', vehicleCondition: 'crashed' }, 2),
+      speech('Yeah, so it crashed.', 2),
+      opened(3),
+      saved({ additionalNotes: "Yeah. Okay. And they're safe." }, 3),
+      speech('Yeah, okay.', 3),
+      opened(4),
+      saved({ location: 'West Avenue 29th Street' }, 4),
+      speech('I am in West Avenue 29th Street.', 4),
+      opened(5),
+      saved({}, 5, { unsure: ['location'] }),
+      speech("No, that's it.", 5),
+      opened(6),
+    );
+
+  it('does not send the answer to the safety check out as a note', () => {
+    const call = upToTheVehicle();
+    expect(call.context.values.additionalNotes).toBeUndefined();
+    expect(payloads(call.effects, CallEventType.FIELD_REJECTED)).toContainEqual(expect.objectContaining({ field: 'additionalNotes', value: "Yeah. Okay. And they're safe." }));
+    expect(buildLeadNotes(call.context)).not.toContain("they're safe");
+  });
+
+  it('asks for the make and model by name, and for the year once it has the name', () => {
+    const call = upToTheVehicle();
+    expect(state(call.last).nextAction).toBe('ASK_VEHICLE');
+    expect(state(call.last).ask).toContain('Say it like: "What kind of car is it, make and model if you know it?"');
+    expect(state(call.last).ask).not.toContain('What are you driving?');
+
+    // "I'm driving a Civic.": the model saved Honda Civic, as it did on the call. A make it filled in from a Civic is not asked about.
+    const civic = run(call.context, saved({ vehicleMake: 'Honda', vehicleModel: 'Civic' }, 6), speech("I'm driving a civic.", 6));
+    // What is wrong ("crashed") and that it cannot move were saved already: the name is next, as on the call.
+    expect(state(run(civic.context, opened(6)).last).nextAction).toBe('ASK_CUSTOMER_NAME');
+    const named = run(civic.context, opened(7), saved({ customerName: 'Michael' }, 7), speech('Michael.', 7));
+    const year = run(named.context, opened(7));
+    expect(state(year.last).nextAction).toBe('ASK_VEHICLE_YEAR');
+    expect(state(year.last).ask).toContain('Say it like: "What year is the Civic?"');
+  });
+
+  it('reads back two short sentences, with the year, and none of what the caller hung up during', () => {
+    const civic = run(upToTheVehicle().context, saved({ vehicleMake: 'Honda', vehicleModel: 'Civic' }, 6), speech("I'm driving a civic.", 6));
+    const named = run(civic.context, opened(7), saved({ customerName: 'Michael' }, 7), speech('Michael.', 7));
+    // The year, which the model saves nothing for here: the backend takes it from the answer.
+    const year = run(named.context, opened(8), speech("It's a 2019.", 8));
+    expect(year.context.vehicleYear).toBe('2019');
+    expect(state(run(year.context, opened(8)).last).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+    const confirmed = run(year.context, opened(9), saved({}, 9, { callerIdConfirmed: true }), speech('Yes.', 9));
+    expect(state(confirmed.last).nextAction).toBe('CONFIRM_DETAILS');
+
+    const said = renderReadBack(state(confirmed.last).readBack!);
+    expect(said).toBe("A tow for the 2019 Honda Civic at West Avenue 29th Street. We'll call you back on this number. Did I get all that right?");
+    // It was 46 words and 10.4 s: "Let me make sure I've got this right. Michael, you need a tow; the Honda Civic is at West
+    // Avenue 29th Street; it can't move; the problem is crashed; and we'll call you back on the number you're calling from. ..."
+    expect(said.split(/\s+/).length).toBeLessThanOrEqual(26);
+    expect(said).not.toMatch(/Michael|can't move|the problem is|crashed/);
+
+    // The lead keeps every detail the read-back leaves out.
+    expect(confirmed.context.values).toMatchObject({ customerName: 'Michael', vehicleCondition: 'crashed', vehicleMovable: false });
+    expect(buildLeadNotes(confirmed.context)).toContain('Vehicle year: 2019.');
   });
 });

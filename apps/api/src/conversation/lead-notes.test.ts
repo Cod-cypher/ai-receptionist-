@@ -61,6 +61,12 @@ describe('buildLeadNotes', () => {
     expect(notes).toBeNull();
   });
 
+  it('says the year of the vehicle, which the lead has no column for, ahead of the caller\'s own notes', () => {
+    const ctx = { ...initialContext({ vehicleMake: 'Hyundai', vehicleModel: 'Sonata', additionalNotes: 'Gate code 1234' }), vehicleYear: '2016' };
+    expect(buildLeadNotes(ctx)).toBe('Vehicle year: 2016.\nGate code 1234');
+    expect(buildLeadNotes({ ...initialContext({ vehicleMake: 'Hyundai', vehicleModel: 'Sonata' }), vehicleYear: '2016' })).toBe('Vehicle year: 2016.');
+  });
+
   it('leaves other pipelines\' leads as they were', () => {
     expect(buildLeadNotes(initialContext({ location: 'Main Street' }))).toBeNull();
     expect(buildLeadNotes(initialContext({ additionalNotes: 'Gate code 1234' }))).toBe('Gate code 1234');

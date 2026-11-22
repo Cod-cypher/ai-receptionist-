@@ -72,12 +72,18 @@ export const REALTIME_TOOLS = [
           description:
             "Where the vehicle is, in the caller's words, including any exit, mile marker, cross street or landmark they gave. When they add detail later, send the full combined location.",
         },
-        // "A Hyundai Sonata 2016": on a real call the year was dropped, and the
-        // towing team would have wanted it.
         vehicleModel: {
           ...SLOT_PROPERTIES.vehicleModel,
+          description: 'The model the caller said: "Sonata", "Civic", "F-150". Never a year: the year goes in vehicleYear.',
+        },
+        // Not a slot of the shared schema: the lead has no column for it. The
+        // backend keeps it with the call and says it in the read-back and in
+        // the lead's notes. "A Hyundai Sonata 2016": on a real call the year
+        // was dropped, and the towing team would have wanted it.
+        vehicleYear: {
+          type: ['string', 'null'],
           description:
-            'The model the caller said, with the year if they gave one: "Sonata 2016", "Civic", "F-150". Never a year on its own: the year is not the model.',
+            'The year of the vehicle, as four digits, when the caller says it: "2016". Leave it out when they do not know it or did not say.',
         },
         vehicleCondition: {
           ...SLOT_PROPERTIES.vehicleCondition,
@@ -217,6 +223,8 @@ export function toIntakeOperation(name: string, rawArguments: string | null | un
         const value = key === 'vehicleMovable' ? asBoolean(source[key]) : asText(source[key]);
         if (value !== null) slots[key] = value;
       }
+      // Sent as a number as often as a string: realtime arguments are not held to the schema.
+      const year = typeof source.vehicleYear === 'number' ? String(source.vehicleYear) : asText(source.vehicleYear);
       const fieldList = (value: unknown) =>
         Array.isArray(value) ? value.filter((k): k is SlotKey => typeof k === 'string' && SLOT_KEYS.includes(k as SlotKey)) : [];
       const inferred = fieldList(args.inferredFields);
@@ -225,6 +233,7 @@ export function toIntakeOperation(name: string, rawArguments: string | null | un
         kind: 'update',
         slots,
         callerIdConfirmed: asBoolean(args.callerIdConfirmed),
+        ...(year ? { vehicleYear: year } : {}),
         ...(inferred.length > 0 ? { inferred } : {}),
         ...(unsure.length > 0 ? { unsure } : {}),
       };

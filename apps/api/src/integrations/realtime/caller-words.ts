@@ -194,29 +194,37 @@ const LANDMARK = new RegExp(
   'i',
 );
 
+/** Makes and models: a vehicle said by name. */
+const MAKES_AND_MODELS: readonly string[] = [
+  // Makes.
+  'toyota|honda|suzuki|nissan|mazda|kia|hyundai|ford|chevy|chevrolet|gmc|dodge|chrysler|jeep|buick|cadillac|lincoln|tesla|bmw|beemer',
+  'mercedes|benz|audi|volkswagen|vw|subaru|mitsubishi|lexus|acura|infiniti|volvo|porsche|jaguar|land rover|range rover|fiat|peugeot',
+  'renault|citroen|skoda|opel|vauxhall|daihatsu|proton|isuzu|hino|freightliner|peterbilt|kenworth|mack|navistar|harley|yamaha|kawasaki',
+  'ducati|changan|haval|geely|byd|saturn|pontiac|hummer|oldsmobile|scion|saab|rivian|polestar|maserati|ferrari|lamborghini|bentley',
+  'rolls royce|alfa romeo|mini cooper',
+  // Models, the common ones here and in the launch market (Mehran, Cultus).
+  'civic|accord|corolla|camry|prius|highlander|tacoma|tundra|sienna|yaris|hilux|prado|land cruiser|vitz|mehran|alto|cultus|swift',
+  'wagon r|mustang|explorer|ranger|bronco|silverado|malibu|tahoe|equinox|camaro|corvette|impala|cruze|altima|sentra|pathfinder|maxima',
+  'elantra|sonata|santa fe|sportage|sorento|optima|jetta|passat|tiguan|outback|forester|impreza|wrangler|cherokee|durango|charger',
+  'challenger|caravan|pacifica|odyssey|cr-?v|hr-?v|cybertruck|escalade|yukon|sierra',
+];
+
+/** Kinds of vehicle that say more than "car": a semi takes a heavy-duty truck. */
+const KINDS_OF_VEHICLE: readonly string[] = [
+  'suvs?|sedan|saloon|coupe|hatchback|convertible|minivan|pickups?|pick-up|semis?|eighteen[- ]wheeler|big rig|tractor[- ]trailer',
+  'box truck|flatbed|lorry|motorcycle|motorbike|scooter|moped|trailer|camper|rv|motorhome|motor home|bus|station wagon|tractor',
+  'forklift|rickshaw|limo|limousine|taxi|dump truck',
+];
+
 /** Makes, models and the specific kinds of vehicle: each one is something the towing team needs. */
-const VEHICLE = new RegExp(
-  '\\b(?:' +
-    [
-      // Makes.
-      'toyota|honda|suzuki|nissan|mazda|kia|hyundai|ford|chevy|chevrolet|gmc|dodge|chrysler|jeep|buick|cadillac|lincoln|tesla|bmw|beemer',
-      'mercedes|benz|audi|volkswagen|vw|subaru|mitsubishi|lexus|acura|infiniti|volvo|porsche|jaguar|land rover|range rover|fiat|peugeot',
-      'renault|citroen|skoda|opel|vauxhall|daihatsu|proton|isuzu|hino|freightliner|peterbilt|kenworth|mack|navistar|harley|yamaha|kawasaki',
-      'ducati|changan|haval|geely|byd|saturn|pontiac|hummer|oldsmobile|scion|saab|rivian|polestar|maserati|ferrari|lamborghini|bentley',
-      'rolls royce|alfa romeo|mini cooper',
-      // Models, the common ones here and in the launch market (Mehran, Cultus).
-      'civic|accord|corolla|camry|prius|highlander|tacoma|tundra|sienna|yaris|hilux|prado|land cruiser|vitz|mehran|alto|cultus|swift',
-      'wagon r|mustang|explorer|ranger|bronco|silverado|malibu|tahoe|equinox|camaro|corvette|impala|cruze|altima|sentra|pathfinder|maxima',
-      'elantra|sonata|santa fe|sportage|sorento|optima|jetta|passat|tiguan|outback|forester|impreza|wrangler|cherokee|durango|charger',
-      'challenger|caravan|pacifica|odyssey|cr-?v|hr-?v|cybertruck|escalade|yukon|sierra',
-      // Kinds of vehicle that say more than "car": a semi takes a heavy-duty truck.
-      'suvs?|sedan|saloon|coupe|hatchback|convertible|minivan|pickups?|pick-up|semis?|eighteen[- ]wheeler|big rig|tractor[- ]trailer',
-      'box truck|flatbed|lorry|motorcycle|motorbike|scooter|moped|trailer|camper|rv|motorhome|motor home|bus|station wagon|tractor',
-      'forklift|rickshaw|limo|limousine|taxi|dump truck',
-    ].join('|') +
-    ')\\b',
-  'i',
-);
+const VEHICLE = new RegExp(`\\b(?:${[...MAKES_AND_MODELS, ...KINDS_OF_VEHICLE].join('|')})\\b`, 'i');
+
+/**
+ * A make or a model, and not only a kind of vehicle. "A pickup" answers the
+ * vehicle question too, but what is asked after it is its make and model,
+ * not the question named to follow an answer that has them.
+ */
+const NAMED_VEHICLE = new RegExp(`\\b(?:${MAKES_AND_MODELS.join('|')})\\b`, 'i');
 
 /** Model names that are also everyday words count only as a vehicle: "a Ram", "my Focus". */
 const VEHICLE_BY_NAME =
@@ -677,7 +685,10 @@ export function answersQuestion(action: string, text: string): boolean {
   if (saysOnlyNoVehicle(line) || isHesitation(line) || COMPLAINT.test(line)) return false;
   switch (action) {
     case 'ASK_VEHICLE':
-      return VEHICLE.test(line) || VEHICLE_BY_NAME.test(line) || GENERIC_VEHICLE.test(line);
+      // Only an answer with a make or model in it: the question named to
+      // follow the vehicle is the one for that answer. "A pickup" is saved
+      // first, and its make and model are asked for.
+      return NAMED_VEHICLE.test(line) || VEHICLE_BY_NAME.test(line);
     case 'ASK_VEHICLE_CONDITION':
       return PROBLEM.test(line);
     case 'ASK_VEHICLE_MOVABLE': {

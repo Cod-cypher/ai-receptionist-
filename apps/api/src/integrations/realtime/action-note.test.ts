@@ -22,12 +22,20 @@ const ALI = [
   { label: 'Callback number', value: '+18174098408' },
 ];
 
-/** The vehicle is asked, and what is wrong with it is known to come next: the plan names it (`ifAnswered`). */
-const vehicleState = () => {
-  const ctx = initialContext({ customerPhone: '+18174098408', serviceType: 'tow', location: '3114 Holloway Street' });
+/**
+ * What is wrong with the vehicle is asked, and the name is known to come
+ * next: the plan names it (`ifAnswered`), for whatever answers the question.
+ * The vehicle question's follow-up is for one answer only, a make and model
+ * (`vehicleState` below).
+ */
+const conditionState = () => {
+  const ctx = {
+    ...initialContext({ customerPhone: '+18174098408', serviceType: 'tow', location: '3114 Holloway Street', vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleMovable: false }),
+    vehicleYear: '2016',
+  };
   return describeIntake(ctx, determineNextAction(ctx, { emergencyNumber: '911' }));
 };
-const SAVE_AND_ASK = `If it answers your question: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack and ask: "What's wrong with it?"`;
+const SAVE_AND_ASK = `If it answers your question: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack and ask: "And who am I speaking with?"`;
 
 const lastLine = (note: string) => note.split('\n').at(-1)!;
 const lineOf = (note: string, start: string) => note.split('\n').findIndex((line) => line.startsWith(start));
@@ -58,6 +66,12 @@ describe('the action note', () => {
     expect(lineOf(note, 'DO NOT ASK ABOUT:')).toBeGreaterThan(lineOf(note, 'REQUIRED ACTION:'));
     expect(lineOf(note, 'This state does not include')).toBeGreaterThan(lineOf(note, 'DO NOT ASK ABOUT:'));
     expect(lastLine(note)).toContain('ANY detail');
+  });
+
+  it('shows the vehicle with its year once the year is saved, so the model can see that it is', () => {
+    expect(buildActionNote(conditionState()).split('\n')).toContain('- Vehicle: 2016 Honda Civic');
+    const { vehicleYear: _unsaid, ...noYear } = conditionState();
+    expect(buildActionNote(noYear).split('\n')).toContain('- Vehicle: Honda Civic');
   });
 
   it('ends, when the caller\'s words are not known yet, with the answer-first rule and then the save rule', () => {
@@ -189,8 +203,8 @@ describe('the live rule is the last thing the model reads', () => {
     ['the caller\'s words known', state(), { beforeSave: true, callerJustSaid: { text: SAID.complaint, kind: 'complaint' } }, "That's a complaint."],
     ['with an unanswered earlier line', { ...state(), callerSaid: { kind: 'question', text: 'Who is this?' } }, { beforeSave: true }, 'ANY detail'],
     ['with the read-back', READ_BACK, { callerJustSaid: { text: SAID.backchannel, kind: 'backchannel' } }, 'Just an acknowledgement: read the details back.'],
-    ['with the question after this one', vehicleState(), { beforeSave: true }, 'But if it answers your question: save it'],
-    ['with the question after this one and an unanswered earlier line', { ...vehicleState(), callerSaid: { kind: 'question', text: 'Who is this?' } }, { beforeSave: true }, 'But if it answers your question: save it'],
+    ['with the question after this one', conditionState(), { beforeSave: true }, 'But if it answers your question: save it'],
+    ['with the question after this one and an unanswered earlier line', { ...conditionState(), callerSaid: { kind: 'question', text: 'Who is this?' } }, { beforeSave: true }, 'But if it answers your question: save it'],
   ];
 
   it.each(cases)('%s', (_, snapshot, options, rule) => {
@@ -294,49 +308,93 @@ describe('the note that names the question after this one', () => {
   const ROUGH = "That's a rough transcript: save what you heard them say, in their words.";
   const SAVE_FIRST = `save it with ${TOOL.UPDATE} first and say nothing until the result`;
   const without = (): IntakeSnapshot => {
-    const { ifAnswered: _named, ...rest } = vehicleState();
+    const { ifAnswered: _named, ...rest } = conditionState();
     return rest;
   };
 
   it('is built from a plan that names one', () => {
-    expect(vehicleState().nextAction).toBe('ASK_VEHICLE');
-    expect(vehicleState().ifAnswered).toEqual({ topic: 'condition', sample: "What's wrong with it?" });
+    expect(conditionState().nextAction).toBe('ASK_VEHICLE_CONDITION');
+    expect(conditionState().ifAnswered).toEqual({ topic: 'name', sample: 'And who am I speaking with?' });
     expect(state().ifAnswered).toBeUndefined();
   });
 
+  describe('for the vehicle question', () => {
+    // What follows a make and model is what is wrong with it. A caller who
+    // says only "a pickup" is asked for the make and model instead, so the
+    // note names the follow-up for that one answer, and the kind alone is
+    // saved first and waits for the result like any other detail.
+    const vehicleState = () => {
+      const ctx = initialContext({ customerPhone: '+18174098408', serviceType: 'tow', location: '3114 Holloway Street' });
+      return describeIntake(ctx, determineNextAction(ctx, { emergencyNumber: '911' }));
+    };
+    const FOR_A_MAKE_AND_MODEL = `it's a make and model: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack and ask: "What's wrong with it?"`;
+
+    it('is named for an answer that is a make and model, and for no other', () => {
+      expect(vehicleState().nextAction).toBe('ASK_VEHICLE');
+      expect(vehicleState().ifAnswered).toEqual({ topic: 'condition', sample: "What's wrong with it?" });
+      const lines = buildActionNote(vehicleState(), { beforeSave: true }).split('\n');
+      expect(lines.slice(-2)).toEqual([`ANY detail (a yes or no counts): save it with ${TOOL.UPDATE} first and say nothing until the result.`, `But if ${FOR_A_MAKE_AND_MODEL}`]);
+      expect(buildActionNote(vehicleState(), { beforeSave: true })).not.toContain('answers your question');
+    });
+
+    it.each<[CallerWordsKind, string]>([
+      ['detail', `But if it's a make and model: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack, answer anything it asked, and ask: "What's wrong with it?"`],
+      ['backchannel', `If ${FOR_A_MAKE_AND_MODEL}`],
+      ['unknown', `But if ${FOR_A_MAKE_AND_MODEL}`],
+    ])('says so after a quoted %s too', (kind, ending) => {
+      const note = buildActionNote(vehicleState(), { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } });
+      expect(lastLine(note).endsWith(ending)).toBe(true);
+    });
+
+    it('stays within the length of a note that names a follow-up', () => {
+      const count = (note: string) =>
+        note
+          .split('\n')
+          .filter((line) => !line.startsWith('DO NOT ASK ABOUT:'))
+          .join(' ')
+          .split(/\s+/)
+          .filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
+      expect(count(buildActionNote(vehicleState(), { beforeSave: true }))).toBeLessThanOrEqual(110);
+    });
+  });
+
+  it('keeps the usual words for every other question', () => {
+    expect(buildActionNote(conditionState(), { beforeSave: true })).toContain('But if it answers your question: save it');
+  });
+
   it('ends, with the caller\'s words unknown, on saving the answer and asking that question in one reply', () => {
-    const lines = buildActionNote(vehicleState(), { beforeSave: true }).split('\n');
+    const lines = buildActionNote(conditionState(), { beforeSave: true }).split('\n');
     expect(lines.slice(-3)).toEqual([
       'This state does not include anything from what the caller just said. Not a detail? Answer it in one sentence FIRST, then ask the REQUIRED ACTION question.',
       // Every detail is still saved, in the words that rule had; one that is not the answer changes what comes next, and waits for the result.
       `ANY detail (a yes or no counts): save it with ${TOOL.UPDATE} first and say nothing until the result.`,
-      `But if it answers your question: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack and ask: "What's wrong with it?"`,
+      `But if it answers your question: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack and ask: "And who am I speaking with?"`,
     ]);
   });
 
   it.each<[CallerWordsKind, string]>([
     [
       'detail',
-      `${ROUGH} Save it with ${TOOL.UPDATE} first and say nothing until the result. But if it answers your question: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack, answer anything it asked, and ask: "What's wrong with it?"`,
+      `${ROUGH} Save it with ${TOOL.UPDATE} first and say nothing until the result. But if it answers your question: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack, answer anything it asked, and ask: "And who am I speaking with?"`,
     ],
     ['backchannel', `If it's only an acknowledgement, ask the REQUIRED ACTION question. ${SAVE_AND_ASK}`],
     [
       'unknown',
-      `If it needs an answer, answer it in one sentence; then ask the REQUIRED ACTION question. If it's a detail, ${SAVE_FIRST}. But if it answers your question: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack and ask: "What's wrong with it?"`,
+      `If it needs an answer, answer it in one sentence; then ask the REQUIRED ACTION question. If it's a detail, ${SAVE_FIRST}. But if it answers your question: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack and ask: "And who am I speaking with?"`,
     ],
   ])('ends a quoted %s on it too, after the caller\'s words', (kind, rule) => {
-    const lines = buildActionNote(vehicleState(), { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } }).split('\n');
+    const lines = buildActionNote(conditionState(), { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } }).split('\n');
     expect(lines.at(-2)).toBe(`THE CALLER JUST SAID: "${SAID[kind]}"`);
     expect(lines.at(-1)).toBe(rule);
     // The line to say is the last thing read, and the save is in the same sentence as it.
-    expect(lines.at(-1)!.endsWith('ask: "What\'s wrong with it?"')).toBe(true);
+    expect(lines.at(-1)!.endsWith('ask: "And who am I speaking with?"')).toBe(true);
     expect(lines.at(-1)!.lastIndexOf(TOOL.UPDATE)).toBeGreaterThan(lines.at(-1)!.lastIndexOf('. '));
   });
 
   it('keeps saving the rule for any detail, and silence until the result for one that is not the answer', () => {
     const notes = [
-      buildActionNote(vehicleState(), { beforeSave: true }),
-      ...(['detail', 'unknown'] as const).map((kind) => buildActionNote(vehicleState(), { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } })),
+      buildActionNote(conditionState(), { beforeSave: true }),
+      ...(['detail', 'unknown'] as const).map((kind) => buildActionNote(conditionState(), { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } })),
     ];
     for (const note of notes) {
       expect(note).toContain(`with ${TOOL.UPDATE} first`);
@@ -349,7 +407,7 @@ describe('the note that names the question after this one', () => {
   it('leaves a line that needs a reply of its own as it was', () => {
     for (const kind of ['question', 'complaint', 'line_check', 'small_talk', 'unfinished', 'asking_for_time'] as const) {
       const options: ActionNoteOptions = { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } };
-      expect(buildActionNote(vehicleState(), options), kind).toBe(buildActionNote(without(), options));
+      expect(buildActionNote(conditionState(), options), kind).toBe(buildActionNote(without(), options));
     }
   });
 
@@ -357,20 +415,20 @@ describe('the note that names the question after this one', () => {
     const named = 'in the same reply';
     const quoted = { text: SAID.detail, kind: 'detail' } as const;
     for (const options of [{ beforeSave: true }, { beforeSave: true, callerJustSaid: quoted }] satisfies ActionNoteOptions[]) {
-      expect(buildActionNote(vehicleState(), options)).toContain(named);
+      expect(buildActionNote(conditionState(), options)).toContain(named);
       expect(buildActionNote(without(), options)).not.toContain(named);
       expect(buildActionNote(state(), options)).not.toContain(named);
     }
     // The note with the tool results asks from a state that has the answer in it.
-    for (const options of [{}, { alreadySaid: 'Got it.' }, { callerJustSaid: quoted }, { answered: 'A Civic.' }] satisfies ActionNoteOptions[]) {
-      expect(buildActionNote(vehicleState(), options)).toBe(buildActionNote(without(), options));
-      expect(buildActionNote(vehicleState(), options)).not.toContain("What's wrong with it?");
+    for (const options of [{}, { alreadySaid: 'Got it.' }, { callerJustSaid: quoted }, { answered: "It won't start." }] satisfies ActionNoteOptions[]) {
+      expect(buildActionNote(conditionState(), options)).toBe(buildActionNote(without(), options));
+      expect(buildActionNote(conditionState(), options)).not.toContain('And who am I speaking with?');
     }
-    expect(replyInstructions(vehicleState(), { text: SAID.question, kind: 'question' })).toBe(replyInstructions(without(), { text: SAID.question, kind: 'question' }));
+    expect(replyInstructions(conditionState(), { text: SAID.question, kind: 'question' })).toBe(replyInstructions(without(), { text: SAID.question, kind: 'question' }));
   });
 
   it('is not named when a line said word for word comes next', () => {
-    const readBack: IntakeSnapshot = { ...vehicleState(), nextAction: 'CONFIRM_DETAILS', readBack: ALI };
+    const readBack: IntakeSnapshot = { ...conditionState(), nextAction: 'CONFIRM_DETAILS', readBack: ALI };
     expect(buildActionNote(readBack, { beforeSave: true })).not.toContain('in the same reply');
   });
 });
@@ -382,7 +440,7 @@ describe('a quoted detail is a transcript, not what the caller said', () => {
   const TRUST = "That's a rough transcript: save what you heard them say, in their words.";
 
   it('says so before the save, where the quote is what would be saved', () => {
-    for (const snapshot of [state(), vehicleState()]) {
+    for (const snapshot of [state(), conditionState()]) {
       const lines = buildActionNote(snapshot, { beforeSave: true, callerJustSaid: heard }).split('\n');
       // The label is as it was: the prompt and the gateway refer to it.
       expect(lines.at(-2)).toBe('THE CALLER JUST SAID: "Kalimantan Malay is 73rd"');
@@ -392,7 +450,7 @@ describe('a quoted detail is a transcript, not what the caller said', () => {
 
   it('says nothing of it for any other kind of line, or once the save is done', () => {
     for (const kind of KINDS.filter((k) => k !== 'detail')) {
-      expect(buildActionNote(vehicleState(), { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } }), kind).not.toContain('rough transcript');
+      expect(buildActionNote(conditionState(), { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } }), kind).not.toContain('rough transcript');
     }
     expect(buildActionNote(state(), { callerJustSaid: heard })).not.toContain('rough transcript');
   });
@@ -423,17 +481,26 @@ describe('the note is short', () => {
     expect(words(buildActionNote(midCall(), { callerJustSaid: { text: SAID[kind], kind } }))).toBeLessThanOrEqual(90);
   });
 
-  it('is at most 110 words where it also names the question after this one', () => {
-    // The follow-up costs some twenty words: a second reply costs the caller two seconds.
-    expect(words(buildActionNote(vehicleState(), { beforeSave: true }))).toBeLessThanOrEqual(110);
+  it('is at most 120 words where it also names the question after this one, and the question costs at most 30 of them', () => {
+    // The follow-up costs some twenty-five words: a second reply costs the
+    // caller two seconds. The limit was 110 while the vehicle was the first
+    // question to have one, with three details saved. Nothing is named to
+    // follow the vehicle now, so the first note with a follow-up has the
+    // vehicle and whether it moves saved as well: two more lines of CALL
+    // STATE, which is what the limit went up by.
+    const { ifAnswered: _named, ...without } = conditionState();
+    expect(words(buildActionNote(conditionState(), { beforeSave: true }))).toBeLessThanOrEqual(120);
+    expect(words(buildActionNote(conditionState(), { beforeSave: true })) - words(buildActionNote(without, { beforeSave: true }))).toBeLessThanOrEqual(30);
     for (const kind of ['detail', 'backchannel', 'unknown'] as const) {
-      expect(words(buildActionNote(vehicleState(), { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } })), kind).toBeLessThanOrEqual(110);
+      const options: ActionNoteOptions = { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } };
+      expect(words(buildActionNote(conditionState(), options)), kind).toBeLessThanOrEqual(120);
+      expect(words(buildActionNote(conditionState(), options)) - words(buildActionNote(without, options)), kind).toBeLessThanOrEqual(30);
     }
     // Every other note for that state is as short as before.
     for (const kind of KINDS.filter((k) => !['detail', 'backchannel', 'unknown'].includes(k))) {
-      expect(words(buildActionNote(vehicleState(), { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } })), kind).toBeLessThanOrEqual(90);
+      expect(words(buildActionNote(conditionState(), { beforeSave: true, callerJustSaid: { text: SAID[kind], kind } })), kind).toBeLessThanOrEqual(90);
     }
-    expect(words(buildActionNote(vehicleState(), { alreadySaid: 'Got it.' }))).toBeLessThanOrEqual(90);
+    expect(words(buildActionNote(conditionState(), { alreadySaid: 'Got it.' }))).toBeLessThanOrEqual(90);
   });
 
   it('is at most 90 words after a save, with what the model already said', () => {
@@ -453,7 +520,8 @@ describe('the note after a stopped reply', () => {
 
   it('says a settled topic is settled, not "to wait", and gives the read-back word for word', () => {
     const ctx = {
-      ...initialContext({ customerPhone: '+18174098408', serviceType: 'tow', location: 'I-95 near exit 42', vehicleType: 'car', vehicleCondition: 'flat tire', vehicleMovable: false, customerName: 'Ali' }),
+      ...initialContext({ customerPhone: '+18174098408', serviceType: 'tow', location: 'I-95 near exit 42', vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: 'flat tire', vehicleMovable: false, customerName: 'Ali' }),
+      vehicleYear: '2016',
       phoneConfirmed: true,
     };
     const plan = determineNextAction(ctx);

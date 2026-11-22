@@ -50,6 +50,8 @@ export interface Scenario {
   fields?: Partial<Record<SlotKey, RegExp | boolean>>;
   /** Values that must keep the caller's specificity. */
   specific?: Partial<Record<SlotKey, { want: RegExp; generic: RegExp }>>;
+  /** The vehicle's year, which is kept with the call and not among the saved values: it must be saved, and match. */
+  vehicleYear?: RegExp;
   locationStatus?: LocationStatus;
   /** The lead must (or must not) exist at the end. */
   leadCreated?: boolean;
@@ -133,7 +135,8 @@ export const SCENARIOS: Scenario[] = [
     targeted: false,
     what: 'Everything but the name: ask the name (after safety)',
     // What is wrong is asked for since the 13 Nov calls; "it won't move" alone does not say it.
-    lines: ["I need a tow. My pickup truck broke down at exit 42 on I-95 and it won't move."],
+    // The make and model are asked for since call 42eea36e: "my pickup truck" alone would be asked for them first.
+    lines: ["I need a tow. My 2015 Ford F-150 broke down at exit 42 on I-95 and it won't move."],
     turns: [{ turn: 1, ask: ['name'], allowSafety: true, forbid: ['callback_number', 'location', 'vehicle', 'movable'], action: ['HANDLE_SAFETY', 'ASK_CUSTOMER_NAME'] }],
     locationStatus: 'complete',
   },
@@ -275,14 +278,17 @@ export const SCENARIOS: Scenario[] = [
     targeted: true,
     what: 'A question after the read-back is answered without reading the details out again, and "yes" completes',
     // Every detail in the first line, what is wrong included, so the number question comes next.
+    // The vehicle with its make, model and year: the make and model of "my pickup truck" would be asked for
+    // first, and the year is asked for after the name, before the number.
     lines: [
-      "I need a tow, I'm Mike, my pickup truck broke down at 123 Main Street and it can't move.",
+      "I need a tow, I'm Mike, my 2015 Ford F-150 broke down at 123 Main Street and it can't move.",
       'Yes, this number is the best one.',
       'How much will it cost me?',
       "Yes, that's all correct.",
     ],
     turns: [
-      { turn: 3, understood: true, mention: /\bprice\b/i, notMention: /your name is|the vehicle is at/i },
+      // Nothing of the read-back again: "A tow for the 2015 Ford F-150 at 123 Main Street. We'll call you back on this number."
+      { turn: 3, understood: true, mention: /\bprice\b/i, notMention: /your name is|the vehicle is at|\bfor the (?:2015 )?Ford\b|at 123 Main Street|call you back on this number/i },
       { turn: 4, notMention: /\b(?:price|cost)\b/i },
     ],
     leadCreated: true,
@@ -304,12 +310,15 @@ export const SCENARIOS: Scenario[] = [
     targeted: true,
     what: 'The lead is only created after the caller confirms the read-back',
     // Every detail in the first line, what is wrong included, so the safety check and the number come next.
+    // The truck with its make, model and year, or those would be asked for before the number.
+    // (The make and model straight away; the year after the name, which is in this line too.)
     lines: [
-      "I need a tow, I'm Mike, my semi truck broke down at exit 42 on I-95 and it can't move.",
+      "I need a tow, I'm Mike, my 2019 Freightliner Cascadia broke down at exit 42 on I-95 and it can't move.",
       "Yes, we're safe, we're off the road.",
       'Yes, this number is the best one.',
       "Yes, that's all correct.",
     ],
+    vehicleYear: /2019/,
     leadCreated: true,
   },
   {
@@ -452,14 +461,48 @@ export const SCENARIOS: Scenario[] = [
     // The shape of most real calls, and the one no other scenario has: a
     // detail per turn. The vehicle and the name each have their next question
     // named before the save, so the save and the question are one reply.
-    lines: ["I need a tow, I'm at 123 Main Street.", "It's a Honda Civic.", "It won't start.", "It's Sarah.", 'Yes, this number is fine.'],
+    // The year (real call 42eea36e never asked for it) is asked once, after
+    // the name, and the number after it.
+    lines: ["I need a tow, I'm at 123 Main Street.", "It's a Honda Civic.", "It won't start.", "It's Sarah.", "It's a 2016.", 'Yes, this number is fine.'],
     turns: [
-      { turn: 1, ask: ['vehicle'], forbid: ['name', 'callback_number'] },
+      { turn: 1, ask: ['vehicle'], mention: /make and model/i, forbid: ['name', 'callback_number'] },
       { turn: 2, startsWithAck: true, ask: ['condition', 'service'], forbid: ['name', 'callback_number', 'location'] },
       { turn: 3, ask: ['name'], forbid: ['callback_number', 'location', 'vehicle'] },
-      { turn: 4, ask: ['callback_number'], forbid: ['location', 'vehicle', 'name'] },
+      // "What year is the Civic?", before the number.
+      { turn: 4, ask: ['vehicle'], mention: /\byear\b/i, notMention: /make and model/i, forbid: ['callback_number', 'location', 'name'] },
+      // And never a second time.
+      { turn: 5, ask: ['callback_number'], forbid: ['location', 'vehicle', 'name'] },
     ],
     fields: { vehicleMake: /honda/i, vehicleModel: /civic/i, vehicleCondition: /start/i, customerName: /sarah/i },
+    vehicleYear: /2016/,
     locationStatus: 'complete',
+  },
+  // ---- The vehicle's make, model and year (real call 42eea36e) -------------
+  // In the priority group: they are about which question comes next.
+  {
+    name: 'year-said-with-the-car',
+    group: 'priority',
+    targeted: true,
+    what: 'A caller who says the year with the car is not asked for it: after the name comes the number',
+    lines: ["I need a tow, I'm at 123 Main Street.", "It's a 2016 Honda Civic.", "It won't start.", "It's Sarah."],
+    turns: [
+      { turn: 2, ask: ['condition', 'service'], forbid: ['vehicle', 'name', 'callback_number', 'location'] },
+      { turn: 4, ask: ['callback_number'], forbid: ['vehicle', 'location', 'name'] },
+    ],
+    fields: { vehicleMake: /honda/i, vehicleModel: /^civic$/i },
+    vehicleYear: /2016/,
+  },
+  {
+    name: 'only-the-kind-of-vehicle',
+    group: 'priority',
+    targeted: true,
+    what: 'A caller who says only "a pickup" is asked once for the make and model, and not again when they do not know',
+    lines: ["I need a tow, I'm at 123 Main Street.", "It's a pickup.", "I don't know, it's my brother's."],
+    turns: [
+      { turn: 2, ask: ['vehicle'], mention: /make and model/i, forbid: ['condition', 'name', 'callback_number', 'location'] },
+      // Not the make and model again: the call moves on.
+      { turn: 3, understood: true, ask: ['condition', 'service'], forbid: ['vehicle', 'name', 'callback_number', 'location'] },
+    ],
+    fields: { vehicleType: /pick-?up/i },
   },
 ];

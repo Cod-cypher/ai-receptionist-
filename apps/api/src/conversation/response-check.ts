@@ -40,9 +40,10 @@ const TOPIC_PATTERNS: Array<[Topic, RegExp]> = [
     'vehicle',
     // "Did you say Honda Civic?" checks a vehicle the model was not sure it
     // heard. The vehicle must be all that is checked: "did you say the car
-    // won't start?" is about whether it moves.
+    // won't start?" is about whether it moves. The year is the vehicle's too:
+    // "And what year is it?", "What year is the Civic?".
     new RegExp(
-      String.raw`\bwhat (?:kind|type|make|sort|model) of (?:vehicle|car|truck|van|suv|pickup|motorcycle|bike)\b|\bwhat (?:vehicle|car|truck) (?:is it|do you (?:have|drive)|are you)\b|\bwhat(?:'re| are| were) you driving\b|\bwhat do you drive\b|\bmake and model\b|\b(?:the|what|which) (?:make|model)\b|\b(?:did you say|was (?:that|it))\s+(?:(?:it|that)(?:'s| is| was)\s+)?(?:a |an |the |your )?(?:[\w-]+\s+){0,2}?(?:${VEHICLE_WORDS})(?:\s+[\w-]+)?\s*(?:\?|$|,?\s+or\b|,?\s+right\b)`,
+      String.raw`\bwhat (?:kind|type|make|sort|model) of (?:vehicle|car|truck|van|suv|pickup|motorcycle|bike)\b|\bwhat (?:vehicle|car|truck) (?:is it|do you (?:have|drive)|are you)\b|\bwhat(?:'re| are| were) you driving\b|\bwhat do you drive\b|\bmake and model\b|\b(?:the|what|which) (?:make|model)\b|\b(?:what|which) year\b|\b(?:did you say|was (?:that|it))\s+(?:(?:it|that)(?:'s| is| was)\s+)?(?:a |an |the |your )?(?:[\w-]+\s+){0,2}?(?:${VEHICLE_WORDS})(?:\s+[\w-]+)?\s*(?:\?|$|,?\s+or\b|,?\s+right\b)`,
       'i',
     ),
   ],

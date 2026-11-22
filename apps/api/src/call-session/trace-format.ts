@@ -176,7 +176,8 @@ export function formatEvent(type: string, payload: Record<string, unknown> | nul
       return `changed ${str(p.field)}: ${clip(p.from, 80)} → ${clip(p.to, 80)}${p.source ? ` (${str(p.source)})` : ''}`;
 
     case 'FIELD_REJECTED':
-      return `rejected ${str(p.field)}: ${str(p.reason)}`;
+      // With what was sent, where the backend kept it: a note dropped as only the caller's answer says which.
+      return `rejected ${str(p.field)}${p.value !== undefined ? ` "${clip(p.value, 80)}"` : ''}: ${str(p.reason)}`;
 
     case 'CONFIRMATION_REJECTED':
       return `confirmation refused (${str(p.kind)}): ${str(p.reason)}`;

@@ -315,7 +315,8 @@ describe('answersQuestion', () => {
   // saved first.
   it.each<[string, string]>([
     ['ASK_VEHICLE', "It's a Honda Civic."],
-    ['ASK_VEHICLE', 'A pickup truck.'],
+    ['ASK_VEHICLE', 'A Ford pickup.'],
+    ['ASK_VEHICLE', 'My Focus.'],
     ['ASK_VEHICLE', "It's a Hyundai Sonata 2016."],
     ['ASK_VEHICLE_CONDITION', "It won't start."],
     ['ASK_VEHICLE_CONDITION', 'I had a blowout.'],
@@ -335,6 +336,10 @@ describe('answersQuestion', () => {
     // Asks something, or is not an answer at all.
     ['ASK_VEHICLE', 'Is a Honda Civic okay?'],
     ['ASK_VEHICLE', "I don't have a car."],
+    // Only a kind of vehicle: what is asked after it is its make and model, not the question named to follow those.
+    ['ASK_VEHICLE', 'A pickup truck.'],
+    ['ASK_VEHICLE', "It's an SUV."],
+    ['ASK_VEHICLE', 'My truck.'],
     ['ASK_CUSTOMER_NAME', 'Okay.'],
     ['ASK_CUSTOMER_NAME', 'Yes.'],
     ['ASK_CUSTOMER_NAME', 'Um'],

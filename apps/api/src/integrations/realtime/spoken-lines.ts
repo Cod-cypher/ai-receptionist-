@@ -9,10 +9,10 @@
  * checks every one.
  *
  * The model copies them exactly, so they are written the way a receptionist
- * talks: contractions, "you", one detail after another the way it is said
- * aloud. None opens with a one-word ack ("Okay,", "Alright,"): the read-back
- * and the goodbye come after a tool call, when the gateway has often just
- * played a filler ("Okay.", "Alright."), and the caller would hear it twice.
+ * talks: contractions, "you", short sentences. None opens with a one-word
+ * ack ("Okay,", "Alright,"): the read-back and the goodbye come after a tool
+ * call, when the gateway has often just played a filler ("Okay.",
+ * "Alright."), and the caller would hear it twice.
  */
 
 import type { RequirementId } from '@towai/shared';
@@ -117,17 +117,25 @@ export const READ_BACK_QUESTION = 'Did I get all that right?';
 /**
  * The read-back, word for word. It is the caller's one chance to catch a
  * mishearing before the lead reaches the towing team, so it is not left to
- * the model to phrase: every saved detail, in a fixed order, a dictated
- * number digit by digit, ending in the question the backend waits for an
- * answer to. It says nothing twice, and does not spell out the number the
- * caller is ringing from once they have confirmed it: on real call 5176f4be
- * it ran 15 seconds and the caller hung up 12 seconds in.
+ * the model to phrase. Two short sentences and the question the backend
+ * waits for an answer to: the help and the vehicle and where it is, then the
+ * number to call back on. "A tow for the 2016 Honda Civic at 3114 Holloway
+ * Street. We'll call you back on this number. Did I get all that right?"
+ *
+ * Only what a dispatcher needs confirmed is said (`readBack` in
+ * next-action.ts picks it): not the caller's name, not whether it moves, not
+ * what is wrong with it. Those are saved and on the lead. Read out, they made
+ * a read-back of 15 seconds on real call 5176f4be, where the caller hung up
+ * 12 seconds in, and of 10 seconds on 42eea36e, where they hung up after 6:
+ * both leads went out unconfirmed. This one is some five or six seconds at
+ * the pace of those calls (24 to 26 words where there were 46). A number the
+ * caller dictated is still read digit by digit; the one they are ringing
+ * from, once they have said it is the best one, is "this number".
  */
 export function renderReadBack(lines: SummaryLine[]): string {
   const parts = readBackParts(lines);
   if (parts.length === 0) return READ_BACK_QUESTION;
-  const body = sayParts(parts);
-  return `Let me make sure I've got this right. ${body.charAt(0).toUpperCase()}${body.slice(1)}. ${READ_BACK_QUESTION}`;
+  return `${sayParts(parts)} ${READ_BACK_QUESTION}`;
 }
 
 /** Case, punctuation and spacing ignored, so that what was heard can be found in what was said. */
@@ -147,81 +155,64 @@ export function renderReadBackRest(lines: SummaryLine[], heard: string): string 
   const firstUnheard = parts.findIndex((part) => !heardPlain.includes(` ${plain(part.text)} `));
   if (firstUnheard === -1) return READ_BACK_QUESTION;
   if (firstUnheard === 0) return renderReadBack(lines);
-  return `As I was saying, ${sayParts(parts.slice(firstUnheard))}. ${READ_BACK_QUESTION}`;
+  // Where it is, picked up on its own: "it's at 3114 Holloway Street".
+  const rest = parts.slice(firstUnheard).map((part) => (part.kind === 'where' ? `it's ${part.text}` : lowerFirst(part.text)));
+  return `As I was saying, ${rest.join(', and ')}. ${READ_BACK_QUESTION}`;
 }
 
-/** One detail of the read-back. The name is said on its own ("Ali, you need a tow"); every other part is a clause. */
+/**
+ * One piece of the read-back, as it is matched against what the caller heard.
+ * `what`: the help and the vehicle ("a tow for the 2016 Honda Civic").
+ * `where`: where it is, and where it is going ("at 3114 Holloway Street").
+ * `callback`: the number ("we'll call you back on this number").
+ */
 interface ReadBackPart {
   text: string;
-  name?: true;
+  kind: 'what' | 'where' | 'callback';
+  /** How a `where` follows the `what` before it: a space, or a comma when it is only where the vehicle is going. */
+  after?: ' ' | ', ';
 }
 
+const upperFirst = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+const lowerFirst = (text: string) => `${text.charAt(0).toLowerCase()}${text.slice(1)}`;
+
 /**
- * The parts, joined as they are said: "Ali, you need a tow; the Hyundai
- * Sonata is at 3114 Holloway Street; it can't move; and we'll call you back
- * on …". Both renderings use this, so the parts matched against what the
- * caller heard are exactly the words they heard.
+ * The parts, as they are said: what and where in one sentence, the number in
+ * a second. Both renderings are made from the same parts, so the parts
+ * matched against what the caller heard are exactly the words they heard.
  */
 function sayParts(parts: ReadBackPart[]): string {
-  const clauses = parts.filter((part) => !part.name).map((part) => part.text);
-  const said = clauses.map((clause, i) => (i > 0 && i === clauses.length - 1 ? `and ${clause}` : clause)).join('; ');
-  const name = parts.find((part) => part.name)?.text;
-  return name ? (said ? `${name}, ${said}` : name) : said;
+  const sentences: string[] = [];
+  for (const part of parts) {
+    if (part.kind === 'where' && sentences.length > 0) sentences[sentences.length - 1] += `${part.after ?? ' '}${part.text}`;
+    else sentences.push(upperFirst(part.text));
+  }
+  return sentences.map((sentence) => `${sentence}.`).join(' ');
 }
-
-const SHOWN_ELSEWHERE = new Set([
-  ...['Name', 'Service', 'Location', 'Destination', 'Vehicle', 'Vehicle movable', 'Condition', 'Notes'],
-  ...['Callback number', 'Callback caller ID'],
-]);
-
-/**
- * A condition that says only that the vehicle does not move, with or without
- * its subject ("not moving", "it won't move", "the car's stuck"). On real
- * call 5176f4be the read-back said "it can't move; the problem is not
- * moving", in a read-back of 15 seconds that the caller hung up 12 seconds
- * into. "Stuck in a ditch" says more, and does not match.
- */
-const ONLY_SAYS_IT_CANNOT_MOVE =
-  /^(?:(?:it|(?:the |my )?(?:car|truck|vehicle))(?:s| is)? )?(?:not moving|(?:wont|will not|cant|cannot|can not|doesnt|does not) move|(?:isnt|is not) moving|stuck|immobile)$/;
-
-/** "Won’t move." as "wont move": case, apostrophe style and punctuation ignored. */
-const withoutApostrophes = (text: string) => plain(text.replace(/['’‘`]/g, ''));
 
 function readBackParts(lines: SummaryLine[]): ReadBackPart[] {
   const value = (label: string) => lines.find((line) => line.label === label)?.value;
   const parts: ReadBackPart[] = [];
-  const clause = (text: string | undefined) => {
-    if (text) parts.push({ text });
-  };
-
-  const name = value('Name');
-  if (name) parts.push({ text: name, name: true });
 
   const service = value('Service');
-  clause(service && `you need ${spokenService(service)}`);
-
-  // Where the vehicle is, said with what it is: "the Hyundai Sonata is at 3114 Holloway Street".
   const vehicle = value('Vehicle');
+  const year = value('Vehicle year');
   const location = value('Location');
   const destination = value('Destination');
   const going = destination ? `, going to ${destination}` : '';
-  if (location) {
-    clause(`the ${vehicle ? spokenVehicle(vehicle) : 'vehicle'} is ${placed(location)}${going}`);
-  } else {
-    if (vehicle) clause(`it's ${withArticle(spokenVehicle(vehicle))}`);
-    if (destination) clause(`it's going to ${destination}`);
-  }
 
-  const movable = value('Vehicle movable');
-  if (movable) clause(movable === 'no' ? "it can't move" : 'it can still move');
-
-  // Any other condition ("won't start", "blowout") is a detail of its own and is still read.
-  const condition = value('Condition');
-  const saidAlready = movable === 'no' && condition !== undefined && ONLY_SAYS_IT_CANNOT_MOVE.test(withoutApostrophes(condition));
-  if (condition && !saidAlready) clause(`the problem is ${spokenProblem(condition)}`);
-
-  for (const line of lines) {
-    if (!SHOWN_ELSEWHERE.has(line.label)) clause(`${line.label.toLowerCase()} ${line.value}`);
+  // What it is, said with the help it needs: "a tow for the 2016 Hyundai Sonata".
+  const help = service ? spokenService(service) : undefined;
+  const car = vehicle ? `the ${year ? `${year} ` : ''}${spokenVehicle(vehicle)}` : undefined;
+  const what = help && car ? `${help} for ${car}` : (help ?? car);
+  if (what) {
+    parts.push({ text: what, kind: 'what' });
+    if (location) parts.push({ text: `${placed(location)}${going}`, kind: 'where', after: ' ' });
+    else if (destination) parts.push({ text: `going to ${destination}`, kind: 'where', after: ', ' });
+  } else if (location) {
+    parts.push({ text: `the vehicle is ${placed(location)}${going}`, kind: 'what' });
+  } else if (destination) {
+    parts.push({ text: `the vehicle is going to ${destination}`, kind: 'what' });
   }
 
   // A number the caller dictated, or one they have not confirmed, is read
@@ -230,8 +221,8 @@ function readBackParts(lines: SummaryLine[]): ReadBackPart[] {
   // is not: on call 5176f4be its ten digits were read one turn after "Is this
   // the best number to reach you on?" "Yeah.".
   const callback = value('Callback number');
-  if (callback) clause(`we'll call you back on ${spokenDigits(callback)}`);
-  else if (value('Callback caller ID')) clause("we'll call you back on the number you're calling from");
+  if (callback) parts.push({ text: `we'll call you back on ${spokenDigits(callback)}`, kind: 'callback' });
+  else if (value('Callback caller ID')) parts.push({ text: "we'll call you back on this number", kind: 'callback' });
 
   return parts;
 }
@@ -242,7 +233,7 @@ function readBackParts(lines: SummaryLine[]): ReadBackPart[] {
 
 type ServiceKind = keyof typeof SERVICE_LABEL;
 
-/** Each kind of help as it follows "you need". Typed against `SERVICE_LABEL`, so a new kind of help needs its words here. */
+/** Each kind of help as it opens the read-back ("A tow for the Honda Civic ..."). Typed against `SERVICE_LABEL`, so a new kind of help needs its words here. */
 const SERVICE_SPOKEN: Record<ServiceKind, string> = {
   tow: 'a tow',
   jump_start: 'a jump start',
@@ -286,8 +277,8 @@ const SERVICE_SAID_AS: Record<string, ServiceKind> = {
 
 /**
  * "a tow" for "vehicle towing". Anything else is said as it was saved
- * ("you need roadside assistance"): a guess at a closer word could drop a
- * detail ("two flat tires" is not "a flat tire").
+ * ("roadside assistance for the Honda Civic"): a guess at a closer word
+ * could drop a detail ("two flat tires" is not "a flat tire").
  */
 function spokenService(service: string): string {
   const key = plain(service)
@@ -341,14 +332,4 @@ function placed(location: string): string {
   // A numbered road is a name: "on Highway 75", not "on the Highway 75".
   if (/^(?:highway|freeway|interstate|motorway|expressway|turnpike|route)\s+\d/i.test(location)) return `on ${location}`;
   return /^(?:highway|freeway|interstate|motorway|expressway|turnpike|shoulder|hard shoulder)\b/i.test(location) ? `on the ${location}` : `at ${location}`;
-}
-
-/** "a blowout" for "blowout" (the same call: "the problem is blowout"); anything not a plain countable problem is said as saved. */
-function spokenProblem(condition: string): string {
-  return /^(?:blowout|flat|flat tire|flat tyre|dead battery|puncture|accident|crash|breakdown|leak|oil leak|broken axle)$/i.test(condition.trim()) ? `a ${condition.trim()}` : condition;
-}
-
-/** "a Hyundai Sonata", "an SUV", "an old pickup". */
-function withArticle(words: string): string {
-  return /^(?:[aeio]|(?:SUV|RV|ATV|18|8|11)\b)/i.test(words) ? `an ${words}` : `a ${words}`;
 }

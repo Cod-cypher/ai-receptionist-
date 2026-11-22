@@ -15,7 +15,7 @@
  */
 
 import { TOOL } from '../../../realtime/realtime-tools';
-import { SCENARIOS, confirm, save, say, type Scenario } from './simulated-call';
+import { A_2016, SCENARIOS, confirm, save, say, type Scenario } from './simulated-call';
 
 const TOW = say("Hi, I need a tow. My car won't start.", { calls: save({ serviceType: 'tow', vehicleCondition: "won't start" }) });
 const AT_HOLLOWAY = say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) });
@@ -50,6 +50,7 @@ export const UH_HUH_OVER_REPLIES: Scenario = {
     say("I'm at 3114 Holloway Street.", { when: { at: 'when-quiet' }, calls: save({ location: '3114 Holloway Street' }) }),
     A_CIVIC,
     ALI,
+    A_2016,
     THIS_NUMBER,
     say('Okay.', { ms: 320, when: { at: 'over-reply', intoMs: { min: 800, max: 6_000 } } }),
     say("Yes, that's right.", { when: { at: 'when-quiet' }, calls: confirm }),
@@ -188,6 +189,7 @@ export const NOISE_AND_A_DROPPED_YES: Scenario = {
     say('(a truck going past)', { ms: 900, transcript: 'ノイズ', liveTranscript: null, when: { at: 'when-quiet', pauseMs: { min: 200, max: 900 } } }),
     A_CIVIC,
     ALI,
+    A_2016,
     say('Yep. Yep, this one is fine.', { transcript: 'This one is fine.', liveTranscript: 'Yep. Yep, this one is fine.', calls: save({ callerIdConfirmed: true }) }),
     say("Yes, that's right.", { calls: confirm }),
   ],

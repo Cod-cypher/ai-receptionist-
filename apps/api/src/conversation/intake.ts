@@ -21,6 +21,7 @@ import {
   CallEventType,
   ConversationState,
   REQUIREMENTS,
+  REQUIREMENTS_BY_ID,
   outstandingRequirements,
   validateSlots,
   type FaqTopic,
@@ -43,6 +44,7 @@ import { resolveFaq } from './faq-resolver';
 import { saysNoVehicle, writesNoVehicle } from './no-vehicle';
 import { refineLocation, type LocationStatus } from './location';
 import {
+  ASKED_ONCE,
   askKeys,
   confirmationOverdue,
   determineNextAction,
@@ -63,6 +65,8 @@ export type IntakeStatus = 'collecting' | 'awaiting_confirmation' | 'submitted' 
 export interface IntakeSnapshot {
   status: IntakeStatus;
   collected: SlotValues;
+  /** The vehicle's model year, when the caller has said it (`ConversationContext.vehicleYear`). */
+  vehicleYear?: string;
   /** Required details still missing or too vague, in the order they are needed. */
   missing: RequirementId[];
   locationStatus: LocationStatus;
@@ -96,6 +100,8 @@ export type IntakeOperation =
       slots: Partial<Record<SlotKey, unknown>>;
       /** True: the number they are calling from is right. False: they want another. */
       callerIdConfirmed?: boolean | null;
+      /** The vehicle's model year as the model sent it ("2016"). Not a slot: see `ConversationContext.vehicleYear`. */
+      vehicleYear?: string;
       /** Fields the model filled in rather than heard ("Ford" from "Mustang"). */
       inferred?: SlotKey[];
       /** Fields the model is not sure it heard correctly. */
@@ -221,6 +227,7 @@ export function describeIntake(
     ...(said ? { callerSaid: said } : {}),
     status,
     collected: { ...ctx.values },
+    ...(ctx.vehicleYear ? { vehicleYear: ctx.vehicleYear } : {}),
     missing: missingRequirements(ctx, plan),
     locationStatus: plan.location.status,
     phoneConfirmed: ctx.phoneConfirmed,
@@ -238,6 +245,18 @@ export function describeIntake(
   };
 }
 
+/** Asks and read-backs a question asked once can take the place of, within a turn (`issue`). */
+const DISPLACED = /^(?:ASK_(?!VEHICLE$|VEHICLE_DETAIL$|VEHICLE_YEAR$|LOCATION_DETAIL$)|CONFIRM_|AWAIT_)/;
+
+/** The detail each of those asks is for: one the caller has since given was put, and answered. */
+const ASKS_FOR: Readonly<Record<string, RequirementId>> = {
+  ASK_SERVICE_TYPE: 'serviceType',
+  ASK_LOCATION: 'location',
+  ASK_VEHICLE_CONDITION: 'vehicleCondition',
+  ASK_VEHICLE_MOVABLE: 'vehicleMovable',
+  ASK_CUSTOMER_NAME: 'customerName',
+};
+
 /**
  * Records that the model has been told to do `plan`: the question it is about
  * to ask, so the answer can be checked against it later.
@@ -249,7 +268,30 @@ function issue(before: ConversationContext, plan: NextActionPlan, turn: number):
     const earlier = asked[key];
     if (earlier?.turn !== turn) asked[key] = { count: (earlier?.count ?? 0) + 1, turn };
   }
-  const ctx: ConversationContext = { ...before, asked };
+  // A question asked once comes of what the caller has just said: a kind of
+  // vehicle is followed by its make and model, and a make and model given
+  // late by its year. If the turn opened with another question, still
+  // unanswered, that one was counted when the turn's first note was
+  // delivered, and the caller will now not hear it this turn: its count is
+  // taken back, or it would be "asked before" the first time it is put, and
+  // given up on one ask early. Not a question the caller has answered, and
+  // not the vehicle's own asks, which the wording of these reads.
+  let displaced = false;
+  if (ASKED_ONCE.includes(plan.action)) {
+    for (const [key, counted] of Object.entries(asked)) {
+      if (counted.turn !== turn || !DISPLACED.test(key)) continue;
+      const detail = ASKS_FOR[key];
+      if (detail && REQUIREMENTS_BY_ID[detail].isSatisfied(before.values)) continue;
+      displaced = true;
+      if (counted.count > 1) asked[key] = { count: counted.count - 1, turn: turn - 1 };
+      else delete asked[key];
+    }
+  }
+  // Nor is the caller waiting to say yes to it: a question about the number
+  // or the read-back that was put on this turn, and not heard, is not
+  // pending. Left pending, a "yes" to the year would confirm the number.
+  const unput = displaced && before.pendingConfirmation?.callerTurn === turn;
+  const ctx: ConversationContext = unput ? withoutConfirmationJudgment({ ...before, asked, pendingConfirmation: null }) : { ...before, asked };
 
   switch (plan.action) {
     case 'HANDLE_SAFETY':
@@ -441,47 +483,117 @@ export function previewLocation(
 /** A note that describes the caller, rather than passing on something they said. */
 const COMMENTARY = /^(?:the\s+)?(?:caller|customer|client|user|they|he|she)\b/i;
 
+/** A model year: four digits, 1900 to 2099. */
+const YEAR = /^(?:19|20)\d{2}$/;
+
+/**
+ * The year as the model sent it, as four digits: "2016", "a 2016", "'16".
+ * Undefined for anything else ("not sure", "unknown"): a caller who does not
+ * know the year is not asked again, and nothing is saved for it.
+ */
+export function asVehicleYear(raw: string | undefined): string | undefined {
+  const text = raw?.trim();
+  if (!text) return undefined;
+  const numbers = text.match(/\d+/g) ?? [];
+  if (numbers.length !== 1) return undefined;
+  const digits = numbers[0]!;
+  if (YEAR.test(digits)) return digits;
+  // "'16", "an '08": two digits, as people say a year. Up to '39 it is this century.
+  return digits.length === 2 && /(?:^|['‘’\s])\d{2}$|^\d{2}$/.test(text) ? `${Number(digits) < 40 ? '20' : '19'}${digits}` : undefined;
+}
+
+/**
+ * The year, taken out of where the model put it. Seen on a real call: asked
+ * for the model of the Honda, the caller said "it's twenty-twenty-two", and
+ * the lead went out as a Honda 2022. On another (61fb40a9) "Sonata 2016" was
+ * read back as "the Hyundai Sonata 2016". The make and model are kept without
+ * it; the year goes to the context (`vehicleYear`), from where the read-back
+ * and the lead's notes say it. Sent in its own field (`vehicleYear`), that
+ * one counts. A year sent as the model, with no model saved, is refused as
+ * the model: the vehicle is still asked about.
+ */
+function yearOfVehicle(
+  accepted: SlotValues,
+  ctx: ConversationContext,
+  sent: string | undefined,
+): { year: string | undefined; refused: Array<{ field: string; reason: string }> } {
+  const refused: Array<{ field: string; reason: string }> = [];
+  let year: string | undefined;
+
+  const bare = accepted.vehicleModel?.match(YEAR)?.[0];
+  if (bare) {
+    year = bare;
+    delete accepted.vehicleModel;
+    if (!ctx.values.vehicleModel && !ctx.values.vehicleType && !accepted.vehicleType) {
+      refused.push({
+        field: 'vehicleModel',
+        reason: `${bare} is the year, which has been saved as the year. The model is still needed: ask for it, or for what kind of vehicle it is (car, SUV, pickup).`,
+      });
+    }
+  }
+  // The year said with the make or the model: "Sonata 2016", "2016 Sonata", "2016 Hyundai".
+  for (const key of ['vehicleModel', 'vehicleMake'] as const) {
+    const withYear = accepted[key]?.match(/^(?:((?:19|20)\d{2})\s+(\S.*)|(.*\S)\s+((?:19|20)\d{2}))$/);
+    if (!withYear) continue;
+    year ??= withYear[1] ?? withYear[4]!;
+    accepted[key] = (withYear[2] ?? withYear[3])!.trim();
+  }
+  return { year: asVehicleYear(sent) ?? year, refused };
+}
+
+/**
+ * Words that answer a question and say nothing a driver needs: a yes, an
+ * okay, "they're safe", "that's it", "I don't know". Every part of the note
+ * must be one of these for the note to count as only an answer.
+ */
+const ONLY_AN_ANSWER = new RegExp(
+  '^(?:' +
+    [
+      // A yes, a no, an acknowledgement, thanks.
+      "ok(?:ay)?|yes|yeah|yep|yup|yea|no|nope|nah|right|sure|alright|all right|fine|good|great|cool|perfect|correct|exactly|of course",
+      "got it|i see|thanks|thank you|please|sorry|uh-?huh|mm+-?hm+|m+hm+|no problem|no worries|sounds good|will do",
+      // Everyone is all right: the answer to the safety question, which the lead's safety note already covers.
+      "(?:we|they|you|i|he|she|everyone|everybody|all of us|all of them|both of us)(?:'re|'s|'m| are| is| am)?(?: all| both)? (?:safe|okay|ok|fine|alright|all right|good|unhurt|not hurt|not injured|out of the (?:car|vehicle|truck|road|way)|off the road)(?: now)?",
+      "(?:no ?one|nobody)(?:'s| is| was| got)? (?:hurt|injured)|no injuries|no one else|safe(?: now)?|unhurt|not hurt",
+      // Nothing to add.
+      "that'?s (?:it|all|everything|about it)|that is (?:it|all|everything)|nothing else|nothing more|i think that'?s (?:it|all)",
+      // Not known.
+      "i don'?t know|i do not know|not sure|i'?m not sure|no idea",
+    ].join('|') +
+    ')$',
+  'i',
+);
+
+/**
+ * A note that only repeats the caller's answer to a question, with nothing
+ * in it for the driver. On a real call (42eea36e) the caller answered the
+ * safety check with "Yeah. Okay. And they're safe.", the model had no field
+ * for it, and it went out on the lead as the caller's note. A note with
+ * anything else in it ("we're okay, the car is in a parking garage, level
+ * 2") is kept whole.
+ */
+export function onlyAnAnswer(note: string): boolean {
+  const parts = note
+    .replace(/[‘’ʼ]/g, "'")
+    .split(/[.!?;,]+|\s+(?:and|but|so)\s+/i)
+    .map((part) => part.trim().replace(/^(?:(?:and|but|so|well|oh|um+|uh+)\b[\s,]*)+/i, '').trim())
+    .filter(Boolean);
+  return parts.length > 0 && parts.every((part) => ONLY_AN_ANSWER.test(part));
+}
+
 /**
  * Values that are well-formed but do not belong where the model put them.
  * They are taken out of `accepted` and returned with the reason, which goes
  * back to the model in the tool result.
  */
-function refuse(accepted: SlotValues, ctx: ConversationContext): Array<{ field: string; reason: string }> {
+function refuse(accepted: SlotValues): Array<{ field: string; reason: string }> {
   const refused: Array<{ field: string; reason: string }> = [];
-
-  // Seen on a real call: asked for the model of the Honda, the caller said
-  // "it's twenty-twenty-two", and the lead went out as a Honda 2022. The year
-  // is worth keeping; it is not the model.
-  const year = accepted.vehicleModel?.match(/^(?:19|20)\d{2}$/)?.[0];
-  // The year said with the model ("Sonata 2016", "2016 Sonata"): on another
-  // real call (61fb40a9) the read-back said "the Hyundai Sonata 2016". The
-  // model is kept, and the year noted, with nothing to ask again.
-  const withYear = year ? null : accepted.vehicleModel?.match(/^(?:((?:19|20)\d{2})\s+(\S.*)|(.*\S)\s+((?:19|20)\d{2}))$/);
-  if (withYear) {
-    const said = withYear[1] ?? withYear[4]!;
-    accepted.vehicleModel = (withYear[2] ?? withYear[3])!.trim();
-    const note = `Vehicle year: ${said}`;
-    const notes = accepted.additionalNotes ?? ctx.values.additionalNotes;
-    if (!notes?.includes(note)) accepted.additionalNotes = notes ? `${notes} ${note}.` : `${note}.`;
-  }
-  if (year) {
-    delete accepted.vehicleModel;
-    const note = `Vehicle year: ${year}`;
-    const notes = accepted.additionalNotes ?? ctx.values.additionalNotes;
-    if (!notes?.includes(note)) accepted.additionalNotes = notes ? `${notes} ${note}.` : `${note}.`;
-    refused.push({
-      field: 'vehicleModel',
-      reason: `${year} is the year, which has been noted. The model is still needed: ask for it, or for what kind of vehicle it is (car, SUV, pickup).`,
-    });
-  }
 
   // Seen on a real call: the notes were rewritten every turn with commentary
   // ("Caller feels they are being cut off"), and ended as "Caller confirmed
   // they are safe", which the lead's safety note already says.
   if (accepted.additionalNotes && COMMENTARY.test(accepted.additionalNotes)) {
     delete accepted.additionalNotes;
-    const noted = year ?? withYear?.[1] ?? withYear?.[4];
-    if (noted) accepted.additionalNotes = `Vehicle year: ${noted}.`;
     refused.push({
       field: 'additionalNotes',
       reason:
@@ -838,7 +950,8 @@ function run(
     case 'silence':
       return silence(ctx, config);
     case 'caller_speech':
-      return callerSpeech(ctx, op.text, config, turn, options.judgments);
+      // Without the gateway's count, the line being applied opens the next turn.
+      return callerSpeech(ctx, op.text, config, turn, options.judgments, options.callerTurn ?? ctx.turnCount + 1);
     case 'judgment':
       return foldJudgment(ctx, op.text, stamped(op.judgments, turn), turn, planOptions);
     case 'read_back_cut': {
@@ -984,12 +1097,17 @@ function update(
 ): Step {
   const { accepted, rejected } = validateSlots(op.slots, { defaultRegionPrefix: options.defaultRegionPrefix });
   const placeholders = dropPlaceholders(accepted);
+  // Dropped without a word to the model: told a detail was refused, it asks
+  // for it again, and there is nothing here to ask for. The trail says why.
+  const answerAsNote = accepted.additionalNotes && onlyAnAnswer(accepted.additionalNotes) ? accepted.additionalNotes : undefined;
+  if (answerAsNote) delete accepted.additionalNotes;
+  const vehicleYear = yearOfVehicle(accepted, ctx, op.vehicleYear);
   if (accepted.location) accepted.location = previewLocation(ctx, op, options.defaultRegionPrefix);
   // Before the help is looked at: a remark saved as the condition would stand behind a guessed kind of help.
   const remarks = remarkAsCondition(accepted);
   const guessed = [...remarks, ...unfoundedService(accepted, ctx, op, turn, options.callerSaid)];
   const service = problemAsService(accepted, ctx, options.judgments?.service);
-  const refused = [...placeholders, ...refuse(accepted, ctx), ...guessed, ...service.refused];
+  const refused = [...placeholders, ...vehicleYear.refused, ...refuse(accepted), ...guessed, ...service.refused];
   const movable = movableFromCondition(accepted, ctx);
   const towed = !movable && !op.unsure?.includes('vehicleMovable') && towFromMovability(accepted, ctx, turn);
   const inferred: SlotKey[] = [
@@ -1007,11 +1125,17 @@ function update(
   if (towed) sourceOf.serviceType = 'inferred: asked whether it can move or needs to be towed, the caller said it cannot move';
   for (const key of op.unsure ?? []) sourceOf[key] = 'not clearly heard';
   const effects = withSources(merged.effects, sourceOf);
+  if (answerAsNote) {
+    effects.push(log(CallEventType.FIELD_REJECTED, { field: 'additionalNotes', value: answerAsNote, reason: "only the caller's answer to a question, with nothing to pass on: not kept as a note" }));
+  }
   const rejectedOut: Array<{ field: string; reason: string }> = [
     ...rejected.map((r) => ({ field: r.key as string, reason: r.reason })),
     ...refused,
   ];
   let next = withJudgments(merged.context, options.judgments);
+  const year = withVehicleYear(next, vehicleYear.year, merged.changed.length === 0);
+  next = year.context;
+  effects.push(...year.effects);
 
   // Where each value came from. Re-sending a value the model was unsure of,
   // without flagging it again, means the caller has now confirmed it.
@@ -1058,6 +1182,7 @@ function update(
   // Nothing new: what the caller said was taken for a detail when it was not.
   const nothingNew =
     merged.changed.length === 0 &&
+    vehicleYear.year === undefined &&
     merged.ignored.length === 0 &&
     rejectedOut.length === 0 &&
     next.phoneConfirmed === ctx.phoneConfirmed &&
@@ -1068,7 +1193,8 @@ function update(
     context: next,
     effects,
     output: {
-      saved: Object.fromEntries(merged.changed.map((key) => [key, next.values[key]])),
+      // The year is named as saved whenever it was sent, also when the backend had it already: it was a detail.
+      saved: { ...Object.fromEntries(merged.changed.map((key) => [key, next.values[key]])), ...(vehicleYear.year ? { vehicleYear: next.vehicleYear } : {}) },
       ...(merged.ignored.length > 0
         ? { keptMoreSpecific: Object.fromEntries(merged.ignored.map((key) => [key, next.values[key]])) }
         : {}),
@@ -1077,6 +1203,45 @@ function update(
     },
     ended: false,
   };
+}
+
+/**
+ * Keeps the vehicle's year on the context. A year that changes what is saved
+ * makes a read-back already given stale, like any other detail, so the
+ * version of the details moves on (`bump`: unless the same update already
+ * moved it).
+ */
+function withVehicleYear(ctx: ConversationContext, year: string | undefined, bump: boolean, source?: string): { context: ConversationContext; effects: Effect[] } {
+  if (!year || year === ctx.vehicleYear) return { context: ctx, effects: [] };
+  const before = ctx.vehicleYear;
+  return {
+    context: { ...ctx, vehicleYear: year, ...(bump ? { fieldVersion: (ctx.fieldVersion ?? 0) + 1 } : {}) },
+    effects: [
+      before === undefined
+        ? log(CallEventType.FIELD_EXTRACTED, { field: 'vehicleYear', value: year, ...(source ? { source } : {}) })
+        : log(CallEventType.FIELD_CORRECTED, { field: 'vehicleYear', from: before, to: year, ...(source ? { source } : {}) }),
+    ],
+  };
+}
+
+/** Words that make a number in the same line part of an address, not a year. */
+const ON_A_ROAD = /\b(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|way|court|ct|highway|hwy|route|interstate|exit|mile|suite|unit|apt|apartment)\b\.?/i;
+
+/**
+ * The year, from the caller's own answer to "what year is it?". The model is
+ * asked to save it, and has been known to save nothing for an answer it has
+ * no habit of saving; the question is never asked twice, so a year it did
+ * not save would be lost. Only on the turn after the question was put, and
+ * only from a line with one number in it that is a year: "It's a 2016.",
+ * not "2016 or 2017", and not a line that names a road, where the number is
+ * a house number ("I'm at 2016 Holloway Street").
+ */
+function yearFromSpeech(ctx: ConversationContext, text: string, saidOn: number): { context: ConversationContext; effects: Effect[] } {
+  const asked = ctx.asked?.ASK_VEHICLE_YEAR;
+  if (ctx.vehicleYear || !asked || saidOn !== asked.turn + 1) return { context: ctx, effects: [] };
+  const numbers = text.match(/\d+/g) ?? [];
+  if (numbers.length !== 1 || !YEAR.test(numbers[0]!) || ON_A_ROAD.test(text)) return { context: ctx, effects: [] };
+  return withVehicleYear(ctx, numbers[0]!, true, `the caller's answer to the year question: "${text}"`);
 }
 
 /**
@@ -1195,14 +1360,15 @@ function silence(ctx: ConversationContext, config: FlowConfig): Step {
   };
 }
 
-function callerSpeech(ctx: ConversationContext, text: string, config: FlowConfig, turn: number, judgments?: CallJudgments): Step {
+function callerSpeech(ctx: ConversationContext, text: string, config: FlowConfig, turn: number, judgments?: CallJudgments, saidOn: number = turn): Step {
   let next: ConversationContext = withJudgments({ ...ctx, silenceStreak: 0, turnCount: ctx.turnCount + 1 }, stamped(judgments, turn));
   next = withAsked(next, askedAbout(text));
   next = { ...next, ...assessRisk(next, text) };
   const service = serviceFromSpeech(next);
   const movable = movableFromSpeech(service.context, text);
-  next = movable.context;
-  const effects = [log(CallEventType.CUSTOMER_SPEECH, { transcript: text }), ...service.effects, ...movable.effects];
+  const year = yearFromSpeech(movable.context, text, saidOn);
+  next = year.context;
+  const effects = [log(CallEventType.CUSTOMER_SPEECH, { transcript: text }), ...service.effects, ...movable.effects, ...year.effects];
 
   if (next.turnCount >= config.maxTurns) {
     const result = finishCall(next, 'Call ran long without completing intake.');

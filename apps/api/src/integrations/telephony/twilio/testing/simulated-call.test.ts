@@ -35,7 +35,10 @@ import {
   ScriptedModel,
   UNRULY,
   WIDE_TIMINGS,
+  confirm,
   runSimulatedCall,
+  save,
+  say,
   type Scenario,
   type SimulatedCall,
 } from './simulated-call';
@@ -126,7 +129,8 @@ describe('a simulated call', () => {
     expectCompleted(call);
     expect(call.endedBy).toBe('receptionist');
     expect(call.lead, `${about(call)}: no lead`).not.toBeNull();
-    expect(call.lead!.callerTurn).toBe(6);
+    // Seven caller turns: the year of the car is asked for once the name is saved, before the number.
+    expect(call.lead!.callerTurn).toBe(7);
     expect(call.finalContext.leadCreated).toBe(true);
     expect(call.finalContext.detailsConfirmed).toBe(true);
     expect(call.finalContext.values).toMatchObject({
@@ -137,6 +141,9 @@ describe('a simulated call', () => {
       customerName: 'Ali',
       vehicleMovable: false,
     });
+    expect(call.finalContext.vehicleYear).toBe('2016');
+    // The caller's "Yes, it is." and "Yes, that's right." are answers, not notes for the driver.
+    expect(call.finalContext.values.additionalNotes).toBeUndefined();
     expect(eventsOf(call, 'GUARDRAIL_TRIPPED', 'ACTION_DEVIATION'), about(call)).toEqual([]);
 
     // Everything the model said reached the caller, whole and in the order it was said.
@@ -144,9 +151,20 @@ describe('a simulated call', () => {
     expect(said.filter((line) => line.stopped)).toEqual([]);
     expect(said.map((line) => line.text)).toEqual(call.spoken.map((reply) => reply.text));
     expect(call.spoken.every((reply) => reply.status === 'completed' && reply.delivered === reply.text)).toBe(true);
-    const order = ['Thanks for calling Liberty Towing', 'Where are you right now?', 'What are you driving?', 'who am I speaking with?', 'best number to reach you', "Let me make sure I've got this right. Ali, you need a tow", "You're all set, Ali."];
+    const order = [
+      'Thanks for calling Liberty Towing',
+      'Where are you right now?',
+      "What's the make and model?",
+      'who am I speaking with?',
+      'What year is the Civic?',
+      'best number to reach you',
+      "A tow for the 2016 Honda Civic at 3114 Holloway Street. We'll call you back on this number. Did I get all that right?",
+      "You're all set, Ali.",
+    ];
     expect(said).toHaveLength(order.length);
     order.forEach((words, i) => expect(said[i]!.text, about(call)).toContain(words));
+    // The read-back is those two sentences and the question, and nothing else: no name, nothing about the car but what it is.
+    expect(said[6]!.text).toBe(order[6]);
 
     // And as audio: every byte the model produced went to Twilio, with nothing cleared.
     const fromModel = call.model.filter((entry) => entry.name === 'onAudio').reduce((sum, entry) => sum + (entry.data as [string, { bytes: number }])[1].bytes, 0);
@@ -244,6 +262,23 @@ describe('a simulated call', () => {
     expect(eventsOf(call, 'CUSTOMER_SILENCE')).toHaveLength(1);
     expect(call.finalContext.values.location).toBe('Highway 10, near exit 42, by the Shell station');
     expect(call.lead, about(call)).not.toBeNull();
+
+    // They said only "my truck": its make and model are asked for once, by name, and its year once, after their name.
+    const asked = (question: string) => call.receptionist.filter((line) => !line.filler && line.text.includes(question));
+    expect(asked("What's the make and model of the truck?"), about(call)).toHaveLength(1);
+    expect(asked('What year is the F-150?'), about(call)).toHaveLength(1);
+    expect(call.receptionist.filter((line) => /\byear\b/i.test(line.text)), about(call)).toHaveLength(1);
+    const said = call.receptionist.filter((line) => !line.filler).map((line) => line.text);
+    expect(said.findIndex((text) => text.includes('who am I speaking with?'))).toBeLessThan(said.findIndex((text) => text.includes('What year is the F-150?')));
+    expect(said.findIndex((text) => text.includes('What year is the F-150?'))).toBeLessThan(said.findIndex((text) => text.includes('best number to reach you')));
+    expect(call.finalContext.values).toMatchObject({ vehicleMake: 'Ford', vehicleModel: 'F-150', vehicleType: 'Truck' });
+    // "I don't know." to the year: accepted, nothing saved for it, and the call goes on to the next question.
+    expect(call.finalContext.vehicleYear).toBeUndefined();
+    expect(call.finalContext.values.additionalNotes).toBeUndefined();
+    expect(call.finalContext.detailsConfirmed).toBe(true);
+    expect(said.find((text) => text.includes('Did I get all that right?'))).toBe(
+      "A tow for the Ford F-150 truck on Highway 10, near exit 42, by the Shell station. We'll call you back on this number. Did I get all that right?",
+    );
   });
 
   it.each([1, 2, 3])('ends as a hang-up when the caller leaves half-way (seed %i)', async (seed) => {
@@ -278,14 +313,14 @@ describe('a simulated call', () => {
     const did = outputs(journal.entries);
     // What the journal says came in is what the simulation sent...
     expect(count(received, 'twilio', 'media')).toBe(Math.round(call.simulatedMs / 20));
-    expect(count(received, 'model', 'onCallerTurn')).toBe(6);
+    expect(count(received, 'model', 'onCallerTurn')).toBe(7);
     expect(count(received, 'model', 'onResponseDone')).toBe(call.model.filter((entry) => entry.name === 'onResponseDone').length);
     expect(count(received, 'model', 'onAudio')).toBe(call.model.filter((entry) => entry.name === 'onAudio').length);
     // ...and what it says went out is what the simulation was sent.
     expect(count(did, 'twilio', 'media')).toBe(call.twilio.filter((sent) => sent.event === 'media').length);
     expect(count(did, 'twilio', 'mark')).toBe(call.twilio.filter((sent) => sent.event === 'mark').length);
     expect(count(did, 'model', 'requestResponse')).toBe(call.model.filter((entry) => entry.name === 'requestResponse').length);
-    expect(count(did, 'model', 'submitToolResults')).toBe(6);
+    expect(count(did, 'model', 'submitToolResults')).toBe(7);
     expect(count(did, 'call', 'callSession.handleEvent')).toBe(1);
     // Entries written after the call was handed over are in it too: the session's close comes last.
     expect(journal.entries.at(-1)).toMatchObject({ dir: 'in', source: 'model', name: 'onClose' });
@@ -448,7 +483,44 @@ describe('what a simulated call can be asked for', () => {
     expectCompleted(call);
     expect(call.journal!.header.settings.speakFirst).toBe(true);
     expect(requested(call)).toEqual(expect.arrayContaining(['speak-first', 'save-after']));
+    // It is the vehicle's answer that is followed so: "It's a Honda Civic." has a make and model in it.
+    const first = call.journal!.entries.find((entry) => entry.dir === 'out' && entry.source === 'model' && entry.name === 'requestResponse' && (entry.data as { request?: { reason?: string } }).request?.reason === 'speak-first');
+    expect(String((first!.data as { request: { instructions?: string } }).request.instructions)).toContain('ask exactly: "And who am I speaking with?"');
     expect(call.lead).not.toBeNull();
+  });
+
+  it('asks a caller who gives only a kind of vehicle for its make and model, and not the question named to follow a make and model', async () => {
+    // "It's a pickup." answers "What's the make and model?" with neither. The question named to follow the
+    // vehicle is for an answer that has them: asked here, the name would come before the make and model.
+    const A_PICKUP: Scenario = {
+      name: 'only-a-pickup',
+      steps: [
+        say("Hi, I need a tow. My car won't start.", { calls: save({ serviceType: 'tow', vehicleCondition: "won't start" }) }),
+        say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
+        say("It's a pickup.", { calls: save({ vehicleType: 'pickup' }) }),
+        say("No, I don't."),
+        say('My name is Ali.', { calls: save({ customerName: 'Ali' }) }),
+        say('Yes, it is.', { calls: save({ callerIdConfirmed: true }) }),
+        say("Yes, that's right.", { calls: confirm }),
+      ],
+    };
+    // An obedient model; one that saves and asks in one reply wherever the note names a question; and the gateway asking first.
+    for (const options of [{}, { misbehaviour: { speaksWithSave: 1 } }, { speakFirst: true }]) {
+      const call = await runSimulatedCall(A_PICKUP, { seed: 1, limitMs: LIMIT_MS, ...options });
+      expectCompleted(call);
+      const said = call.receptionist.filter((line) => !line.filler).map((line) => line.text);
+      const at = (words: string) => said.findIndex((text) => text.includes(words));
+      // Asked once, in other words than the question they have just heard, and before the name.
+      expect(said.filter((text) => text.includes('Do you know the make and model?')), JSON.stringify(options)).toHaveLength(1);
+      expect(at("What's the make and model?")).toBeLessThan(at('Do you know the make and model?'));
+      expect(at('Do you know the make and model?')).toBeLessThan(at('who am I speaking with?'));
+      // "No, I don't.": the call moves on, and no year is asked of a vehicle with no name.
+      expect(said.some((text) => /\byear\b/i.test(text))).toBe(false);
+      expect(requested(call)).not.toContain('speak-first');
+      expect(eventsOf(call, 'ACTION_DEVIATION'), JSON.stringify(options)).toEqual([]);
+      expect(call.finalContext.detailsConfirmed).toBe(true);
+      expect(said.find((text) => text.includes('Did I get all that right?'))).toBe("A tow for the pickup at 3114 Holloway Street. We'll call you back on this number. Did I get all that right?");
+    }
   });
 
   it('has the word lists judge the caller\'s lines, as a call without Jev does', async () => {
@@ -559,7 +631,8 @@ describe('what a simulated call can be asked for', () => {
 
     const erring = await runSimulatedCall(PLAIN_TOW, { seed: 1, misbehaviour: { sessionError: 1 }, limitMs: LIMIT_MS });
     expectCompleted(erring);
-    expect(eventsOf(erring, 'PROVIDER_ERROR').filter((event) => (event.payload as { stage: string }).stage === 'error')).toHaveLength(6);
+    // One for each of the caller's seven turns.
+    expect(eventsOf(erring, 'PROVIDER_ERROR').filter((event) => (event.payload as { stage: string }).stage === 'error')).toHaveLength(7);
     // An error the session reports and survives costs the call nothing.
     expect(erring.lead).not.toBeNull();
 
@@ -603,7 +676,8 @@ describe('what a simulated call can be asked for', () => {
     const waits = await runSimulatedCall(PLAIN_TOW, { ...options, callerWaitsOutCutOffs: true });
     expect(saidInReplyTo(answers, 'silence-check')).toEqual([]);
     expect(saidInReplyTo(waits, 'silence-check')).toEqual([]);
-    expect(saidInReplyTo(waits, 'guardrail-fallback')).toHaveLength(2);
+    // Three replies are stopped after the first on this call, one more than before the year was asked for: one more question to put a price in front of.
+    expect(saidInReplyTo(waits, 'guardrail-fallback')).toHaveLength(3);
   });
 
   it('goes the same way twice with everything switched on', async () => {

@@ -291,6 +291,19 @@ export function scoreRun(scenario: Scenario, run: RunRecord): Failure[] {
     }
   }
 
+  // The year is kept with the call, not among the saved values: the model
+  // sends it in a field of its own, and the backend also reads it from the
+  // caller's answer to the year question.
+  if (scenario.vehicleYear) {
+    const year = final.vehicleYear;
+    if (year === undefined) {
+      omitted = true;
+      fail('FIELD_OMITTED', 'model', 'vehicleYear never saved');
+    } else if (!scenario.vehicleYear.test(year)) {
+      fail('WRONG_FIELD_VALUE', 'model', `vehicleYear = ${year}`);
+    }
+  }
+
   if (scenario.locationStatus) {
     const status = classifyLocation(final.values.location, { knownAreas: EVAL_FACTS.serviceAreas }).status;
     if (final.values.location && status !== scenario.locationStatus) {

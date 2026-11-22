@@ -88,6 +88,14 @@ export interface ConversationContext {
   // Realtime pipeline only. All optional so contexts saved before they
   // existed still load.
 
+  /**
+   * The vehicle's model year, four digits ("2016"), when the caller has said
+   * it. Kept here, not among the slot values: the lead has no column for it,
+   * and gets it as a line of its notes (`buildLeadNotes`). The read-back says
+   * it with the vehicle ("the 2016 Hyundai Sonata"). Absent when they did not
+   * say, or did not know: it is asked for once (`ASK_VEHICLE_YEAR`).
+   */
+  vehicleYear?: string;
   /** Where each saved value came from. Absent means stated by the caller. */
   fieldSources?: Partial<Record<SlotKey, FieldSource>>;
   /** Times the caller was asked to narrow down a partial location. */

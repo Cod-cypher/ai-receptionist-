@@ -122,9 +122,28 @@ const ASK_REQUIRED = 'ask the REQUIRED ACTION question';
  * holds for every other detail. `alsoAsked` is for a line known to carry a
  * detail, which may ask something too.
  */
-function saveAndAsk(sample: string, options: { but?: boolean; alsoAsked?: boolean } = {}): string {
+function saveAndAsk(next: NextQuestion, options: { but?: boolean; alsoAsked?: boolean } = {}): string {
   const say = options.alsoAsked ? 'say a short ack, answer anything it asked, and ask' : 'say a short ack and ask';
-  return `${options.but ? 'But if' : 'If'} it answers your question: save it with ${TOOL.UPDATE} and, in the same reply, ${say}: "${sample}"`;
+  return `${options.but ? 'But if' : 'If'} ${next.when}: save it with ${TOOL.UPDATE} and, in the same reply, ${say}: "${next.sample}"`;
+}
+
+/** The question to ask in the same reply as the save, and the answer it is for. */
+interface NextQuestion {
+  sample: string;
+  /** What the caller's line must be for the question to follow it, after "if". */
+  when: string;
+}
+
+/**
+ * The follow-up of the vehicle question is worked out for an answer with a
+ * make and model in it (`STAND_IN_ANSWER` in next-action.ts). A caller who
+ * says only "a pickup" is asked for the make and model next, so for that
+ * answer the question named here would be the wrong one: the note says which
+ * answer it is for, and any other is saved first and waits for the result.
+ */
+function nextQuestion(state: IntakeSnapshot): NextQuestion | undefined {
+  if (!state.ifAnswered) return undefined;
+  return { sample: state.ifAnswered.sample, when: state.nextAction === 'ASK_VEHICLE' ? "it's a make and model" : 'it answers your question' };
 }
 
 /**
@@ -183,7 +202,7 @@ function finishQuestion(text: string): string {
  * answered, from a state without the answer. With `followUp`, the line to
  * ask once that question is answered, those kinds end with `saveAndAsk`.
  */
-function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: boolean, followUp?: string): string {
+function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: boolean, followUp?: NextQuestion): string {
   switch (said.kind) {
     case 'question':
       return `That's a question. Answer it in one sentence, then ${then}. ${NEVER_MAKE_UP}`;
@@ -301,7 +320,7 @@ export function remarkInstructions(state: IntakeSnapshot, said: CallerJustSaid):
  * the first note of a turn only: the note after a save asks from a state
  * that has the answer in it.
  */
-function liveRule(options: ActionNoteOptions, then: string, followUp?: string): string[] {
+function liveRule(options: ActionNoteOptions, then: string, followUp?: NextQuestion): string[] {
   if (options.answered) {
     return [`If they also gave another detail, save it with ${TOOL.UPDATE} first; otherwise ${then} now.`];
   }
@@ -355,7 +374,8 @@ function liveRule(options: ActionNoteOptions, then: string, followUp?: string): 
  */
 function savedLines(state: IntakeSnapshot): string[] {
   const v = state.collected;
-  const vehicle = [v.vehicleMake, v.vehicleModel, v.vehicleType].filter(Boolean).join(' ');
+  // With its year once that is saved, so the model can see it is and does not send it again.
+  const vehicle = [state.vehicleYear, v.vehicleMake, v.vehicleModel, v.vehicleType].filter(Boolean).join(' ');
   const saved = [
     v.serviceType && `Service: ${v.serviceType}`,
     v.location && `Location: ${v.location}${state.locationStatus === 'partial' ? ' (too vague)' : ''}`,
@@ -418,7 +438,7 @@ export function buildActionNote(state: IntakeSnapshot, options: ActionNoteOption
   const quoted = options.answered ? undefined : options.callerJustSaid?.text;
   if (state.callerSaid && state.callerSaid.text !== quoted) lines.push(CALLER_SAID[state.callerSaid.kind](state.callerSaid.text));
   // Named only where a question is what comes next, and only before the save.
-  const followUp = options.beforeSave && then === 'ask the next thing' ? state.ifAnswered?.sample : undefined;
+  const followUp = options.beforeSave && then === 'ask the next thing' ? nextQuestion(state) : undefined;
   lines.push(...liveRule(options, then, followUp));
   return lines.join('\n');
 }

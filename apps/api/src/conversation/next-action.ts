@@ -4,10 +4,13 @@
  * The realtime model says this; it does not choose it. Each ask comes with a
  * line to say it with (`ASK_PHRASINGS`), so it sounds like a person rather
  * than a form. The order is the existing requirement order from
- * `REQUIREMENTS` (the business's intake order), with three additions only
+ * `REQUIREMENTS` (the business's intake order), with four additions only
  * code can judge reliably: safety advice comes first, a detail the model was
- * unsure it heard is checked straight away, and a location too vague to
- * dispatch to is narrowed down before anything else is asked.
+ * unsure it heard is checked straight away, a location too vague to
+ * dispatch to is narrowed down before anything else is asked, and a vehicle
+ * is asked about once more for what was not said of it: its make and model
+ * straight away when only its kind was given (`makeAndModelDue`), and its
+ * year last of all, before the callback number (`yearDue`).
  *
  * `doNotAsk` names every topic that must wait: everything already known and
  * everything lower in the order. It is what stops "I-95" being followed by
@@ -37,6 +40,8 @@ export type NextAction =
   | 'ASK_LOCATION'
   | 'ASK_LOCATION_DETAIL'
   | 'ASK_VEHICLE'
+  | 'ASK_VEHICLE_DETAIL'
+  | 'ASK_VEHICLE_YEAR'
   | 'ASK_VEHICLE_CONDITION'
   | 'ASK_VEHICLE_MOVABLE'
   | 'ASK_CUSTOMER_NAME'
@@ -78,7 +83,9 @@ export interface NextActionPlan {
   /**
    * What to ask next if the caller answers this ask. Only where the answer
    * cannot change what comes next: never for the service or the location,
-   * whose follow-up waits on a judgment of what was said.
+   * whose follow-up waits on a judgment of what was said, nor for the
+   * vehicle while its make and model or its year may still be asked, which
+   * depends on what they say.
    */
   ifAnswered?: FollowUp;
   /** What to ask, in plain words, then the line to say it with: `Say it like: "…"`. */
@@ -125,6 +132,21 @@ export const MAX_CLARIFICATIONS = 1;
  * turns; what does not happen is a fifth "were those details right?".
  */
 export const MAX_CONFIRMATION_WAITS = 4;
+
+/**
+ * The two things about the vehicle that are asked once and never again: the
+ * make and model of a vehicle the caller gave only the kind of ("a pickup"),
+ * and its year. Whatever the caller says to either, the call moves on: a
+ * tow can be sent to "a pickup", and plenty of people do not know the year.
+ *
+ * The make and model are asked for straight after the vehicle. The year
+ * waits until everything a lead needs is settled, the name included, and
+ * comes just before the callback number: asked straight after the vehicle,
+ * it put one more exchange before the name, and a call cut short there (a
+ * hang-up, a time or turn limit) left no lead. In 1,000 simulated calls that
+ * was 16 leads fewer.
+ */
+export const ASKED_ONCE: readonly NextAction[] = ['ASK_VEHICLE_DETAIL', 'ASK_VEHICLE_YEAR'];
 
 /** What an ask is counted under. A value to check is counted with the value, so a new value is a new check. */
 export function askKeys(plan: Pick<NextActionPlan, 'action' | 'clarify'>, values: SlotValues): string[] {
@@ -191,13 +213,14 @@ const CLOSE_ASK =
  *
  * Placeholders, filled by `askPhrasing`: {offer} the help offered ("a jump
  * start, or a tow"), {road} ("I-95"), {number} the emergency number ("911"),
- * {value} the value being checked, as it is said ("a Honda Civic").
+ * {value} the value being checked, as it is said ("a Honda Civic"),
+ * {vehicle} the vehicle as the caller would call it ("truck", "Civic").
  *
  * The `Topic` of each key. `questionsIn` (response-check) must find that
  * topic in every sample and no other, or a correct reply is called off-plan:
  * - service: ASK_SERVICE_TYPE, ASK_SERVICE_TYPE:problem, ASK_SERVICE_TYPE:offer, CLARIFY_FIELD:service
  * - location: ASK_LOCATION, ASK_LOCATION_DETAIL, ASK_LOCATION_DETAIL:highway, ASK_LOCATION_DETAIL:street, CLARIFY_FIELD:location
- * - vehicle: ASK_VEHICLE, CLARIFY_FIELD:vehicle
+ * - vehicle: ASK_VEHICLE, ASK_VEHICLE_DETAIL, ASK_VEHICLE_DETAIL:again, ASK_VEHICLE_YEAR, ASK_VEHICLE_YEAR:it, CLARIFY_FIELD:vehicle
  * - condition: ASK_VEHICLE_CONDITION (to a caller "what's wrong with it?" and
  *   "what's going on?" are one question, so `checkReplyAgainstAction` lets
  *   either stand for the other; `questionsIn` still tells them apart)
@@ -254,12 +277,26 @@ export const ASK_PHRASINGS: Record<string, readonly string[]> = {
     'Can you give me the nearest exit or a cross street?',
     'Any landmark near you, a gas station or a store?',
   ],
+  // The make and model are asked for by name. On a real call (42eea36e) the
+  // question was "What are you driving?", the caller said "a Civic", and
+  // neither the make nor the year was ever asked for.
   ASK_VEHICLE: [
-    'What are you driving?',
+    "What's the make and model?",
     'What kind of car is it, make and model if you know it?',
     'What sort of vehicle is it, just roughly?',
     'And one more thing: what are you driving, roughly?',
   ],
+  // They gave only the kind of vehicle. Asked once (`ASKED_ONCE`), so one
+  // sample each: in passing, before the vehicle was ever asked about ("my
+  // truck broke down"), or as their answer to the question above, which
+  // they have then just heard.
+  ASK_VEHICLE_DETAIL: ["What's the make and model of the {vehicle}?"],
+  'ASK_VEHICLE_DETAIL:again': ['Do you know the make and model?'],
+  // The year, asked once, after the name: the vehicle was named turns ago,
+  // so it is named again ("What year is the Civic?"). Only where the vehicle
+  // was the last thing asked about is "it" plain.
+  ASK_VEHICLE_YEAR: ['What year is the {vehicle}?'],
+  'ASK_VEHICLE_YEAR:it': ['And what year is it?'],
   // On two real calls (ba50602f and fe228d39, 13 November) the caller said
   // "You also didn't ask me what was wrong with the car". The second sample
   // names the usual answers, for a caller who did not know what was meant.
@@ -471,6 +508,71 @@ function offerOfHelp(ctx: ConversationContext): Ask | null {
   };
 }
 
+/** Words a kind of vehicle is made of, as callers say them: "semi truck", "old pickup", "box truck". */
+const KIND_WORD =
+  /^(?:car|truck|pick-?up|van|minivan|suv|sedan|coupe|hatchback|wagon|convertible|crossover|motorcycle|motorbike|bike|scooter|bus|trailer|camper|motorhome|rv|atv|utv|semi|tractor|box|flatbed|dump|tow|cargo|vehicle|18-wheeler|wheeler|small|big|little|old|new|heavy|work|company|rental)$/i;
+
+/**
+ * A kind of vehicle as it is said in a question: "semi truck", "pickup",
+ * "SUV". Anything saved as the kind that is not made of such words (a make
+ * the model put there, a colour) is not said back as one: it is "vehicle".
+ */
+function spokenKind(type: string | undefined): string {
+  const words = type?.trim().split(/\s+/).filter(Boolean) ?? [];
+  if (words.length === 0 || !words.every((word) => KIND_WORD.test(word))) return 'vehicle';
+  return words.map((word) => (/^(?:suv|rv|atv|utv)$/i.test(word) ? word.toUpperCase() : word.toLowerCase())).join(' ');
+}
+
+/** A question about the vehicle that is asked once (`ASKED_ONCE`). */
+interface AskedOnce {
+  action: 'ASK_VEHICLE_DETAIL' | 'ASK_VEHICLE_YEAR';
+  instruction: string;
+  line: string;
+  why: string;
+}
+
+/**
+ * The make and model of a vehicle saved only as a kind ("a pickup"): asked
+ * for once, straight after the vehicle. Due until the caller has spoken
+ * after it was put, and never again: "I don't know", an answer about
+ * something else, or no answer at all, and the call moves on. Null when it
+ * is not due.
+ */
+function makeAndModelDue(ctx: ConversationContext, turn: number | undefined): AskedOnce | null {
+  const { vehicleMake, vehicleModel, vehicleType } = ctx.values;
+  if ((vehicleMake && vehicleModel) || askedBefore(ctx, 'ASK_VEHICLE_DETAIL', turn) > 0) return null;
+  // Asked "what's the make and model?" already, and answered with the kind: other words for it.
+  const heardItAsked = ctx.asked?.ASK_VEHICLE !== undefined;
+  return {
+    action: 'ASK_VEHICLE_DETAIL',
+    instruction: `They've said what kind of vehicle it is ("${vehicleType}") but not its make and model. Ask for those once; if they don't know, that's fine.`,
+    line: askPhrasing(heardItAsked ? 'ASK_VEHICLE_DETAIL:again' : 'ASK_VEHICLE_DETAIL', 0, { vehicle: spokenKind(vehicleType) }),
+    why: `only the kind of vehicle is saved ("${vehicleType}"): the make and model are asked for once`,
+  };
+}
+
+/**
+ * The year of a vehicle whose make and model are saved, when the caller has
+ * not said it: asked once, by the same rule as the make and model. Not of a
+ * vehicle with no name to it. Looked at only once every detail before the
+ * callback number is settled (`decide`). Null when it is not due.
+ */
+function yearDue(ctx: ConversationContext, turn: number | undefined): AskedOnce | null {
+  const { vehicleMake, vehicleModel } = ctx.values;
+  if (!(vehicleMake && vehicleModel) || ctx.vehicleYear || askedBefore(ctx, 'ASK_VEHICLE_YEAR', turn) > 0) return null;
+  // The vehicle is what the caller has just been asked about: its own
+  // question on this turn, or its make and model on the turn before.
+  const vehicle = ctx.asked?.ASK_VEHICLE;
+  const detail = ctx.asked?.ASK_VEHICLE_DETAIL;
+  const justTalkedAbout = turn !== undefined && ((vehicle !== undefined && vehicle.turn === turn) || (detail !== undefined && turn - detail.turn <= 1));
+  return {
+    action: 'ASK_VEHICLE_YEAR',
+    instruction: "Ask what year the vehicle is, once. If they say it, save it in vehicleYear; if they don't know, that's fine.",
+    line: askPhrasing(justTalkedAbout ? 'ASK_VEHICLE_YEAR:it' : 'ASK_VEHICLE_YEAR', 0, { vehicle: vehicleModel }),
+    why: 'everything before the number is settled, and the make and model are saved without the year: asked once',
+  };
+}
+
 /** Which samples a question is said like, and what fills them. */
 interface Phrasing {
   key: string;
@@ -501,7 +603,7 @@ function askFor(id: Exclude<RequirementId, 'customerPhone'>, ctx: ConversationCo
     case 'location':
       return { instruction: 'Ask where they are.', key: 'ASK_LOCATION' };
     case 'vehicle':
-      return { instruction: "Ask what they're driving: make and model, or at least the type.", key: 'ASK_VEHICLE' };
+      return { instruction: 'Ask the make and model, or at least the kind.', key: 'ASK_VEHICLE' };
     case 'vehicleCondition':
       return { instruction: "Ask what's wrong with the vehicle: what happened to it, in their words.", key: 'ASK_VEHICLE_CONDITION' };
     case 'vehicleMovable':
@@ -544,15 +646,31 @@ function savedFacts(ctx: ConversationContext): string {
   return (Object.entries(ctx.values) as Array<[SlotKey, unknown]>)
     .filter(([key, value]) => value !== undefined && value !== null && value !== '' && key !== 'location')
     .map(([key, value]) => `${key}=${show(value)}${ctx.fieldSources?.[key] && ctx.fieldSources[key] !== 'stated' ? ` (${ctx.fieldSources[key]})` : ''}`)
+    .concat(ctx.vehicleYear ? [`vehicleYear=${ctx.vehicleYear}`] : [])
     .join(', ');
 }
 
+/** The saved details that are read back, by their label in `buildSummary`. */
+const READ_ALOUD: readonly string[] = ['Service', 'Location', 'Destination', 'Vehicle'];
+
+/**
+ * What is read back to the caller: only what a dispatcher needs confirmed
+ * before a truck goes out. The help, the vehicle (with its year when known),
+ * where it is, where it is going if they said, and the number to call. On a
+ * real call (42eea36e) every saved detail was read, the name and "it can't
+ * move; the problem is crashed" among them: ten seconds, and the caller hung
+ * up six seconds in, so the lead went out unconfirmed. Everything else is
+ * still saved and still on the lead (`buildSummary`, `buildLeadNotes`); it is
+ * only not said aloud.
+ */
 export function readBack(ctx: ConversationContext): SummaryLine[] {
-  const lines = buildSummary(ctx.values);
+  const lines = buildSummary(ctx.values).filter((line) => READ_ALOUD.includes(line.label));
+  const vehicle = lines.findIndex((line) => line.label === 'Vehicle');
+  if (ctx.vehicleYear && vehicle !== -1) lines.splice(vehicle, 0, { label: 'Vehicle year', value: ctx.vehicleYear });
   if (ctx.values.customerPhone) {
     // The number they are ringing from, which they have said yes to: its own
-    // label, so the read-back can say "the number you're calling from" rather
-    // than ten digits the caller never said. A number they dictated is read
+    // label, so the read-back can say "this number" rather than ten digits
+    // the caller never said. A number they dictated is read
     // back digit by digit, as that is the one that can have been misheard.
     const callerId = ctx.phoneConfirmed && ctx.fieldSources?.customerPhone === 'caller_id';
     lines.push({ label: callerId ? 'Callback caller ID' : 'Callback number', value: ctx.values.customerPhone });
@@ -566,10 +684,15 @@ export function readBack(ctx: ConversationContext): SummaryLine[] {
  * that would follow can be worked out. Only that plan's action, topic and
  * line are kept; nothing made from these values leaves `followUp`. Not the
  * service or the location: what follows those waits on a judgment of what
- * was said.
+ * was said. The vehicle's stand-in is a make and model: that is the answer
+ * the question asks for, and what follows it is known. A caller who gives
+ * only a kind ("a pickup") is asked for the make and model next instead, so
+ * the note names this follow-up for an answer with a make and model in it
+ * and for no other (`buildActionNote`), and the gateway's speak-first path
+ * takes only such an answer for one (`answersQuestion`).
  */
 const STAND_IN_ANSWER: Partial<Record<NextAction, SlotValues>> = {
-  ASK_VEHICLE: { vehicleType: 'vehicle' },
+  ASK_VEHICLE: { vehicleMake: 'make', vehicleModel: 'model' },
   ASK_VEHICLE_CONDITION: { vehicleCondition: 'answered' },
   ASK_VEHICLE_MOVABLE: { vehicleMovable: true },
   ASK_CUSTOMER_NAME: { customerName: 'caller' },
@@ -579,10 +702,15 @@ const STAND_IN_ANSWER: Partial<Record<NextAction, SlotValues>> = {
  * What may be asked in the same reply as a save. The read-back, the safety
  * advice and a location question are not: each is either said word for word
  * from a line only the note after the save carries, or depends on what was
- * just saved. Nor is "is this the best number?": on a real call (09ba2f2a)
- * the model, given that line to ask after the name, sent the name with the
- * number marked confirmed, as if the caller had already said yes. The backend
- * refused it; the question is asked after the save, as it was before.
+ * just saved. Nor are the vehicle's make and model, or its year
+ * (`ASKED_ONCE`): the first follows only an answer that was a kind of
+ * vehicle, and the year, named beforehand, would be asked of a caller who
+ * had just said it ("a 2016 Civic"). Nor is "is this the best number?": on a
+ * real call (09ba2f2a) the model, given that line to ask after the name,
+ * sent the name with the number marked confirmed, as if the caller had
+ * already said yes. The backend refused it; the question is asked after the
+ * save, as it was before. So nothing is named to follow the year either:
+ * what follows it is the number.
  */
 const FOLLOW_UP_ACTIONS: ReadonlySet<NextAction> = new Set<NextAction>([
   'ASK_VEHICLE',
@@ -610,6 +738,13 @@ function followUp(ctx: ConversationContext, plan: NextActionPlan, options: NextA
   const answer = STAND_IN_ANSWER[plan.action];
   if (!answer) return undefined;
   const turn = options.callerTurn;
+  // A question asked once was put on the turn before this one, and this
+  // question has not been put at all: what the caller is saying now answers
+  // that one. "If it answers your question, save it and ask ..." would have
+  // the model save the make and model and ask the question after this one.
+  const answeringAnother =
+    turn !== undefined && askedBefore(ctx, plan.action, turn) === 0 && ASKED_ONCE.some((once) => ctx.asked?.[once]?.turn === turn - 1);
+  if (answeringAnother) return undefined;
   const earlier = ctx.asked?.[plan.action];
   const asked =
     turn === undefined || earlier?.turn === turn ? ctx.asked : { ...(ctx.asked ?? {}), [plan.action]: { count: (earlier?.count ?? 0) + 1, turn } };
@@ -673,6 +808,9 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
         : [...new Set<Topic>([...later, ...known, 'destination'])].filter((t) => t !== topic);
     return { plan: { action, topic, ask, doNotAsk, location, because: [why, ...facts], settled: [...known], ...extra }, ...(sample ? { sample } : {}) };
   };
+
+  const askOnce = (once: AskedOnce): Decision =>
+    plan(once.action, 'vehicle', sayLine(once.instruction, once.line), once.why, { settled: [...known].filter((t) => t !== 'vehicle') }, once.line);
 
   if (ctx.state === ConversationState.ENDED) {
     return {
@@ -775,6 +913,10 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
       const why = `${requirement.id} missing${times > 0 ? `, asked ${times}/${MAX_ASKS} already` : ''}${offered ? '; what help they want is unclear, so the likeliest are offered' : ''}`;
       return plan(ASK_ACTION[requirement.id], TOPIC_OF_REQUIREMENT[requirement.id], ask, why, {}, line);
     }
+    // Asked about the vehicle, so the vehicle is not "settled" for this one
+    // question, though the requirement is met.
+    const makeAndModel = requirement.id === 'vehicle' ? makeAndModelDue(ctx, turn) : null;
+    if (makeAndModel) return askOnce(makeAndModel);
     if (requirement.id === 'location' && !locationSettled(ctx, location)) {
       const road = location.road;
       const where = road ? ` on ${road}` : '';
@@ -807,6 +949,11 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
       line,
     );
   }
+
+  // Everything a lead needs is saved or given up on, the name included: the
+  // year, if the caller has not said it, is the last thing before the number.
+  const year = yearDue(ctx, turn);
+  if (year) return askOnce(year);
 
   const numberAction = ctx.phoneNeedsCollection || !ctx.values.customerPhone ? 'ASK_CALLBACK_NUMBER' : 'CONFIRM_CALLBACK_NUMBER';
   // Asked three times with no answer: the number they called from stands, unconfirmed, and the lead says so.

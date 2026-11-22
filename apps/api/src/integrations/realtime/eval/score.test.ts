@@ -202,10 +202,37 @@ describe('OVERLONG_REPLY', () => {
   });
 
   it.each(['Did I get all that right?', 'Is that all correct?'])('leaves the read-back alone, ending "%s"', (question) => {
+    // The long case of the read-back as it is now: a destination, and a number read digit by digit.
     const readBack =
+      "A tow for the 2015 Ford F-150 pickup at 123 Main Street in Dallas, going to Joe's Garage on Elm Street. " +
+      `We'll call you back on eight one seven, four zero nine, eight four zero eight. ${question}`;
+    expect(readBack.split(/\s+/).length).toBeGreaterThan(OVERLONG_WORDS);
+    expect(overlong([readBack])).toEqual([]);
+    // And as it was until real call 42eea36e, which older pipelines still say something like.
+    const before =
       "Let me make sure I've got this right. Mike, you need a tow; the pickup truck is at 123 Main Street in Dallas; it can't move; " +
       `and we'll call you back on eight one seven, four zero nine, eight four zero eight. ${question}`;
-    expect(overlong([readBack])).toEqual([]);
+    expect(overlong([before])).toEqual([]);
+  });
+});
+
+describe('the year of the vehicle', () => {
+  const turns: TurnSketch[] = [{ caller: "It's a 2016 Honda Civic.", replies: ["Okay. What's wrong with it?"], saved: { vehicleMake: 'Honda', vehicleModel: 'Civic' } }];
+  const wanting = (year: string | undefined) => {
+    const run = runOf(turns);
+    return scoreRun({ ...scenarioOf(turns), vehicleYear: /2016/ }, { ...run, finalContext: { ...run.finalContext, ...(year ? { vehicleYear: year } : {}) } });
+  };
+
+  it('is scored from the call, where it is kept, and not from the saved values', () => {
+    expect(wanting('2016').filter((f) => f.category === 'FIELD_OMITTED' || f.category === 'WRONG_FIELD_VALUE')).toEqual([]);
+    expect(only(wanting(undefined), 'FIELD_OMITTED').map((f) => f.detail)).toEqual(['vehicleYear never saved']);
+    expect(only(wanting('2006'), 'WRONG_FIELD_VALUE').map((f) => f.detail)).toEqual(['vehicleYear = 2006']);
+  });
+
+  it('is asked of no scenario that does not have the caller say it', () => {
+    for (const scenario of SCENARIOS.filter((s) => s.vehicleYear)) {
+      expect(scenario.lines.some((line) => scenario.vehicleYear!.test(line)), scenario.name).toBe(true);
+    }
   });
 });
 

@@ -56,6 +56,9 @@ export function buildLeadNotes(ctx: ConversationContext): string | null {
     notes.push('Location is approximate: the caller could not give an exit, mile marker or landmark.');
   }
 
+  // The lead has no column for the year: this line is where the towing team reads it.
+  if (ctx.vehicleYear) notes.push(`Vehicle year: ${ctx.vehicleYear}.`);
+
   if (ctx.values.additionalNotes) notes.push(ctx.values.additionalNotes);
   return notes.length > 0 ? notes.join('\n') : null;
 }

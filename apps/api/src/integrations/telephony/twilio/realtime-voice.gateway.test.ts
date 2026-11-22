@@ -73,9 +73,16 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+/**
+ * The vehicle's make and model, and its year, are each asked for once. These
+ * calls are past both: a call made of saved values alone would otherwise be
+ * asked them first, whatever the test is about.
+ */
+const VEHICLE_ASKED = { ASK_VEHICLE_DETAIL: { count: 1, turn: 0 }, ASK_VEHICLE_YEAR: { count: 1, turn: 0 } };
+
 /** What the backend would return for a call holding `values`. */
 function backend(values: SlotValues, options: { phoneConfirmed?: boolean } = {}) {
-  const ctx = { ...initialContext({ customerPhone: '+18174098408', ...values }), phoneConfirmed: options.phoneConfirmed ?? false };
+  const ctx = { ...initialContext({ customerPhone: '+18174098408', ...values }), asked: VEHICLE_ASKED, phoneConfirmed: options.phoneConfirmed ?? false };
   const plan = determineNextAction(ctx, { emergencyNumber: '911' });
   return { output: { state: describeIntake(ctx, plan) }, ended: false, outcome: null, plan };
 }
@@ -505,7 +512,7 @@ describe('the backend decides what comes next', () => {
   /** The model asks `said` in the same breath as saving a detail; the backend's next step is `values`'s. Resolves to that state. */
   async function askedWhileSaving(said: string, values: SlotValues, hazard?: string, heardToTheEnd = true): Promise<IntakeSnapshot> {
     await greeted();
-    const ctx = { ...initialContext({ customerPhone: '+18174098408', ...values }), ...(hazard ? { safety: { hazard, issuedAtTurn: null } } : {}) };
+    const ctx = { ...initialContext({ customerPhone: '+18174098408', ...values }), asked: VEHICLE_ASKED, ...(hazard ? { safety: { hazard, issuedAtTurn: null } } : {}) };
     const plan = determineNextAction(ctx, { emergencyNumber: '911' });
     const state = describeIntake(ctx, plan);
     callSession.applyIntakeOperation.mockResolvedValueOnce({ output: { state }, ended: false, outcome: null, plan });
