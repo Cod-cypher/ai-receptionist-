@@ -426,8 +426,11 @@ describe('faults the fuzzer found', () => {
     });
     const entries = call.journal!.entries;
     const hungUp = entries.find((entry) => isIn(entry, 'twilio', 'stop'));
-    // The call still reaches the fault's path: a reply reported done after the hang-up.
-    expect(hungUp && entries.some((entry) => entry.seq > hungUp.seq && isIn(entry, 'model', 'onResponseDone'))).toBe(true);
+    // Whether this call still gets as far as a reply reported done after the
+    // hang-up depends on its timing, which every change to the gateway moves:
+    // the rule is asserted either way, and the gateway's own test of the same
+    // name holds the path itself.
+    reached(Boolean(hungUp && entries.some((entry) => entry.seq > hungUp.seq && isIn(entry, 'model', 'onResponseDone'))), 'no reply is reported done after the hang-up any more');
     expect(breaks(call, ['after-teardown'])).toBe('');
   });
 
@@ -627,6 +630,8 @@ describe.skipIf(process.env.CALL_FUZZ_MEASURE !== '1')('how much of a misbehavin
   const KINDS: Array<[string, Partial<typeof HARSH>, Partial<SimulationOptions>]> = [
     ['obedient', OBEDIENT, {}],
     ['misbehaving (UNRULY), as in the sweep', UNRULY, {}],
+    // A live call always has a judge: the rules at the least. Without one, a yes the model does not save is nobody's to take.
+    ['misbehaving, with the rules as judge, as on a live call', UNRULY, { judge: 'rules' }],
     ['misbehaving, and the caller waits out a cut-off reply', UNRULY, { callerWaitsOutCutOffs: true }],
     ['harsh: twice as unruly, and the session slow, erring and sometimes down', HARSH, {}],
     ['harsh, with the session itself kept up', { ...HARSH, sessionDrops: 0, neverStarts: 0, dropsInGoodbye: 0 }, {}],
@@ -637,9 +642,10 @@ describe.skipIf(process.env.CALL_FUZZ_MEASURE !== '1')('how much of a misbehavin
   it('counts leads, confirmed leads and leads with every detail right, by what the model does wrong', async () => {
     const seeds = 60;
     const rows: string[] = [];
-    const expected = new Map<string, Record<string, unknown>>();
-    for (const scenario of CALLERS) expected.set(scenario, (await runSimulatedCall(scenarioNamed(scenario), { seed: 1 })).finalContext.values as Record<string, unknown>);
     for (const [name, misbehaviour, extra] of KINDS) {
+      // What an obedient model leaves saved for the same caller, under the same settings: a judge words some details its own way.
+      const expected = new Map<string, Record<string, unknown>>();
+      for (const scenario of CALLERS) expected.set(scenario, (await runSimulatedCall(scenarioNamed(scenario), { seed: 1, ...extra })).finalContext.values as Record<string, unknown>);
       let calls = 0;
       let leads = 0;
       let confirmed = 0;

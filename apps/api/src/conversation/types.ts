@@ -142,6 +142,12 @@ export interface PendingConfirmation {
   cutAfter?: string;
   /** The caller turn on which the model was told to finish a cut read-back. It is told on that turn only. */
   resumeTurn?: number;
+  /**
+   * The caller turn on which they said something in the read-back was wrong,
+   * with no detail changed since (a change makes this read-back stale, and a
+   * new one is put). A yes that follows is not a yes to these details.
+   */
+  correctedTurn?: number;
 }
 
 export function initialContext(seed?: Partial<SlotValues>): ConversationContext {

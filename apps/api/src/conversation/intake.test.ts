@@ -1311,6 +1311,47 @@ describe('the backend acts on a clear yes the model did not save', () => {
     expect(result.plan.action).toBe('CLOSE');
   });
 
+  describe('after the caller has said something in the read-back is wrong', () => {
+    // The simulated call: "No, wait, it's a Honda Accord, not a Civic." over
+    // the read-back, the model said "Alright." and saved nothing, and the
+    // caller's next "Yes, that's right." completed the request: a confirmed
+    // lead for a Civic.
+    const CORRECTION = "No, wait, it's a Honda Accord, not a Civic.";
+    const corrected = () => judged(readBackIssued(), CORRECTION, said(CORRECTION, 0.05, 0.9), 3);
+
+    it('does not take a yes while nothing has been changed: the details are read back again first', () => {
+      expect(corrected().context.pendingConfirmation).toEqual(expect.objectContaining({ kind: 'details', correctedTurn: 3 }));
+
+      const yes = judged(corrected().context, "Yes, that's right.", said("Yes, that's right.", 0.9, 0.05), 4);
+      expect(yes.ended).toBe(false);
+      expect(yes.context.detailsConfirmed).toBeFalsy();
+      expect(yes.effects.some((e) => e.type === 'CREATE_LEAD')).toBe(false);
+      expect(payloads(yes.effects, CallEventType.CONFIRMATION_REJECTED)).toEqual([expect.objectContaining({ kind: 'details', judged: "Yes, that's right." })]);
+      expect(yes.plan.action).toBe('CONFIRM_DETAILS');
+
+      // Read back again on that turn: a yes on the turn after is a yes to what they have just heard.
+      const again = applyIntake(yes.context, { kind: 'state' }, CONFIG, { callerTurn: 4 }).context;
+      const done = judged(again, 'Yes.', said('Yes.', 0.95, 0.03), 5);
+      expect(done.ended).toBe(true);
+      expect(done.context.detailsConfirmed).toBe(true);
+    });
+
+    it('refuses the model\'s own report of that yes the same way', () => {
+      const reported = applyIntake(corrected().context, { kind: 'complete', callerConfirmed: true }, CONFIG, { callerTurn: 4 });
+      expect(reported.ended).toBe(false);
+      expect(reported.output).toEqual(expect.objectContaining({ success: false, needsConfirmation: true, reason: expect.stringContaining('Read the details back again') }));
+      expect(reported.plan.action).toBe('CONFIRM_DETAILS');
+    });
+
+    it('takes the yes once the correction is saved and the new details have been read back', () => {
+      const saved = run(corrected().context, [{ kind: 'update', slots: { vehicleModel: 'Accord' } }, 3]).context;
+      expect(saved.pendingConfirmation?.correctedTurn).toBeUndefined();
+      const done = judged(saved, 'Yes.', said('Yes.', 0.95, 0.03), 4);
+      expect(done.ended).toBe(true);
+      expect(done.context.values.vehicleModel).toBe('Accord');
+    });
+  });
+
   it('does not complete on the turn the read-back was put, on a stale read-back, or one the caller cut short', () => {
     expect(judged(readBackIssued(), 'Yes.', said('Yes.', 0.95, 0.03), 2).ended).toBe(false);
 

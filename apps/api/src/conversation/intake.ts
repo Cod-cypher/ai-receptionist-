@@ -517,8 +517,44 @@ function withJudgments(ctx: ConversationContext, judgments: CallJudgments | unde
   if (reply && move && move.text === reply.text) {
     next = { ...next, judgments: { ...next.judgments, move: { ...move, answered: Math.max(move.answered ?? 0, reply.answered) } } };
   }
+  // The caller said something in the read-back was wrong. Only the latest
+  // judgment of a line is kept, so the next line's would be all that is left
+  // of this one: it is noted on the read-back itself (confirmedAfterCorrection).
+  const corrected = judgments.confirmation;
+  const pending = next.pendingConfirmation;
+  if (
+    corrected &&
+    corrected.corrects >= CORRECTION_FLOOR &&
+    pending?.kind === 'details' &&
+    pending.correctedTurn === undefined &&
+    pending.fieldVersion === (next.fieldVersion ?? 0) &&
+    corrected.callerTurn > pending.callerTurn
+  ) {
+    next = { ...next, pendingConfirmation: { ...pending, correctedTurn: corrected.callerTurn } };
+  }
   const topic = (said ?? next.judgments?.move)?.topic;
   return topic === 'eta' || topic === 'price' ? withAsked(next, [topic]) : next;
+}
+
+/**
+ * A yes to a read-back the caller has corrected, with no detail changed
+ * since, is not a yes to the details as they stand. On a simulated call the
+ * caller cut the read-back short with "No, wait, it's a Honda Accord, not a
+ * Civic.", the model said "Alright." and saved nothing, and their next
+ * "yes" completed the request: a confirmed lead for a Civic. The yes is not
+ * taken, and the details are read back once more, so that what they are
+ * saying yes to is what they have just heard. Null when no correction is
+ * outstanding.
+ */
+function confirmedAfterCorrection(ctx: ConversationContext, said?: string): { context: ConversationContext; effect: Effect; reason: string } | null {
+  const pending = ctx.pendingConfirmation;
+  if (pending?.kind !== 'details' || pending.correctedTurn === undefined) return null;
+  const reason = `The caller said something in the details was wrong on turn ${pending.correctedTurn}, and nothing has been changed since. Read the details back again, then wait for a clear yes.`;
+  return {
+    context: withoutConfirmationJudgment({ ...ctx, pendingConfirmation: null }),
+    effect: log(CallEventType.CONFIRMATION_REJECTED, { kind: 'details', reason, ...(said ? { judged: said } : {}) }),
+    reason,
+  };
 }
 
 /** A complaint, question or check of the line the judge is sure of: the receptionist owes it an answer. */
@@ -901,6 +937,8 @@ function confirmedByJudge(step: Step, turn: number, planOptions: NextActionOptio
   const heardInFull = pending.cutAfter === undefined || (pending.resumeTurn !== undefined && turn > pending.resumeTurn);
   const plan = determineNextAction(ctx, planOptions).action;
   if (!current || !heardInFull || (plan !== 'CONFIRM_DETAILS' && plan !== 'AWAIT_CONFIRMATION')) return null;
+  const again = confirmedAfterCorrection(ctx, judged.text);
+  if (again) return { ...step, context: again.context, effects: [...step.effects, again.effect] };
   const done = finishCall({ ...ctx, detailsConfirmed: true });
   return { ...done, effects: [...step.effects, log(CallEventType.CONFIRMATION_JUDGED, evidence), ...done.effects] };
 }
@@ -1101,6 +1139,8 @@ function complete(ctx: ConversationContext, callerConfirmed: boolean, turn: numb
   const current = pending?.kind === 'details' && pending.fieldVersion === (ctx.fieldVersion ?? 0);
   const judged = current ? latestConfirmation(ctx, turn) : null;
   if (callerConfirmed && current && turn > pending!.callerTurn && (!judged || isConfirmation(judged))) {
+    const again = confirmedAfterCorrection(ctx);
+    if (again) return { context: again.context, effects: [again.effect], output: { success: false, needsConfirmation: true, reason: again.reason }, ended: false };
     return finishCall({ ...ctx, detailsConfirmed: true });
   }
 

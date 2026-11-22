@@ -293,6 +293,15 @@ const MAY_BE_AN_ANSWER: readonly CallerWordsKind[] = ['detail', 'backchannel', '
  * for one answer would cross.
  */
 const ONLY_THE_MODEL_SAVES = /^(?:ASK_|CLARIFY_FIELD$)/;
+/**
+ * The same, for a turn whose words never came: the transcriber failed, and no
+ * live transcriber had them. There is nothing for the judge to read, so a yes
+ * to the number or to the read-back is the model's alone to take as well. On
+ * a simulated call the caller answered the read-back "Yes, that's right.",
+ * its transcription failed, the model said "Got it." and saved nothing: they
+ * heard nothing more until "Still there?", and the lead went out unconfirmed.
+ */
+const NOBODY_ELSE_SAVES = /^(?:ASK_|CLARIFY_FIELD$|CONFIRM_CALLBACK_NUMBER$|AWAIT_CONFIRMATION$)/;
 
 /** A tool result without the call state, which the note sent with it already carries. */
 function withoutState(result: { callId: string; output: unknown }): { callId: string; output: unknown } {
@@ -642,6 +651,8 @@ class RealtimeCallSession {
   redirectedThisTurn = false;
   /** The caller turn on which a reply that was only an ack was followed up, so it is once per turn. */
   ackFollowedTurn = 0;
+  /** The reply to a turn that was an ack and nothing else, left unfollowed because the turn's words were not known yet. */
+  ackUnfollowed: { turn: number; responseId: string } | null = null;
 
   /**
    * Who is speaking, kept by its machine (kernel/floor): whether OpenAI hears
@@ -2733,20 +2744,35 @@ export class RealtimeVoiceGateway {
     if (session.closed || isEnding(session.reply) || session.ackFollowedTurn === session.callerTurn) return false;
     if (session.responseReasons.get(responseId) !== 'caller-turn') return false;
     const pinned = session.pinned;
-    if (!pinned || pinned.turn !== session.callerTurn || !ONLY_THE_MODEL_SAVES.test(pinned.state.nextAction)) return false;
+    if (!pinned || pinned.turn !== session.callerTurn) return false;
+    // Their words are known to be missing: nobody but the model heard the answer.
+    const key = session.turnKey;
+    const wordless = Boolean(key) && !isOverlap(session.floor, key!) && callerWords(session.transcript, key!) === null && !session.liveText.get(key!)?.trim();
+    // Still on their way: the plan is judged once they are here, or known to be missing.
+    const awaited = Boolean(key) && !isOverlap(session.floor, key!) && callerWords(session.transcript, key!) === undefined && !session.liveText.get(key!)?.trim();
+    // Nor is a detail the judge's to take: said to the read-back or to the number
+    // question, it puts something right ("No, wait, it's a Honda Accord, not a
+    // Civic."), and only the model can save that. A yes is still the judge's.
+    const corrects = !wordless && !awaited && this.turnWords(session)?.kind === 'detail';
+    if (!(wordless || awaited || corrects ? NOBODY_ELSE_SAVES : ONLY_THE_MODEL_SAVES).test(pinned.state.nextAction)) return false;
     // The caller is talking again, has asked for a moment, or something else is about to answer the turn.
     if (isHolding(session.floor) || isCallerSpeaking(session.floor) || isPatient(session.transcript) || heldForWords(session.reply) || isReplanning(session.reply) || overlapsWaiting(session.floor)) return false;
     const said = saidBy(session.playback, responseId);
     if (!said || said.includes('?') || said.split(/\s+/).length > BARE_ACK_MAX_WORDS) return false;
     const words = this.turnWords(session);
-    if (!words || !MAY_BE_AN_ANSWER.includes(words.kind)) return false;
+    if (!wordless && !words) {
+      // If they turn out to be missing, this is looked at again (wordsArrived).
+      if (awaited) session.ackUnfollowed = { turn: session.callerTurn, responseId };
+      return false;
+    }
+    if (words && !MAY_BE_AN_ANSWER.includes(words.kind)) return false;
 
     session.ackFollowedTurn = session.callerTurn;
     this.logger.warn(`Call ${session.callId}: the reply was only "${said}", with nothing saved or asked; asking for the rest`);
     const options: ActionNoteOptions = { ...pinned.options, alreadySaid: said };
     this.note(session, 'state', buildActionNote(pinned.state, options), { pinned: true, action: pinned.state.nextAction });
     session.pinned = { ...pinned, options };
-    session.acking = { said: words.text, kind: words.kind };
+    session.acking = words ? { said: words.text, kind: words.kind } : null;
     try {
       this.toReply(session, { type: 'ask', kind: 'afterAck' });
     } finally {
@@ -3271,6 +3297,9 @@ export class RealtimeVoiceGateway {
     const deferred = isOverlap(session.floor, key);
     if (deferred) this.answerDeferred(session);
     if (text && turn !== undefined && turn === session.callerTurn) this.wordsKnown(session, text, deferred);
+    // No words came of the turn, and the reply to it was an ack that waited for them: nothing else will follow it.
+    const unfollowed = session.ackUnfollowed;
+    if (!text && unfollowed && turn === unfollowed.turn && turn === session.callerTurn && !isResponding(session.reply) && !isOwed(session.reply)) this.followBareAck(session, unfollowed.responseId);
   }
 
   /** The session's transcriber has answered for a caller line: its words, or null when it could make none out. */

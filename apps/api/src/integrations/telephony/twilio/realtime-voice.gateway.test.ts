@@ -2237,6 +2237,25 @@ describe('a save made in silence', () => {
 
     expect(fillers.next).not.toHaveBeenCalled();
   });
+
+  it('begins no ending on a call that is already over, when a save reported after the hang-up ends it', async () => {
+    // Found by the fuzzer: the closing note was pinned on a closed session and
+    // the 20-second end timer armed, to go off after the call.
+    await greeted();
+    await callerTurn('c1', MIKE);
+    socket.fromTwilio({ event: 'stop', streamSid: 'MZ1' });
+    const notes = model.addNote.mock.calls.length;
+    const requests = model.requestResponse.mock.calls.length;
+    callSession.applyIntakeOperation.mockResolvedValueOnce({ output: { callEnded: true }, ended: true, outcome: 'lead_created', plan: null });
+    model.callTools(SAVE);
+    await settle();
+
+    // The save still went to the backend behind the hang-up: this is the path.
+    expect(callSession.applyIntakeOperation.mock.calls.some(([, , op]) => (op as { kind: string }).kind === 'update')).toBe(true);
+    expect(model.addNote.mock.calls.length).toBe(notes);
+    expect(model.requestResponse.mock.calls.length).toBe(requests);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
 
 describe('a reply that was only an ack', () => {
@@ -2295,6 +2314,69 @@ describe('a reply that was only an ack', () => {
     expect(stateOf(ALL).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
     await answered('Yes.', 'Got it.', ALL);
     expect(asked('after-ack')).toEqual([]);
+  });
+
+  it('is followed up when what they said to the number question was a detail: only the model can save that', async () => {
+    // On a simulated call "No, wait, it's a Honda Accord, not a Civic." was
+    // answered "Alright.", nothing was saved, and the caller's next yes
+    // confirmed a lead for a Civic.
+    expect(stateOf(ALL).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+    await answered("No, wait, it's a Honda Accord, not a Civic.", 'Alright.', ALL);
+    expect(asked('after-ack')).toHaveLength(1);
+    expect(model.lastNote()).toContain('You ALREADY SAID: "Alright."');
+  });
+
+  describe('to a turn whose words never came', () => {
+    // On a simulated call the caller answered the read-back "Yes, that's
+    // right.", the transcription of it failed, and the model said "Got it."
+    // and saved nothing. Nobody else had heard the answer: they heard nothing
+    // more until "Still there?", and the lead went out unconfirmed.
+    it('is followed up once the transcriber has failed, when the ack came first', async () => {
+      await answered(null, 'Okay.');
+      expect(asked('after-ack')).toEqual([]);
+
+      model.callbacks.onCallerTranscript('c1', null);
+      await settle();
+      expect(asked('after-ack')).toHaveLength(1);
+      expect(asked('after-ack')[0]).not.toHaveProperty('toolChoice');
+      expect(model.lastNote()).toContain('You ALREADY SAID: "Okay."');
+    });
+
+    it('is followed up at once, when the transcriber had failed already', async () => {
+      await greeted();
+      await callerTurn('c1', MIKE);
+      model.callbacks.onCallerTranscript('c1', null);
+      await settle();
+      model.say('a1', 'Okay.');
+      socket.play();
+      await settle();
+
+      expect(asked('after-ack')).toHaveLength(1);
+    });
+
+    it('is followed up for a yes to the callback number too: there are no words for the judge to take it from', async () => {
+      await answered(null, 'Got it.', ALL);
+      model.callbacks.onCallerTranscript('c1', null);
+      await settle();
+      expect(asked('after-ack')).toHaveLength(1);
+    });
+
+    it('is followed up once, and not when the reply asked something', async () => {
+      await answered(null, 'Okay.');
+      model.callbacks.onCallerTranscript('c1', null);
+      await settle();
+      model.say('a2', 'Alright.');
+      socket.play();
+      await settle();
+      expect(asked('after-ack')).toHaveLength(1);
+    });
+
+    it('is left alone when the reply to it asked something', async () => {
+      await answered(null, 'Okay. Where on I-95 are you?');
+      model.callbacks.onCallerTranscript('c1', null);
+      await settle();
+      expect(asked('after-ack')).toEqual([]);
+    });
   });
 });
 

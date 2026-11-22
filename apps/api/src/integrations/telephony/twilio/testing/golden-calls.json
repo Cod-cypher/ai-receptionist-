@@ -76,8 +76,8 @@
     "entries": 7126
   },
   "correction-over-read-back | misbehaving | usual | seed 2": {
-    "sha": "4a8ef58654f931e7d355d5142555dec1c3dfe49976c5d27aec89b0e477bf089d",
-    "entries": 8641
+    "sha": "548f6a60e01e6b132356099a47d3669fa38871863cc37cd95601ebc387eeeac0",
+    "entries": 8232
   },
   "correction-over-read-back | misbehaving | usual | seed 3": {
     "sha": "66e12f6547d3fa4c019269fc3914ca7a4f9ab01395143d180fb5e26e9d58f06c",
@@ -132,8 +132,8 @@
     "entries": 9279
   },
   "hesitant-caller | misbehaving | wide | seed 1": {
-    "sha": "87bfd60ccd089b5494328b52482e3875b29b5de2954ed244ad80a9f4563182d9",
-    "entries": 9152
+    "sha": "4e5ad88704da9681896781c41b5a70e9747d59c529aeb036828fd0ef5f476f96",
+    "entries": 10024
   },
   "hesitant-caller | misbehaving | wide | seed 2": {
     "sha": "200d3a3737c374ce6dc1c227d23d19999712e87eff96fa1ab25ff8fccd6d3735",
