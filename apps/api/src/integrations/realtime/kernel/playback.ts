@@ -83,7 +83,7 @@
  * and emptied by `audio.keep` and `audio.forget`; `staleResponses`, which
  * belongs to the replies (the ledger is told of each addition by
  * `response.dropped`); and the hold. Whether playback is held back for the
- * caller's speech (the gateway's `hold.paused && !hold.resumed`) is kept here
+ * caller's speech (the floor machine's hold, paused and not yet resumed) is kept here
  * as `paused`, from the `pause`, `resume` and `stop` the ledger is sent.
  *
  * The events, and where each is sent from:
@@ -106,10 +106,10 @@
  *                      reports the dropped marks from inside the `clear` (the
  *                      eval's and the simulator's do; Twilio's come later)
  *                      has them counted as heard.
- *   resume             endHold, when what the caller said was brief.
+ *   resume             the floor's `playback.resume`, when what the caller said was brief.
  *   stop               stopSpeaking, after it has cancelled the response under
  *                      way. Its `reply.settled` effects, in order, are what
- *                      was stopped: endHold reads the first as the reply cut
+ *                      was stopped: the floor (`stop.done`) reads the first as the reply cut
  *                      off, and finds the read-back and the ask by `responseId`.
  *                      With `only` (a live check stopping one reply), what the
  *                      clear cut off of the other items follows it as
@@ -139,7 +139,7 @@
  *                         read what was heard after their stop, from
  *                         `itemOf(state, key)`.
  *   idle.check            `checkIdle`.
- *   resume.done           read by endHold, for the log line and HOLD_RESUMED.
+ *   resume.done           handed to the floor, for the log line and HOLD_RESUMED.
  *
  * What the rest of the call reads, it reads through the selectors at the
  * foot of this file. `isPlaying` is read on each of the caller's 50 frames a
@@ -921,7 +921,7 @@ export function unplayedMs(state: PlaybackState): number {
   return unplayedIn(state.items);
 }
 
-/** Whether playback is held back for the caller's speech: the gateway's `hold.paused && !hold.resumed`. No reader in the gateway. */
+/** Whether playback is held back for the caller's speech: the floor's hold, paused and not yet resumed. No reader in the gateway. */
 export function isPaused(state: PlaybackState): boolean {
   return state.paused;
 }

@@ -103,8 +103,8 @@
  * field it used to hold for it is in the state (`callerSpeaking`,
  * `speechBeganAt`, `voice`, `ear`, `lastVoicedAt`, `lastSoundAt`,
  * `endpointMs`, `endpoints`, `hold`, `overlapPending`, `overlapUnheard`,
- * `deferredTurns`, `deferredTimer`, `pauses`). `unheardTurn` stayed with the
- * gateway: it is the reply's.
+ * `deferredTurns`, `deferredTimer`, `pauses`). `unheardTurn` is not here:
+ * it is the reply machine's (reply.ts).
  *
  * The events, and where each is sent from:
  *   frame              handleMessage, for each media frame, once it has been
