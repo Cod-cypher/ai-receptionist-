@@ -40,6 +40,7 @@ import {
   SERVICE_CONFIDENCE_FLOOR,
   SERVICE_LABEL,
 } from '../integrations/judgment/typesafe-questions';
+import { nameIn } from '../integrations/realtime/caller-words';
 import { resolveFaq } from './faq-resolver';
 import { saysNoVehicle, writesNoVehicle } from './no-vehicle';
 import { refineLocation, type LocationStatus } from './location';
@@ -261,7 +262,15 @@ const ASKS_FOR: Readonly<Record<string, RequirementId>> = {
  * Records that the model has been told to do `plan`: the question it is about
  * to ask, so the answer can be checked against it later.
  */
-function issue(before: ConversationContext, plan: NextActionPlan, turn: number): ConversationContext {
+function issue(original: ConversationContext, plan: NextActionPlan, turn: number): ConversationContext {
+  // What was put, and on the first plan of a new turn what the caller is
+  // answering on it: the last plan put before it (`nameFromSpeech`).
+  const put = original.lastPut;
+  const before: ConversationContext = {
+    ...original,
+    lastPut: { action: plan.action, turn },
+    ...(put && put.turn < turn ? { answering: put } : {}),
+  };
   // Every ask is counted, once per caller turn, so that none can go on for ever.
   const asked = { ...(before.asked ?? {}) };
   for (const key of askKeys(plan, before.values)) {
@@ -363,12 +372,14 @@ function ended(ctx: ConversationContext, effects: Effect[], extra: Record<string
 }
 
 /** Finishes the call through the state machine's own terminal transition. */
-function finishCall(ctx: ConversationContext, reason?: string): Step {
+function finishCall(original: ConversationContext, reason?: string): Step {
+  const named = withHeardName(original);
+  const ctx = named.context;
   const decision = finish(ctx, { spoken: true, reason });
   const leadCreated = decision.effects.some((e) => e.type === 'CREATE_LEAD');
   const context = { ...decision.context, leadCreated: ctx.leadCreated || leadCreated, pendingConfirmation: null };
   const outcome = decision.effects.find((e) => e.type === 'END_CALL');
-  return ended(context, decision.effects, {
+  return ended(context, [...named.effects, ...decision.effects], {
     outcome: outcome?.type === 'END_CALL' ? outcome.outcome : null,
     leadCreated: context.leadCreated,
     callbackCreated: decision.effects.some((e) => e.type === 'CREATE_CALLBACK'),
@@ -1245,6 +1256,41 @@ function yearFromSpeech(ctx: ConversationContext, text: string, saidOn: number):
 }
 
 /**
+ * The name, from the caller's own answer to "who am I speaking with?", when
+ * nobody has saved it. The model saves it, usually before the line's words
+ * are even transcribed. But when the next question is asked before the save
+ * (speak first), or a model asks it and skips the save, a caller who hangs up
+ * during that question took their name with them: on simulated calls "My name
+ * is Ali." was followed by "What year is the Corolla?", the caller hung up,
+ * and the towing team got a callback with the name missing instead of a lead.
+ * Only from a line said on the turn straight after the name question was the
+ * last thing put, so "It's a Honda City." in answer to the vehicle question
+ * is never taken for one, and only a line that plainly gives a name
+ * (`nameIn`). Kept aside, and used only if the call ends with no name
+ * (`withHeardName`): saved at once, it was saved twice, and the model, told
+ * its own save of the same name was "nothing new", lost its way on simulated
+ * calls. The model's save, from the audio, is the one that counts.
+ */
+function nameFromSpeech(ctx: ConversationContext, text: string, saidOn: number): ConversationContext {
+  if (ctx.values.customerName) return ctx;
+  const put = ctx.lastPut;
+  const heard = put && put.turn < saidOn ? put : put?.turn === saidOn ? ctx.answering : undefined;
+  if (heard?.action !== 'ASK_CUSTOMER_NAME' || heard.turn !== saidOn - 1) return ctx;
+  const name = nameIn(text);
+  return name ? { ...ctx, heardName: { name, said: text } } : ctx;
+}
+
+/** At the end of a call with no name saved: the one the caller was heard to give, if any. */
+function withHeardName(ctx: ConversationContext): { context: ConversationContext; effects: Effect[] } {
+  if (ctx.values.customerName || !ctx.heardName) return { context: ctx, effects: [] };
+  const { name, said } = ctx.heardName;
+  return {
+    context: { ...ctx, values: { ...ctx.values, customerName: name }, fieldSources: { ...(ctx.fieldSources ?? {}), customerName: 'stated' } },
+    effects: [log(CallEventType.FIELD_EXTRACTED, { field: 'customerName', value: name, source: `the caller's answer to the name question, saved by nobody before the call ended: "${said}"` })],
+  };
+}
+
+/**
  * On a real call "So how's the weather over there?" was saved as the caller's
  * number, already saved, and the reply after it ignored the question. The
  * required action is not named by its label: the note's labels are the
@@ -1367,7 +1413,7 @@ function callerSpeech(ctx: ConversationContext, text: string, config: FlowConfig
   const service = serviceFromSpeech(next);
   const movable = movableFromSpeech(service.context, text);
   const year = yearFromSpeech(movable.context, text, saidOn);
-  next = year.context;
+  next = nameFromSpeech(year.context, text, saidOn);
   const effects = [log(CallEventType.CUSTOMER_SPEECH, { transcript: text }), ...service.effects, ...movable.effects, ...year.effects];
 
   if (next.turnCount >= config.maxTurns) {

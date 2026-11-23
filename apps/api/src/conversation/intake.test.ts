@@ -1003,6 +1003,45 @@ describe('the year of the vehicle', () => {
     expect(last.output.rejected).toEqual([]);
   });
 
+  describe('the name, from the caller\'s own answer, when nobody saved it', () => {
+    // Simulated calls: "My name is Ali." was followed by "What year is the
+    // Corolla?" before the save, the caller hung up, and the towing team got a
+    // callback with the name missing instead of a lead.
+    const ended = (ctx: ConversationContext) => run(ctx, { kind: 'end', reason: 'caller hung up' });
+
+    it('is kept from a line said on the turn after the name question, and saved if the call ends without one', () => {
+      // The name is asked on turn 3; the caller answers on turn 4, and the turn's own plan is put first.
+      const asked = run(beforeTheName().context, [{ kind: 'state' }, 4]).context;
+      expect(asked.answering).toEqual({ action: 'ASK_CUSTOMER_NAME', turn: 3 });
+      const heard = run(asked, [{ kind: 'caller_speech', text: 'My name is Ali.' }, 4]).context;
+      // Not saved while the call goes on: the model's save is the one that counts.
+      expect(heard.values.customerName).toBeUndefined();
+      expect(heard.heardName).toEqual({ name: 'Ali', said: 'My name is Ali.' });
+      const { context, effects } = ended(heard);
+      expect(context.values.customerName).toBe('Ali');
+      expect(context.fieldSources?.customerName).toBe('stated');
+      expect(payloads(effects, CallEventType.FIELD_EXTRACTED)).toContainEqual(expect.objectContaining({ field: 'customerName', value: 'Ali' }));
+      // Also when the line is in before the turn's plan is put.
+      expect(ended(run(beforeTheName().context, [{ kind: 'caller_speech', text: 'Michael.' }, 4]).context).context.values.customerName).toBe('Michael');
+    });
+
+    it.each(["It's a Honda City.", 'Yes.', 'Hold on.', 'Who is this?', 'my name is ali'])('keeps nothing from "%s"', (text) => {
+      const asked = run(beforeTheName().context, [{ kind: 'state' }, 4]).context;
+      expect(ended(run(asked, [{ kind: 'caller_speech', text }, 4]).context).context.values.customerName).toBeUndefined();
+    });
+
+    it('keeps nothing on a turn that answered another question, and never replaces a name the model saved', () => {
+      // "Honda City." in answer to the vehicle question, on turn 2.
+      const vehicle = run(fresh(), [HERE, 1], [{ kind: 'state' }, 2]).context;
+      expect(run(vehicle, [{ kind: 'caller_speech', text: 'Honda City.' }, 2]).context.heardName).toBeUndefined();
+      // Two turns after the name question.
+      expect(run(beforeTheName().context, [{ kind: 'caller_speech', text: 'Michael.' }, 5]).context.heardName).toBeUndefined();
+      // Heard first, then saved by the model: the model's stands.
+      const heard = run(beforeTheName().context, [{ kind: 'state' }, 4], [{ kind: 'caller_speech', text: 'Michael.' }, 4]).context;
+      expect(ended(run(heard, [SARAH, 4]).context).context.values.customerName).toBe('Sarah');
+    });
+  });
+
   it('is not asked straight after the vehicle: what is wrong with it, whether it moves and the name come first', () => {
     // Asked there, it stood between the caller and their name, and a call cut short left no lead.
     const civic = run(fresh(), [HERE, 1], [{ kind: 'state' }, 2], [A_CIVIC, 2]);

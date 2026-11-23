@@ -672,6 +672,28 @@ const NEGATIVE_HEAD = /\b(?:no|nope|nah|naw|not|incorrect|wrong|negative|cannot)
 /** One to three words, the first capitalised, and nothing else: "Mike.", "Big Michael", "Sarah Jones". */
 const BARE_NAME = /^[A-Z][\p{L}'-]+(?:\s+[\p{L}'-]+){0,2}[.!]?$/u;
 
+/** "My name is Ali", "the name's Ali", "it's under Ali": the words after them are the name. */
+const NAME_GIVEN = /\b(?:[Mm]y name is|[Mm]y name's|[Tt]he name is|[Tt]he name's|[Nn]ame's|[Uu]nder the name(?: of)?|[Tt]his is|[Ii]t's|[Ii]t is|I'm|I am|[Cc]all me)\s+([A-Z][\p{L}'-]+(?:\s+[A-Z][\p{L}'-]+)?)/u;
+
+/**
+ * The name in a caller's answer to "who am I speaking with?", by the words
+ * alone, or null when the line does not plainly give one. For the backend's
+ * net (`nameFromSpeech` in intake.ts), when nobody else saved the answer:
+ * "My name is Ali." and "Michael." give a name; "It's a Honda City." and
+ * "Yes." do not. Two words at most, and only words the transcript wrote with
+ * a capital.
+ */
+export function nameIn(text: string): string | null {
+  const line = text.trim();
+  if (!line || line.includes('?') || !answersQuestion('ASK_CUSTOMER_NAME', line)) return null;
+  const given = NAME_GIVEN.exec(line)?.[1];
+  const name = given ?? (BARE_NAME.test(line) ? line.replace(/[.!]$/, '') : null);
+  if (!name) return null;
+  const words = name.split(/\s+/).filter((word) => /^\p{Lu}/u.test(word)).slice(0, 2);
+  if (words.length === 0 || NOT_A_NAME.has(words[0]!.toLowerCase())) return null;
+  return words.join(' ');
+}
+
 /**
  * Whether `text` reads as the answer to the question asked under `action`,
  * by its words alone. Deliberately narrow: it decides whether the next

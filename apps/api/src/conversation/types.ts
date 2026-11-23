@@ -128,6 +128,20 @@ export interface ConversationContext {
    * they had said "yep" and "yes".
    */
   asked?: Record<string, { count: number; turn: number }>;
+  /** The last plan put to the model, and the caller turn it was put on. */
+  lastPut?: { action: string; turn: number };
+  /**
+   * The last plan put before the caller turn `lastPut` is on: what the caller
+   * was answering on that turn. Kept because the plan for a turn is put as the
+   * turn begins, before the caller's words on it are known.
+   */
+  answering?: { action: string; turn: number };
+  /**
+   * A name the caller gave in answer to the name question, read from their
+   * words, kept in case nobody saves it. Used only if the call ends without
+   * one (`finishCall`); while it goes on, the model's save is the one that counts.
+   */
+  heardName?: { name: string; said: string };
   /** What the caller asked that they were told the towing team would come back to them on. */
   callerAsked?: Array<import('./ready-answers').AskedAbout>;
   /** The caller said yes to the read-back (realtime pipeline). Absent on a lead made when the call ended first. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { type CallerWordsKind, NEEDS_REPLY, type YesNo, answersQuestion, classifyCallerWords, hasOtherScript, inLatinScript, isBackchannel, isHesitation, readYesNo } from './caller-words';
+import { type CallerWordsKind, NEEDS_REPLY, type YesNo, answersQuestion, classifyCallerWords, hasOtherScript, inLatinScript, isBackchannel, isHesitation, nameIn, readYesNo } from './caller-words';
 
 describe('inLatinScript', () => {
   it('takes out what the transcriber wrote in another script, and keeps the rest', () => {
@@ -306,6 +306,23 @@ describe('classifyCallerWords', () => {
     const humStarted = performance.now();
     expect(classifyCallerWords(`${'M'.repeat(200)}, no`)).toBe('detail');
     expect(performance.now() - humStarted).toBeLessThan(100);
+  });
+});
+
+describe('nameIn', () => {
+  it.each([
+    ['My name is Ali.', 'Ali'],
+    ['Michael.', 'Michael'],
+    ['Mike Johnson', 'Mike Johnson'],
+    ["It's Sarah.", 'Sarah'],
+    ['This is Dana Lee, calling about my car.', 'Dana Lee'],
+    ["The name's Raj.", 'Raj'],
+  ])('reads "%s" as %s', (text, name) => {
+    expect(nameIn(text)).toBe(name);
+  });
+
+  it.each(["It's a Honda City.", 'Yes.', 'Okay.', 'Hold on.', 'Who is this?', 'my name is ali', 'I need a tow.', 'Hello?'])('reads no name in "%s"', (text) => {
+    expect(nameIn(text)).toBeNull();
   });
 });
 

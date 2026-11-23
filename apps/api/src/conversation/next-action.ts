@@ -703,10 +703,14 @@ const STAND_IN_ANSWER: Partial<Record<NextAction, SlotValues>> = {
  * What may be asked in the same reply as a save. The read-back, the safety
  * advice and a location question are not: each is either said word for word
  * from a line only the note after the save carries, or depends on what was
- * just saved. Nor are the vehicle's make and model, or its year
- * (`ASKED_ONCE`): the first follows only an answer that was a kind of
- * vehicle, and the year, named beforehand, would be asked of a caller who
- * had just said it ("a 2016 Civic"). Nor is "is this the best number?": on a
+ * just saved. Nor is the vehicle's make and model (`ASK_VEHICLE_DETAIL`): it
+ * follows only an answer that was a kind of vehicle. The year may follow the
+ * name, which is where it is asked, but never the vehicle question: named
+ * there, it would be asked of a caller who had just said it ("a 2016
+ * Civic"). Asked after the name before the save, it reaches the caller about
+ * a second sooner than from the reply to the save's results (real calls
+ * 42eea36e and b870cc31: 2.6 s after their last sound, against 1.6 s for a
+ * reply with nothing to save). Nor is "is this the best number?": on a
  * real call (09ba2f2a) the model, given that line to ask after the name,
  * sent the name with the number marked confirmed, as if the caller had
  * already said yes. The backend refused it; the question is asked after the
@@ -719,6 +723,7 @@ const FOLLOW_UP_ACTIONS: ReadonlySet<NextAction> = new Set<NextAction>([
   'ASK_VEHICLE_MOVABLE',
   'ASK_CUSTOMER_NAME',
   'ASK_CALLBACK_NUMBER',
+  'ASK_VEHICLE_YEAR',
 ]);
 
 /** A plan, and the line its ask ends with where that line may be carried as a follow-up. */
@@ -756,6 +761,8 @@ function followUp(ctx: ConversationContext, plan: NextActionPlan, options: NextA
   // start" was followed by "can it still move?"). Named beforehand, that
   // question would be asked in the same breath as the answer to it.
   if (plan.action === 'ASK_VEHICLE_CONDITION' && next.plan.action === 'ASK_VEHICLE_MOVABLE') return undefined;
+  // The answer to the vehicle question may carry the year ("a 2016 Civic").
+  if (next.plan.action === 'ASK_VEHICLE_YEAR' && (plan.action === 'ASK_VEHICLE' || plan.action === 'ASK_VEHICLE_DETAIL')) return undefined;
   return { action: next.plan.action, topic: next.plan.topic, sample: next.sample };
 }
 

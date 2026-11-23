@@ -634,6 +634,7 @@ describe.skipIf(process.env.CALL_FUZZ_MEASURE !== '1')('how much of a misbehavin
     ['misbehaving (UNRULY), as in the sweep', UNRULY, {}],
     // A live call always has a judge: the rules at the least. Without one, a yes the model does not save is nobody's to take.
     ['misbehaving, with the rules as judge, as on a live call', UNRULY, { judge: 'rules' }],
+    ['misbehaving, with the rules as judge, and the next question asked first', UNRULY, { judge: 'rules', speakFirst: true }],
     ['misbehaving, and the caller waits out a cut-off reply', UNRULY, { callerWaitsOutCutOffs: true }],
     ['harsh: twice as unruly, and the session slow, erring and sometimes down', HARSH, {}],
     ['harsh, with the session itself kept up', { ...HARSH, sessionDrops: 0, neverStarts: 0, dropsInGoodbye: 0 }, {}],

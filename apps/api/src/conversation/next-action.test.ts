@@ -881,6 +881,19 @@ describe('the make and model, and the year: each asked for by name, the last two
     expect(next(put, 6).ifAnswered).toEqual({ action: 'ASK_CUSTOMER_NAME', topic: 'name', sample: askPhrasing('ASK_CUSTOMER_NAME', 0) });
   });
 
+  it('names the year to follow the name, so it can be asked before the name is saved', () => {
+    // On real calls 42eea36e and b870cc31 the question after a save came
+    // 2.6 s after the caller's last sound, against 1.6 s for a reply with
+    // nothing to save. The name is the question before the year.
+    const { customerName: _name, ...nameless } = SETTLED;
+    const name = next(fresh(nameless, { asked: { ASK_VEHICLE: { count: 1, turn: 3 } } }), 5);
+    expect(name.action).toBe('ASK_CUSTOMER_NAME');
+    expect(name.ifAnswered).toEqual(expect.objectContaining({ action: 'ASK_VEHICLE_YEAR', topic: 'vehicle' }));
+    expect(name.ifAnswered!.sample).toMatch(/year/i);
+    // Once the year is known, what follows the name is the number, which is never named beforehand.
+    expect(next(fresh(nameless, { vehicleYear: '2016', asked: { ASK_VEHICLE: { count: 1, turn: 3 } } }), 5)).not.toHaveProperty('ifAnswered');
+  });
+
   it('says in the reasons that the year is saved', () => {
     expect(next(fresh(CIVIC, { vehicleYear: '2016' }), 4).because.join(' ')).toContain('vehicleYear=2016');
   });
