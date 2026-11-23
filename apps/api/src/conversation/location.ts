@@ -57,6 +57,8 @@ const VAGUE_TARGET =
 const VAGUE =
   /\b(?:somewhere|downtown|in town|the city|middle of nowhere|out here|around here|not sure|no idea|don'?t know|side of the road|shoulder|off ?ramp|on ?ramp|on the road)\b/i;
 const HEDGE = /\b(?:somewhere|not sure|no idea|don'?t know|i think|roughly)\b/i;
+/** Up to four words with no digit in them, after a leading "in", "at" or "around": a name, and nothing a driver can find. */
+const PLACE_NAME_ONLY = /^(?:(?:in|at|around)\s+)?[a-z.'’-]+(?:\s+[a-z.'’-]+){0,3}[.,!]?$/i;
 
 function roadIn(text: string): string | null {
   return (
@@ -111,9 +113,14 @@ export const LOCATION_RULES: Rule[] = [
   { name: 'road without a point on it', status: 'partial', test: (t) => NUMBERED_ROAD.test(t) || GENERIC_ROAD.test(t) },
   { name: 'street without a number or cross street', status: 'partial', test: (t) => STREET.test(t) },
   { name: 'vague area', status: 'partial', test: (t, o) => VAGUE.test(t) || isKnownArea(t, o.knownAreas ?? []) },
-  // "Dakolani": one word, no digits, nothing the rules recognise. On a real call
-  // it was a misheard neighbourhood name, saved and never questioned.
-  { name: 'single unrecognised word', status: 'partial', test: (t) => /^[a-z'-]+$/i.test(t.trim()) },
+  // A name and nothing else: no number, no street, no landmark the rules know.
+  // "Dakolani", one word, was a misheard neighbourhood on a real call, saved
+  // and never questioned. "Saint John's", two words, was a town on another
+  // (b870cc31): taken as a specific place, it went to the towing team as the
+  // location. A driver cannot find either. A business the rules do not know
+  // ("Bob's Auto Body") is asked about once too, which costs one question;
+  // the judge, when it is sure, can still take it as precise.
+  { name: 'a name with no street, number or landmark', status: 'partial', test: (t) => PLACE_NAME_ONLY.test(t.trim()) },
 ];
 
 export function classifyLocation(

@@ -31,6 +31,12 @@ describe('classifyLocation', () => {
     ['side of the road'],
     ['on the shoulder'],
     ['Dakolani'],
+    // A town, on a real call (b870cc31), sent to the towing team as the location.
+    ["Saint John's"],
+    ["in St. John's"],
+    ['Springfield'],
+    ['at Oak Hill'],
+    ['Piney Woods'],
   ])('asks for more detail on %j', (text) => {
     expect(classifyLocation(text, { knownAreas: AREAS }).status).toBe('partial');
   });
@@ -71,9 +77,12 @@ describe('assessLocation', () => {
   const ctx = (location: string, judgments?: CallJudgments) => ({ ...initialContext({ location }), judgments });
 
   it('lets a confident judgment overrule the rules in both directions', () => {
-    // Two unknown words: the rules call it a place; Jev heard a misheard neighbourhood.
-    expect(classifyLocation('Piney Woods').status).toBe('complete');
-    expect(assessLocation(ctx('Piney Woods', judged('Piney Woods', 'partial', 0.9))).status).toBe('partial');
+    // A place the rules take as specific; Jev knows it is not one a driver can find.
+    expect(classifyLocation('behind the old mill').status).toBe('complete');
+    expect(assessLocation(ctx('behind the old mill', judged('behind the old mill', 'partial', 0.9))).status).toBe('partial');
+    // A business the rules do not know: they ask for more; Jev knows the place.
+    expect(classifyLocation("Bob's Auto Body").status).toBe('partial');
+    expect(assessLocation(ctx("Bob's Auto Body", judged("Bob's Auto Body", 'complete', 0.85))).status).toBe('complete');
     // A road: the rules ask for a point on it; Jev may know better.
     expect(classifyLocation('I-95').status).toBe('partial');
     expect(assessLocation(ctx('I-95', judged('I-95', 'complete', 0.8))).status).toBe('complete');

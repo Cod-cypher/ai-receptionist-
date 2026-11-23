@@ -256,7 +256,8 @@ export const ASK_PHRASINGS: Record<string, readonly string[]> = {
   ASK_LOCATION: [
     'Where are you right now?',
     "What's the nearest exit, cross street, or a business you can see?",
-    'Which road are you on, or which town?',
+    // Not "or which town?": on a real call (b870cc31) that got "St. John's", a town.
+    'Which road or street are you on?',
     'Last thing before I pass this on: any landmark near you?',
   ],
   // A numbered road or a highway: "I-95", "the highway".

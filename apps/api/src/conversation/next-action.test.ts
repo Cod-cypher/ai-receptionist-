@@ -592,7 +592,7 @@ describe('how each ask is said', () => {
     expect([at(0), at(1), at(2)]).toEqual([
       'Where are you right now?',
       "What's the nearest exit, cross street, or a business you can see?",
-      'Which road are you on, or which town?',
+      'Which road or street are you on?',
     ]);
     // Asked again on the same turn, it is the same ask, and the same words.
     expect(sample(determineNextAction(ctx({ serviceType: 'towing' }, asked('ASK_LOCATION', 1, 1)), { callerTurn: 1 }).ask)).toBe(at(0));
