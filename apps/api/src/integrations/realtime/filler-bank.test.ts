@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { ALL_FILLER_LINES, FILLER_LINES, RealtimeFillerBank, recordLines } from './filler-bank';
+import { RECORDED_LINES } from './spoken-lines';
 import type { RealtimeConversationCallbacks, ResponseRequest } from './openai-realtime-conversation';
 
 /** A session that speaks 0.2 s of audio for every line it is asked for, unless told to misbehave. */
@@ -163,11 +164,47 @@ describe('the filler bank', () => {
 
     const asked = requests.map((r) => /"(.*)"/.exec(r.instructions ?? '')?.[1]);
     expect(asked.filter((line) => line === 'Okay.')).toHaveLength(1);
-    expect(new Set(asked)).toEqual(new Set(Object.values(FILLER_LINES).flat()));
-    expect(asked).toEqual([...ALL_FILLER_LINES]);
+    // The fillers, and after them the whole lines said word for word ("Still there?", the line for speech nobody caught).
+    expect(new Set(asked)).toEqual(new Set([...Object.values(FILLER_LINES).flat(), ...RECORDED_LINES]));
+    expect(asked).toEqual([...ALL_FILLER_LINES, ...RECORDED_LINES]);
     expect(bank.size).toBe(12);
+    // A whole line is had by its words, and is never picked as a filler of any kind.
+    for (const line of RECORDED_LINES) expect(bank.line(line)?.text).toBe(line);
+    const picker = bank.forCall();
+    expect(picker.line?.(RECORDED_LINES[0]!)?.text).toBe(RECORDED_LINES[0]);
+    expect(bank.line('Okay.')).toBeNull();
+    const picked = Array.from({ length: 40 }, (_unused, index) => picker.next((['turn', 'question', 'detail', 'stall'] as const)[index % 4])?.text);
+    for (const line of RECORDED_LINES) expect(picked).not.toContain(line);
     expect(Array.from({ length: 3 }, () => bank.next('question')?.text)).toEqual(['Let me see.', 'Hmm.', 'Good question.']);
     expect(Array.from({ length: 3 }, () => bank.next('detail')?.text)).toEqual(['Okay.', 'Got it.', 'Alright.']);
+  });
+
+  it('can only ever play an approved line, word for word: a take that came out as an answer is never kept, whatever the model does', async () => {
+    // On real warm-ups the model, asked for "Mm-hm.", said "Sure, please tell me what kind of issue you're experiencing"
+    // about half the time. Such a take is rejected when it is made; what a caller can hear is only what passed.
+    const approved = new Set([...ALL_FILLER_LINES, ...RECORDED_LINES]);
+    let asked = 0;
+    const half = fakeFactory({
+      say: (line) => {
+        asked += 1;
+        // Every other take is an answer of the model's own: a full sentence, a made-up fact, an offer of help.
+        return asked % 2 === 0 ? { text: line, chunks: 2 } : { text: `Sure, a truck is on its way. ${line} What is your address?`, chunks: 12 };
+      },
+    });
+    const bank = new RealtimeFillerBank(half.factory as never);
+    await bank.warmUp();
+    const picker = bank.forCall();
+    const played = Array.from({ length: 60 }, (_unused, index) => picker.next((['turn', 'question', 'detail', 'stall'] as const)[index % 4])?.text);
+    for (const text of played) expect(approved.has(text ?? '')).toBe(true);
+    for (const line of RECORDED_LINES) expect([null, line]).toContain(bank.line(line)?.text ?? null);
+
+    // A model that never once says just the line: nothing is kept, and nothing is played. Silence, not an answer.
+    const never = fakeFactory({ say: (line) => ({ text: `Of course! ${line} How can I help you today?`, chunks: 10 }) });
+    const empty = new RealtimeFillerBank(never.factory as never);
+    await empty.warmUp();
+    expect(empty.size).toBe(0);
+    expect(empty.next('turn')).toBeNull();
+    for (const line of RECORDED_LINES) expect(empty.line(line)).toBeNull();
   });
 
   it('records a line it already has only once, however often warm-up runs', async () => {

@@ -83,11 +83,13 @@ import {
   type ParsedJournal,
 } from '../../../realtime/journal/call-journal';
 import type {
+  CallerSpeechTiming,
+  CallerTranscriptMeta,
   RealtimeConversation,
   RealtimeConversationCallbacks,
   RealtimeResponseSummary,
 } from '../../../realtime/openai-realtime-conversation';
-import type { SttProvider, SttSession, SttSessionCallbacks } from '../../../stt/stt-provider.interface';
+import type { SttMomentMeta, SttProvider, SttResultMeta, SttSession, SttSessionCallbacks } from '../../../stt/stt-provider.interface';
 import { RealtimeVoiceGateway } from '../realtime-voice.gateway';
 
 /* -------------------------------------------------------------------------- */
@@ -479,6 +481,8 @@ class Replay {
       settings.liveWords ? this.transcriberStub() : null,
       settings.speakFirst,
       this.sink,
+      settings.transcript ?? 'openai',
+      { patienceMs: settings.patienceMs ?? 0, spellNames: settings.spellNames ?? false },
     );
   }
 
@@ -762,6 +766,11 @@ class Replay {
   private hand(entry: JournalEntry): void {
     const data = isRecord(entry.data) ? entry.data : {};
     const text = (key: string) => (typeof data[key] === 'string' ? (data[key] as string) : undefined);
+    // What the provider said beside what the call uses, on a journal that has
+    // it: handed on as recorded, so the replay's own journal reads as the
+    // recording does. The gateway decides nothing by it, and a journal from
+    // before it was kept has none and replays as it did.
+    const meta = isRecord(data.meta) ? data.meta : undefined;
 
     if (entry.source === 'twilio') {
       switch (entry.name) {
@@ -803,13 +812,15 @@ class Replay {
       }
       switch (entry.name) {
         case 'onSpeechStarted':
-          return to.onSpeechStarted();
+          return meta ? to.onSpeechStarted(meta as CallerSpeechTiming) : to.onSpeechStarted();
         case 'onSpeechStopped':
-          return to.onSpeechStopped?.(data.durationMs as number);
+          return meta ? to.onSpeechStopped?.(data.durationMs as number, meta as CallerSpeechTiming) : to.onSpeechStopped?.(data.durationMs as number);
         case 'onCallerTurn':
           return to.onCallerTurn(data.itemId as string);
         case 'onCallerTranscript':
-          return to.onCallerTranscript(data.itemId as string, (data.text ?? null) as string);
+          return meta
+            ? to.onCallerTranscript(data.itemId as string, (data.text ?? null) as string, meta as unknown as CallerTranscriptMeta)
+            : to.onCallerTranscript(data.itemId as string, (data.text ?? null) as string);
         case 'onResponseStarted':
           return to.onResponseStarted(data.responseId as string, Boolean(data.requested), text('reason'), text('tag'));
         case 'onToolCallStarted':
@@ -839,15 +850,17 @@ class Replay {
     }
     switch (entry.name) {
       case 'onSpeechStarted':
-        return to.onSpeechStarted?.();
+        return meta ? to.onSpeechStarted?.(meta as SttMomentMeta) : to.onSpeechStarted?.();
       case 'onInterimTranscript':
-        return to.onInterimTranscript?.(data.text as string);
+        return meta ? to.onInterimTranscript?.(data.text as string, meta as SttResultMeta) : to.onInterimTranscript?.(data.text as string);
       case 'onSettledSegment':
-        return to.onSettledSegment?.(data.text as string);
-      case 'onFinalTranscript':
-        return to.onFinalTranscript(data.text as string, typeof data.confidence === 'number' ? data.confidence : undefined);
+        return meta ? to.onSettledSegment?.(data.text as string, meta as SttResultMeta) : to.onSettledSegment?.(data.text as string);
+      case 'onFinalTranscript': {
+        const confidence = typeof data.confidence === 'number' ? data.confidence : undefined;
+        return meta ? to.onFinalTranscript(data.text as string, confidence, meta as SttResultMeta) : to.onFinalTranscript(data.text as string, confidence);
+      }
       case 'onUtteranceEnd':
-        return to.onUtteranceEnd?.();
+        return meta ? to.onUtteranceEnd?.(meta as SttMomentMeta) : to.onUtteranceEnd?.();
       case 'onError':
         return to.onError(new Error(text('message') ?? 'error'));
       case 'onClose':

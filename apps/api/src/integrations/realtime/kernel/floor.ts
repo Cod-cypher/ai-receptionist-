@@ -222,16 +222,11 @@
  *  - A hold begins whenever a reply is under way, and `nothingHeard` says only
  *    that nothing was playing at that moment. A caller who has heard half a
  *    reply and speaks in a gap between two chunks of it is held as if they
- *    had heard none: that reply cannot be interrupted. (interrupt)
- *  - A reply the caller had heard none of is carried on when the longest
- *    pause runs out, even while they are still talking, unless 650 ms of it
- *    counted as voice; then it is held until their turn ends. (holdExpired)
+ *    had heard none. (interrupt)
  *  - Watching after a resume with nothing playing, the reply is never paused
  *    again. Once 650 ms have counted as voice the reply under way is given
  *    up, with `holdMs` counted from the first sound of the stretch; when
- *    nothing was left to stop, nothing is recorded of it. And if the hold was
- *    for a reply they had heard none of, nothing happens at all from then on:
- *    the count is not started again either. (judgeHold)
+ *    nothing was left to stop, nothing is recorded of it. (judgeHold)
  *  - TALKED_OVER gives the voiced time of the last burst only: the count is
  *    started again at each resume and after each quiet stretch, while
  *    `spokenMs` is OpenAI's measure of the whole stretch. (speechStopped)
@@ -252,9 +247,15 @@
  *    passes over a message whose response was dropped, not one that was
  *    stopped. (forwardAudio)
  *
- * Three that were kept at first have since been put right, in the gateway and
+ * These that were kept at first have since been put right, in the gateway and
  * here in step:
  *
+ *  - A reply the caller had heard none of could not be interrupted: it was
+ *    held until they stopped, however long they talked, and then played. It
+ *    was carried on when the longest pause ran out, even while they were still
+ *    talking. Now it is held while they talk, and given up when they stop if
+ *    BARGE_IN_VOICED_MS of it was voice, unless it is saving (real call
+ *    40098d72).
  *  - A turn that ended a hold still judging had the audio held back sent as
  *    its own reply, 0 ms after it. The playback machine now takes only a reply
  *    begun since the turn ended for the one it waits for (`replies`).
@@ -278,7 +279,7 @@
 
 import { CallEventType } from '@towai/shared';
 
-import { feedGauge, feedVoiceLevel, gaugeFloor, newGauge, newVoiceLevel, type GaugeState, type VoiceLevelState } from '../../audio/speech-gauge';
+import { feedGauge, feedVoiceLevel, gaugeFloor, gaugeHavingHeard, newGauge, newVoiceLevel, type GaugeState, type VoiceLevelState } from '../../audio/speech-gauge';
 import { bytesToMs, heardPortion } from './playback';
 
 /**
@@ -298,6 +299,19 @@ export const BARGE_IN_VOICED_MS = 650;
  * BARGE_IN_VOICED_MS, the receptionist would cut itself off.
  */
 export const PLAY_THROUGH_VOICED_MS = 300;
+/**
+ * Voiced sound on the line, with nothing of the receptionist's playing, that
+ * is taken for the caller making sound NOW, whatever OpenAI has said so far.
+ * OpenAI's word that they have begun to speak comes about 400 ms after they
+ * began (measured on seven real calls); the audio is here at once. On a real
+ * call (ada4611e) a reply was asked for 330 ms into the caller's next
+ * sentence, and a recorded "Alright." was played 160 ms into another: both
+ * times the line had been loud since they began, and nothing looked at it.
+ * A click is two or three frames, and is not this.
+ */
+export const SOUNDING_VOICED_MS = 120;
+/** Quiet this long ends one unbroken stretch of the caller's voice (`turnRunMs`): longer than the gaps inside a word, far shorter than the gap between two sounds. */
+export const TURN_RUN_GAP_MS = 100;
 /** Quiet after a shorter burst that lets the receptionist carry on. */
 export const HOLD_RESUME_SILENCE_MS = 300;
 /** Longest the receptionist stays paused while the caller's speech is being judged. */
@@ -348,10 +362,46 @@ export interface HoldState {
   /** Judged brief and the reply carried on; the gauge now watches for the caller carrying on after all. */
   readonly resumed: boolean;
   /**
+   * All that was playing when they began was a sound of listening (a filler,
+   * the ack for a save): nothing said to them, so nothing their speech can
+   * be an answer to or an interruption of. The hold still keeps a reply from
+   * starting over them; the turn it ends on is an ordinary turn, not words
+   * put aside until the caller has heard the rest.
+   */
+  readonly listeningOnly?: boolean;
+  /**
+   * The hold was begun on the gateway's own ear, with OpenAI not having said
+   * the caller is speaking (`replyBegins`, when the line is loud): the reply
+   * is kept from starting over the sound, but it is not given up for it. A
+   * sound is the caller taking the floor only if a turn of theirs follows,
+   * and only OpenAI makes turns. On a real call (c2f3acef) a second of sound
+   * from the caller's side as the read-back began was taken for them taking
+   * the floor; the read-back was given up, OpenAI had heard no speech, so no
+   * turn followed and nothing asked for another reply: nine seconds of
+   * nothing, until the caller said "Hello?". Until OpenAI says they are
+   * speaking (`speechStarted`) the hold can only end by the reply being
+   * said: when the line goes quiet, or when the hold has run its time.
+   */
+  readonly unconfirmed?: boolean;
+  /**
+   * The reply was said after such a hold, and this hold watches it: the
+   * sound that began it is still not speech by OpenAI's account. Until it is
+   * (a speech onset begins a hold of its own), the reply is not stopped for
+   * that sound again: a line with a steady noise on it would otherwise have
+   * every reply played a third of a second at a time.
+   */
+  readonly earOnly?: boolean;
+  /**
    * Nothing was playing when they spoke: the reply was still being generated.
-   * Then there is nothing to interrupt. Cancelling it would only lengthen the
-   * silence they are already reacting to ("Hello?"), so the reply is kept and
-   * played once they stop, and their words answered after.
+   * It is held while they talk. After a short sound it is played once they
+   * stop: cancelling it would only lengthen the silence they are reacting to
+   * ("Hello?"). If they plainly took the floor (BARGE_IN_VOICED_MS of voice)
+   * it is given up when they stop, unless it is saving (`speechStopped`): it
+   * was made for less than they have now said. On
+   * a real call (40098d72) "I am in 70" was answered, the caller went on
+   * "Second Street on Broadway Avenue" before any of the reply had played, and
+   * the reply, kept, asked them for a cross street once they stopped; their
+   * answer was replied to 6.4 s later.
    */
   readonly nothingHeard: boolean;
   /**
@@ -378,6 +428,8 @@ export interface Decided {
   readonly minVoicedRms: number;
   /** The hold was made as the reply began, with the caller already talking. */
   readonly begunOver?: true;
+  /** And on the gateway's own ear alone: OpenAI never said they were speaking. The reply was said. */
+  readonly unconfirmed?: true;
 }
 
 /** Playback has been asked to carry on or to stop, and has not answered yet: what is recorded once it has. */
@@ -396,6 +448,31 @@ export interface FloorState {
   readonly voice: VoiceLevelState;
   /** When the caller last made a sound while OpenAI heard them speaking. */
   readonly lastVoicedAt: number | null;
+  /**
+   * Voiced sound heard in the burst under way, with nothing of the
+   * receptionist's playing: back to zero once the line has been quiet for
+   * HOLD_RESUME_SILENCE_MS, and while a reply plays (what comes back then
+   * may be the reply itself). The gateway's own ear, ahead of OpenAI's word
+   * (`isSounding`), and what a caller has already said when a reply made
+   * for less than that comes in (`replyBegins`, `speechStarted`).
+   */
+  readonly burstMs: number;
+  /**
+   * Voiced sound heard since the caller's last turn ended, while OpenAI heard
+   * them speaking or nothing of the receptionist's was playing: how much
+   * voice the turn that ends next will have held (`turn.measured`). A click
+   * is a few tens of milliseconds; a word is some hundreds.
+   */
+  readonly turnVoicedMs: number;
+  /**
+   * The unbroken stretch of that voice under way (`TURN_RUN_GAP_MS`), and the
+   * longest the turn has held. Two clicks a second apart are two short
+   * stretches and no word, though together they measure as much as one: on a
+   * real call (116f03e7) two of 80 ms each made a turn of 140 ms of voice,
+   * and the transcriber wrote "I" for it.
+   */
+  readonly turnRunMs: number;
+  readonly turnLongestMs: number;
   /** The last sound of the turn being answered, until its reply reaches Twilio. */
   readonly lastSoundAt: number | null;
   /** The caller's last sound to the end of their turn, for the turn being answered; null when it could not be measured. */
@@ -466,7 +543,7 @@ export type FloorEvent =
    */
   | { type: 'frame'; at: number; rms: number; ms: number; playing: boolean }
   /** OpenAI hears the caller begin to speak. `playing` as for a frame; `responding`: a reply is being generated. */
-  | { type: 'speech.started'; at: number; playing: boolean; responding: boolean }
+  | { type: 'speech.started'; at: number; playing: boolean; responding: boolean; listeningOnly?: boolean }
   /**
    * The first audio of one of the model's messages has come, and has not been
    * sent on yet: the shell sends this before it hands the audio to playback,
@@ -477,8 +554,12 @@ export type FloorEvent =
   | { type: 'reply.begins'; at: number }
   /** Audio of one of the model's messages has gone out to the caller. The shell sends it while `spokeOverSilence` says so. */
   | { type: 'reply.sent'; at: number }
-  /** OpenAI hears the caller stop. `durationMs`: its measure of how long they spoke. */
-  | { type: 'speech.stopped'; at: number; durationMs: number }
+  /**
+   * OpenAI hears the caller stop. `durationMs`: its measure of how long they
+   * spoke. `saving`: the reply under way has begun a tool call, which would
+   * be lost if the reply were given up.
+   */
+  | { type: 'speech.stopped'; at: number; durationMs: number; saving?: boolean }
   /** The caller's turn ended and its audio is in the conversation. `key`: the turn's audio item. */
   | { type: 'caller.turn'; at: number; key: string }
   /** One of the timers this machine armed has gone off. */
@@ -528,7 +609,7 @@ export type FloorEffect =
   /** The reply has carried on: see whether the line has gone quiet. */
   | { type: 'idle.check' }
   /** The turn's end has been measured against the caller's last sound. First in its step. */
-  | { type: 'turn.measured'; lastSoundAt: number | null; endpointMs: number | null }
+  | { type: 'turn.measured'; lastSoundAt: number | null; endpointMs: number | null; voicedMs: number; longestMs: number }
   /**
    * An ordinary turn: the reply to it is the reply machine's to start.
    * `unheard`: it ended over a reply the caller had heard nothing of, with
@@ -559,6 +640,10 @@ export function initialFloor(): FloorState {
     ear: newGauge(),
     voice: newVoiceLevel(),
     lastVoicedAt: null,
+    burstMs: 0,
+    turnVoicedMs: 0,
+    turnRunMs: 0,
+    turnLongestMs: 0,
     lastSoundAt: null,
     endpointMs: null,
     endpoints: [],
@@ -585,7 +670,7 @@ export function step(state: FloorState, event: FloorEvent): FloorStep {
       speechStarted(draft, effects, event);
       break;
     case 'speech.stopped':
-      speechStopped(draft, effects, event.at, event.durationMs);
+      speechStopped(draft, effects, event.at, event.durationMs, event.saving ?? false);
       break;
     case 'reply.begins':
       replyBegins(draft, effects, event.at);
@@ -659,16 +744,24 @@ function frame(state: FloorState, event: Extract<FloorEvent, { type: 'frame' }>)
   // speech is taken for the caller's.
   const heard = feedGauge(state.ear, event.rms, event.ms, state.voice.minVoicedRms);
   const lastVoicedAt = heard.voiced && state.callerSpeaking ? event.at : state.lastVoicedAt;
+  // The burst of sound under way: the caller's, while nothing of the receptionist's is in the line.
+  const burstMs = event.playing ? 0 : heard.voiced ? state.burstMs + event.ms : heard.gauge.trailingSilenceMs >= HOLD_RESUME_SILENCE_MS ? 0 : state.burstMs;
+
+  const counted = heard.voiced && (state.callerSpeaking || !event.playing);
+  const turnVoicedMs = counted ? state.turnVoicedMs + event.ms : state.turnVoicedMs;
+  // One stretch of it goes on through the short gaps inside a word, and ends at a real one.
+  const turnRunMs = counted ? state.turnRunMs + event.ms : heard.gauge.trailingSilenceMs >= TURN_RUN_GAP_MS ? 0 : state.turnRunMs;
+  const turnLongestMs = Math.max(state.turnLongestMs, turnRunMs);
 
   if (state.hold) {
-    const draft: Draft = { ...state, ear: heard.gauge, lastVoicedAt };
+    const draft: Draft = { ...state, ear: heard.gauge, lastVoicedAt, burstMs, turnVoicedMs, turnRunMs, turnLongestMs };
     const effects: FloorEffect[] = [];
     judgeHold(draft, effects, state.hold, event);
     return { state: draft, effects };
   }
   // Their own voice, with none of the receptionist's in the line.
   const voice = state.callerSpeaking && !event.playing ? feedVoiceLevel(state.voice, event.rms) : state.voice;
-  return { state: { ...state, ear: heard.gauge, lastVoicedAt, voice }, effects: [] };
+  return { state: { ...state, ear: heard.gauge, lastVoicedAt, burstMs, turnVoicedMs, turnRunMs, turnLongestMs, voice }, effects: [] };
 }
 
 /** Every frame of caller audio while a hold is on: is this more than a short sound, and is it an interruption yet? */
@@ -677,7 +770,11 @@ function judgeHold(draft: Draft, effects: FloorEffect[], before: HoldState, even
   const hold: HoldState = { ...before, gauge };
   draft.hold = hold;
 
-  if (gauge.voicedMs >= BARGE_IN_VOICED_MS) {
+  // A reply said after a hold on the line's own sound is not stopped, or given up, for that sound: only once OpenAI calls it speech.
+  const earAlone = Boolean(hold.earOnly) && !draft.callerSpeaking;
+  if (gauge.voicedMs >= BARGE_IN_VOICED_MS && !hold.unconfirmed && !earAlone) {
+    // A reply they have heard none of is decided when they stop (speechStopped):
+    // there is nothing of it to talk over, and a save under way has the time to finish.
     if (!hold.nothingHeard) endHold(draft, effects, event.at, 'interrupt', 'gauge');
   } else if (gauge.trailingSilenceMs >= HOLD_RESUME_SILENCE_MS) {
     if (!hold.resumed) endHold(draft, effects, event.at, 'resume', 'gauge');
@@ -688,7 +785,7 @@ function judgeHold(draft: Draft, effects: FloorEffect[], before: HoldState, even
     // More than a short sound: stop talking over it while it is judged.
     draft.hold = { ...hold, paused: true, pausedAt: event.at };
     effects.push({ type: 'playback.pause' });
-  } else if (hold.resumed && gauge.voicedMs >= PLAY_THROUGH_VOICED_MS && event.playing) {
+  } else if (hold.resumed && gauge.voicedMs >= PLAY_THROUGH_VOICED_MS && event.playing && !earAlone) {
     // They carried on after all, and the reply is playing over them: it is
     // paused again and judged afresh. Left to reach an interruption in one
     // unbroken burst, a slow speaker's sentence never did: on a real call
@@ -717,6 +814,11 @@ function speechStarted(draft: Draft, effects: FloorEffect[], event: Extract<Floo
   if (draft.speechBeganAt === null) draft.speechBeganAt = event.at;
 
   effects.push({ type: 'quiet.clear' });
+  // A hold begun on the gateway's own ear: OpenAI hears them too. From here it is judged like any other.
+  if (draft.hold?.unconfirmed) {
+    const { unconfirmed: _unconfirmed, ...confirmed } = draft.hold;
+    draft.hold = confirmed;
+  }
   const watching = draft.hold;
   if (draft.closed || (watching && !watching.resumed)) return;
   if (!event.playing && !event.responding) return;
@@ -726,15 +828,23 @@ function speechStarted(draft: Draft, effects: FloorEffect[], event: Extract<Floo
   // A reply the caller has heard none of has no sentence to cut a hole in,
   // and must not start on top of them: it is held back from the first sound.
   if (nothingHeard) effects.push({ type: 'playback.pause' });
+  // OpenAI's word comes some 400 ms after they began, and what they said in
+  // that time was said: counted from here only, a word of 640 ms over a reply
+  // measured 280 (real call ada4611e), and the reply played through it. With
+  // nothing playing, the line's own sound since they began (`burstMs`);
+  // over a reply, only what a hold already watching has counted, since sound
+  // over a reply with no hold on may be the reply come back.
+  const already = nothingHeard ? draft.burstMs : watching ? Math.min(watching.gauge.voicedMs, HEARD_BEFORE_TOLD_MAX_MS) : 0;
   draft.hold = {
     startedAt: event.at,
-    gauge: newGauge(undefined, draft.voice.minVoicedRms),
+    gauge: heardAlready(newGauge(undefined, draft.voice.minVoicedRms), already),
     timer: true,
     paused: nothingHeard,
     pausedAt: nothingHeard ? event.at : null,
     resumed: false,
     nothingHeard,
     begunOver: false,
+    ...(event.listeningOnly ? { listeningOnly: true } : {}),
   };
   effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: HOLD_MAX_MS });
 }
@@ -748,6 +858,19 @@ function speechStarted(draft: Draft, effects: FloorEffect[], event: Extract<Floo
 const talking = (state: Pick<FloorState, 'callerSpeaking' | 'ear'>): boolean => state.callerSpeaking && state.ear.trailingSilenceMs < HOLD_RESUME_SILENCE_MS;
 
 /**
+ * Whether the line has the caller's sound on it now, by the gateway's own
+ * ear: a burst past SOUNDING_VOICED_MS, with nothing of the receptionist's
+ * playing, whose last sound was less than HOLD_RESUME_SILENCE_MS ago.
+ */
+const sounding = (state: Pick<FloorState, 'burstMs' | 'ear'>): boolean => state.burstMs >= SOUNDING_VOICED_MS && state.ear.trailingSilenceMs < HOLD_RESUME_SILENCE_MS;
+
+/** The most of what a watching hold has counted that is carried into the hold OpenAI's word begins: about how late that word is. */
+const HEARD_BEFORE_TOLD_MAX_MS = 400;
+
+/** A gauge that has already heard `voicedMs` of the caller's voice: what they said before the hold it is for began. */
+const heardAlready = (gauge: GaugeState, voicedMs: number): GaugeState => gaugeHavingHeard(gauge, voicedMs);
+
+/**
  * A reply's first audio has come while the caller is talking. They began
  * before it did, so no speech onset found it playing or being generated, and
  * no hold was made: it used to start on top of them and play to its end. On a
@@ -758,14 +881,56 @@ const talking = (state: Pick<FloorState, 'callerSpeaking' | 'ear'>): boolean => 
  * back from that instant, and from there under the rules of any hold on a
  * reply being heard. The quiet they have already kept counts: if that was
  * their last word, the reply goes HOLD_RESUME_SILENCE_MS after it.
+ *
+ * So does what they have already said. On a real call (ada4611e) the caller
+ * had been giving their address for two seconds when the reply to the turn
+ * before reached the gateway. Their speech was counted from that moment
+ * only: 500 ms, a "brief sound", and the reply began 270 ms after their
+ * last word and ran for four seconds over the rest of the address. A caller
+ * who has said BARGE_IN_VOICED_MS before a reply has made a sound has the
+ * floor: the reply was made for less than they have now said, and is given
+ * up at the next frame, as one they interrupted. Also when OpenAI has not
+ * yet said they are speaking, and the line is loud (`sounding`).
  */
 function replyBegins(draft: Draft, effects: FloorEffect[], at: number): void {
   const watching = draft.hold;
-  if (draft.closed || !talking(draft) || (watching && !watching.resumed)) return;
+  if (draft.closed) return;
+  if (!(talking(draft) || sounding(draft))) {
+    // Quiet at this instant, but OpenAI still has their speech as under way: they have paused in the middle of
+    // something ("I'm at", half a second, "3114 Holloway Street."). The reply begins, since nobody is talking,
+    // and is watched from its first instant: with nothing watching, it played to its end over the rest of what
+    // they said (a simulated call, 1.4 s of it). If they go on, it is paused and judged like any reply spoken
+    // over; if they do not, it was not spoken over at all.
+    // (A hold that has resumed is watching already, and pauses for them if they go on: `judgeHold`.)
+    if (draft.callerSpeaking && !watching) {
+      draft.hold = {
+        startedAt: at,
+        gauge: newGauge(undefined, draft.voice.minVoicedRms),
+        timer: true,
+        paused: false,
+        pausedAt: null,
+        resumed: false,
+        nothingHeard: false,
+        begunOver: true,
+      };
+      effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: HOLD_MAX_MS });
+    }
+    return;
+  }
+  if (watching && !watching.resumed) {
+    // A hold is judging them already, and so far only watches: whatever was playing plays on. A reply that
+    // BEGINS now is another matter: it has not been heard, and must not start on top of them. Playback is
+    // stopped for it here, and the hold goes on judging as it was.
+    if (!watching.paused) {
+      draft.hold = { ...watching, paused: true, pausedAt: at };
+      effects.push({ type: 'playback.pause' });
+    }
+    return;
+  }
 
   if (watching?.timer) effects.push({ type: 'timer.clear', name: HOLD_TIMER });
   effects.push({ type: 'playback.pause' });
-  const fresh = newGauge(undefined, draft.voice.minVoicedRms);
+  const fresh = heardAlready(newGauge(undefined, draft.voice.minVoicedRms), draft.burstMs);
   const quiet = draft.ear.trailingSilenceMs;
   draft.hold = {
     startedAt: at,
@@ -776,18 +941,32 @@ function replyBegins(draft: Draft, effects: FloorEffect[], at: number): void {
     resumed: false,
     nothingHeard: false,
     begunOver: true,
+    // The line is loud and OpenAI has not said they are speaking: held back, and not given up, until it does.
+    ...(draft.callerSpeaking ? {} : { unconfirmed: true as const }),
   };
   effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: HOLD_MAX_MS });
 }
 
-/** OpenAI's own verdict on how long the caller spoke, once their speech ends. */
-function speechStopped(draft: Draft, effects: FloorEffect[], at: number, durationMs: number): void {
+/**
+ * OpenAI's own verdict on how long the caller spoke, once their speech ends.
+ * A reply they have heard none of is decided by their voiced time instead:
+ * OpenAI's measure counts the padding before and after the speech, and a
+ * "Hello?" into the silence measures about a second. Past BARGE_IN_VOICED_MS
+ * they have taken the floor, and the reply, made for less than they have now
+ * said, is given up (`nothingHeard`); unless it is saving, whose results'
+ * reply answers them.
+ */
+function speechStopped(draft: Draft, effects: FloorEffect[], at: number, durationMs: number, saving: boolean): void {
   draft.callerSpeaking = false;
+  // The sound so far was the speech that has just ended: what counts as sound now is sound after it.
+  draft.burstMs = 0;
   const hold = draft.hold;
   if (!hold) return;
 
   if (!hold.resumed) {
-    const interrupt = durationMs >= BARGE_IN_VOICED_MS && !hold.nothingHeard && !hold.begunOver;
+    const interrupt = hold.nothingHeard
+      ? hold.gauge.voicedMs >= BARGE_IN_VOICED_MS && !saving
+      : durationMs >= BARGE_IN_VOICED_MS && !hold.begunOver;
     endHold(draft, effects, at, interrupt ? 'interrupt' : 'resume', 'speech_stopped', durationMs);
     // Resumed: the hold is dropped once the resume and its idle check are done.
     if (!interrupt) {
@@ -816,6 +995,8 @@ function speechStopped(draft: Draft, effects: FloorEffect[], at: number, duratio
 /** The caller's turn ended: the turn is measured, a hold still on is ended as brief, and the turn is handed on. */
 function callerTurn(draft: Draft, effects: FloorEffect[], at: number, key: string): void {
   draft.speechBeganAt = null;
+  // The sound so far was this turn's. What counts as the caller making sound now is sound after it.
+  draft.burstMs = 0;
 
   // How long the turn took to be ended after the caller's last sound. The
   // reply's own latency is counted from the end of the turn, so without this
@@ -826,7 +1007,10 @@ function callerTurn(draft: Draft, effects: FloorEffect[], at: number, key: strin
   draft.lastSoundAt = measured ? last : null;
   draft.endpointMs = measured ? at - last : null;
   if (draft.endpointMs !== null) draft.endpoints = [...draft.endpoints, draft.endpointMs];
-  effects.push({ type: 'turn.measured', lastSoundAt: draft.lastSoundAt, endpointMs: draft.endpointMs });
+  effects.push({ type: 'turn.measured', lastSoundAt: draft.lastSoundAt, endpointMs: draft.endpointMs, voicedMs: draft.turnVoicedMs, longestMs: draft.turnLongestMs });
+  draft.turnVoicedMs = 0;
+  draft.turnRunMs = 0;
+  draft.turnLongestMs = 0;
   if (draft.closed) return;
 
   // Speech that ended before the receptionist was cut off was brief.
@@ -884,9 +1068,14 @@ function holdExpired(draft: Draft, effects: FloorEffect[], at: number): void {
   // measured 540 ms voiced when the timer ran out; the reply carried on and
   // talked over the other three seconds of it.
   const stillTalking = hold.paused && draft.callerSpeaking && hold.gauge.trailingSilenceMs < HOLD_RESUME_SILENCE_MS;
-  if (hold.gauge.voicedMs < BARGE_IN_VOICED_MS && !(stillTalking && !hold.nothingHeard)) endHold(draft, effects, at, 'resume', 'timer');
+  // OpenAI has had the whole of the hold to say they are speaking, and has not: whatever the sound is, it is no
+  // turn of theirs. The reply is said, and watched from here like any other.
+  if (hold.unconfirmed) endHold(draft, effects, at, 'resume', 'timer');
+  else if (hold.gauge.voicedMs < BARGE_IN_VOICED_MS && !stillTalking) endHold(draft, effects, at, 'resume', 'timer');
   else if (!hold.nothingHeard) endHold(draft, effects, at, 'interrupt', 'timer');
-  // else: keep holding an unheard reply until the caller's turn ends.
+  // else: a reply they have heard none of is held while they talk, and
+  // decided when they stop (speechStopped). Carried on here, it started on
+  // top of them.
 }
 
 /** The words of an overlap have been waited for long enough: it is handed on without them, if nothing else is in the way. */
@@ -916,6 +1105,7 @@ function endHold(draft: Draft, effects: FloorEffect[], at: number, outcome: 'int
     loudestRms: Math.round(hold.gauge.loudestRms),
     minVoicedRms: hold.gauge.minVoicedRms,
     ...(hold.begunOver ? { begunOver: true as const } : {}),
+    ...(hold.unconfirmed ? { unconfirmed: true as const } : {}),
   };
 
   if (outcome === 'interrupt') {
@@ -925,10 +1115,13 @@ function endHold(draft: Draft, effects: FloorEffect[], at: number, outcome: 'int
     return;
   }
 
-  draft.hold = { ...hold, timer: false, resumed: true, gauge: newGauge(gaugeFloor(hold.gauge), hold.gauge.minVoicedRms) };
+  const { unconfirmed, ...judged } = hold;
+  draft.hold = { ...judged, timer: false, resumed: true, gauge: newGauge(gaugeFloor(hold.gauge), hold.gauge.minVoicedRms), ...(unconfirmed ? { earOnly: true } : {}) };
   // A reply that began as they were finishing, and over which they made no
   // sound at all, was not spoken over: their turn is an ordinary one.
-  if (!(hold.begunOver && hold.gauge.voicedMs === 0)) draft.overlapPending = true;
+  // Nor was a sound of listening spoken over: there was nothing in it to answer, and what they said is their turn.
+  // Nor a sound OpenAI never took for speech: no turn of theirs comes of it, and their next is an ordinary one.
+  if (!(hold.begunOver && hold.gauge.voicedMs === 0) && !hold.listeningOnly && !unconfirmed) draft.overlapPending = true;
   if (hold.paused && !hold.nothingHeard && !hold.begunOver) draft.pauses += 1;
   // `holdMs` runs from the onset of the sound; the gap the caller heard in
   // the reply began only when playback stopped.
@@ -1053,6 +1246,17 @@ export function isCallerTalking(state: FloorState): boolean {
 }
 
 /**
+ * Whether the line has the caller's sound on it now, by the gateway's own
+ * ear, whether or not OpenAI has said they are speaking: it says so about
+ * 400 ms after they begin. No recorded line is started while it is so, no
+ * reply held for a caller's words or for them to go on is asked for, and a
+ * reply that begins then is held (`reply.begins`).
+ */
+export function isSounding(state: FloorState): boolean {
+  return sounding(state);
+}
+
+/**
  * Whether the caller's last sound over the receptionist was over a reply that
  * has still not reached them: the shell then says when audio of a reply goes
  * out (`reply.sent`).
@@ -1112,6 +1316,16 @@ export function holdPhase(state: FloorState): 'watching' | 'paused' | 'resumed' 
  * Was `session.speechBeganAt`: callerTurn, for where the live transcriber's
  * words begin.
  */
+/**
+ * When the caller last made a sound the gauge counted as voice, while they
+ * were speaking; null once their turn has been handed on. Read by the
+ * gateway's takeLiveWords, as the turn ends, to tell whether the live
+ * transcriber has caught up with them.
+ */
+export function lastVoicedAt(state: FloorState): number | null {
+  return state.lastVoicedAt;
+}
+
 export function speechBeganAt(state: FloorState): number | null {
   return state.speechBeganAt;
 }

@@ -8,6 +8,7 @@ import { MediaStreamGateway } from './twilio/media-stream.gateway';
 import { StreamGate } from './twilio/stream-gate';
 import { RealtimeFillerBank } from '../realtime/filler-bank';
 import { GreetingBank } from '../realtime/greeting-bank';
+import { createLineStore } from '../realtime/line-store';
 import { REALTIME_LIVE_WORDS, createLiveWordsProvider } from '../realtime/live-words';
 import { CALL_JOURNAL_SINK } from '../realtime/journal/call-journal';
 import { createJournalSink } from '../realtime/journal/file-sink';
@@ -31,6 +32,19 @@ import { TtsModule } from '../tts/tts.module';
  * default of 1. Anything else is left out rather than sent: OpenAI would
  * refuse the session settings, and every call with them.
  */
+/**
+ * Where the recorded fillers and greetings are kept between starts
+ * (AI_REALTIME_LINES_DIR), for the voice, model and speed the calls run in:
+ * a take is only right for calls that sound like it. Null when set to `off`.
+ */
+function recordedLines(config: ConfigService) {
+  return createLineStore(config.get<string>('AI_REALTIME_LINES_DIR', './.cache/realtime-lines'), {
+    voice: config.get<string>('AI_REALTIME_VOICE', 'marin'),
+    model: config.get<string>('AI_REALTIME_MODEL', 'gpt-realtime-mini'),
+    speed: realtimeSpeed(config.get<unknown>('AI_REALTIME_SPEED')),
+  });
+}
+
 function realtimeSpeed(value: unknown): number | undefined {
   if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return undefined;
   const speed = Number(value);
@@ -63,14 +77,14 @@ function realtimeSpeed(value: unknown): number | undefined {
     // nothing for it (live calls once ran without fillers that way).
     {
       provide: RealtimeFillerBank,
-      inject: [REALTIME_CONVERSATION_FACTORY],
-      useFactory: (factory: RealtimeConversationFactory) => new RealtimeFillerBank(factory),
+      inject: [REALTIME_CONVERSATION_FACTORY, ConfigService],
+      useFactory: (factory: RealtimeConversationFactory, config: ConfigService) => new RealtimeFillerBank(factory, recordedLines(config)),
     },
     {
       provide: GreetingBank,
       inject: [REALTIME_CONVERSATION_FACTORY, ConfigService],
       useFactory: (factory: RealtimeConversationFactory, config: ConfigService) =>
-        new GreetingBank(factory, config.get<string>('AI_REALTIME_VOICE', 'marin')),
+        new GreetingBank(factory, config.get<string>('AI_REALTIME_VOICE', 'marin'), recordedLines(config)),
     },
     {
       // The streaming transcriber that listens beside each call, or null:
@@ -96,10 +110,15 @@ function realtimeSpeed(value: unknown): number | undefined {
       useFactory: (config: ConfigService) => {
         if (config.get<string>('VOICE_PIPELINE') !== 'chatgpt') return null;
         const keepDays = config.get<number>('CALL_JOURNAL_KEEP_DAYS', 14);
-        const sink = createJournalSink(config.get<string>('CALL_JOURNAL_DIR'), keepDays);
+        const audio = config.get<string>('CALL_JOURNAL_AUDIO') === 'on';
+        const sink = createJournalSink(config.get<string>('CALL_JOURNAL_DIR'), keepDays, audio);
+        const logger = new Logger('TelephonyModule');
         if (sink) {
           const kept = keepDays > 0 ? `for ${keepDays} day${keepDays === 1 ? '' : 's'}` : 'until deleted by hand';
-          new Logger('TelephonyModule').log(`A journal of each call (what was said and done, no audio) is written to ${sink.dir} and kept ${kept}.`);
+          const what = sink.keepsAudio ? 'what was said and done, and both sides of the call as sound: CALL_JOURNAL_AUDIO=on' : 'what was said and done, no audio';
+          logger.log(`A journal of each call (${what}) is written to ${sink.dir} and kept ${kept}.`);
+        } else if (audio) {
+          logger.warn('CALL_JOURNAL_AUDIO=on does nothing without CALL_JOURNAL_DIR: no audio is kept.');
         }
         return sink;
       },

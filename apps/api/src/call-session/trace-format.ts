@@ -21,6 +21,24 @@ export interface TraceTranscriptLine {
   createdAt: Date | string;
 }
 
+/** What became of a reply made ahead of time for a turn. */
+function predictedReply(said: unknown): string[] {
+  if (!said || typeof said !== 'object') return [];
+  const e = said as Record<string, unknown>;
+  if (e.outcome === 'released' && e.early) return [`predicted reply SAID EARLY, before the turn's reply was decided, and kept: asked for ${String(e.aheadMs)}ms before that`];
+  if (e.outcome === 'released') return [`predicted reply SAID: asked for ${String(e.aheadMs)}ms before the turn's reply was wanted (${String(e.phase)} by then)`];
+  if (e.early) return [`predicted reply said early and STOPPED: ${String(e.reason ?? 'no reason given')}`];
+  return [`predicted reply thrown away: ${String(e.reason ?? 'no reason given')} (${String(e.phase)})`];
+}
+
+/** What the gateway's own end-of-turn detector had said of a turn (shadow mode: nothing was done with it). */
+function ownDetector(said: unknown): string[] {
+  if (!said || typeof said !== 'object') return [];
+  const e = said as Record<string, unknown>;
+  const wentOn = typeof e.wentOnAfterMs === 'number' ? `; they had gone on after ${e.wentOnAfterMs}ms of an earlier quiet` : '';
+  return [`own detector: ${String(e.band)} after ${String(e.quietMs)}ms of quiet, ${String(e.beforeMs)}ms before OpenAI (words: ${String(e.shape)}${wentOn})`];
+}
+
 export interface TraceCall {
   id: string;
   fromNumber?: string | null;
@@ -67,8 +85,19 @@ function keyValues(payload: Record<string, unknown>): string {
 export function formatEvent(type: string, payload: Record<string, unknown> | null, options: FormatOptions = {}): string {
   const p = payload ?? {};
   switch (type) {
-    case 'CUSTOMER_SPEECH':
-      return `Caller: "${str(p.transcript)}"`;
+    case 'CUSTOMER_SPEECH': {
+      // The second transcript of the turn, where there was one and it reads differently: both are kept, and neither is the fact.
+      const heard = (p.heard ?? null) as { openai?: unknown; live?: unknown; liveFinal?: unknown; liveConfidence?: unknown; placedBy?: unknown; disputed?: unknown } | null;
+      // The line kept is the live transcriber's (AI_REALTIME_TRANSCRIPT=deepgram): the other reading is the session's own.
+      if (heard && typeof heard.openai === 'string' && heard.openai !== p.transcript) {
+        return `Caller: "${str(p.transcript)}"\n    ${heard.disputed ? 'DISPUTED: ' : ''}the session's transcriber had "${heard.openai}" (the line kept is the live transcriber's)`;
+      }
+      const differs = heard && typeof heard.live === 'string' && heard.live !== p.transcript;
+      const how = heard ? [heard.liveFinal ? 'settled' : 'running text', typeof heard.liveConfidence === 'number' ? `its confidence ${heard.liveConfidence.toFixed(2)}` : '', heard.placedBy === 'audio' ? 'placed by audio position' : 'placed by arrival'].filter(Boolean).join(', ') : '';
+      const second = differs ? `
+    ${heard.disputed ? 'DISPUTED: ' : ''}the live transcriber had "${str(heard.live)}" (${how})` : '';
+      return `Caller: "${str(p.transcript)}"${second}`;
+    }
 
     case 'AI_RESPONSE': {
       const who = p.ack ? 'Receptionist (recorded ack for a silent save)' : p.filler ? 'Receptionist (filler)' : p.greeting ? 'Receptionist (greeting)' : 'Receptionist';
@@ -126,7 +155,9 @@ export function formatEvent(type: string, payload: Record<string, unknown> | nul
     case 'REPLY_REQUESTED': {
       // The caller's words the reply was asked for with, once known, and what it replaced.
       const replaced = p.superseded ? `; ${SUPERSEDED[str(p.superseded)] ?? `replaces ${str(p.superseded)}`}` : '';
-      const said = p.said !== undefined ? ` "${clip(p.said, 200)}" (${str(p.kind)}${p.live ? ', from the live transcriber' : ''}${replaced})` : '';
+      // Two transcribers read the turn differently: the reply was told both, and to go by what the model heard.
+      const second = p.other !== undefined ? `; the transcripts disagree, the other has "${clip(p.other, 200)}"` : '';
+      const said = p.said !== undefined ? ` "${clip(p.said, 200)}" (${str(p.kind)}${p.live ? ', from the live transcriber' : ''}${second}${replaced})` : '';
       const waited = typeof p.waitedMs === 'number' ? ` [held ${p.waitedMs}ms for the words]` : '';
       const endpoint = typeof p.endpointMs === 'number' ? ` [turn ended ${p.endpointMs}ms after their last sound]` : '';
       return `reply asked for: ${str(p.reason)}${said}${endpoint}${waited}${p.instructions ? ` "${clip(p.instructions, 200)}"` : ''}`;
@@ -149,6 +180,10 @@ export function formatEvent(type: string, payload: Record<string, unknown> | nul
         return `caller made a brief sound: the reply played through it (${str(p.voicedMs)}ms voiced; decided by ${str(p.via)}${loudness(p)})`;
       }
       // `holdMs` runs from the onset of the sound; the gap in the reply began when playback stopped.
+      // Held back for a sound on the line that OpenAI never took for speech: no turn came of it, and the reply was said.
+      if (p.unconfirmed) {
+        return `a sound on the caller's side as the reply began, which OpenAI did not take for speech: the reply was held ${str(p.pausedMs ?? p.holdMs)}ms and then said (${str(p.voicedMs)}ms voiced; decided by ${str(p.via)}${loudness(p)})`;
+      }
       return `caller spoke briefly: paused ${str(p.pausedMs ?? p.holdMs)}ms and carried on (${str(p.voicedMs)}ms voiced; decided by ${str(p.via)}${loudness(p)})`;
 
     case 'TALKED_OVER':
@@ -160,6 +195,9 @@ export function formatEvent(type: string, payload: Record<string, unknown> | nul
       if (p.noise) return 'a turn with no words in it: neither transcriber made anything out → no reply, taken for a noise';
       // A sentence broken off on a turn of its own: the reply is held a moment.
       if (p.unfinished) return `caller broke off mid-sentence: "${str(p.said)}" → given ${str(p.waitMs)}ms to go on before being asked to`;
+      // An answer held a moment in case there is more of it (AI_REALTIME_PATIENCE_MS), or a name being spelled.
+      if (p.patience) return `caller answered a question people think over: "${str(p.said)}" → given ${str(p.waitMs)}ms to go on before the reply`;
+      if (p.spelling) return `caller is spelling their name: "${str(p.said)}" → given ${str(p.waitMs)}ms to go on before the reply`;
       return `said over the receptionist: "${str(p.said)}" → ${str(p.decision)} (${str(p.by)}${p.answers !== undefined && p.answers !== null ? `, answers ${str(p.answers)}` : ''}${p.why ? `: ${str(p.why)}` : ''})`;
 
     case 'TRANSCRIPT_DROPPED':
@@ -167,6 +205,8 @@ export function formatEvent(type: string, payload: Record<string, unknown> | nul
       if (p.reason === 'script') {
         return `transcriber wrote "${str(p.text)}" in another script: ${p.kept ? `kept "${str(p.kept)}"` : 'nothing kept, the line is not in the transcript'}`;
       }
+      // A word one transcriber wrote for a sound too short to hold one, and the other heard nothing in.
+      if (p.reason === 'noise') return `a blip of sound the transcriber wrote as "${str(p.text)}": taken for a noise, the line is not in the transcript`;
       return `caller line not in the transcript: ${str(p.reason)}${p.text ? ` "${str(p.text)}"` : ''}`;
 
     case 'FIELD_EXTRACTED':
@@ -203,6 +243,8 @@ export function formatEvent(type: string, payload: Record<string, unknown> | nul
           ? [`own voice ${p.voiceMs}ms after ${from}${typeof p.lastReplyMs === 'number' && p.lastReplyMs !== p.voiceMs ? `, last reply ${p.lastReplyMs}ms` : ''}`]
           : ['nothing said']),
         ...(typeof p.fillers === 'number' && p.fillers > 0 ? [`${p.fillers} filler${p.fillers === 1 ? '' : 's'}`] : []),
+        ...ownDetector(p.endpoint),
+        ...predictedReply(p.prediction),
       ];
       return `timing: ${parts.join(' | ')}`;
     }
@@ -230,7 +272,7 @@ export interface TimelineOptions extends FormatOptions {
  */
 export function renderTimeline(call: TraceCall, transcript: TraceTranscriptLine[], events: TraceEvent[], options: TimelineOptions = {}): string {
   const out: string[] = [];
-  const started = call.startedAt ? new Date(call.startedAt).toISOString() : 'unknown';
+  const started = call.startedAt ? localTime(call.startedAt) : 'unknown';
   out.push(`Call ${call.id}`);
   out.push(
     `  from ${call.fromNumber ?? 'unknown'} · started ${started} · ${call.durationSeconds ?? '?'}s · outcome ${call.outcome ?? 'none'} · ended in ${call.finalState ?? 'unknown'}${call.error ? ` · error: ${call.error}` : ''}`,
@@ -278,4 +320,14 @@ function indent(text: string, by: string): string {
     .split('\n')
     .map((line) => by + line)
     .join('\n');
+}
+
+/**
+ * A moment as this machine's clock shows it: "2026-11-26 05:37:45 (local time)". A call is looked for by when it was
+ * made, and the time in UTC is hours away from that (on a real call, 7a0baa79, five).
+ */
+export function localTime(at: Date | string | number): string {
+  const d = new Date(at);
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())} (local time)`;
 }

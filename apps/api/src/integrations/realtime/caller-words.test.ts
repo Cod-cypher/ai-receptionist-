@@ -1,6 +1,115 @@
 import { describe, expect, it } from 'vitest';
 
-import { type CallerWordsKind, NEEDS_REPLY, type YesNo, answersQuestion, classifyCallerWords, hasOtherScript, inLatinScript, isBackchannel, isHesitation, nameIn, readYesNo } from './caller-words';
+import {
+  type CallerWordsKind,
+  NEEDS_REPLY,
+  type YesNo,
+  answerInDispute,
+  answersQuestion,
+  asksToHearAgain,
+  classifyCallerWords,
+  completeAnswer,
+  fieldsInDispute,
+  harmlessExtension,
+  replyStillAnswers,
+  hasOtherScript,
+  hearingOf,
+  inLatinScript,
+  isBackchannel,
+  isFirstName,
+  isHesitation,
+  nameAnswer,
+  nameIn,
+  readTurn,
+  readYesNo,
+  sameInformation,
+  sameWords,
+  saysDoesNotKnow,
+  spelledName,
+} from './caller-words';
+
+describe('two transcripts of one caller turn (real call 4dbce454)', () => {
+  // What the session's transcriber and the live transcriber each wrote, turn by turn.
+  const DISAGREE: Array<[string, string]> = [
+    ["He's not signing.", "So it's not static."],
+    ["I don't know, it's frustrating.", "I don't know. It's not starting."],
+    ['Artó?', 'At Coke.'],
+    ['My son starting I need a tote.', "It's not starting. I need a tow."],
+    ["It's German.", "It's Germaine."],
+  ];
+  const AGREE: Array<[string, string]> = [
+    ['Hey, where are you guys located?', 'Hey. Where are you guys located?'],
+    ['At 5532 Big River Drive?', 'At 5532 Big River Drive.'],
+    ["I'm not sure.", 'Not sure.'],
+    ['No, I don’t know.', "No. I don't know."],
+    ['Jacob', 'Jacob.'],
+    ['Yep.', 'Yeah.'],
+    ['Yeah, it’s a corona.', "Yeah. It's a"],
+    ['Okay.', 'Okay'],
+    // One number written in two pieces (real call 7a0baa79): asked "Sorry, where was that?" for an address both had right.
+    ['I am at 173rd Street.', "I'm at 1 73rd Street."],
+  ];
+
+  it.each(DISAGREE)('%j and %j are two readings', (a, b) => {
+    expect(sameWords(a, b)).toBe(false);
+    expect(sameWords(b, a)).toBe(false);
+  });
+
+  it.each(AGREE)('%j and %j are one reading', (a, b) => {
+    expect(sameWords(a, b)).toBe(true);
+    expect(sameWords(b, a)).toBe(true);
+  });
+
+  it('reads a turn with one transcript, or two that agree, as before', () => {
+    expect(readTurn('Hey, where are you guys located?')).toEqual({ text: 'Hey, where are you guys located?', kind: 'question' });
+    expect(readTurn('Hey, where are you guys located?', 'Hey. Where are you guys located?')).toEqual({ text: 'Hey, where are you guys located?', kind: 'question' });
+  });
+
+  it('does not take one transcript\'s word for it that the caller asked a question', () => {
+    // "A tow.", heard as a question: answered without tools, nothing saved.
+    expect(classifyCallerWords('Artó?')).toBe('question');
+    const read = readTurn('Artó?', 'At Coke.');
+    expect(read.other).toBe('At Coke.');
+    expect(NEEDS_REPLY).not.toContain(read.kind);
+  });
+
+  it('takes a detail in either transcript for a detail, and keeps both', () => {
+    expect(readTurn('My son starting I need a tote.', "It's not starting. I need a tow.")).toEqual({
+      text: 'My son starting I need a tote.',
+      kind: 'detail',
+      other: "It's not starting. I need a tow.",
+    });
+  });
+
+  it('keeps a kind both transcripts make of the line, in whatever words', () => {
+    expect(readTurn('How long will it take?', 'How long is it going to take?')).toEqual({ text: 'How long will it take?', kind: 'question' });
+  });
+});
+
+describe('saysDoesNotKnow', () => {
+  it.each(["I'm not sure.", 'Not sure.', "No, I don't know.", "I don't know", 'No idea.', 'I have no idea', "Um, I don't know the make or model.", "I can't remember.", 'Honestly, I dunno.'])(
+    'hears %j as an answer: they do not know',
+    (text) => expect(saysDoesNotKnow(text)).toBe(true),
+  );
+
+  it.each(["I don't know, it's not starting.", "I don't know where I am", "I'm not sure, maybe a Honda", 'No.', "It's a SUV.", "I don't know why you keep asking"])(
+    'does not hear %j as that alone',
+    (text) => expect(saysDoesNotKnow(text)).toBe(false),
+  );
+});
+
+describe('asksToHearAgain', () => {
+  it.each(['What?', 'what', 'Huh?', 'Pardon?', 'Pardon me?', 'Sorry?', "I'm sorry?", 'Come again?', 'Say that again?', 'What was that?', 'What did you say?', "Sorry, I didn't catch that.", "I didn't hear you.", 'Can you repeat that?', 'Could you say that again please?', 'Um, what?', "I can't hear you."])(
+    'hears %j as a caller who did not catch it',
+    (text) => {
+      expect(asksToHearAgain(text)).toBe(true);
+    },
+  );
+
+  it.each(['Sorry.', 'What did I just tell you?', 'What do you guys do?', 'What is it?', 'What happened?', 'What time is it?', 'A tow, what else?', 'Yes'])('does not hear %j that way', (text) => {
+    expect(asksToHearAgain(text)).toBe(false);
+  });
+});
 
 describe('inLatinScript', () => {
   it('takes out what the transcriber wrote in another script, and keeps the rest', () => {
@@ -227,6 +336,23 @@ const UNFINISHED: Array<[string, CallerWordsKind]> = [
   ['and then', 'unfinished'],
   ['So,', 'unfinished'],
   ['Um', 'unfinished'],
+  // A yes or a no that opens a sentence not finished (ca8243f5: "Yeah. So", then "what do you guys do?").
+  ['Yeah. So', 'unfinished'],
+  ['Yeah, so', 'unfinished'],
+  ['No, and', 'unfinished'],
+  ['Yes, the', 'unfinished'],
+  // Finished after the yes: still the answer it was.
+  ['Yeah, so it is', 'detail'],
+  ['Yeah. So that is right.', 'detail'],
+  // A yes that is only a greeting (be577e89, ca8243f5): small talk, nothing to save.
+  ["Yeah, how's it going?", 'small_talk'],
+  ["Yeah. How's it going?", 'small_talk'],
+  ['Hey, yeah, how are you doing?', 'small_talk'],
+  // Asked to hear it again (ca8243f5): a question, answered by putting the last one again.
+  ['What?', 'question'],
+  ['Huh', 'question'],
+  ['Pardon?', 'question'],
+  ['Sorry?', 'question'],
   ['can you help me', 'question'],
   ['who am I talking to', 'question'],
   ['Who am I speaking with', 'question'],
@@ -324,6 +450,75 @@ describe('nameIn', () => {
   it.each(["It's a Honda City.", 'Yes.', 'Okay.', 'Hold on.', 'Who is this?', 'my name is ali', 'I need a tow.', 'Hello?'])('reads no name in "%s"', (text) => {
     expect(nameIn(text)).toBeNull();
   });
+
+  it('reads a name spelled out, and one written in capitals, as the name (579edadd)', () => {
+    expect(nameIn('T-R-E-V-O-R.')).toBe('Trevor');
+    expect(nameIn('TREVOR.')).toBe('Trevor');
+    expect(nameIn('TJ.')).toBe('TJ');
+  });
+
+  it('reads no name where the transcriber wrote the word after "it\'s" in lower case (579edadd)', () => {
+    // Taken for a bare name, the name was "It's".
+    expect(nameIn("It's travel.")).toBeNull();
+    expect(nameIn("It's me.")).toBeNull();
+  });
+});
+
+describe('spelledName', () => {
+  it.each([
+    ['T-R-E-V-O-R.', 'Trevor'],
+    ['T R E V O R', 'Trevor'],
+    ['t. r. e. v. o. r.', 'Trevor'],
+    ["It's T-R-E-V-O-R.", 'Trevor'],
+    ['Trevor, T-R-E-V-O-R.', 'Trevor'],
+    ['T as in Tom, R, E, V, O, R.', 'Trevor'],
+    ['A, L, I.', 'Ali'],
+  ])('reads "%s" as %s', (text, name) => {
+    expect(spelledName(text)).toBe(name);
+  });
+
+  it.each(['Trevor.', 'TJ.', 'I need a tow for my car.', "It's a Honda.", 'A B'])('finds no spelling in "%s"', (text) => {
+    expect(spelledName(text)).toBeNull();
+  });
+});
+
+describe('isFirstName', () => {
+  it.each(['Trevor', 'trevor', 'Priya', 'Jaspreet', 'Muhammad', 'Zoë', "D'Angelo", 'Mary-Jane', 'François'])('knows %s', (word) => {
+    expect(isFirstName(word)).toBe(true);
+  });
+
+  // What the transcribers made of "Trevor" on a real call (579edadd).
+  it.each(['travel', 'Tavern', 'terrible', 'terror', 'Corolla', 'Big'])('does not know %s', (word) => {
+    expect(isFirstName(word)).toBe(false);
+  });
+});
+
+describe('nameAnswer', () => {
+  it.each<[string, string, boolean]>([
+    ["It's Trevor.", 'Trevor', false],
+    ['My name is Trevor.', 'Trevor', false],
+    ['Trevor Smith.', 'Trevor Smith', false],
+    ['My name is Big Michael.', 'Big Michael', false],
+    ["Yeah, it's Mike.", 'Mike', false],
+    ['This is Dave.', 'Dave', false],
+    ["It's Priya.", 'Priya', false],
+    ['T-R-E-V-O-R.', 'Trevor', true],
+    ['T R E V O R', 'Trevor', true],
+  ])('gives "%s" the name %s', (text, name, spelled) => {
+    expect(nameAnswer(text)).toEqual({ name, spelled });
+  });
+
+  // The real call (579edadd): "It's Trevor", three times.
+  it.each(["It's travel.", "It's terrible.", "It's Tavern.", "It's terror.", 'Tavern.', 'My name is tavern.'])('takes "%s" for a name that did not come through', (text) => {
+    expect(nameAnswer(text)).toBe('unclear');
+  });
+
+  it.each(['Yes.', 'Okay.', 'Hold on.', 'Why do you need my name?', "I'd rather not say.", "It's urgent.", "It's me.", "It's for my mom.", "It's a Corolla."])(
+    'finds no attempt at a name in "%s"',
+    (text) => {
+      expect(nameAnswer(text)).toBeNull();
+    },
+  );
 });
 
 describe('answersQuestion', () => {
@@ -342,6 +537,7 @@ describe('answersQuestion', () => {
     ['ASK_CUSTOMER_NAME', 'Mike'],
     ['ASK_CUSTOMER_NAME', "It's Sarah."],
     ['ASK_CUSTOMER_NAME', 'My name is Big Michael.'],
+    ['ASK_CUSTOMER_NAME', 'T-R-E-V-O-R.'],
   ])('takes "%s" as answered by "%s"', (action, said) => {
     expect(answersQuestion(action, said)).toBe(true);
   });
@@ -362,6 +558,9 @@ describe('answersQuestion', () => {
     ['ASK_CUSTOMER_NAME', 'Um'],
     ['ASK_CUSTOMER_NAME', 'Hello'],
     ['ASK_CUSTOMER_NAME', 'I just told you.'],
+    // A name that did not come through as one is not said back: the caller is asked to spell it (579edadd).
+    ['ASK_CUSTOMER_NAME', "It's travel."],
+    ['ASK_CUSTOMER_NAME', "It's Tavern."],
     // Questions whose follow-up depends on judging the answer are never taken.
     ['ASK_LOCATION', '5532 Big River Drive'],
     ['ASK_SERVICE_TYPE', 'I need a tow.'],
@@ -408,5 +607,259 @@ describe('readYesNo', () => {
 
   it.each(LINES)('%j is %s', (said, answer) => {
     expect(readYesNo(said)).toBe(answer);
+  });
+});
+
+/**
+ * Whether an answer is whole, which is all the patience asks: a whole answer
+ * has nothing to go on with, and the reply to it does not wait. Whether the
+ * words are right is another question, with another answer (`hearingOf`).
+ */
+describe('an answer that is whole, and one the caller may still go on with', () => {
+  it.each([
+    // A yes or a no, where one was asked for.
+    ['ASK_VEHICLE_MOVABLE', 'Yes.'],
+    ['CONFIRM_CALLBACK_NUMBER', 'No.'],
+    ['AWAIT_CONFIRMATION', "Yeah, that's right."],
+    ['ASK_CUSTOMER_NAME', 'Jacob.'],
+    ['ASK_CUSTOMER_NAME', 'My name is Jacob.'],
+    ['ASK_VEHICLE', "I don't know."],
+    ['ASK_VEHICLE', 'A Honda Civic.'],
+    ['ASK_VEHICLE_DETAIL', "It's a Ford Explorer."],
+    ['ASK_CALLBACK_NUMBER', '817 409 8408.'],
+    ['ASK_CALLBACK_NUMBER', "It's 8 1 7, 4 0 9, 8 4 0 8."],
+    ['ASK_LOCATION', '5532 Hazeldon Road.'],
+    ['ASK_LOCATION', "I'm at 5532 Big River Drive."],
+    ['ASK_LOCATION_DETAIL', '3114 Holloway Street'],
+    ['ASK_SERVICE_TYPE', 'I need a tow.'],
+    ['ASK_SERVICE_TYPE', "My car won't start, the battery is dead."],
+  ])('%s: "%s" is whole', (action, text) => {
+    expect(completeAnswer(action, text)).toBe(true);
+  });
+
+  it.each([
+    // The real calls: the number, then a pause, then the street.
+    ['ASK_LOCATION', "I'm at 5532"],
+    ['ASK_LOCATION', 'I am in 70'],
+    ['ASK_LOCATION', "I'm on Highway 10,"],
+    ['ASK_LOCATION', "I'm at 5532 Big River Drive, and"],
+    ['ASK_VEHICLE', "It's a"],
+    ['ASK_VEHICLE', "It's a blue"],
+    ['ASK_CUSTOMER_NAME', 'My name is'],
+    ['ASK_CUSTOMER_NAME', 'Um,'],
+    ['ASK_CALLBACK_NUMBER', '817 409'],
+    ['ASK_SERVICE_TYPE', "My car won't start. I need a"],
+    ['ASK_SERVICE_TYPE', 'Well, so what happened was'],
+    // A question is answered, not waited on; and it is no answer.
+    ['ASK_LOCATION', 'Where are you guys located?'],
+    // A yes or a no to a question that asks for a detail is not its answer: whoever said it has not begun theirs.
+    // Real call ada4611e: a muttered "No." to "Where are you right now?", and the address came straight after.
+    ['ASK_LOCATION', 'No.'],
+    ['ASK_SERVICE_TYPE', 'Yes.'],
+    ['ASK_VEHICLE', 'Okay, yeah.'],
+  ])('%s: "%s" may go on', (action, text) => {
+    expect(completeAnswer(action, text)).toBe(false);
+  });
+
+  it('holds a number and a street to the location question only, and a name to the name question only', () => {
+    expect(completeAnswer('ASK_VEHICLE', '5532 Hazeldon Road.')).toBe(false);
+    expect(completeAnswer('ASK_LOCATION', 'Jacob.')).toBe(false);
+    expect(completeAnswer('ASK_LOCATION', 'A Honda Civic.')).toBe(false);
+  });
+
+  it('says nothing of whether the words were heard right: a whole answer two transcripts disagree on is whole, and disputed', () => {
+    expect(completeAnswer('ASK_CUSTOMER_NAME', 'Jacob.')).toBe(true);
+    const hearing = hearingOf({ openai: 'Jacob.', live: 'Caleb.', liveFinal: true });
+    expect(hearing.disputed).toBe(true);
+    expect(fieldsInDispute({ customerName: 'Jacob' }, hearing, ['customerName'])).toEqual(['customerName']);
+  });
+});
+
+/**
+ * Two transcripts of one turn, each kept as it came. Neither is the audio,
+ * and nothing here picks between them by how sure either transcriber was.
+ */
+describe('everything heard of one caller turn', () => {
+  const KEYS = ['customerName', 'customerPhone', 'location', 'vehicleMake', 'vehicleModel', 'vehicleMovable', 'serviceType'];
+
+  it('both agree: the reading is settled, and nothing is in dispute', () => {
+    const hearing = hearingOf({ openai: "I'm at 5532 Big River Drive.", live: "I'm at 5532 Big River Drive", liveFinal: true, liveConfidence: 0.99, placedBy: 'audio' });
+    expect(hearing).toEqual({
+      openai: "I'm at 5532 Big River Drive.",
+      live: "I'm at 5532 Big River Drive",
+      liveFinal: true,
+      liveConfidence: 0.99,
+      placedBy: 'audio',
+      selected: "I'm at 5532 Big River Drive.",
+      source: 'openai',
+      final: true,
+      disputed: false,
+    });
+    expect(fieldsInDispute({ location: '5532 Big River Drive' }, hearing, KEYS)).toEqual([]);
+  });
+
+  it('tells a finished line that says what a reply was prepared for from one that adds to it or takes it back', () => {
+    // A predicted reply is said only when the line the caller finished carries the same information.
+    expect(sameInformation('Honda Civic', "It's a Honda Civic.")).toBe('same');
+    expect(sameInformation("It's a Honda Civic", "Um, it's a Honda Civic.")).toBe('same');
+    expect(sameInformation('Yes.', 'Yes')).toBe('same');
+    // The caller's latest correction wins: never the same.
+    expect(sameInformation('Honda Civic', "Actually, it's a Toyota Corolla")).toBe('different');
+    expect(sameInformation("I'm at 19th Avenue", "I'm at 19th Avenue, not 19th Street")).toBe('different');
+    expect(sameInformation('It can move', 'It can not move')).toBe('different');
+    expect(sameInformation('Yes.', 'No.')).toBe('different');
+    expect(sameInformation('5532 Big River Drive', '5530 Big River Drive')).toBe('different');
+    expect(sameInformation('Big River Drive', '5532 Big River Drive')).toBe('different');
+    // More than was heard: what was added may answer the very question the reply would ask.
+    expect(sameInformation('I need a tow', "I need a tow because the car won't start")).toBe('extension');
+    expect(sameInformation('Honda', 'Honda Civic')).toBe('extension');
+    // Nothing to go on is never the same.
+    expect(sameInformation('', 'Honda Civic')).toBe('different');
+    expect(sameInformation('Um', 'Uh')).toBe('different');
+  });
+
+  it('keeps a reply made for an answer the caller only finished off (073065aa)', () => {
+    // The reply was made on "It's a Honda"; they finished "It's a Honda Civic." and it was thrown away for the "Civic".
+    expect(harmlessExtension("It's a Honda", "It's a Honda Civic.")).toBe(true);
+    expect(harmlessExtension('I need a tow', 'I need a tow truck')).toBe(true);
+    expect(harmlessExtension('A flat', 'A flat tire, please')).toBe(true);
+    // What was added opens something more: it may answer the question the reply would ask.
+    expect(harmlessExtension('I need a tow', "I need a tow because the car won't start")).toBe(false);
+    expect(harmlessExtension("It's a Honda", "It's a Honda at the Shell station")).toBe(false);
+    expect(harmlessExtension("It's a Honda", "It's a Honda and my name is Ali")).toBe(false);
+    // A figure, or more than a word or two.
+    expect(harmlessExtension("It's a Honda", "It's a Honda Civic 2016")).toBe(false);
+    expect(harmlessExtension("It's a Honda", "It's a Honda Civic the blue one outside")).toBe(false);
+    // Not an extension at all.
+    expect(harmlessExtension('Honda Civic', 'Honda Civic')).toBe(false);
+    expect(harmlessExtension('Honda Civic', 'Actually a Toyota')).toBe(false);
+
+    expect(replyStillAnswers("It's a Honda", "It's a Honda Civic.")).toBe(true);
+    expect(replyStillAnswers('Honda Civic', "Um, it's a Honda Civic.")).toBe(true);
+    expect(replyStillAnswers('I need a tow', "I need a tow because the car won't start")).toBe(false);
+    // One transcriber has a word the other has not: thrown away while kept back, not stopped once it is being heard.
+    expect(replyStillAnswers('A gray Honda Civic', 'A Honda Civic')).toBe(false);
+    expect(replyStillAnswers('A gray Honda Civic', 'A Honda Civic', true)).toBe(true);
+    // A correction, another figure or another yes stops it whether it is being heard or not.
+    expect(replyStillAnswers('Honda Civic', 'Not a Honda Civic', true)).toBe(false);
+    expect(replyStillAnswers('5532 Big River Drive', '5530 Big River Drive', true)).toBe(false);
+    expect(replyStillAnswers('Yes it does', 'No it does', true)).toBe(false);
+    expect(replyStillAnswers('Honda Civic', 'Toyota Corolla', true)).toBe(false);
+  });
+
+  it('a yes spelled two ways is one yes (116f03e7)', () => {
+    // The caller said yes to the read-back. One transcriber wrote "Ya.", the other "Yeah."; they were taken to
+    // disagree on whether it was a yes, the request was not completed, and the caller hung up on the silence.
+    for (const spelled of ['Ya.', 'Yah.', 'Yeh.', 'ya']) {
+      expect(readYesNo(spelled)).toBe('yes');
+      const hearing = hearingOf({ openai: spelled, live: 'Yeah.', liveFinal: true });
+      expect(hearing.disputed).toBe(false);
+      expect(answerInDispute(hearing)).toBe(false);
+    }
+    // A yes against a no is still a dispute, and so is a yes against something that is neither.
+    expect(answerInDispute(hearingOf({ openai: 'Ya.', live: 'Nah.', liveFinal: true }))).toBe(true);
+    expect(answerInDispute(hearingOf({ openai: 'Ya.', live: 'Yard.', liveFinal: true }))).toBe(true);
+    // And "ya" at the start of something else is no yes.
+    expect(readYesNo('Ya know what, hold on.')).toBe(null);
+  });
+
+  it('a difference of punctuation, case or a filler word is no dispute', () => {
+    expect(hearingOf({ openai: 'Yes.', live: 'yes', liveFinal: true }).disputed).toBe(false);
+    expect(hearingOf({ openai: 'Uh, a Honda Civic.', live: 'A Honda Civic', liveFinal: true }).disputed).toBe(false);
+  });
+
+  it('both disagree: each reading is kept, the session\'s is the one gone by, and the turn is disputed', () => {
+    const hearing = hearingOf({ openai: "He's not signing.", live: "So it's not static.", liveFinal: true, liveConfidence: 0.68 });
+    expect(hearing.openai).toBe("He's not signing.");
+    expect(hearing.live).toBe("So it's not static.");
+    expect(hearing.selected).toBe("He's not signing.");
+    expect(hearing.source).toBe('openai');
+    expect(hearing.disputed).toBe(true);
+  });
+
+  it('is not decided by confidence: the surer transcriber is not gone by for being surer', () => {
+    const sure = hearingOf({ openai: 'Artó?', live: 'At Coke.', liveFinal: true, liveConfidence: 0.99 });
+    expect(sure.selected).toBe('Artó?');
+    expect(sure.disputed).toBe(true);
+    // The figure is kept for the record, and changes nothing.
+    expect(hearingOf({ openai: 'Artó?', live: 'At Coke.', liveFinal: true, liveConfidence: 0.2 })).toMatchObject({ selected: 'Artó?', disputed: true });
+  });
+
+  it('one running text and one settled: the settled one is gone by, and a running text that differs is not yet a dispute', () => {
+    const hearing = hearingOf({ openai: "I'm at 5532 Big River Drive.", live: "I'm at 5530 Big", liveFinal: false });
+    expect(hearing.selected).toBe("I'm at 5532 Big River Drive.");
+    expect(hearing.final).toBe(true);
+    expect(hearing.disputed).toBe(false);
+  });
+
+  it('only a running text: it is gone by for now, and marked as not settled', () => {
+    const hearing = hearingOf({ live: "I'm at 5532", liveFinal: false });
+    expect(hearing).toMatchObject({ selected: "I'm at 5532", source: 'live', final: false, disputed: false });
+    expect('openai' in hearing).toBe(false);
+  });
+
+  it('one missing: the other is gone by, and there is nothing to dispute', () => {
+    expect(hearingOf({ openai: 'A Honda Civic.', live: null, liveFinal: false })).toMatchObject({ selected: 'A Honda Civic.', source: 'openai', final: true, disputed: false });
+    // The session's transcript came with no words: the live transcriber's settled ones stand in.
+    expect(hearingOf({ openai: null, live: 'A Honda Civic.', liveFinal: true })).toMatchObject({ selected: 'A Honda Civic.', source: 'live', final: true, disputed: false });
+    expect(hearingOf({ openai: null, live: null, liveFinal: false })).toMatchObject({ selected: null, source: null, final: false, disputed: false });
+  });
+
+  it('one clearly incomplete: a reading the other contains is the same words, cut short, and no dispute', () => {
+    const hearing = hearingOf({ openai: "I'm at 5532 Big River Drive.", live: "I'm at 5532", liveFinal: true });
+    expect(hearing.disputed).toBe(false);
+    expect(hearing.selected).toBe("I'm at 5532 Big River Drive.");
+  });
+
+  it('a disputed address: the address is not taken as heard, whichever reading it was saved from', () => {
+    const hearing = hearingOf({ openai: "I'm at 5530 Big River.", live: "I'm at 5532 Big Rivera Dry.", liveFinal: true });
+    expect(hearing.disputed).toBe(true);
+    expect(fieldsInDispute({ location: '5532 Big River Drive' }, hearing, KEYS)).toEqual(['location']);
+    expect(fieldsInDispute({ location: '5530 Big River' }, hearing, KEYS)).toEqual(['location']);
+  });
+
+  it('a disputed name: the name is not taken as heard', () => {
+    const hearing = hearingOf({ openai: "It's Trevor.", live: "It's travel.", liveFinal: true });
+    expect(fieldsInDispute({ customerName: 'Trevor' }, hearing, KEYS)).toEqual(['customerName']);
+  });
+
+  it('a disputed yes or no: the answer is in dispute, and so is anything saved from it', () => {
+    const hearing = hearingOf({ openai: 'No.', live: 'Yeah.', liveFinal: true });
+    expect(hearing.disputed).toBe(true);
+    expect(answerInDispute(hearing)).toBe(true);
+    // Two ways of saying yes are one answer.
+    expect(answerInDispute(hearingOf({ openai: 'Yes.', live: "Yeah, that's right.", liveFinal: true }))).toBe(false);
+    // One has a yes the other dropped: on a real call (61fb40a9) that was "Yep. Yep. And how long..." against only the question.
+    expect(answerInDispute(hearingOf({ openai: 'How long will it take for them to come?', live: 'Yep. Yep. And how long do you think it will take?', liveFinal: true }))).toBe(true);
+  });
+
+  it('a disputed word on whether the vehicle moves: it is not taken as heard', () => {
+    const cannot = hearingOf({ openai: "No, it won't move.", live: 'Yeah, it moves.', liveFinal: true });
+    expect(fieldsInDispute({ vehicleMovable: false }, cannot, KEYS)).toEqual(['vehicleMovable']);
+    // Both have the same answer, though they differ after it: that much was heard.
+    const same = hearingOf({ openai: "No, it's stuck in a ditch off the county road.", live: 'No. It is sitting in the dish by the country store.', liveFinal: true });
+    expect(same.disputed).toBe(true);
+    expect(fieldsInDispute({ vehicleMovable: false }, same, KEYS)).toEqual([]);
+  });
+
+  it('a detail both readings have is taken, on a turn they dispute elsewhere', () => {
+    const hearing = hearingOf({ openai: "I'm Jacob and it's afford explore her.", live: "I'm Jacob, and it's a Ford Explorer.", liveFinal: true });
+    expect(hearing.disputed).toBe(true);
+    expect(fieldsInDispute({ customerName: 'Jacob', vehicleMake: 'Ford', vehicleModel: 'Explorer' }, hearing, KEYS)).toEqual(['vehicleMake', 'vehicleModel']);
+  });
+
+  it('a phone number is the same number however each wrote it down, and disputed when a digit differs', () => {
+    const same = hearingOf({ openai: 'Sure, it is 817-409-8408, call me any time today please.', live: 'Sure. 8174098408. Call anytime.', liveFinal: true });
+    expect(fieldsInDispute({ customerPhone: '+1 817 409 8408' }, same, KEYS)).toEqual([]);
+    const differ = hearingOf({ openai: 'My number is 817-409-8408.', live: 'My number is 817-409-8409.', liveFinal: true });
+    expect(differ.disputed).toBe(true);
+    expect(fieldsInDispute({ customerPhone: '8174098408' }, differ, KEYS)).toEqual(['customerPhone']);
+  });
+
+  it('nothing is in dispute on a turn that is not, and only the details asked about are looked at', () => {
+    const agreed = hearingOf({ openai: 'A Honda Civic.', live: 'A Honda Civic.', liveFinal: true });
+    expect(fieldsInDispute({ vehicleMake: 'Toyota' }, agreed, KEYS)).toEqual([]);
+    const hearing = hearingOf({ openai: "He's not signing.", live: "So it's not static.", liveFinal: true });
+    expect(fieldsInDispute({ vehicleCondition: 'not starting', serviceType: 'tow' }, hearing, KEYS)).toEqual(['serviceType']);
   });
 });

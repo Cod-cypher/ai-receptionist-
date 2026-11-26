@@ -7,7 +7,7 @@ import { checkReply } from '../../../conversation/guardrails';
 import { describeIntake, type IntakeSnapshot } from '../../../conversation/intake';
 import { determineNextAction } from '../../../conversation/next-action';
 import { initialContext } from '../../../conversation/types';
-import { classifyCallerWords } from '../../realtime/caller-words';
+import { NEEDS_REPLY, classifyCallerWords } from '../../realtime/caller-words';
 import type { Filler } from '../../realtime/filler-bank';
 import { CallJournal, MemoryJournalSink, serializeJournal, type JournalEntry, type JournalSink } from '../../realtime/journal/call-journal';
 import type { SttProvider, SttSession, SttSessionCallbacks } from '../../stt/stt-provider.interface';
@@ -29,12 +29,14 @@ import {
   readWordsWait,
   transcriptLine,
 } from './realtime-voice.gateway';
+import { FILLER_WHEN_HELD_MS, WORDS_LATE_MS } from '../../realtime/kernel/reply';
 import {
   ENDING_NOTE,
   NO_SECOND_ACK_INSTRUCTIONS,
   SAFE_FALLBACK_LINE,
   SELF_TALK_RECOVERY_INSTRUCTIONS,
   SILENCE_CHECK_LINE,
+  NOT_CAUGHT_LINE,
   SILENCE_GOODBYE_INSTRUCTIONS,
   UNCONFIRMED_GOODBYE_INSTRUCTIONS,
   buildActionNote,
@@ -43,11 +45,18 @@ import {
   exactLineInstructions,
   greetingInstructions,
   guardrailRecoveryInstructions,
+  SPELL_YOUR_NAME,
+  heardNameSpeakFirstInstructions,
+  nameSpeakFirstInstructions,
   redirectNote,
   remarkInstructions,
   renderReadBack,
   saveAfterInstructions,
+  saveHeardNameInstructions,
+  saveNameInstructions,
   speakFirstInstructions,
+  spellNameInstructions,
+  spelledNameInstructions,
 } from '../../realtime/realtime-instructions';
 
 // The real classifier, watched: a test can hold it to its contract ("a line
@@ -101,7 +110,9 @@ let socket: FakeTwilioSocket;
 let model: FakeConversation;
 let order: string[];
 /** Filler lines in the receptionist's voice; records which kind of line was asked for. */
-let fillers: { next: ReturnType<typeof vi.fn>; forCall: ReturnType<typeof vi.fn> };
+let fillers: { next: ReturnType<typeof vi.fn>; forCall: ReturnType<typeof vi.fn>; line?: ReturnType<typeof vi.fn> };
+/** A recording of every whole line said word for word, as the recorded-lines cache has them once warmed up. */
+const recordedLines = () => vi.fn((text: string) => ({ text, audio: Buffer.alloc(1600, 0xff) }));
 let businessConfig: { load: ReturnType<typeof vi.fn> };
 /** Judges words said over the receptionist. Says nothing by default, so the word lists decide. */
 let judge: { judgeOverlap: ReturnType<typeof vi.fn> };
@@ -156,7 +167,9 @@ beforeEach(() => {
  * test is about the wait, so a test can say what a reply is asked for with
  * as soon as the turn ends.
  */
-function connect(options: { wordsWaitMs?: number; liveWords?: SttProvider; speakFirst?: boolean } = {}) {
+function connect(
+  options: { wordsWaitMs?: number; liveWords?: SttProvider; speakFirst?: boolean; transcript?: 'openai' | 'deepgram'; patienceMs?: number; spellNames?: boolean; predict?: 'off' | 'end' | 'speech'; release?: 'commit' | 'guarded' } = {},
+) {
   const gateway = new RealtimeVoiceGateway(
     callSession as never,
     businessConfig as never,
@@ -171,6 +184,11 @@ function connect(options: { wordsWaitMs?: number; liveWords?: SttProvider; speak
     options.wordsWaitMs ?? 0,
     options.liveWords,
     options.speakFirst ?? false,
+    undefined,
+    // Never the environment's: a test reads the transcript it names.
+    options.transcript ?? 'openai',
+    // Never the environment's either: a reply is made ahead of time only where a test asks for that.
+    { patienceMs: options.patienceMs ?? 0, spellNames: options.spellNames ?? false, predict: options.predict ?? 'off', release: options.release ?? 'commit' },
   );
   socket = new FakeTwilioSocket();
   gateway.handleConnection(socket as never);
@@ -492,6 +510,34 @@ describe('the backend decides what comes next', () => {
     expect(request.instructions).toContain(exactLineInstructions(readBack));
   });
 
+  it('speaks after a yes that was not taken: the reply to the refusal may not call a tool again (116f03e7)', async () => {
+    // The caller said yes to the read-back; the completion was refused, and the model asked for it again, and again,
+    // and said nothing. The caller hung up on four seconds of silence.
+    await greeted();
+    const reason = 'Two transcripts of what the caller just said disagree on whether it was a yes. Ask once more, in a few words: "Sorry, was that a yes?"';
+    callSession.applyIntakeOperation.mockResolvedValueOnce({ output: { success: false, needsConfirmation: true, reason }, ended: false, outcome: null, plan: null });
+
+    model.callTools([{ callId: 'fc1', name: 'complete_request', arguments: { callerConfirmed: true } }]);
+    await settle();
+
+    const [, , request] = model.submitToolResults.mock.calls.at(-1)!;
+    expect(request).toEqual(expect.objectContaining({ reason: 'tool-results', toolChoice: 'none' }));
+    expect(request.instructions).toContain('Do not call a tool in this reply');
+    expect(request.instructions).toContain('"Sorry, was that a yes?"');
+  });
+
+  it('leaves the reply to any other tool result free to save again', async () => {
+    await greeted();
+    callSession.applyIntakeOperation.mockResolvedValueOnce({ output: { success: false, reason: 'Not everything needed is saved yet.' }, ended: false, outcome: null, plan: null });
+
+    model.callTools([{ callId: 'fc1', name: 'complete_request', arguments: { callerConfirmed: true } }]);
+    await settle();
+
+    const [, , request] = model.submitToolResults.mock.calls.at(-1)!;
+    expect(request).toEqual(expect.objectContaining({ reason: 'tool-results' }));
+    expect(request.toolChoice).toBeUndefined();
+  });
+
   it('tells the model what it already said alongside a tool call, so the reply carries on from it', async () => {
     await greeted();
     callSession.applyIntakeOperation.mockResolvedValueOnce(backend(MIKE));
@@ -609,6 +655,28 @@ describe('the backend decides what comes next', () => {
       await callerTurn('c2', MIKE);
 
       expect(unasked()).toEqual([]);
+    });
+
+    it('is taken back for the question a turn began under, when a save on it led to another and that one is what they heard (116f03e7)', async () => {
+      // The turn's state was read under one question; the caller gave another detail, the model saved it, and the
+      // reply asked the question the save led to. Both were counted as asked on the turn. On the real call the
+      // vehicle was "asked" on the turn they gave the street, asked aloud twice after that, and given up as asked
+      // three times on the very turn they said "It's a car".
+      const WHERE: SlotValues = { serviceType: 'tow', vehicleCondition: 'flat tire' };
+      const SAVED: SlotValues = { ...WHERE, location: '3114 Holloway Street' };
+      expect(stateOf(WHERE).nextAction).toBe('ASK_LOCATION');
+      expect(stateOf(SAVED).nextAction).toBe('ASK_VEHICLE');
+      await greeted();
+      await callerTurn('c1', WHERE);
+      callSession.applyIntakeOperation.mockResolvedValueOnce(backend(SAVED));
+      model.callTools([{ callId: 'fc1', name: 'update_call_information', arguments: { location: '3114 Holloway Street' } }]);
+      await settle();
+      model.say('a1', 'What kind of vehicle is it: a car, an SUV, a truck?');
+      socket.play();
+      await settle();
+
+      await callerTurn('c2', SAVED);
+      expect(unasked()).toEqual([[{ kind: 'ask_unheard', action: 'ASK_LOCATION' }, { callerTurn: 1 }]]);
     });
   });
 
@@ -1262,6 +1330,73 @@ describe('barge-in', () => {
     expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'caller-turn' }));
   });
 
+  describe('words said over one reply, once another reply made after them has been heard', () => {
+    // Fuzz seeds 89 and 740: "It's a Honda", then "Civic." said over a reply. The reply that followed was made
+    // with "Civic." already in the conversation: it saved the Honda Civic and asked for the name. Then "Civic."
+    // was answered by itself, and the make and model was asked for again.
+    const decided = () => callSession.logCallEvent.mock.calls.filter(([, , type]) => type === CallEventType.OVERLAP_DECIDED).map(([, , , payload]) => payload);
+
+    /** A word is said over `heard` of the three parts of a reply; the turn it becomes is put aside; a reply made after it is then heard in full. */
+    async function overlapThenALaterReply(heard: number) {
+      await greeted();
+      model.say('a1', 'So that is a Honda at exit 12 on I-95.', { chunks: 3 });
+      socket.play(heard);
+      briefOverlap();
+      // Their speech is over, by OpenAI's account, before the turn it becomes: as on every real call.
+      model.callbacks.onSpeechStopped?.(900);
+      model.callbacks.onCallerTurn('c1');
+      await settle();
+      // Made once their word was in the conversation, and heard to its end.
+      model.say('a2', 'Where exactly on I-95 are you?', { chunks: 2 });
+      socket.play();
+      await settle();
+      model.requestResponse.mockClear();
+    }
+
+    it.each([
+      ['as it begins', 1],
+      ['near its end', 2],
+    ])('is not answered a second time, when the word was said over the reply %s', async (_when, heard) => {
+      await overlapThenALaterReply(heard);
+      stateIs(MIKE);
+      model.callbacks.onCallerTranscript('c1', 'Civic.');
+      await settle();
+
+      expect(model.requestResponse).not.toHaveBeenCalled();
+      expect(decided()).toContainEqual(expect.objectContaining({ said: 'Civic.', decision: 'no reply', by: 'what they have heard since' }));
+      // Their word is in the transcript all the same.
+      expect(order).toContain('caller: Civic.');
+    });
+
+    it('is still answered when it asks something: a question is not taken as answered by a reply that happened to follow', async () => {
+      await overlapThenALaterReply(1);
+      stateIs(MIKE);
+      model.callbacks.onCallerTranscript('c1', 'How long will it take?');
+      await settle();
+
+      expect(model.requestResponse).toHaveBeenCalledTimes(1);
+      expect(decided()).not.toContainEqual(expect.objectContaining({ by: 'what they have heard since' }));
+    });
+
+    it('is answered as before when no reply has been made since: the word is not lost', async () => {
+      await greeted();
+      model.say('a1', 'So that is a Honda at exit 12 on I-95.', { chunks: 3 });
+      socket.play(1);
+      briefOverlap();
+      model.callbacks.onCallerTurn('c1');
+      await settle();
+      socket.play();
+      model.requestResponse.mockClear();
+      stateIs(MIKE);
+      model.callbacks.onCallerTranscript('c1', 'Civic.');
+      await settle();
+
+      expect(model.requestResponse).toHaveBeenCalledTimes(1);
+      expect(model.lastNote()).toBe(buildActionNote(stateOf(MIKE), { beforeSave: true, overlap: 'Civic.' }));
+      expect(decided()).toContainEqual(expect.objectContaining({ said: 'Civic.', decision: 'answer' }));
+    });
+  });
+
   it('answers an overlap the judge reads as an answer, whatever the word lists say', async () => {
     await greeted();
     const text = 'So that is a Honda Civic at exit 12 on I-95.';
@@ -1485,6 +1620,42 @@ describe('barge-in', () => {
     expect(model.requestResponse).not.toHaveBeenCalled();
   });
 
+  it('gives up a reply the caller heard none of once they went on to say more, and answers what they said (40098d72)', async () => {
+    // "I am in 70" was answered; the caller went on "Second Street on Broadway
+    // Avenue" before any of the reply played. Kept, it asked for a cross street
+    // once they stopped, and their answer was replied to 6.4 s later.
+    await greeted();
+    await callerTurn('c1', MIKE);
+    model.callbacks.onResponseStarted('r1', true, 'caller-turn', model.lastRequest()?.tag);
+    const sentBefore = socket.count('media');
+
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, 100);
+    model.callbacks.onSpokenText('a1', "Okay. What's the nearest exit, cross street, or a business you can see?");
+    model.callbacks.onAudio('a1', Buffer.alloc(1600, 0xff));
+    callerAudio(LOUD, 1_400);
+    // Held while they talk: nothing is given up or played over them.
+    expect(model.cancelResponse).not.toHaveBeenCalled();
+    expect(socket.count('media')).toBe(sentBefore);
+
+    callerAudio(QUIET, 300);
+    model.requestResponse.mockClear();
+    model.callbacks.onSpeechStopped?.(2_300);
+    await settle();
+    expect(model.cancelResponse).toHaveBeenCalled();
+    expect(socket.count('media')).toBe(sentBefore);
+    const interrupted = callSession.logCallEvent.mock.calls.filter(([, , type]) => type === CallEventType.AI_INTERRUPTED).map(([, , , payload]) => payload);
+    expect(interrupted).toEqual([expect.objectContaining({ via: 'speech_stopped', heardMs: 0 })]);
+
+    // Their turn is an ordinary one: its state is read and its reply asked for, not held behind the one given up.
+    model.callbacks.onResponseDone({ id: 'r1', status: 'cancelled', toolCalls: [] });
+    await callerTurn('c2', MIKE);
+    model.callbacks.onCallerTranscript('c2', 'Second Street on Broadway Avenue.');
+    await settle();
+    expect(callSession.applyIntakeOperation).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'state' }, { callerTurn: 2 });
+    expect(model.requestResponse.mock.calls.map(([request]) => request?.reason)).toEqual(['caller-turn']);
+  });
+
   describe('a turn finished over a reply that had not reached the caller, and had nothing to send them yet', () => {
     // A simulated call: "Hi, I need a tow. My car won't start." and, a second
     // later, "I'm at 3114 Holloway Street." The first line was still being
@@ -1513,7 +1684,7 @@ describe('barge-in', () => {
       model.cancelResponse.mockClear();
     }
 
-    it('is answered in the ordinary way: state read, the wait covered, and the reply they never heard given up for its own', async () => {
+    it('is answered in the ordinary way: state read, the wait covered, and the save under way left to finish', async () => {
       await spokenOverSilence();
       await callerTurn('c2', MIKE);
 
@@ -1521,20 +1692,21 @@ describe('barge-in', () => {
       expect(states()).toContainEqual({ callerTurn: 2 });
       expect(model.requestResponse).toHaveBeenCalledTimes(1);
       expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'caller-turn' }));
-      // The reply still being generated is replaced by the one just asked for.
-      expect(model.cancelResponse).toHaveBeenCalledTimes(1);
-      expect(model.cancelResponse).toHaveBeenCalledWith({ keepQueued: true });
+      // The reply still being generated has begun a tool call: it is saving what they said first, and is not
+      // given up because they have said more. Given up, what it was saving was lost.
+      expect(model.cancelResponse).not.toHaveBeenCalled();
 
       // The turn's own filler covers the wait, as on any turn.
       vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS);
       await settle();
       expect(fillers.next).toHaveBeenCalledTimes(1);
 
-      // Whatever still comes of the reply given up goes nowhere.
+      // Anything it says is not said: the turn's own reply has been asked for, and answers all they said.
       const sent = socket.count('media');
       model.callbacks.onSpokenText('a1', 'Got it. Where exactly on I-95 are you?');
       model.callbacks.onAudio('a1', Buffer.alloc(1600, 0xff));
       expect(socket.count('media')).toBe(sent);
+      expect(model.cancelResponse).not.toHaveBeenCalled();
     });
 
     it('has the recorded ack for a save that ends just after it, where it was refused while the turn was put aside', async () => {
@@ -1588,6 +1760,165 @@ describe('barge-in', () => {
     });
   });
 
+  describe('a reply asked for before the caller\'s latest turn, whose first audio comes while that turn waits for its own', () => {
+    // Fuzz seeds 279, 566, 869: "My name", a pause, "is Jacob.". The reply to "My name" was still being made when
+    // "is Jacob." became a turn. That turn was waiting for its words, so its own reply had not been asked for and
+    // the old one had not been given up: it played, and then the reply to "is Jacob." played too.
+    const OLD = 'Got it. Where exactly on I-95 are you?';
+    const audio = (item: string, chunks = 1) => {
+      for (let i = 0; i < chunks; i += 1) model.callbacks.onAudio(item, Buffer.alloc(1600, 0xff));
+    };
+
+    /** The reply to c1 (r1) is being made and has made no sound; the caller has gone on, and c2 is waiting for its words. */
+    async function aNewerTurnWaits() {
+      connect({ wordsWaitMs: WORDS_WAIT_MS });
+      await greeted();
+      await callerTurn('c1', MIKE);
+      model.callbacks.onCallerTranscript('c1', 'My truck broke down on I-95.');
+      await settle();
+      model.callbacks.onResponseStarted('r1', true, 'caller-turn', model.lastRequest()?.tag);
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, 400);
+      callerAudio(QUIET, 500);
+      model.callbacks.onSpeechStopped?.(1_300);
+      await callerTurn('c2', MIKE);
+      model.requestResponse.mockClear();
+      model.cancelResponse.mockClear();
+    }
+
+    it('is not played once the newer turn is answered: the caller hears one reply, to all they said', async () => {
+      await aNewerTurnWaits();
+      const sent = socket.count('media');
+      model.callbacks.onSpokenText('a1', OLD);
+      audio('a1');
+      // Kept back: the turn waiting has not been answered, nor found to need no answer.
+      expect(socket.count('media')).toBe(sent);
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+
+      // Their words come: a turn that says something. Its reply is asked for, and the old one given up.
+      model.callbacks.onCallerTranscript('c2', 'I am at exit 42, by the Shell station.');
+      await settle();
+      expect(model.requestResponse).toHaveBeenCalledTimes(1);
+      expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'caller-turn' }));
+      expect(model.cancelResponse).toHaveBeenCalledTimes(1);
+      expect(socket.count('media')).toBe(sent);
+      // Whatever still comes of it goes nowhere.
+      audio('a1', 2);
+      expect(socket.count('media')).toBe(sent);
+
+      // The turn's own reply is the one they hear.
+      model.callbacks.onResponseDone({ id: 'r1', status: 'cancelled', toolCalls: [] });
+      await settle();
+      model.callbacks.onResponseStarted('r2', true, 'caller-turn', model.lastRequest()?.tag);
+      model.callbacks.onSpokenText('a2', 'Where exactly on I-95 are you?');
+      audio('a2');
+      expect(socket.count('media')).toBe(sent + 10);
+    });
+
+    it('is said after all when the newer turn needs no answer: a sound of thinking does not cost them the reply', async () => {
+      await aNewerTurnWaits();
+      const sent = socket.count('media');
+      model.callbacks.onSpokenText('a1', OLD);
+      audio('a1');
+      expect(socket.count('media')).toBe(sent);
+
+      model.callbacks.onCallerTranscript('c2', 'Um,');
+      await settle();
+      // No reply to "Um,", and nothing given up: the reply kept back is still the one to say.
+      expect(model.requestResponse).not.toHaveBeenCalled();
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+      expect(socket.count('media')).toBe(sent + 10);
+      // And the rest of it follows as it comes.
+      audio('a1');
+      expect(socket.count('media')).toBe(sent + 20);
+    });
+
+    it('is given up whole when all of it had come and was waiting: nothing of it is sent, and there is nothing left to cancel', async () => {
+      await aNewerTurnWaits();
+      const sent = socket.count('media');
+      model.callbacks.onSpokenText('a1', OLD);
+      audio('a1', 3);
+      model.callbacks.onResponseDone({ id: 'r1', status: 'completed', toolCalls: [] });
+      await settle();
+      expect(socket.count('media')).toBe(sent);
+
+      model.callbacks.onCallerTranscript('c2', 'I am at exit 42, by the Shell station.');
+      await settle();
+      expect(model.requestResponse).toHaveBeenCalledTimes(1);
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+      expect(socket.count('media')).toBe(sent);
+      // Never said: it is on the trail as given up unheard, and not in the transcript.
+      const settled = callSession.logCallEvent.mock.calls.filter(([, , type]) => type === CallEventType.AI_RESPONSE).map(([, , , payload]) => payload);
+      expect(settled).toContainEqual(expect.objectContaining({ text: OLD, stopped: 'stale', heardMs: 0 }));
+      expect(order).not.toContain(`ai: ${OLD}`);
+    });
+
+    it('is not cancelled when it is saving: what it saves is saved, and anything it says is not said', async () => {
+      await aNewerTurnWaits();
+      const sent = socket.count('media');
+      // It has begun a tool call: it is saving what they said on the turn before.
+      model.callbacks.onToolCallStarted?.('r1', 'update_call_information');
+      model.callbacks.onCallerTranscript('c2', 'I am at exit 42, by the Shell station.');
+      await settle();
+      expect(model.requestResponse).toHaveBeenCalledTimes(1);
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+
+      callSession.applyIntakeOperation.mockClear();
+      model.callbacks.onResponseDone({
+        id: 'r1',
+        status: 'completed',
+        toolCalls: [{ callId: 'fc1', name: 'update_call_information', arguments: JSON.stringify({ vehicleCondition: 'broke down' }) }],
+      });
+      await settle();
+      expect(callSession.applyIntakeOperation.mock.calls.map(([, , op]) => op)).toContainEqual(expect.objectContaining({ kind: 'update', slots: { vehicleCondition: 'broke down' } }));
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+      expect(socket.count('media')).toBeGreaterThanOrEqual(sent);
+    });
+
+    it('is still kept back, and then given up, when a second newer turn comes before it has made a sound', async () => {
+      await aNewerTurnWaits();
+      // They go on again before the words of c2 are in: c3.
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, 300);
+      callerAudio(QUIET, 500);
+      model.callbacks.onSpeechStopped?.(1_200);
+      await callerTurn('c3', MIKE);
+      model.requestResponse.mockClear();
+      model.cancelResponse.mockClear();
+      const sent = socket.count('media');
+      model.callbacks.onSpokenText('a1', OLD);
+      audio('a1', 2);
+      expect(socket.count('media')).toBe(sent);
+
+      model.callbacks.onCallerTranscript('c2', 'I am at exit 42,');
+      model.callbacks.onCallerTranscript('c3', 'by the Shell station.');
+      await settle();
+      // One reply is asked for, for the latest turn, and the old one is not heard.
+      expect(model.requestResponse).toHaveBeenCalledTimes(1);
+      expect(socket.count('media')).toBe(sent);
+    });
+
+    it('leaves a reply the caller is already hearing to the rules for speaking over one: it is stopped when they take the floor', async () => {
+      connect({ wordsWaitMs: WORDS_WAIT_MS });
+      await greeted();
+      await callerTurn('c1', MIKE);
+      model.callbacks.onCallerTranscript('c1', 'My truck broke down on I-95.');
+      await settle();
+      model.callbacks.onResponseStarted('r1', true, 'caller-turn', model.lastRequest()?.tag);
+      model.callbacks.onSpokenText('a1', OLD);
+      audio('a1');
+      socket.play(1);
+      const sent = socket.count('media');
+      // New speech begins while its audio is arriving and playing.
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, BARGE_IN_VOICED_MS);
+      await settle();
+      expect(model.cancelResponse).toHaveBeenCalledTimes(1);
+      audio('a1', 2);
+      expect(socket.count('media')).toBe(sent);
+    });
+  });
+
   describe('a reply that begins while the caller is already talking', () => {
     // A simulated call: the caller said "Uh-huh." over a question and went on
     // to answer it. The reply to the "uh-huh" had been asked for and had not
@@ -1615,8 +1946,8 @@ describe('barge-in', () => {
       expect(socket.count('clear')).toBe(1);
       expect(model.cancelResponse).not.toHaveBeenCalled();
 
-      // Counted from the reply's first instant, as for a reply they were hearing.
-      callerAudio(LOUD, BARGE_IN_VOICED_MS - 20);
+      // What they had said before it began counts too: 200 ms then, and the rest from its first instant.
+      callerAudio(LOUD, BARGE_IN_VOICED_MS - 200 - 20);
       expect(model.cancelResponse).not.toHaveBeenCalled();
       callerAudio(LOUD, 20);
       await settle();
@@ -1643,7 +1974,7 @@ describe('barge-in', () => {
 
       expect(socket.count('media')).toBe(sent + 20);
       expect(model.cancelResponse).not.toHaveBeenCalled();
-      expect(trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, nothingHeard: false, via: 'gauge', voicedMs: 200, resumedMs: 400 })]);
+      expect(trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, nothingHeard: false, via: 'gauge', voicedMs: 400, resumedMs: 400 })]);
       // Held back, not stopped mid-reply: no pause is counted for it.
       model.callbacks.onSpeechStopped?.(900);
       model.callbacks.onCallerTurn('c2');
@@ -1651,21 +1982,59 @@ describe('barge-in', () => {
       expect(states()).not.toContainEqual({ callerTurn: 2 });
     });
 
-    it('is not held for speech OpenAI measured before it began: only what they say from its first instant counts', async () => {
+    it('is given up when they had said a second of something else before it began: what they said is answered, and it is never played', async () => {
+      // Real call ada4611e: the caller had been giving their address for two seconds when the reply to the turn
+      // before came in. Their speech was counted from that moment only (500 ms, "a brief sound"), and the reply
+      // began 270 ms after their last word and ran four seconds over the rest of the address.
       await talkingBeforeTheReply(1_000);
       const sent = socket.count('media');
-      model.say('a1', 'Where exactly on I-95 are you?', { chunks: 2, finish: false });
+      model.say('a1', 'Sorry, where exactly, a street name or a business you can see?', { chunks: 2, finish: false });
       expect(socket.count('media')).toBe(sent);
-      // That was their last word. OpenAI reports the end of 1.5 s of speech, nearly all of it before the reply.
-      callerAudio(QUIET, 100);
+      // That was their last word, for now.
+      callerAudio(QUIET, HOLD_RESUME_SILENCE_MS + 200);
+      await settle();
+      expect(model.cancelResponse).toHaveBeenCalledTimes(1);
+      expect(socket.count('media')).toBe(sent);
+      expect(trail(CallEventType.HOLD_RESUMED)).toEqual([]);
+      expect(trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ heard: '', heardMs: 0, via: 'gauge', begunOver: true, voicedMs: 1_000 })]);
+
       model.callbacks.onSpeechStopped?.(1_500);
       await settle();
-
-      expect(model.cancelResponse).not.toHaveBeenCalled();
-      expect(socket.count('media')).toBe(sent + 20);
-      expect(trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, via: 'speech_stopped', voicedMs: 0 })]);
       expect(trail(CallEventType.TALKED_OVER)).toEqual([]);
-      // They made no sound over it: their turn is an ordinary one, answered at once.
+      // Their turn is an ordinary one, answered at once.
+      model.requestResponse.mockClear();
+      await callerTurn('c2', MIKE);
+      expect(states()).toContainEqual({ callerTurn: 2 });
+      expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'caller-turn' }));
+    });
+
+    it('begins in a pause inside what they are saying, and is watched: stopped when they go on', async () => {
+      // A simulated call: "I'm at", half a second, "3114 Holloway Street.". The reply to the turn before began in the
+      // half second, with nothing watching, and played to its end over the address.
+      await talkingBeforeTheReply(380);
+      callerAudio(QUIET, HOLD_RESUME_SILENCE_MS + 40);
+      const sent = socket.count('media');
+      model.say('a1', 'Where exactly on I-95 are you?', { chunks: 3, finish: false });
+      // Nobody is talking at this instant: it begins.
+      expect(socket.count('media')).toBeGreaterThan(sent);
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+      // They go on with what they were saying: it is stopped, as any reply spoken over is.
+      callerAudio(LOUD, BARGE_IN_VOICED_MS);
+      await settle();
+      expect(model.cancelResponse).toHaveBeenCalledTimes(1);
+      expect(trail(CallEventType.AI_INTERRUPTED)).toHaveLength(1);
+    });
+
+    it('begins in such a pause and plays to its end when they say no more: nothing was spoken over, and their turn is an ordinary one', async () => {
+      await talkingBeforeTheReply(380);
+      callerAudio(QUIET, HOLD_RESUME_SILENCE_MS + 40);
+      model.say('a1', 'Where exactly on I-95 are you?', { chunks: 2, finish: false });
+      callerAudio(QUIET, 400);
+      model.callbacks.onSpeechStopped?.(1_200);
+      await settle();
+      expect(model.cancelResponse).not.toHaveBeenCalled();
+      expect(trail(CallEventType.AI_INTERRUPTED)).toEqual([]);
+      expect(trail(CallEventType.TALKED_OVER)).toEqual([]);
       await callerTurn('c2', MIKE);
       expect(states()).toContainEqual({ callerTurn: 2 });
     });
@@ -1732,7 +2101,9 @@ describe('barge-in', () => {
       expect(callSession.logCallEvent).toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.PROVIDER_ERROR, expect.objectContaining({ stage: 'reply_stalled' }));
     });
 
-    it('is played once they have in fact finished, though OpenAI still hears speech', async () => {
+    it('is not played into a breath of theirs while OpenAI still hears them speaking: it was due for the turn before the one they are in', async () => {
+      // Real call ada4611e: "Mm-hm." and "Got it." were each played a third of a second after the caller's
+      // last word, in the middle of what they were saying. Each was due for the turn BEFORE the speech under way.
       await greeted();
       await callerTurn('c1', MIKE);
       fillers.next.mockClear();
@@ -1742,7 +2113,21 @@ describe('barge-in', () => {
 
       vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS);
       await settle();
-      expect(fillers.next).toHaveBeenCalledTimes(1);
+      expect(fillers.next).not.toHaveBeenCalled();
+    });
+
+    it('is not played while the line is loud with them, before OpenAI has said they are speaking', async () => {
+      // The same call: a recorded "Alright." was played 160 ms into the caller's next sentence. OpenAI said they
+      // were speaking 220 ms after that; the line had been loud since they began.
+      await greeted();
+      await callerTurn('c1', MIKE);
+      fillers.next.mockClear();
+      callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+      callerAudio(LOUD, 160);
+
+      vi.advanceTimersByTime(FILLER_AFTER_REQUEST_MS);
+      await settle();
+      expect(fillers.next).not.toHaveBeenCalled();
     });
   });
 
@@ -1944,6 +2329,267 @@ describe('guardrails on live speech', () => {
   });
 });
 
+describe('a reply made ahead of time (AI_REALTIME_PREDICT=end)', () => {
+  // The reply that asks the next question first is the same reply whether it is asked for when the turn has ended
+  // or a second before. Asked for before, outside the conversation, and kept back, it is ready when the turn ends.
+  const ASKING: SlotValues = { serviceType: 'tow', location: '3114 Holloway Street' };
+  const ANSWER = "It's a Honda Civic.";
+  const SPOKEN = "Okay, a Civic. What's wrong with it?";
+  const reasons = () => model.requestResponse.mock.calls.map(([request]) => request?.reason);
+  const events = (type: CallEventType) => callSession.logCallEvent.mock.calls.filter(([, , logged]) => logged === type).map(([, , , payload]) => payload as Record<string, unknown>);
+  const requested = (reason: string) => events(CallEventType.REPLY_REQUESTED).filter((payload) => payload.reason === reason);
+  let heard: SttSessionCallbacks;
+
+  /** A call on which the vehicle has just been asked about, and heard: the caller is about to answer. */
+  async function asked(values: SlotValues = ASKING, predict: 'off' | 'end' | 'speech' = 'end', release: 'commit' | 'guarded' = 'commit') {
+    const liveWords: SttProvider = {
+      name: 'fake',
+      open: async (opened) => {
+        heard = opened.callbacks;
+        return { write() {}, finish: async () => undefined, close() {} };
+      },
+    };
+    connect({ wordsWaitMs: WORDS_WAIT_MS, liveWords, speakFirst: true, predict, release });
+    await greeted();
+    await callerTurn('c0', values);
+    model.callbacks.onCallerTranscript('c0', 'I need a tow.');
+    await settle();
+    model.say('a0', "What's the make and model?");
+    socket.play();
+    await settle();
+    model.requestResponse.mockClear();
+    callSession.logCallEvent.mockClear();
+  }
+
+  /** They say `text` in a second of speech, the live transcriber settles it where it was said, and they go quiet. */
+  function says(text: string, quietMs = 400) {
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, 1_000);
+    heard.onSettledSegment?.(text, { startMs: 0, endMs: 1_000, isFinal: true, confidence: 0.99 });
+    callerAudio(QUIET, quietMs);
+  }
+
+  /** OpenAI ends the turn. */
+  async function turnEnds(values: SlotValues = ASKING) {
+    model.callbacks.onSpeechStopped?.(1_400, { audioStartMs: 0, audioEndMs: 1_000 });
+    await callerTurn('c1', values);
+  }
+
+  it('is asked for as they finish, kept back, and said the moment the turn has ended: no reply is asked of the model then', async () => {
+    await asked();
+    says(ANSWER);
+    expect(model.predict).toHaveBeenCalledTimes(1);
+    const made = model.predict.mock.calls[0]![0];
+    expect(made.instructions).toContain(`RIGHT NOW\n${speakFirstInstructions(ANSWER, "What's wrong with it?")}`);
+    expect(made.input).toEqual([expect.objectContaining({ role: 'system', text: expect.stringContaining('REQUIRED ACTION: ASK_VEHICLE') }), { role: 'user', text: ANSWER }]);
+
+    // All of it comes, and none of it is heard: the turn has not ended.
+    const sent = socket.count('media');
+    model.predicted('pred-1', SPOKEN);
+    expect(socket.count('media')).toBe(sent);
+
+    await turnEnds();
+    // The reply itself is not asked of the model: it is here. Only the save that follows any such reply is.
+    expect(reasons()).toEqual(['save-after']);
+    expect(socket.count('media')).toBe(sent + 10);
+    expect(requested('speak-first')).toEqual([expect.objectContaining({ predicted: true, said: ANSWER, aheadMs: expect.any(Number) })]);
+
+    // Said and heard: it is the receptionist's own line in the conversation.
+    socket.play();
+    await settle();
+    expect(model.addAssistantMessage).toHaveBeenLastCalledWith(SPOKEN);
+    expect(reasons()).toEqual(['save-after']);
+    expect(model.cancelPrediction).not.toHaveBeenCalled();
+    expect(events(CallEventType.AI_RESPONSE)).toContainEqual(expect.objectContaining({ text: SPOKEN, inReplyTo: 'speak-first' }));
+  });
+
+  it('is said as it comes when the turn ends while it is still being made', async () => {
+    await asked();
+    says(ANSWER);
+    model.predicted('pred-1', 'Okay, a Civic.', { finish: false });
+    const sent = socket.count('media');
+    await turnEnds();
+    expect(reasons()).toEqual([]);
+    expect(socket.count('media')).toBe(sent + 10);
+    // The rest goes straight through.
+    model.predicted('pred-1', SPOKEN);
+    expect(socket.count('media')).toBe(sent + 20);
+  });
+
+  it('is thrown away when the caller goes on, and another is made from all they said: their correction is what is answered', async () => {
+    await asked();
+    says(ANSWER);
+    model.predicted('pred-1', SPOKEN);
+    const sent = socket.count('media');
+    // "It's a Honda Civic." ... "Actually, it's a Corolla."
+    callerAudio(LOUD, 600);
+    expect(model.cancelPrediction).toHaveBeenCalledWith('pred-1');
+    heard.onSettledSegment?.("Actually, it's a Corolla.", { startMs: 1_400, endMs: 2_000, isFinal: true, confidence: 0.99 });
+    callerAudio(QUIET, 600);
+    model.callbacks.onSpeechStopped?.(2_400, { audioStartMs: 0, audioEndMs: 2_000 });
+    await callerTurn('c1', ASKING);
+    model.callbacks.onCallerTranscript('c1', "It's a Honda Civic. Actually, it's a Corolla.");
+    vi.advanceTimersByTime(WORDS_WAIT_MS * 3);
+    await settle();
+
+    // Nothing of the first was said. A second was made for the whole of what they said, the correction in it:
+    // that is the one this turn gets, and the caller's last word is the one it was made from.
+    void sent;
+    expect(model.predict).toHaveBeenCalledTimes(2);
+    expect(model.predict.mock.calls[1]![0].input.at(-1)).toEqual({ role: 'user', text: "It's a Honda Civic. Actually, it's a Corolla." });
+    model.predicted('pred-2', "Okay, a Corolla. What's wrong with it?");
+    socket.play();
+    await settle();
+    const said = events(CallEventType.AI_RESPONSE).map((line) => line.text);
+    expect(said).not.toContain(SPOKEN);
+    expect(said).toContain("Okay, a Corolla. What's wrong with it?");
+    expect(model.addAssistantMessage).not.toHaveBeenCalledWith(SPOKEN);
+  });
+
+  it('is thrown away when their finished line says more than it was made for', async () => {
+    await asked();
+    says('Honda.');
+    expect(model.predict).toHaveBeenCalledTimes(1);
+    model.predicted('pred-1', SPOKEN);
+    const sent = socket.count('media');
+    // The turn's own words turn out to say more, and of something else: where the car is.
+    model.callbacks.onSpeechStopped?.(1_400, { audioStartMs: 0, audioEndMs: 1_000 });
+    heard.onSettledSegment?.('Civic, and it is at the Shell on Fifth.', { startMs: 600, endMs: 1_000, isFinal: true, confidence: 0.99 });
+    await callerTurn('c1', ASKING);
+    await settle();
+
+    expect(model.cancelPrediction).toHaveBeenCalledWith('pred-1');
+    expect(socket.count('media')).toBe(sent);
+    expect(requested('speak-first').every((made) => made.predicted !== true)).toBe(true);
+  });
+
+  it('is still said when they only finished off the answer it was made for (real call 073065aa)', async () => {
+    // "It's a Honda" was what the live transcriber had when the reply was made; "Civic." came after. On the call
+    // the reply was thrown away for it, and the same reply was made again from scratch.
+    await asked();
+    says("It's a Honda");
+    expect(model.predict).toHaveBeenCalledTimes(1);
+    model.predicted('pred-1', SPOKEN);
+    const sent = socket.count('media');
+    model.callbacks.onSpeechStopped?.(1_400, { audioStartMs: 0, audioEndMs: 1_000 });
+    heard.onSettledSegment?.('Civic.', { startMs: 800, endMs: 1_000, isFinal: true, confidence: 0.99 });
+    await callerTurn('c1', ASKING);
+    await settle();
+
+    expect(model.cancelPrediction).not.toHaveBeenCalled();
+    expect(socket.count('media')).toBe(sent + 10);
+    expect(requested('speak-first')).toEqual([expect.objectContaining({ predicted: true })]);
+  });
+
+  describe('said early (AI_REALTIME_RELEASE=guarded)', () => {
+    it('is said once our own detector is sure they have finished, before OpenAI has ended the turn, and is that turn\'s reply', async () => {
+      await asked(ASKING, 'end', 'guarded');
+      says(ANSWER);
+      expect(model.predict).toHaveBeenCalledTimes(1);
+      const sent = socket.count('media');
+      // Its sound arrives 400 ms into their quiet, the detector sure of the end: it goes out now. OpenAI has not ended the turn.
+      model.predicted('pred-1', SPOKEN);
+      expect(socket.count('media')).toBe(sent + 10);
+      expect(requested('speak-first')).toEqual([]);
+
+      await turnEnds();
+      await settle();
+      // Checked against the turn like any other, and taken as its reply: nothing more is sent, and no reply is asked of the model.
+      expect(socket.count('media')).toBe(sent + 10);
+      expect(requested('speak-first')).toEqual([expect.objectContaining({ predicted: true, early: true, said: ANSWER })]);
+      expect(reasons()).toEqual(['save-after']);
+      expect(model.cancelPrediction).not.toHaveBeenCalled();
+
+      socket.play();
+      await settle();
+      expect(model.addAssistantMessage.mock.calls.filter(([text]) => text === SPOKEN)).toHaveLength(1);
+      expect(events(CallEventType.AI_RESPONSE).filter((line) => line.text === SPOKEN)).toEqual([expect.objectContaining({ inReplyTo: 'speak-first' })]);
+    });
+
+    it('is not said early while they have been quiet for less than the guard', async () => {
+      await asked(ASKING, 'end', 'guarded');
+      // 300 ms of quiet: what they say next would still be put in the same turn by OpenAI.
+      says(ANSWER, 300);
+      const sent = socket.count('media');
+      model.predicted('pred-1', SPOKEN);
+      expect(socket.count('media')).toBe(sent);
+      // 60 ms more, and it goes.
+      callerAudio(QUIET, 60);
+      expect(socket.count('media')).toBe(sent + 10);
+    });
+
+    it('is stopped at once when they go on speaking before their turn has ended, and the turn gets a reply made from all they said', async () => {
+      await asked(ASKING, 'end', 'guarded');
+      says(ANSWER);
+      model.predicted('pred-1', SPOKEN, { finish: false });
+      const sent = socket.count('media');
+      const cleared = socket.count('clear');
+      expect(sent).toBeGreaterThan(0);
+      // "It's a Honda Civic." ... "Actually, it's a Corolla."
+      callerAudio(LOUD, 600);
+      expect(socket.count('clear')).toBeGreaterThan(cleared);
+      expect(model.cancelPrediction).toHaveBeenCalledWith('pred-1');
+      // What still comes of it goes nowhere.
+      const after = socket.count('media');
+      model.predicted('pred-1', SPOKEN);
+      expect(socket.count('media')).toBe(after);
+
+      heard.onSettledSegment?.("Actually, it's a Corolla.", { startMs: 1_400, endMs: 2_000, isFinal: true, confidence: 0.99 });
+      callerAudio(QUIET, 600);
+      model.callbacks.onSpeechStopped?.(2_400, { audioStartMs: 0, audioEndMs: 2_000 });
+      await callerTurn('c1', ASKING);
+      model.callbacks.onCallerTranscript('c1', "It's a Honda Civic. Actually, it's a Corolla.");
+      vi.advanceTimersByTime(WORDS_WAIT_MS * 3);
+      await settle();
+      // Never taken as the turn's reply.
+      expect(requested('speak-first').every((made) => made.early !== true)).toBe(true);
+      expect(events(CallEventType.AI_RESPONSE).filter((line) => line.text === SPOKEN && line.inReplyTo === 'speak-first' && !line.stopped)).toEqual([]);
+    });
+  });
+
+  it('is not made for a name or an address, which are not taken on one transcriber\'s word', async () => {
+    const NAMING: SlotValues = { serviceType: 'tow', location: '3114 Holloway Street', vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: "won't start", vehicleMovable: false };
+    expect(stateOf(NAMING).nextAction).toBe('ASK_CUSTOMER_NAME');
+    await asked(NAMING);
+    says('Mike.');
+    expect(model.predict).not.toHaveBeenCalled();
+  });
+
+  it('is asked for while they are still speaking, once their words so far have read as a whole answer for a moment (speech)', async () => {
+    await asked(ASKING, 'speech');
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, 800);
+    // The live transcriber's running text already has the answer; they are still talking ("... the blue one").
+    heard.onInterimTranscript?.(ANSWER, { startMs: 0, endMs: 800, isFinal: false, confidence: 0.9 });
+    callerAudio(LOUD, 100);
+    expect(model.predict).not.toHaveBeenCalled();
+    callerAudio(LOUD, 200);
+    expect(model.predict).toHaveBeenCalledTimes(1);
+    expect(model.predict.mock.calls[0]![0].input.at(-1)).toEqual({ role: 'user', text: ANSWER });
+    // Nothing of it is heard while they speak.
+    const sent = socket.count('media');
+    model.predicted('pred-1', SPOKEN);
+    expect(socket.count('media')).toBe(sent);
+  });
+
+  it('is not asked for while they speak when only the end of the turn is switched on', async () => {
+    await asked(ASKING, 'end');
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, 800);
+    heard.onInterimTranscript?.(ANSWER, { startMs: 0, endMs: 800, isFinal: false, confidence: 0.9 });
+    callerAudio(LOUD, 400);
+    expect(model.predict).not.toHaveBeenCalled();
+  });
+
+  it('is not made at all unless it is switched on', async () => {
+    await asked(ASKING, 'off');
+    says(ANSWER);
+    expect(model.predict).not.toHaveBeenCalled();
+    await turnEnds();
+    expect(reasons()).toEqual(['speak-first']);
+  });
+});
+
 describe('the next question asked before the answer is saved', () => {
   // A reply of the model either speaks or saves. Saved first, the caller
   // waits through a silent reply for the question: about 0.8 s longer on a
@@ -2080,6 +2726,325 @@ describe('the next question asked before the answer is saved', () => {
 
     expect(reasons()).not.toContain('save-after');
     expect(reasons().at(-1)).toBe('caller-turn');
+  });
+});
+
+describe("the caller's name", () => {
+  // On a real call (579edadd) "It's Trevor" was transcribed "It's travel.",
+  // then "It's terrible." and "It's Tavern.": the receptionist said "Travel,
+  // got it" and "Okay, Tavern", "It's travel." went on the lead as a note,
+  // and the caller said "Jesus Christ" before the name was saved.
+  /** Everything before the name is saved: the name is asked for, and the question after it is known. */
+  const BEFORE_NAME: SlotValues = {
+    serviceType: 'tow',
+    location: '3114 Holloway Street',
+    vehicleMake: 'Toyota',
+    vehicleModel: 'Corolla',
+    vehicleCondition: "won't start",
+    vehicleMovable: false,
+  };
+  /** The backend at the name, with the year not yet asked: as on the real call, the year is the question after it. */
+  function atTheName() {
+    const ctx = { ...initialContext({ customerPhone: '+18174098408', ...BEFORE_NAME }), asked: { ASK_VEHICLE_DETAIL: { count: 1, turn: 0 } }, phoneConfirmed: false };
+    const plan = determineNextAction(ctx, { emergencyNumber: '911' });
+    return { output: { state: describeIntake(ctx, plan) }, ended: false, outcome: null, plan };
+  }
+  const NEXT = () => atTheName().output.state.ifAnswered!.sample;
+  const reasons = () => model.requestResponse.mock.calls.map(([request]) => request?.reason);
+
+  /** The caller's turn ends on `said`, known before the reply is asked for. */
+  async function answers(itemId: string, said: string) {
+    nextStateIs(BEFORE_NAME, atTheName());
+    await callerTurn(itemId);
+    model.callbacks.onCallerTranscript(itemId, said);
+    await settle();
+  }
+
+  /** AI_REALTIME_SPELL_NAME: off unless a test turns it on. */
+  async function asked(speakFirst = true, spellNames = true) {
+    connect({ wordsWaitMs: WORDS_WAIT_MS, speakFirst, spellNames });
+    await greeted();
+    model.requestResponse.mockClear();
+  }
+
+  it('is built on a plan that asks the name, with the question after it known', () => {
+    expect(atTheName().output.state.nextAction).toBe('ASK_CUSTOMER_NAME');
+    expect(NEXT()).toBe('What year is the Corolla?');
+  });
+
+  it('is said back when it is a name, by itself, and saved as that name', async () => {
+    for (const spellNames of [true, false]) {
+      await asked(true, spellNames);
+      await answers('c1', "It's Trevor.");
+      expect(reasons()).toEqual(['speak-first']);
+      expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${nameSpeakFirstInstructions('Trevor', NEXT())}`);
+
+      model.say('a1', `Thanks, Trevor. ${NEXT()}`);
+      socket.play();
+      await settle();
+      expect(reasons()).toEqual(['speak-first', 'save-after']);
+      expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${saveNameInstructions('Trevor')}`);
+    }
+  });
+
+  describe('with no spelling asked for (AI_REALTIME_SPELL_NAME off, as by default)', () => {
+    it('thanks the caller for a name that did not come through, says none of it back, and saves it as heard', async () => {
+      await asked(true, false);
+      await answers('c1', "It's travel.");
+      expect(reasons()).toEqual(['speak-first']);
+      expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${heardNameSpeakFirstInstructions("It's travel.", NEXT())}`);
+      expect(model.lastRequest()!.instructions).not.toContain(SPELL_YOUR_NAME);
+
+      model.say('a1', `Thanks. ${NEXT()}`);
+      socket.play();
+      await settle();
+      expect(reasons()).toEqual(['speak-first', 'save-after']);
+      expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${saveHeardNameInstructions("It's travel.")}`);
+    });
+
+    it('saves it the ordinary way where the next question is not asked first, with nothing asked of the caller', async () => {
+      await asked(false, false);
+      await answers('c1', "It's travel.");
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(model.lastRequest()).not.toHaveProperty('toolChoice');
+      expect(model.lastRequest()!.instructions ?? '').not.toContain(SPELL_YOUR_NAME);
+    });
+  });
+
+  it('is asked to be spelled when it did not come through as a name, with nothing of it said back or saved', async () => {
+    await asked();
+    await answers('c1', "It's travel.");
+    expect(reasons()).toEqual(['caller-turn']);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ toolChoice: 'none' }));
+    expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${spellNameInstructions("It's travel.")}`);
+    expect(model.lastRequest()!.instructions).toContain(SPELL_YOUR_NAME);
+    // The note does not quote the words: it would say to save what is in the transcript.
+    expect(model.lastNote()).not.toContain('travel');
+  });
+
+  it('is asked to be spelled once a call: a second that does not come through is the model\'s to save as it heard it', async () => {
+    await asked();
+    await answers('c1', "It's travel.");
+    model.say('a1', SPELL_YOUR_NAME);
+    socket.play();
+    await settle();
+
+    await answers('c2', "It's Tavern.");
+    expect(reasons()).toEqual(['caller-turn', 'caller-turn']);
+    expect(model.lastRequest()).not.toHaveProperty('toolChoice');
+    expect(model.lastRequest()!.instructions ?? '').not.toContain(SPELL_YOUR_NAME);
+  });
+
+  it('is given a moment to go on as it is spelled, and the letters that follow are read with it', async () => {
+    await asked();
+    await answers('c1', "It's travel.");
+    model.say('a1', SPELL_YOUR_NAME);
+    socket.play();
+    await settle();
+
+    // They stop after three letters, and the turn detector ends the turn.
+    await answers('c2', 'T-R-E.');
+    vi.advanceTimersByTime(UNFINISHED_WAIT_MS - 100);
+    await settle();
+    expect(reasons()).toEqual(['caller-turn']);
+
+    model.callbacks.onSpeechStarted();
+    model.callbacks.onSpeechStopped?.(900);
+    await answers('c3', 'V-O-R.');
+    vi.advanceTimersByTime(UNFINISHED_WAIT_MS);
+    await settle();
+    expect(reasons()).toEqual(['caller-turn', 'speak-first']);
+    expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${nameSpeakFirstInstructions('Trevor', NEXT())}`);
+  });
+
+  it('is saved first as the name it spells where the next question is not asked first', async () => {
+    await asked(false);
+    await answers('c1', "It's travel.");
+    model.say('a1', SPELL_YOUR_NAME);
+    socket.play();
+    await settle();
+
+    await answers('c2', 'T-R-E-V-O-R.');
+    vi.advanceTimersByTime(UNFINISHED_WAIT_MS);
+    await settle();
+    expect(reasons()).toEqual(['caller-turn', 'caller-turn']);
+    expect(model.lastRequest()).not.toHaveProperty('toolChoice');
+    expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${spelledNameInstructions('Trevor')}`);
+  });
+});
+
+describe('an answer to a question people think over (AI_REALTIME_PATIENCE_MS)', () => {
+  // On a real call (40098d72) the caller said "I am in 70", stopped for 1.3 s,
+  // and went on "Second Street on Broadway Avenue". The turn ended at 1.2 s,
+  // and the receptionist asked for a cross street over the rest of it.
+  const PATIENCE_MS = 600;
+  const ASKING_WHERE: SlotValues = { serviceType: 'tow', vehicleCondition: 'flat tire' };
+  const reasons = () => model.requestResponse.mock.calls.map(([request]) => request?.reason);
+  const events = (type: string) => callSession.logCallEvent.mock.calls.filter(([, , t]) => t === type).map(([, , , payload]) => payload);
+  const requested = (reason: string) => events(CallEventType.REPLY_REQUESTED).filter((payload) => payload.reason === reason);
+
+  async function says(itemId: string, said: string, values: SlotValues = ASKING_WHERE) {
+    await callerTurn(itemId, values);
+    model.callbacks.onCallerTranscript(itemId, said);
+    await settle();
+  }
+
+  async function ready(patienceMs = PATIENCE_MS) {
+    connect({ wordsWaitMs: WORDS_WAIT_MS, patienceMs });
+    await greeted();
+    model.requestResponse.mockClear();
+  }
+
+  it('asks the location question here', () => {
+    expect(stateOf(ASKING_WHERE).nextAction).toBe('ASK_LOCATION');
+  });
+
+  it('waits that long before the reply, and no longer', async () => {
+    await ready();
+    await says('c1', 'I am in 70');
+    vi.advanceTimersByTime(PATIENCE_MS - 1);
+    await settle();
+    expect(model.requestResponse).not.toHaveBeenCalled();
+    expect(fillers.next).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(reasons()).toEqual(['caller-turn']);
+    // Answered as it stands: not asked to finish it.
+    expect(model.lastRequest()!.instructions ?? '').not.toContain('what?"');
+  });
+
+  it('answers once, and whole, when they go on in that time', async () => {
+    await ready();
+    await says('c1', 'I am in 70');
+    vi.advanceTimersByTime(PATIENCE_MS / 2);
+    model.callbacks.onSpeechStarted();
+    model.callbacks.onSpeechStopped?.(1_500);
+    await says('c2', 'Second Street on Broadway Avenue.');
+    vi.advanceTimersByTime(PATIENCE_MS * 3);
+    await settle();
+
+    expect(reasons()).toEqual(['caller-turn']);
+    expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: 'I am in 70 Second Street on Broadway Avenue.', turn: 2 })]);
+  });
+
+  it('does not wait after a yes or no, after a question of theirs, or with no patience set', async () => {
+    // Is this the best number? Yes.
+    const AT_THE_NUMBER: SlotValues = { ...ASKING_WHERE, location: '3114 Holloway Street', vehicleMake: 'Toyota', vehicleModel: 'Corolla', vehicleMovable: false, customerName: 'Trevor' };
+    expect(stateOf(AT_THE_NUMBER).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+    await ready();
+    await says('c1', 'Yeah.', AT_THE_NUMBER);
+    expect(reasons()).toEqual(['caller-turn']);
+
+    await ready();
+    await says('c1', 'How long will it take?');
+    expect(reasons()).toEqual(['caller-turn']);
+
+    await ready(0);
+    await says('c1', 'I am in 70');
+    expect(reasons()).toEqual(['caller-turn']);
+  });
+
+  it('is written in the journal of the call, so a replay waits the same', async () => {
+    const sink = new MemoryJournalSink();
+    const gateway = new RealtimeVoiceGateway(
+      callSession as never,
+      businessConfig as never,
+      ({ instructions, callbacks, transcriptionPrompt }) => (model = new FakeConversation(instructions, callbacks, transcriptionPrompt)),
+      fillers,
+      judge,
+      undefined,
+      undefined,
+      0,
+      undefined,
+      false,
+      sink,
+      'openai',
+      { patienceMs: PATIENCE_MS, spellNames: true },
+    );
+    gateway.handleConnection(new FakeTwilioSocket() as never);
+    expect((gateway as unknown as { journalSettings(): Record<string, unknown> }).journalSettings()).toEqual(
+      expect.objectContaining({ patienceMs: PATIENCE_MS, spellNames: true }),
+    );
+  });
+});
+
+describe("the caller's audio (CALL_JOURNAL_AUDIO)", () => {
+  // Kept so that a line the transcribers got wrong can be listened to and transcribed again: on a
+  // real call (4dbce454) what the caller had said was guessed from two transcripts that disagreed.
+  function connectWith(sink: JournalSink) {
+    const gateway = new RealtimeVoiceGateway(
+      callSession as never,
+      businessConfig as never,
+      ({ instructions, callbacks, transcriptionPrompt }) => (model = new FakeConversation(instructions, callbacks, transcriptionPrompt)),
+      fillers,
+      judge,
+      undefined,
+      undefined,
+      0,
+      undefined,
+      false,
+      sink,
+      'openai',
+      { patienceMs: 0, spellNames: false },
+    );
+    socket = new FakeTwilioSocket();
+    gateway.handleConnection(socket as never);
+  }
+  const FRAMES = [Buffer.alloc(160, 0x11), Buffer.alloc(160, 0x22), Buffer.alloc(160, 0x33)];
+  const hear = () => FRAMES.forEach((frame) => socket.fromTwilio({ event: 'media', media: { payload: frame.toString('base64') } }));
+
+  it('is handed over with the journal when the sink keeps audio: every frame, in step with the journal', async () => {
+    const written: Array<{ journal: CallJournal; audio?: Buffer }> = [];
+    connectWith({ keepsAudio: true, write: (journal, audio) => void written.push({ journal, audio }) });
+    await startCall();
+    hear();
+    socket.fromTwilio({ event: 'stop' });
+    await settle();
+
+    expect(written).toHaveLength(1);
+    const { journal, audio } = written[0]!;
+    expect(audio!.subarray(audio!.length - 480)).toEqual(Buffer.concat(FRAMES));
+    // A position in the audio is the sum of the journal's media entries before it.
+    const journalled = journal.entries.filter((entry) => entry.dir === 'in' && entry.name === 'media').reduce((sum, entry) => sum + (entry.data as { bytes: number }).bytes, 0);
+    expect(audio!.length).toBe(journalled);
+  });
+
+  it('is not gathered for a sink that does not ask for it', async () => {
+    const write = vi.fn();
+    connectWith({ write });
+    await startCall();
+    hear();
+    model.callbacks.onResponseStarted('resp-1', true, 'caller-turn');
+    model.callbacks.onAudio('a1', Buffer.alloc(1600, 0x44));
+    socket.fromTwilio({ event: 'stop' });
+    await settle();
+
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]![1]).toBeUndefined();
+    expect(write.mock.calls[0]![2]).toBeUndefined();
+  });
+
+  it('is handed over with what was sent to the caller as well: every frame sent to Twilio, in step with the journal', async () => {
+    // So the call can be heard whole afterwards, the receptionist with the caller: the journal says when each
+    // frame was sent and what a clear dropped, and with the frames themselves that is what the caller heard.
+    const written: Array<{ journal: CallJournal; sent?: Buffer }> = [];
+    connectWith({ keepsAudio: true, write: (journal, _audio, sent) => void written.push({ journal, sent }) });
+    await startCall();
+    hear();
+    model.callbacks.onResponseStarted('resp-1', true, 'caller-turn');
+    model.callbacks.onAudio('a1', Buffer.alloc(1600, 0x44));
+    model.callbacks.onAudio('a1', Buffer.alloc(1600, 0x55));
+    socket.fromTwilio({ event: 'stop' });
+    await settle();
+
+    expect(written).toHaveLength(1);
+    const { journal, sent } = written[0]!;
+    const journalled = journal.entries.filter((entry) => entry.dir === 'out' && entry.source === 'twilio' && entry.name === 'media').reduce((sum, entry) => sum + (entry.data as { bytes: number }).bytes, 0);
+    expect(journalled).toBeGreaterThanOrEqual(3200);
+    expect(sent!.length).toBe(journalled);
+    // The reply's own frames are the last sent, byte for byte and in order.
+    expect(sent!.subarray(sent!.length - 3200)).toEqual(Buffer.concat([Buffer.alloc(1600, 0x44), Buffer.alloc(1600, 0x55)]));
   });
 });
 
@@ -2883,6 +3848,72 @@ describe('silence', () => {
     expect(callSession.applyIntakeOperation).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'silence' });
     expect(model.lastRequest()?.instructions).toContain(exactLineInstructions(SILENCE_CHECK_LINE));
     expect(model.lastRequest()?.toolChoice).toBe('none');
+  });
+
+  describe('the check on a silent caller, said from its recording', () => {
+    // Real call ada4611e: told to say "Still there?" and nothing else, the model said "Sure. What's the make and model?".
+    const silent = async () => {
+      vi.advanceTimersByTime(7_100);
+      await settle();
+    };
+
+    it('is "Still there?", word for word, with nothing asked of the model', async () => {
+      fillers.line = recordedLines();
+      await greeted();
+      model.requestResponse.mockClear();
+      const sent = socket.count('media');
+      await silent();
+
+      expect(callSession.applyIntakeOperation).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'silence' });
+      expect(fillers.line).toHaveBeenCalledWith(SILENCE_CHECK_LINE);
+      expect(SILENCE_CHECK_LINE).toBe('Still there?');
+      expect(socket.count('media')).toBe(sent + 10);
+      expect(model.requestResponse).not.toHaveBeenCalled();
+      // The model is told it was said, so it carries on from it.
+      expect(model.addAssistantMessage).toHaveBeenCalledWith(SILENCE_CHECK_LINE);
+
+      // Written as a line of the receptionist's, said for the silence check: not a filler.
+      socket.play();
+      await settle();
+      const said = callSession.logCallEvent.mock.calls.filter(([, , type]) => type === CallEventType.AI_RESPONSE).map(([, , , payload]) => payload);
+      expect(said).toContainEqual(expect.objectContaining({ text: 'Still there?', inReplyTo: 'silence-check', recorded: true, stopped: null }));
+      expect(said.find((line) => line.text === 'Still there?')).not.toHaveProperty('filler');
+      expect(order).toContain('ai: Still there?');
+    });
+
+    it('is said again after another silence, and nothing else is said in its place', async () => {
+      fillers.line = recordedLines();
+      await greeted();
+      model.requestResponse.mockClear();
+      await silent();
+      socket.play();
+      await settle();
+      const sent = socket.count('media');
+      await silent();
+
+      expect(fillers.line).toHaveBeenCalledTimes(2);
+      expect(socket.count('media')).toBe(sent + 10);
+      expect(model.requestResponse).not.toHaveBeenCalled();
+      expect(fillers.next).not.toHaveBeenCalled();
+    });
+
+    it('is not said over a reply being made or played, nor over the caller', async () => {
+      fillers.line = recordedLines();
+      await greeted();
+      // The caller is speaking when the silence would have been called.
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, 400);
+      await silent();
+      expect(fillers.line).not.toHaveBeenCalled();
+    });
+
+    it('is asked of the model, in the exact words, where no recording is ready', async () => {
+      await greeted();
+      model.requestResponse.mockClear();
+      await silent();
+      expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'silence-check', toolChoice: 'none' }));
+      expect(model.lastRequest()?.instructions).toContain(exactLineInstructions(SILENCE_CHECK_LINE));
+    });
   });
 
   it('does not check in on a caller who spoke up while the silence was being counted', async () => {
@@ -4136,10 +5167,32 @@ The caller just said: "${said}"`);
     expect(requested('caller-turn')[0]).not.toHaveProperty('waitedMs');
   });
 
-  it('asks at the cap with the note from before the words, and still answers words that come later', async () => {
+  it('waits a little longer for a transcript that is only late, and asks once, with the words, when it comes', async () => {
+    // Real call 18120637: the first two transcripts came 0.8 s and 1.3 s after the turn. The replies had been asked
+    // for at 0.5 s without them, were given up when the words showed small talk and "What?", and the ones asked for
+    // in their place started 1.6 s and 2.0 s after the cancel.
     await ready();
     await callerTurn('c1', MIKE);
-    vi.advanceTimersByTime(HELD_MS - 1);
+    vi.advanceTimersByTime(HELD_MS);
+    await settle();
+    // The wait is up, and neither transcriber has answered for the turn: nothing is asked for yet.
+    expect(model.requestResponse).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(300);
+    model.callbacks.onCallerTranscript('c1', COMPLAINT);
+    await settle();
+    // One reply, asked for with the words: none given up, none asked for twice.
+    expect(model.requestResponse).toHaveBeenCalledTimes(1);
+    expect(model.cancelResponse).not.toHaveBeenCalled();
+    expect(model.lastNote()).toContain(`THE CALLER JUST SAID: "${COMPLAINT}"`);
+    expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: COMPLAINT, waitedMs: HELD_MS + 300 })]);
+    expect(requested('caller-words')).toEqual([]);
+  });
+
+  it('asks without the words once they are later than that, with the note from before them, and still answers words that come after', async () => {
+    await ready();
+    await callerTurn('c1', MIKE);
+    vi.advanceTimersByTime(HELD_MS + WORDS_LATE_MS - 1);
     await settle();
     expect(model.requestResponse).not.toHaveBeenCalled();
 
@@ -4149,7 +5202,7 @@ The caller just said: "${said}"`);
     expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'caller-turn' }));
     expect(model.lastRequest()?.toolChoice).toBeUndefined();
     expect(model.lastNote()).toBe(buildActionNote(stateOf(MIKE), { beforeSave: true }));
-    expect(requested('caller-turn')).toEqual([expect.objectContaining({ waitedMs: HELD_MS })]);
+    expect(requested('caller-turn')).toEqual([expect.objectContaining({ waitedMs: HELD_MS + WORDS_LATE_MS })]);
     expect(requested('caller-turn')[0]).not.toHaveProperty('said');
 
     // Late words that need a reply: the reply is asked for again, as before.
@@ -4191,8 +5244,49 @@ The caller just said: "${said}"`);
     model.callbacks.onCallerTranscript('c2', DETAIL);
     await settle();
     expect(model.requestResponse).toHaveBeenCalledTimes(1);
-    expect(model.lastNote()).toContain(`THE CALLER JUST SAID: "${DETAIL}"`);
-    expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: DETAIL, turn: 2 })]);
+    // Both: the first turn's words were never answered, and one reply cannot answer what it is not told of. On a
+    // real call (116f03e7) the turn that followed was a click, the reply was for the click, and "Ah, where am I?
+    // In a bad place?" was never answered.
+    expect(model.lastNote()).toContain(`THE CALLER JUST SAID: "I need a tow. ${DETAIL}"`);
+    expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: `I need a tow. ${DETAIL}`, turn: 2 })]);
+  });
+
+  it('does not count as an ask of the question a reply that only asked them to finish their sentence (116f03e7)', async () => {
+    // "Sorry, the I what?" was counted as the location asked a second time: one more, and it was given up.
+    const unasked = () => callSession.applyIntakeOperation.mock.calls.filter(([, , op]) => (op as { kind: string }).kind === 'ask_unheard').map(([, , op, meta]) => [op, meta]);
+    await ready();
+    await callerTurn('c1', MIKE);
+    model.callbacks.onCallerTranscript('c1', "I think it's");
+    await settle();
+    expect(model.requestResponse).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(UNFINISHED_WAIT_MS + 100);
+    await settle();
+    expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: "I think it's", kind: 'unfinished' })]);
+    expect(model.lastRequest()!.instructions).toContain('cut off mid-sentence');
+    model.say('a1', "Sorry, you think it's what?");
+    socket.play();
+    await settle();
+
+    await callerTurn('c2', MIKE);
+    expect(unasked()).toEqual([[{ kind: 'ask_unheard', action: 'ASK_LOCATION_DETAIL' }, { callerTurn: 1 }]]);
+  });
+
+  it('answers the turn before, when the turn that followed it was only a noise', async () => {
+    await ready();
+    await callerTurn('c1', MIKE);
+    vi.advanceTimersByTime(200);
+    await callerTurn('c2', MIKE);
+
+    model.callbacks.onCallerTranscript('c1', QUESTION);
+    await settle();
+    expect(model.requestResponse).not.toHaveBeenCalled();
+
+    // Nothing was made of the second: the reply is to the first, which had none.
+    model.callbacks.onCallerTranscript('c2', '');
+    await settle();
+    expect(model.requestResponse).toHaveBeenCalledTimes(1);
+    expect(model.lastNote()).toContain(`THE CALLER JUST SAID: "${QUESTION}"`);
+    expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: QUESTION, turn: 2 })]);
   });
 
   it('asks nothing once the caller hangs up during the wait', async () => {
@@ -4261,6 +5355,82 @@ The caller just said: "${said}"`);
     expect(fillers.next).not.toHaveBeenCalled();
   });
 
+  describe('the sound of listening, on a turn whose reply is held for its words', () => {
+    // Real call 18120637: the gateway learned of a turn's end 1.2 s after the caller's last sound, held the reply
+    // for the words, and the first thing the caller heard came 1.9 to 2.9 s after they had stopped.
+    const holds = () => callSession.logCallEvent.mock.calls.filter(([, , type]) => type === CallEventType.HOLD_RESUMED || type === CallEventType.AI_INTERRUPTED);
+    const states = () => callSession.applyIntakeOperation.mock.calls.filter(([, , op]) => op.kind === 'state').map(([, , , meta]) => meta);
+
+    /** The caller says something that takes `voicedMs`, and their turn ends with no words for it yet. */
+    async function said(voicedMs: number) {
+      connect({ wordsWaitMs: 1_500 });
+      await ready();
+      // A while after the greeting was asked for: a sound of listening is not played hard on the heels of a request.
+      vi.advanceTimersByTime(2_000);
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, voicedMs);
+      callerAudio(QUIET, 600);
+      model.callbacks.onSpeechStopped?.(voicedMs + 900);
+      await callerTurn('c1', MIKE);
+    }
+
+    it('is played a fifth of a second into the hold, not a second later, and once', async () => {
+      await said(600);
+      const before = socket.count('media');
+      vi.advanceTimersByTime(FILLER_WHEN_HELD_MS - 1);
+      await settle();
+      expect(socket.count('media')).toBe(before);
+      vi.advanceTimersByTime(1);
+      await settle();
+      expect(socket.count('media')).toBe(before + 10);
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+      expect(fillers.next).toHaveBeenCalledWith('turn');
+      // The reply itself is still held for the words.
+      expect(model.requestResponse).not.toHaveBeenCalled();
+      socket.play();
+      vi.advanceTimersByTime(1_100);
+      await settle();
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+    });
+
+    it('is not played early for a click the turn detector took for speech', async () => {
+      await said(60);
+      const before = socket.count('media');
+      vi.advanceTimersByTime(FILLER_WHEN_HELD_MS + 200);
+      await settle();
+      expect(socket.count('media')).toBe(before);
+      expect(fillers.next).not.toHaveBeenCalled();
+    });
+
+    it('is not played early when the words come at once: the reply is asked for, and the filler waits its turn', async () => {
+      await said(600);
+      vi.advanceTimersByTime(FILLER_WHEN_HELD_MS - 100);
+      model.callbacks.onCallerTranscript('c1', 'I am at exit 42, by the Shell station.');
+      await settle();
+      expect(model.requestResponse).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(300);
+      await settle();
+      expect(fillers.next).not.toHaveBeenCalled();
+    });
+
+    it('is nothing a caller can interrupt: one who goes on as it plays is simply talking, and their turn is an ordinary one', async () => {
+      await said(600);
+      vi.advanceTimersByTime(FILLER_WHEN_HELD_MS);
+      await settle();
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+      // They go on with their sentence while the "Mm-hm." is still playing.
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, 500);
+      callerAudio(QUIET, 600);
+      model.callbacks.onSpeechStopped?.(1_400);
+      await callerTurn('c2', MIKE);
+      // Nothing of a reply was stopped for it: there was none.
+      expect(holds().filter(([, , type]) => type === CallEventType.AI_INTERRUPTED)).toEqual([]);
+      // The turn is read and answered as any turn: not put aside until the sound had finished.
+      expect(states()).toContainEqual({ callerTurn: 2 });
+    });
+  });
+
   it('covers the wait with a filler timed from the end of the turn, once', async () => {
     connect({ wordsWaitMs: 1_500 });
     await ready();
@@ -4277,7 +5447,8 @@ The caller just said: "${said}"`);
     expect(model.requestResponse).not.toHaveBeenCalled();
     socket.play();
 
-    vi.advanceTimersByTime(400);
+    // The wait is 1.5 s here, and a transcript that has still not come is given WORDS_LATE_MS more.
+    vi.advanceTimersByTime(400 + WORDS_LATE_MS);
     await settle();
     expect(model.requestResponse).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(2_000);
@@ -4314,7 +5485,8 @@ The caller just said: "${said}"`);
     model.callbacks.onCallerTranscript('c2', DETAIL);
     await settle();
     expect(model.requestResponse).toHaveBeenCalledTimes(1);
-    expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: DETAIL, turn: 2 })]);
+    // Once, and for all of it: what they said first had no reply.
+    expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: `I need a tow. ${DETAIL}`, turn: 2 })]);
   });
 
   it('asks for the held reply once the caller stops, if no turn of theirs follows', async () => {
@@ -4497,7 +5669,7 @@ describe('the caller\'s words from a live transcriber', () => {
   let heard: SttSessionCallbacks;
   let stream: SttSession & { written: Buffer[]; closed: boolean };
 
-  async function ready(wordsWaitMs = WORDS_WAIT_MS) {
+  async function ready(wordsWaitMs = WORDS_WAIT_MS, transcript: 'openai' | 'deepgram' = 'openai', spellNames = false, patienceMs = 0) {
     stream = {
       written: [],
       closed: false,
@@ -4516,7 +5688,7 @@ describe('the caller\'s words from a live transcriber', () => {
         return stream;
       },
     };
-    connect({ wordsWaitMs, liveWords });
+    connect({ wordsWaitMs, liveWords, transcript, spellNames, patienceMs });
     await greeted();
     model.requestResponse.mockClear();
     callSession.logCallEvent.mockClear();
@@ -4542,6 +5714,323 @@ describe('the caller\'s words from a live transcriber', () => {
     expect(asked).not.toHaveProperty('waitedMs');
   });
 
+  it("writes beside a turn's timing what the gateway's own end-of-turn detector had said of it, and does nothing else with it (shadow)", async () => {
+    await ready();
+    // A second of speech, which the live transcriber settles where it was said; then quiet, and OpenAI ends the turn.
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, 1_000);
+    heard.onSettledSegment?.('Exit 42, by the Shell station.', { startMs: 0, endMs: 1_000, isFinal: true, confidence: 0.99 });
+    callerAudio(QUIET, 900);
+    model.callbacks.onSpeechStopped?.(1_500, { audioStartMs: 0, audioEndMs: 1_000 });
+    await callerTurn('c1', MIKE);
+    model.callbacks.onCallerTranscript('c1', 'Exit 42, by the Shell station.');
+    await settle();
+    // Asked for once, as on any turn: the detector changed nothing a caller hears.
+    expect(reasons()).toEqual(['caller-turn']);
+    model.say('a1', 'Got it.');
+    socket.play();
+    await settle();
+
+    // The turn's timing is written as the next one begins.
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, 400);
+    callerAudio(QUIET, 600);
+    model.callbacks.onSpeechStopped?.(900);
+    await callerTurn('c2', MIKE);
+    await settle();
+    const timings = events(CallEventType.TURN_TIMING);
+    expect(timings[0]).toEqual(expect.objectContaining({ turn: 1, endpoint: expect.objectContaining({ band: expect.stringMatching(/^(?:likely|sure)$/), quietMs: expect.any(Number), beforeMs: expect.any(Number) }) }));
+  });
+
+  it('asks for no reply to a turn whose transcript came with it and has no words: the reply was not waiting for them (c2f3acef)', async () => {
+    // OpenAI reported a turn and its transcript in one batch, a second late. Its words were dropped as written
+    // for a blip; the reply, which had no words to wait for, was asked for all the same, and "Sorry about that,
+    // let's slow down. What kind of car is it" was said to a caller who had said nothing.
+    await ready();
+    model.callbacks.onSpeechStarted();
+    model.callbacks.onSpeechStopped?.(300);
+    nextStateIs(MIKE);
+    model.callbacks.onCallerTurn('c1');
+    model.callbacks.onCallerTranscript('c1', 'です。');
+    await settle();
+    vi.advanceTimersByTime(WORDS_WAIT_MS * 4);
+    await settle();
+
+    expect(reasons()).toEqual([]);
+    expect(events(CallEventType.OVERLAP_DECIDED)).toEqual([expect.objectContaining({ noise: true, decision: 'no reply', turn: 1 })]);
+
+    // A turn whose words came with it is answered at once, as before.
+    nextStateIs(MIKE);
+    model.callbacks.onCallerTurn('c2');
+    model.callbacks.onCallerTranscript('c2', QUESTION);
+    await settle();
+    expect(reasons()).toEqual(['caller-turn']);
+    expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: QUESTION })]);
+  });
+
+  it('quotes both transcripts of words said over the receptionist, when the two disagree (c2f3acef)', async () => {
+    // "It's an SUV. I don't know the make and model.", said over the question. The one transcript quoted to the
+    // model was "I can actually bearded on the make and model."; it asked for the make and model again.
+    await ready();
+    model.say('a1', "Sure, what's the make and model of your vehicle?", { chunks: 2 });
+    socket.play(1);
+    briefOverlap();
+    heard.onSettledSegment?.("It's an SUV. I don't know the make and model.");
+    model.callbacks.onCallerTurn('c1');
+    socket.play();
+    judge.judgeOverlap.mockResolvedValueOnce({ overlap: { text: '', answers: 0.9 } });
+    stateIs(MIKE);
+    model.callbacks.onCallerTranscript('c1', 'I can actually bearded on the make and model.');
+    await settle();
+
+    expect(model.lastNote()).toContain('The caller said "I can actually bearded on the make and model." (a second transcript has: "It\'s an SUV. I don\'t know the make and model."');
+    expect(model.lastNote()).toContain('save any detail of the job that was in it');
+  });
+
+  describe('a click the session wrote a word for (116f03e7)', () => {
+    // The caller asked "Ah, where am I? In a bad place?". Two sounds of 80 ms followed, a second apart; the turn
+    // detector made a turn of each and the session's transcriber wrote "The" and "I" for them. The live transcriber
+    // heard nothing in either. They were taken for a sentence broken off: the question was never answered, and
+    // eight seconds later the caller was asked "Sorry, the I what?".
+    const dropped = () => events(CallEventType.TRANSCRIPT_DROPPED);
+
+    /** A real line of a second, quiet, and its turn: both transcribers are still to say what it was. */
+    function asksAQuestion() {
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, 1_000);
+      callerAudio(QUIET, 600);
+      model.callbacks.onSpeechStopped?.(1_500, { audioStartMs: 0, audioEndMs: 1_000 });
+    }
+    /** Then sounds of `ms` each with quiet between them, at 1.6 s of the call's audio, and the turn the detector makes of them. */
+    function thenSounds(...ms: number[]) {
+      model.callbacks.onSpeechStarted();
+      let at = 1_600;
+      for (const sound of ms) {
+        callerAudio(LOUD, sound);
+        callerAudio(QUIET, 400);
+        at += sound + 400;
+      }
+      callerAudio(QUIET, 400);
+      model.callbacks.onSpeechStopped?.(940, { audioStartMs: 1_500, audioEndMs: at - 300 });
+    }
+    /** The live transcriber settles the first line where it was said, and has nothing after it. */
+    const liveHeardTheQuestion = () => heard.onSettledSegment?.(QUESTION, { startMs: 0, endMs: 1_000, isFinal: true, confidence: 0.99 });
+
+    it('is not a line of the caller\'s: the question before it is the one answered', async () => {
+      await ready();
+      asksAQuestion();
+      await callerTurn('c1', MIKE);
+      thenSounds(80);
+      await callerTurn('c2', MIKE);
+      liveHeardTheQuestion();
+      model.callbacks.onCallerTranscript('c1', QUESTION);
+      await settle();
+      expect(reasons()).toEqual([]);
+
+      model.callbacks.onCallerTranscript('c2', 'The');
+      await settle();
+      expect(dropped()).toEqual([expect.objectContaining({ reason: 'noise', text: 'The' })]);
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: QUESTION, kind: 'question' })]);
+      expect(model.lastNote()).toContain(`THE CALLER JUST SAID: "${QUESTION}"`);
+      // And they are not asked to finish a sentence they never began.
+      expect(model.lastRequest()!.instructions ?? '').not.toContain('cut off mid-sentence');
+    });
+
+    it('nor are two of them a second apart, though together they measure as much as a word', async () => {
+      await ready();
+      asksAQuestion();
+      await callerTurn('c1', MIKE);
+      thenSounds(80, 80);
+      await callerTurn('c2', MIKE);
+      liveHeardTheQuestion();
+      model.callbacks.onCallerTranscript('c1', QUESTION);
+      model.callbacks.onCallerTranscript('c2', 'I');
+      await settle();
+
+      expect(dropped()).toEqual([expect.objectContaining({ reason: 'noise', text: 'I' })]);
+      expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: QUESTION })]);
+    });
+
+    it('is kept when the sound was long enough to be a word', async () => {
+      await ready();
+      asksAQuestion();
+      await callerTurn('c1', MIKE);
+      thenSounds(200);
+      await callerTurn('c2', MIKE);
+      liveHeardTheQuestion();
+      model.callbacks.onCallerTranscript('c1', QUESTION);
+      model.callbacks.onCallerTranscript('c2', 'Tow.');
+      await settle();
+
+      expect(dropped()).toEqual([]);
+      expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: `${QUESTION} Tow.` })]);
+    });
+
+    it('is kept when it reads as a yes or a no, however short it measured', async () => {
+      await ready();
+      asksAQuestion();
+      await callerTurn('c1', MIKE);
+      thenSounds(80);
+      await callerTurn('c2', MIKE);
+      liveHeardTheQuestion();
+      model.callbacks.onCallerTranscript('c1', QUESTION);
+      model.callbacks.onCallerTranscript('c2', 'No.');
+      await settle();
+
+      expect(dropped()).toEqual([]);
+    });
+
+    it('is kept when the live transcriber heard a word there too', async () => {
+      await ready();
+      asksAQuestion();
+      await callerTurn('c1', MIKE);
+      thenSounds(80);
+      await callerTurn('c2', MIKE);
+      liveHeardTheQuestion();
+      heard.onSettledSegment?.('Tow.', { startMs: 1_600, endMs: 1_700, isFinal: true, confidence: 0.9 });
+      model.callbacks.onCallerTranscript('c1', QUESTION);
+      model.callbacks.onCallerTranscript('c2', 'Tow.');
+      await settle();
+
+      expect(dropped()).toEqual([]);
+    });
+
+    it('is kept when nobody else was listening: one transcriber alone is the only reading there is', async () => {
+      await ready();
+      asksAQuestion();
+      await callerTurn('c1', MIKE);
+      thenSounds(80);
+      await callerTurn('c2', MIKE);
+      // The live transcriber has placed nothing in the call's audio: what it did not hear cannot be told from what it was not sent.
+      model.callbacks.onCallerTranscript('c1', QUESTION);
+      model.callbacks.onCallerTranscript('c2', 'The');
+      await settle();
+
+      expect(dropped()).toEqual([]);
+    });
+  });
+
+  describe('with a wait after answers to questions people think over (AI_REALTIME_PATIENCE_MS)', () => {
+    const ASKING_CAR: SlotValues = { serviceType: 'tow', vehicleCondition: "won't start", location: '3114 Holloway Street' };
+    const ASKING_WHERE: SlotValues = { serviceType: 'tow', vehicleCondition: 'flat tire' };
+
+    it('answers the whole sentence once the transcript has it, when the live words broke off, and asks nothing about the half (bdb29285)', async () => {
+      // The live words at the end of the turn were "Yeah. It's a"; the transcript,
+      // half a second later, "Yeah, it's a corona." The reply waited on, and asked "Sorry, it's a what?".
+      expect(stateOf(ASKING_CAR).nextAction).toBe('ASK_VEHICLE');
+      await ready(WORDS_WAIT_MS, 'openai', false, 600);
+      await says('c1', "Yeah. It's a", ASKING_CAR);
+      expect(reasons()).toEqual([]);
+
+      vi.advanceTimersByTime(500);
+      model.callbacks.onCallerTranscript('c1', "Yeah, it's a corona.");
+      await settle();
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: "Yeah, it's a corona." })]);
+      expect(model.lastRequest()!.instructions ?? '').not.toContain('what?"');
+    });
+
+    it('keeps waiting when the transcript comes while the caller is already going on, and answers it all as one (bdb29285)', async () => {
+      // "Yeah. So", written "Inyaso." by the transcriber, and the caller going on at once: "it's not moving."
+      await ready(WORDS_WAIT_MS, 'openai', false, 600);
+      await says('c1', 'Yeah. So', ASKING_CAR);
+      vi.advanceTimersByTime(100);
+      model.callbacks.onSpeechStarted();
+      model.callbacks.onCallerTranscript('c1', 'Inyaso.');
+      await settle();
+      expect(reasons()).toEqual([]);
+
+      heard.onInterimTranscript?.("it's not moving.");
+      model.callbacks.onSpeechStopped?.(900);
+      await callerTurn('c2', ASKING_CAR);
+      model.callbacks.onCallerTranscript('c2', "it's not moving.");
+      vi.advanceTimersByTime(UNFINISHED_WAIT_MS * 2);
+      await settle();
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: "Inyaso. it's not moving.", turn: 2 })]);
+    });
+
+    it('quotes the transcript that came during the wait when it is over, not the live words it began with', async () => {
+      expect(stateOf(ASKING_WHERE).nextAction).toBe('ASK_LOCATION');
+      await ready(WORDS_WAIT_MS, 'openai', false, 600);
+      await says('c1', "I'm in seventy", ASKING_WHERE);
+      vi.advanceTimersByTime(300);
+      model.callbacks.onCallerTranscript('c1', 'I am in 70th Street.');
+      await settle();
+      // Still within the moment given to go on.
+      expect(reasons()).toEqual([]);
+
+      vi.advanceTimersByTime(300);
+      await settle();
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: 'I am in 70th Street.' })]);
+    });
+  });
+
+  it('asks a caller to spell their name when the two transcribers make different names of it', async () => {
+    // On a real call (579edadd) one wrote "It's Tavern." and the other "It's terrible.".
+    const BEFORE_NAME: SlotValues = { serviceType: 'tow', location: '3114 Holloway Street', vehicleMake: 'Toyota', vehicleModel: 'Corolla', vehicleCondition: "won't start", vehicleMovable: false };
+    await ready(WORDS_WAIT_MS, 'openai', true);
+    nextStateIs(BEFORE_NAME);
+    model.callbacks.onSpeechStarted();
+    heard.onInterimTranscript?.("It's Kevin.");
+    model.callbacks.onSpeechStopped?.(900);
+    model.callbacks.onCallerTurn('c1');
+    // The session's own transcript is in before the backend's state.
+    model.callbacks.onCallerTranscript('c1', "It's Trevor.");
+    await settle();
+
+    expect(reasons()).toEqual(['caller-turn']);
+    expect(model.lastRequest()!.instructions).toContain(SPELL_YOUR_NAME);
+  });
+
+  describe('when the live words are behind the caller', () => {
+    // Real call ca8243f5: Deepgram's first guess at "Yeah, how's it going?" was "Thank you for
+    // calling", sent 330 ms before the caller's last sound. The reply was asked with it at once,
+    // answered something never said, and the caller said "What?".
+    beforeEach(() => {
+      // How far behind is read off the clock: faked with the timers.
+      vi.useRealTimers();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    });
+
+    async function saysPastTheLiveWords(itemId: string, behindMs: number) {
+      model.callbacks.onSpeechStarted();
+      heard.onInterimTranscript?.('Thank you for calling');
+      vi.advanceTimersByTime(behindMs);
+      callerAudio(LOUD, 100);
+      model.callbacks.onSpeechStopped?.(900);
+      await callerTurn(itemId, MIKE);
+    }
+
+    it('waits for the session\'s transcript and quotes it', async () => {
+      await ready();
+      await saysPastTheLiveWords('c1', 400);
+      expect(reasons()).toEqual([]);
+      model.callbacks.onCallerTranscript('c1', "Yeah, how's it going?");
+      await settle();
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(model.lastNote()).toContain(`THE CALLER JUST SAID: "Yeah, how's it going?"`);
+    });
+
+    it('takes the live words after all when the transcript has none', async () => {
+      await ready();
+      await saysPastTheLiveWords('c1', 400);
+      model.callbacks.onCallerTranscript('c1', null);
+      await settle();
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(model.lastNote()).toContain('THE CALLER JUST SAID: "Thank you for calling"');
+    });
+
+    it('quotes them at once when they are only a little behind', async () => {
+      await ready();
+      await saysPastTheLiveWords('c1', 100);
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(model.lastNote()).toContain('THE CALLER JUST SAID: "Thank you for calling"');
+    });
+  });
+
   it('leaves the reply alone when the session\'s transcript reads the line the same way', async () => {
     await ready();
     await says('c1', QUESTION);
@@ -4564,7 +6053,118 @@ describe('the caller\'s words from a live transcriber', () => {
 
     expect(callSession.judgeCallerLine).toHaveBeenCalledWith('biz-1', 'call-1', LIVE);
     // The call's transcript is still the session's.
-    expect(callSession.applyIntakeOperation).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'caller_speech', text: WRITTEN }, expect.objectContaining({ judge: false }));
+    expect(callSession.applyIntakeOperation).toHaveBeenCalledWith('biz-1', 'call-1', expect.objectContaining({ kind: 'caller_speech', text: WRITTEN }), expect.objectContaining({ judge: false }));
+  });
+
+  describe('with AI_REALTIME_TRANSCRIPT=deepgram', () => {
+    // The real call be577e89: the session's transcriber wrote "Schaut zu" for "South Street" and
+    // "Die Kunst" for "Yeah"; the live one had both right.
+    const kept = () =>
+      callSession.applyIntakeOperation.mock.calls.filter(([, , op]) => op.kind === 'caller_speech').map(([, , op]) => (op as { text: string }).text);
+
+    it("keeps the live transcriber's words for the line, and has the judge read them", async () => {
+      await ready(WORDS_WAIT_MS, 'deepgram');
+      model.callbacks.onSpeechStarted();
+      heard.onInterimTranscript?.("said I'm, like, 91st");
+      model.callbacks.onSpeechStopped?.(900);
+      await callerTurn('c1', MIKE);
+      // By the time the session's transcript comes, the live one has caught up with the end of the turn.
+      heard.onInterimTranscript?.("said I'm, like, 91st South Street.");
+      model.callbacks.onCallerTranscript('c1', 'Schaut zu.');
+      await settle();
+
+      expect(kept()).toEqual(["said I'm, like, 91st South Street."]);
+      expect(callSession.judgeCallerLine).toHaveBeenLastCalledWith('biz-1', 'call-1', "said I'm, like, 91st South Street.");
+    });
+
+    describe.each([
+      ['deepgram', 'the live transcriber\'s', "I'm at 5530 Big River Drive."],
+      ['openai', 'the session\'s', "I'm at 5532 Big River Drive."],
+    ] as const)('two readings of one turn, with AI_REALTIME_TRANSCRIPT=%s (the line kept is %s)', (mode, _whose, keptLine) => {
+      const SESSION = "I'm at 5532 Big River Drive.";
+      const LIVE = "I'm at 5530 Big River Drive.";
+      const lines = () => callSession.applyIntakeOperation.mock.calls.map(([, , op]) => op).filter((op) => op.kind === 'caller_speech');
+
+      /** The caller says a line; the live transcriber has `live` (settled or not) as the turn ends, and the session's transcript is `session`. */
+      async function said(live: { text: string; settled: boolean } | null, session: string | null) {
+        await ready(WORDS_WAIT_MS, mode);
+        model.callbacks.onSpeechStarted();
+        if (live) heard.onInterimTranscript?.(live.text.split(' ').slice(0, 2).join(' '));
+        if (live?.settled) heard.onSettledSegment?.(live.text);
+        else if (live) heard.onInterimTranscript?.(live.text);
+        model.callbacks.onSpeechStopped?.(1_900);
+        await callerTurn('c1', MIKE);
+        model.callbacks.onCallerTranscript('c1', session as string);
+        await settle();
+      }
+
+      it('keeps both readings as they came, and marks the turn disputed when both are settled and differ', async () => {
+        await said({ text: LIVE, settled: true }, SESSION);
+        expect(lines()).toHaveLength(1);
+        const line = lines()[0]!;
+        expect(line.text).toBe(keptLine);
+        expect(line.disputed).toBe(true);
+        expect(line.heard).toMatchObject({ live: LIVE, liveFinal: true, disputed: true, source: mode === 'deepgram' ? 'live' : 'openai' });
+        // The reading that is not the line kept is beside it, whichever that is.
+        if (mode === 'deepgram') expect(line.heard.openai).toBe(SESSION);
+        else expect(line.heard).not.toHaveProperty('openai');
+      });
+
+      it('marks nothing when the two say the same', async () => {
+        await said({ text: "I'm at 5532 Big River Drive", settled: true }, SESSION);
+        expect(lines()[0]).not.toHaveProperty('disputed');
+        expect(lines()[0]!.heard?.disputed ?? false).toBe(false);
+      });
+
+      it('marks nothing while the live reading is only a running text: it is not settled, and no dispute yet', async () => {
+        await said({ text: LIVE, settled: false }, SESSION);
+        expect(lines()[0]).not.toHaveProperty('disputed');
+      });
+
+      it('marks nothing when one of them has no words for the turn', async () => {
+        await said(null, SESSION);
+        expect(lines()[0]!.text).toBe(SESSION);
+        expect(lines()[0]).not.toHaveProperty('disputed');
+      });
+    });
+
+    it('has no dispute with a session transcript that never had words: the live line is kept, and is the only reading', async () => {
+      await ready(WORDS_WAIT_MS, 'deepgram');
+      model.callbacks.onSpeechStarted();
+      heard.onInterimTranscript?.("I'm at");
+      heard.onSettledSegment?.("I'm at 5530 Big River Drive.");
+      model.callbacks.onSpeechStopped?.(1_900);
+      await callerTurn('c1', MIKE);
+      model.callbacks.onCallerTranscript('c1', null as unknown as string);
+      await settle();
+      expect(kept()).toEqual(["I'm at 5530 Big River Drive."]);
+      const line = callSession.applyIntakeOperation.mock.calls.map(([, , op]) => op).find((op) => op.kind === 'caller_speech')!;
+      expect(line).not.toHaveProperty('disputed');
+    });
+
+    it("keeps the session's words where the live transcriber heard nothing, or is down", async () => {
+      await ready(WORDS_WAIT_MS, 'deepgram');
+      model.callbacks.onSpeechStarted();
+      model.callbacks.onSpeechStopped?.(400);
+      await callerTurn('c1', MIKE);
+      model.callbacks.onCallerTranscript('c1', 'Ah.');
+      await settle();
+      expect(kept()).toEqual(['Ah.']);
+
+      heard.onError(new Error('socket hang up'));
+      await says('c2', 'Yeah.');
+      model.callbacks.onCallerTranscript('c2', 'Die Kunst');
+      await settle();
+      expect(kept()).toEqual(['Ah.', 'Die Kunst']);
+    });
+
+    it("keeps the session's words, as before, with AI_REALTIME_TRANSCRIPT=openai", async () => {
+      await ready(WORDS_WAIT_MS, 'openai');
+      await says('c1', 'Yeah.');
+      model.callbacks.onCallerTranscript('c1', 'Die Kunst');
+      await settle();
+      expect(kept()).toEqual(['Die Kunst']);
+    });
   });
 
   it('has the judge read the transcript as before when the live words add no yes or no to it', async () => {
@@ -4572,7 +6172,10 @@ describe('the caller\'s words from a live transcriber', () => {
     await says('c1', "It's Michael. Big Michael Michael.");
     model.callbacks.onCallerTranscript('c1', 'Is Michael Big Michael Michael');
     await settle();
-    expect(callSession.judgeCallerLine).toHaveBeenLastCalledWith('biz-1', 'call-1', 'Is Michael Big Michael Michael');
+    // The two transcribers read the line differently: the judge reads both, the transcript first,
+    // and the transcript's reading is the one folded in unless only the other says what they need.
+    expect(callSession.judgeCallerLine).toHaveBeenCalledWith('biz-1', 'call-1', 'Is Michael Big Michael Michael');
+    expect(callSession.judgeCallerLine).toHaveBeenLastCalledWith('biz-1', 'call-1', "It's Michael. Big Michael Michael.");
 
     // Both have the yes: the transcript's own words are read.
     await says('c2', 'Yeah. That is right.');
@@ -4593,6 +6196,179 @@ describe('the caller\'s words from a live transcriber', () => {
 
     expect(reasons()).toEqual(['caller-turn']);
     expect(model.lastNote()).toContain('THE CALLER JUST SAID: "It\'s Michael. Big Michael Michael."');
+  });
+
+  describe('where the two transcribers disagree (real call 4dbce454)', () => {
+    it('tells the reply of both readings, and leaves it its tools, though one reads as a question', async () => {
+      // "A tow.": the live transcriber wrote "At Coke.", the session's "Artó?". Taken for a question, it was
+      // answered without tools ("I can't check that from here"), and what they needed was asked for 50 seconds.
+      await ready(WORDS_WAIT_MS, 'openai', false, 600);
+      await says('c1', 'At Coke.', {});
+      expect(reasons()).toEqual([]);
+      vi.advanceTimersByTime(300);
+      model.callbacks.onCallerTranscript('c1', 'Artó?');
+      await settle();
+      vi.advanceTimersByTime(600);
+      await settle();
+
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(model.lastRequest()).not.toHaveProperty('toolChoice');
+      expect(model.lastNote()).toContain('THE CALLER JUST SAID: "Artó?" (a second transcript has: "At Coke.")');
+      expect(model.lastNote()).toContain('save what you heard them say');
+      expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: 'Artó?', other: 'At Coke.' })]);
+      expect(NEEDS_REPLY).not.toContain(requested('caller-turn')[0]!.kind);
+    });
+
+    it('tells it with the reply itself to go by what it heard, where neither reading holds a detail', async () => {
+      await ready(WORDS_WAIT_MS, 'openai', false, 600);
+      await says('c1', 'My son is right.', {});
+      vi.advanceTimersByTime(300);
+      model.callbacks.onCallerTranscript('c1', 'The sun is bright.');
+      await settle();
+      vi.advanceTimersByTime(600);
+      await settle();
+
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(model.lastRequest()).not.toHaveProperty('toolChoice');
+      expect(model.lastRequest()!.instructions).toContain('Two rough transcripts of what the caller just said: "The sun is bright." and "My son is right."');
+      expect(model.lastRequest()!.instructions).toContain('go by what you heard them say');
+      expect(requested('caller-turn')).toEqual([expect.objectContaining({ said: 'The sun is bright.', kind: 'unknown', other: 'My son is right.' })]);
+    });
+
+    it('has the judge read both, and folds in the one that says what the caller needs', async () => {
+      // The judge was given "I don't know, it's frustrating." and found nothing; nobody read the other.
+      const WRITTEN = "I don't know, it's frustrating.";
+      const LIVE = "I don't know. It's not starting.";
+      callSession.judgeCallerLine.mockImplementation(async (_b: string, _c: string, text: string) => ({
+        kind: 'judgment',
+        text,
+        judgments: { service: { text, service: 'unclear', confidence: 0.6, alternatives: text === LIVE ? ['tow', 'jump_start'] : [] } },
+        asked: [],
+      }));
+      await ready();
+      await says('c1', LIVE, {});
+      model.callbacks.onCallerTranscript('c1', WRITTEN);
+      await settle();
+
+      expect(callSession.judgeCallerLine).toHaveBeenCalledWith('biz-1', 'call-1', WRITTEN);
+      expect(callSession.judgeCallerLine).toHaveBeenCalledWith('biz-1', 'call-1', LIVE);
+      const folded = callSession.applyIntakeOperation.mock.calls.filter(([, , op]) => op.kind === 'judgment').map(([, , op]) => (op as { text: string }).text);
+      expect(folded).toEqual([LIVE]);
+      // The call's transcript is still the session's.
+      expect(callSession.applyIntakeOperation).toHaveBeenCalledWith('biz-1', 'call-1', expect.objectContaining({ kind: 'caller_speech', text: WRITTEN }), expect.objectContaining({ judge: false }));
+    });
+
+    it('folds in the transcript\'s own reading when the other says no more', async () => {
+      callSession.judgeCallerLine.mockImplementation(async (_b: string, _c: string, text: string) => ({ kind: 'judgment', text, judgments: {}, asked: [{ about: 'speech', text, ms: 1, found: [] }] }));
+      await ready();
+      await says('c1', 'My son is right.', {});
+      model.callbacks.onCallerTranscript('c1', 'The sun is bright.');
+      await settle();
+
+      const folded = callSession.applyIntakeOperation.mock.calls.filter(([, , op]) => op.kind === 'judgment').map(([, , op]) => (op as { text: string }).text);
+      expect(folded).toEqual(['The sun is bright.']);
+    });
+  });
+
+  describe('a turn neither transcriber made a word of, that was speech', () => {
+    // Real call ada4611e: a second and a half of the caller speaking, written by one transcriber in another
+    // script and by the other not at all. It was taken for a noise, and they heard nothing for eight seconds.
+    const saved = () => callSession.applyIntakeOperation.mock.calls.map(([, , op]) => op).filter((op) => op.kind === 'update' || op.kind === 'complete');
+
+    /** The caller speaks for `voicedMs`, and their turn ends. */
+    async function spoke(voicedMs: number) {
+      await ready();
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, voicedMs);
+      callerAudio(QUIET, 600);
+      model.callbacks.onSpeechStopped?.(voicedMs + 900);
+      await callerTurn('c1', MIKE);
+    }
+
+    it.each([
+      ['in another script', 'です。'],
+      ['as nothing', ''],
+      ['as failed', null],
+    ])('asks them to say it again, once, from the recording, when the transcript came %s', async (_how, transcript) => {
+      fillers.line = recordedLines();
+      await spoke(1_000);
+      const sent = socket.count('media');
+      model.callbacks.onCallerTranscript('c1', transcript as string);
+      await settle();
+
+      // The fixed line, word for word, and no reply asked of the model.
+      expect(fillers.line).toHaveBeenCalledWith(NOT_CAUGHT_LINE);
+      expect(NOT_CAUGHT_LINE).toBe("Sorry, I didn't catch that. Could you repeat that?");
+      expect(socket.count('media')).toBe(sent + 10);
+      expect(reasons()).toEqual([]);
+      expect(fillers.next).not.toHaveBeenCalled();
+      expect(events(CallEventType.OVERLAP_DECIDED)).toEqual([expect.objectContaining({ unintelligible: true, decision: 'ask again', voicedMs: 1_000, turn: 1 })]);
+      // Nothing is taken from it: no detail saved, nothing confirmed.
+      expect(saved()).toEqual([]);
+
+      // Once: nothing more is said for it while they find their words.
+      socket.play();
+      vi.advanceTimersByTime(WORDS_WAIT_MS * 4);
+      await settle();
+      expect(socket.count('media')).toBe(sent + 10);
+      expect(reasons()).toEqual([]);
+    });
+
+    it('says it through the model, told the exact words, where no recording is ready', async () => {
+      await spoke(1_000);
+      model.callbacks.onCallerTranscript('c1', 'です。');
+      await settle();
+
+      expect(reasons()).toEqual(['not-caught']);
+      expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'not-caught', toolChoice: 'none' }));
+      expect(model.lastRequest()?.instructions).toContain(exactLineInstructions(NOT_CAUGHT_LINE));
+    });
+
+    it('lets them say it again: their next turn is answered in the ordinary way', async () => {
+      fillers.line = recordedLines();
+      await spoke(1_000);
+      model.callbacks.onCallerTranscript('c1', 'です。');
+      await settle();
+      socket.play();
+
+      model.callbacks.onSpeechStarted();
+      callerAudio(LOUD, 800);
+      callerAudio(QUIET, 600);
+      model.callbacks.onSpeechStopped?.(1_700);
+      await callerTurn('c2', MIKE);
+      model.callbacks.onCallerTranscript('c2', 'I am at exit 42, by the Shell station.');
+      await settle();
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(events(CallEventType.OVERLAP_DECIDED).filter((decided) => decided.unintelligible)).toHaveLength(1);
+    });
+
+    it.each([
+      ['a click', 60],
+      ['a cough', 300],
+    ])('still takes %s for a noise: no reply, and nobody is asked to repeat anything', async (_what, voicedMs) => {
+      fillers.line = recordedLines();
+      await spoke(voicedMs);
+      model.callbacks.onCallerTranscript('c1', 'です。');
+      await settle();
+      vi.advanceTimersByTime(WORDS_WAIT_MS * 4);
+      await settle();
+
+      expect(fillers.line).not.toHaveBeenCalled();
+      expect(reasons()).toEqual([]);
+      expect(events(CallEventType.OVERLAP_DECIDED)).toEqual([expect.objectContaining({ noise: true, decision: 'no reply', turn: 1 })]);
+    });
+
+    it('waits for words that are only late: speech whose transcript comes within the wait is answered as speech', async () => {
+      fillers.line = recordedLines();
+      await spoke(1_000);
+      vi.advanceTimersByTime(WORDS_WAIT_MS - 100);
+      await settle();
+      expect(fillers.line).not.toHaveBeenCalled();
+      model.callbacks.onCallerTranscript('c1', 'I am at exit 42, by the Shell station.');
+      await settle();
+      expect(reasons()).toEqual(['caller-turn']);
+      expect(fillers.line).not.toHaveBeenCalled();
+    });
   });
 
   it('asks for no reply to a turn neither transcriber made a word of: a noise, not speech', async () => {

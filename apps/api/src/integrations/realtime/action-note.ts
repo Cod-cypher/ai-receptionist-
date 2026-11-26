@@ -16,7 +16,7 @@
 
 import type { IntakeSnapshot } from '../../conversation/intake';
 import type { NextActionPlan, Topic } from '../../conversation/next-action';
-import { NEEDS_REPLY, type CallerWordsKind } from './caller-words';
+import { NEEDS_REPLY, asksToHearAgain, isFirstName, type CallerWordsKind } from './caller-words';
 import { TOOL } from './realtime-tools';
 import { renderReadBack, renderReadBackRest } from './spoken-lines';
 
@@ -37,7 +37,26 @@ export const TOPIC_LABEL: Record<Topic, string> = {
 export interface CallerJustSaid {
   text: string;
   kind: CallerWordsKind;
+  /** What a second transcriber made of the same turn, when the two disagree (`readTurn`): then neither is quoted as fact. */
+  other?: string;
+  /** The words are a running text the live transcriber may still change (`TurnReading`). */
+  interim?: true;
+  /** Two settled transcripts of the turn differ in substance (`TurnReading`). */
+  disputed?: true;
 }
+
+/** The caller's words as a note or a reply's instructions quote them: both readings, where there are two. */
+function quoteOf(said: CallerJustSaid): string {
+  return said.other ? `"${said.text}" (a second transcript has: "${said.other}")` : `"${said.text}"`;
+}
+
+/**
+ * Two transcripts of the turn disagree (`readTurn`). The model heard the
+ * caller itself, and on the call this is for (4dbce454) it had heard them
+ * right: told "Artó?" was a question, it answered "I'm ready whenever you're
+ * ready for the tow" and, with no tools for a question, saved nothing.
+ */
+const TRANSCRIPTS_DISAGREE = 'The two transcripts disagree, so trust neither: go by what you heard them say.';
 
 export interface ActionNoteOptions {
   /**
@@ -58,6 +77,13 @@ export interface ActionNoteOptions {
   acked?: boolean;
   /** What the caller said while the receptionist was still speaking, and heard the rest of. */
   overlap?: string;
+  /**
+   * The same words as a second transcriber wrote them, when the two disagree.
+   * On a real call (c2f3acef) the caller said "It's an SUV. I don't know the
+   * make and model." over a question; the one transcript quoted here was "I
+   * can actually bearded on the make and model.", and the SUV was not saved.
+   */
+  overlapOther?: string;
   /**
    * The caller's line, whose answer the backend has saved itself (a clear
    * yes the model had not acted on). Replaces the before-save rules: this
@@ -92,6 +118,13 @@ export const NO_SECOND_ACK_INSTRUCTIONS =
  * small talk is answered like a person (the small-talk directive says so).
  */
 const NEVER_MAKE_UP = "Never make up a live fact like the weather; say you can't check it.";
+
+/**
+ * "What?": they did not catch it. On a real call (ca8243f5) "What?" was
+ * answered as a question of its own, "It's about your car trouble, what
+ * happened?", and was said again.
+ */
+const SAY_IT_AGAIN = "They didn't catch what you said. Say your question again in plain, short words, and nothing else: no apology, no answer to anything.";
 
 /** Said mid-sentence, after an "If ...,": the fresh note that comes with the save's result says what to ask. */
 const SAVE_FIRST = `save it with ${TOOL.UPDATE} first and say nothing until the result`;
@@ -185,9 +218,13 @@ function finishQuestion(text: string): string {
     .split(/\s+/)
     .map((word) => word.replace(/[^\p{L}\p{N}'-]/gu, '').replace(/^[-']+|[-']+$/g, ''))
     .filter(Boolean);
+  // A word or two is nothing to pick up from, and as often as not is all a transcriber caught of a whole
+  // sentence: on real calls (116f03e7, 0cf1736c) a second and a half of speech came back as "I'm", and the
+  // caller was asked "Sorry, I'm what?", "Sorry, the what?", "Sorry, the I what?". They are given the floor.
+  if (words.length <= 2) return 'Sorry, go ahead.';
   const tail = words.slice(-2);
   const first = tail[0];
-  if (first === undefined) return 'Sorry, go on?';
+  if (first === undefined) return 'Sorry, go ahead.';
   // The first word of the line loses its capital, unless it is "I"; later words keep theirs ("on I-95").
   if (words.length <= 2 && !/^I\b/.test(first)) tail[0] = first.charAt(0).toLowerCase() + first.slice(1);
   return `Sorry, ${tail.join(' ')} what?`;
@@ -205,6 +242,7 @@ function finishQuestion(text: string): string {
 function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: boolean, followUp?: NextQuestion): string {
   switch (said.kind) {
     case 'question':
+      if (asksToHearAgain(said.text)) return SAY_IT_AGAIN;
       return `That's a question. Answer it in one sentence, then ${then}. ${NEVER_MAKE_UP}`;
     case 'complaint':
       return `That's a complaint. Say sorry in a few words and that you're listening, then ${then}. Don't explain.`;
@@ -232,6 +270,10 @@ function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: bool
       if (beforeSave && followUp) return `If it's only an acknowledgement, ${ASK_REQUIRED}. ${saveAndAsk(followUp)}`;
       return beforeSave ? `If it answers your last question, ${SAVE_FIRST}. If it's only an acknowledgement, ${then}.` : `Just an acknowledgement: ${then}.`;
     case 'unknown':
+      if (said.other && beforeSave) {
+        const heard = `${TRANSCRIPTS_DISAGREE} If it answers your question or gives a detail, ${SAVE_FIRST}. If they asked or said something else, answer that in one sentence; then ${followUp ? ASK_REQUIRED : then}. If you couldn't make it out, say so in a few words and ask again.`;
+        return followUp ? `${heard} ${saveAndAsk(followUp, { but: true })}` : heard;
+      }
       if (beforeSave && followUp) {
         return `If it needs an answer, answer it in one sentence; then ${ASK_REQUIRED}. If it's a detail, ${SAVE_FIRST}. ${saveAndAsk(followUp, { but: true })}`;
       }
@@ -257,6 +299,7 @@ export function replyInstructions(state: IntakeSnapshot, said: CallerJustSaid): 
   if (!NEEDS_REPLY.includes(said.kind)) return null;
   const then = nextThing(state);
   if (then !== 'ask the next thing') return null;
+  if (asksToHearAgain(said.text)) return [`The caller just said: "${said.text}"`, `${SAY_IT_AGAIN} The question: ${state.ask}`].join('\n');
   const lines = [`The caller just said: "${said.text}"`, callerJustSaidRule(said, then, false)];
   if (said.kind !== 'unfinished') {
     lines.push(`The next thing: ${state.ask}`, 'Start your reply with your answer to what they said. Two short sentences at most.');
@@ -289,6 +332,77 @@ export function saveAfterInstructions(said: string): string {
   ].join('\n');
 }
 
+/**
+ * The words a reply asks a caller to spell their name with, when what they
+ * said did not come through as a name (`nameAnswer`). Nothing of it is said
+ * back: on a real call (579edadd) the receptionist said "Travel, got it" and
+ * "Okay, Tavern" to a caller called Trevor, and asking "what's your name?"
+ * again only got the same sounds back.
+ */
+export const SPELL_YOUR_NAME = "Sorry, I didn't quite catch that. Could you spell your name for me?";
+
+/** Instructions for that reply: those words, and no tool. */
+export function spellNameInstructions(said: string): string {
+  return [
+    `The caller just told you their name, and it didn't come through clearly: the transcript says "${said}".`,
+    "Don't guess it, and don't say any of it back.",
+    `Say exactly: "${SPELL_YOUR_NAME}" Nothing else.`,
+  ].join('\n');
+}
+
+/**
+ * `speakFirstInstructions` for an answer to the name question: the name is
+ * one known to be a name, or spelled out (`nameAnswer`), and it is said back
+ * by its first name: "Trevor Smith" and "Big Michael" are thanked as
+ * "Trevor" and "Michael".
+ */
+export function nameSpeakFirstInstructions(name: string, sample: string): string {
+  const words = name.split(/\s+/);
+  const first = words.find(isFirstName) ?? words[0]!;
+  return [
+    `The caller just told you their name: ${name}.`,
+    'Do not call a tool in this reply: their name is saved straight after it.',
+    `Say "Thanks, ${first}." and then ask exactly: "${sample}"`,
+    'Nothing else.',
+  ].join('\n');
+}
+
+/** `saveAfterInstructions` for a name: the name itself, as the one field, so it is never kept as a note. */
+export function saveNameInstructions(name: string): string {
+  return [`Now save the caller's name: call ${TOOL.UPDATE} with customerName "${name}" and nothing else.`, 'Say nothing. Mark nothing as confirmed.'].join('\n');
+}
+
+/**
+ * `speakFirstInstructions` for an answer to the name question that did not
+ * come through as a name, where the caller is not asked to spell it
+ * (AI_REALTIME_SPELL_NAME off): thanked for, with nothing of it said back.
+ * On a real call (579edadd) "It's travel." was said back as "Travel, got it".
+ */
+export function heardNameSpeakFirstInstructions(said: string, sample: string): string {
+  return [
+    `The caller just told you their name: the transcript says "${said}", which may be wrong.`,
+    "Do not call a tool in this reply: their name is saved straight after it. Don't say their name.",
+    `Say "Thanks." and then ask exactly: "${sample}"`,
+    'Nothing else.',
+  ].join('\n');
+}
+
+/** The save after it: the name as the model heard it, as the name, never as a note. */
+export function saveHeardNameInstructions(said: string): string {
+  return [
+    `Now save the caller's name as you heard it (the transcript says "${said}"): call ${TOOL.UPDATE} with customerName set to the name alone, and nothing else.`,
+    'Never save it as a note. Say nothing. Mark nothing as confirmed.',
+  ].join('\n');
+}
+
+/**
+ * For a name spelled out on a turn that is not asking the next question
+ * first: saved first, as the name, and nothing said until the result.
+ */
+export function spelledNameInstructions(name: string): string {
+  return [`The caller just spelled their name: ${name}.`, `Save it with ${TOOL.UPDATE} as customerName "${name}" first, and say nothing until the result.`].join('\n');
+}
+
 /** A line this long that the word lists could not place is someone talking; shorter, it is more often an answer they missed ("Bob.", "A Corolla"). */
 const REMARK_MIN_WORDS = 5;
 
@@ -303,8 +417,18 @@ const REMARK_MIN_WORDS = 5;
  * the line may hold a detail the lists missed. Null for any other line.
  */
 export function remarkInstructions(state: IntakeSnapshot, said: CallerJustSaid): string | null {
-  if (said.kind !== 'unknown' || said.text.trim().split(/\s+/).length < REMARK_MIN_WORDS) return null;
+  if (said.kind !== 'unknown') return null;
   if (nextThing(state) !== 'ask the next thing') return null;
+  // Two readings of the line, of any length: what was said is what the model heard.
+  if (said.other) {
+    return [
+      `Two rough transcripts of what the caller just said: "${said.text}" and "${said.other}". ${TRANSCRIPTS_DISAGREE}`,
+      `If what you heard answers your question or gives a detail of the job, save it with ${TOOL.UPDATE} and say nothing until the result. Never save a remark about the caller or the call.`,
+      "If they asked or said something else, reply to that in one short sentence. If you couldn't make it out, say so in a few words; don't guess.",
+      `Then: ${state.ask}`,
+    ].join('\n');
+  }
+  if (said.text.trim().split(/\s+/).length < REMARK_MIN_WORDS) return null;
   return [
     `The caller just said: "${said.text}"`,
     `If that gives a detail of the job, save it with ${TOOL.UPDATE} and say nothing until the result. Never save a remark about the caller or the call.`,
@@ -328,7 +452,7 @@ function liveRule(options: ActionNoteOptions, then: string, followUp?: NextQuest
     // The transcript is known: one directive about these words, in place of
     // the conditional rules the model had to apply to audio it heard.
     return [
-      `THE CALLER JUST SAID: "${options.callerJustSaid.text}"`,
+      `THE CALLER JUST SAID: ${quoteOf(options.callerJustSaid)}`,
       callerJustSaidRule(options.callerJustSaid, then, Boolean(options.beforeSave), followUp),
     ];
   }
@@ -403,8 +527,12 @@ export function buildActionNote(state: IntakeSnapshot, options: ActionNoteOption
     // Heard, so never "I didn't catch that": on a real call "The sun rises."
     // was met with "Sorry, I didn't catch that". What to do about the words
     // themselves is the last line's job.
+    // Two transcripts that disagree: neither is to be trusted over what the model heard, and a detail in either is one to save.
+    const second = options.overlapOther
+      ? ` (a second transcript has: "${options.overlapOther}"; the two disagree, so go by what you heard them say, and save any detail of the job that was in it)`
+      : '';
     lines.push(
-      `The caller said "${options.overlap}" while you were still speaking, then heard you finish: you heard it, so never say you didn't catch it, and don't repeat what you said.`,
+      `The caller said "${options.overlap}"${second} while you were still speaking, then heard you finish: you heard it, so never say you didn't catch it, and don't repeat what you said.`,
     );
   }
   if (options.alreadySaid) {

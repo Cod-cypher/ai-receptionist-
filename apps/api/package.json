@@ -21,6 +21,9 @@
     "call:trace": "tsx src/call-session/call-trace.cli.ts",
     "call:replay": "tsx src/integrations/telephony/twilio/testing/call-replay.cli.ts",
     "call:fuzz": "tsx src/integrations/telephony/twilio/testing/call-fuzz.cli.ts",
+    "call:audio": "tsx src/integrations/realtime/journal/call-audio.cli.ts",
+    "call:timing": "tsx src/integrations/telephony/twilio/testing/call-timing.cli.ts",
+    "call:endpoint": "tsx src/integrations/telephony/twilio/testing/call-endpoint.cli.ts",
     "typesafe:check": "tsx src/integrations/judgment/typesafe-check.ts"
   },
   "dependencies": {

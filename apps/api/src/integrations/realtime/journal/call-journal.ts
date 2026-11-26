@@ -25,10 +25,10 @@
  *            error     { message }
  *
  *   model    one entry per `RealtimeConversationCallbacks` callback, named as the callback:
- *            onSpeechStarted     {}
- *            onSpeechStopped     { durationMs }
+ *            onSpeechStarted     { meta? }
+ *            onSpeechStopped     { durationMs, meta? }
  *            onCallerTurn        { itemId }
- *            onCallerTranscript  { itemId, text }
+ *            onCallerTranscript  { itemId, text, meta? }
  *            onResponseStarted   { responseId, requested, reason?, tag? }
  *            onToolCallStarted   { responseId, name }
  *            onAudio             { itemId, bytes }
@@ -39,10 +39,45 @@
  *            onClose             {}
  *
  *   stt      one entry per `SttSessionCallbacks` callback of the live transcriber, named as the callback:
- *            onInterimTranscript { text }      onSettledSegment { text }
- *            onFinalTranscript   { text, confidence? }
- *            onSpeechStarted {}  onUtteranceEnd {}  onError { message }  onClose {}
+ *            onInterimTranscript { text, meta? }      onSettledSegment { text, meta? }
+ *            onFinalTranscript   { text, confidence?, meta? }
+ *            onSpeechStarted { meta? }  onUtteranceEnd { meta? }  onError { message }  onClose {}
  *            and `opened {}` / `openFailed { message }` for the session itself
+ *
+ * `meta`: WHAT THE PROVIDER SAID BESIDE WHAT THE CALL USES
+ *
+ * Each provider says more of the caller's speech than the call acts on, and
+ * that used to be dropped as it arrived. It is written with the entry it
+ * came with, as the provider gave it, so the two transcribers can be set
+ * side by side after a call: their words, how sure each was, where in the
+ * audio each places them, and when each answered. Nothing in a call reads
+ * `meta`, and the gateway hands on what it handed on before: a call runs the
+ * same with it or without, and a journal made before it was kept has none
+ * and replays as it did. Every field is there only when the provider gave it.
+ *
+ *   model    onSpeechStarted     meta { audioStartMs, itemId }
+ *            onSpeechStopped     meta { audioStartMs, audioEndMs, itemId }
+ *            onCallerTranscript  meta { status: 'completed' | 'failed', raw?, contentIndex?, error? }
+ *                                `text` is still the words the call takes; `raw` is the transcript
+ *                                as sent, when it is not those words to the letter.
+ *            (`CallerSpeechTiming`, `CallerTranscriptMeta` in openai-realtime-conversation.ts)
+ *
+ *   stt      onInterimTranscript, onSettledSegment, onFinalTranscript
+ *                                meta { confidence, startMs, endMs, isFinal, speechFinal, fromFinalize,
+ *                                       words: [{ word, startMs, endMs, confidence }] }
+ *            onSpeechStarted, onUtteranceEnd   meta { atMs }
+ *            (`SttResultMeta`, `SttMomentMeta` in stt-provider.interface.ts)
+ *
+ * THREE CLOCKS. An entry's `t` is when it reached the gateway, by the
+ * gateway's clock: the arrival time, for every entry of either provider.
+ * `audioStartMs` / `audioEndMs` count the audio the realtime session was
+ * sent, from the first byte it was sent. `startMs` / `endMs` / `atMs` count
+ * the audio the live transcriber was sent, from the first byte it was sent.
+ * The two services are fed the same frames, but each starts counting where
+ * its own stream starts, and neither says when that was: the two are not one
+ * clock and are not to be subtracted from each other. What ties them is the
+ * call's own audio: the `twilio media` entries give how much of it had
+ * arrived by any `t` (caller-audio.ts reads positions from them).
  *
  *   timer    { }  named for the timer that fired: start, limit, stall, retry,
  *            unfinished, wordsWait, filler, deferred, end, hold, noInput, line.
@@ -111,6 +146,12 @@ export interface JournalSettings {
   greetings: boolean;
   /** Whether a judge of overlapping speech was present. */
   judge: boolean;
+  /** Whose words the call kept for each caller turn (AI_REALTIME_TRANSCRIPT). Absent: the session's own, as before it could be set. */
+  transcript?: 'deepgram';
+  /** The wait after an answer to a question people think over (AI_REALTIME_PATIENCE_MS). Absent: none. */
+  patienceMs?: number;
+  /** A name that did not come through was asked to be spelled (AI_REALTIME_SPELL_NAME=on). Absent: saved as heard. */
+  spellNames?: true;
 }
 
 export interface JournalHeader {
@@ -247,7 +288,18 @@ export const outputs = (entries: readonly JournalEntry[]): JournalEntry[] => ent
 
 /** Where finished journals go. The gateway hands each call's journal over once, at teardown. */
 export interface JournalSink {
-  write(journal: CallJournal): void | Promise<void>;
+  /**
+   * Whether the call's audio is to be handed over with each journal
+   * (CALL_JOURNAL_AUDIO=on). Without it the gateway keeps no audio at all.
+   */
+  readonly keepsAudio?: boolean;
+  /**
+   * For a sink that keeps audio, both raw 8 kHz mu-law. `callerAudio`: the
+   * caller's side of the call as Twilio sent it. `receptionistAudio`: every
+   * frame sent to Twilio, in the order sent and with nothing between them;
+   * the journal says when each was sent (receptionist-audio.ts).
+   */
+  write(journal: CallJournal, callerAudio?: Buffer, receptionistAudio?: Buffer): void | Promise<void>;
 }
 
 /** Injection token for the sink. Not provided: the gateway keeps no journal. */

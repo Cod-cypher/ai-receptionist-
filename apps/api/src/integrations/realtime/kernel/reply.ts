@@ -296,8 +296,49 @@ export const FILLER_AFTER_MS = 1_100;
  * filler was meant to shorten.
  */
 export const FILLER_AFTER_REQUEST_MS = 1_200;
+/**
+ * How soon the sound of listening ("Mm-hm.") is played on a turn whose reply
+ * is held for the caller's words: this long after the hold begins.
+ *
+ * FILLER_AFTER_MS and FILLER_AFTER_REQUEST_MS keep a filler from landing
+ * just ahead of a reply that was about to start anyway. A reply held for
+ * its words is not about to start: it has not been asked for, and when it
+ * is, its first sound is most of a second off. On a real call (18120637)
+ * the gateway learned of a turn's end 1.2 s after the caller's last sound,
+ * held the reply for the words on eight turns of thirteen, and the first
+ * thing the caller heard on those turns came 1.9 to 2.9 s after they had
+ * stopped. Played here, a sound of listening reaches them about 1.4 s after
+ * they stop, and is over by the time the reply or its ack begins.
+ *
+ * Not at once: words that come within this of the hold send the reply
+ * straight away, and the filler then waits its turn as before
+ * (`numbered`). Only on a turn that held a voice (`voiced`): a click the
+ * turn detector took for speech is not answered "Mm-hm.".
+ */
+export const FILLER_WHEN_HELD_MS = 200;
 /** While the caller talks over a reply held for their words, how often to look whether they have stopped. */
 export const WORDS_WAIT_RECHECK_MS = 200;
+/**
+ * How much longer a reply held for the caller's words goes on waiting when
+ * neither transcriber has answered for the turn at all: its transcript is
+ * on its way, and has only not come yet.
+ *
+ * Asked for without them, the reply is made from the audio alone. That is
+ * right for most turns and quick. But when the words then show a line that
+ * needs another kind of reply (a question, small talk, "What?"), the reply
+ * asked for is given up and asked for again, and OpenAI takes a long time to
+ * start a reply behind one it has just cancelled. On a real call (18120637)
+ * the first two turns went that way: the transcripts came 0.8 s and 1.3 s
+ * after the turns, the replies had been asked for at 0.5 s, and the ones that
+ * replaced them started 1.6 s and 2.0 s after the cancel. Waiting for the
+ * words would have cost 0.3 s and 0.8 s.
+ *
+ * On seven earlier calls the transcript came within 0.7 s of the turn every
+ * time; on that slow one, within 1.3 s. This covers the second figure. A
+ * transcript that has still not come by then is not waited for: the reply
+ * is asked for from the audio, as before.
+ */
+export const WORDS_LATE_MS = 800;
 /**
  * How long a caller who broke off mid-sentence ("I am on the", "so what
  * happens if we try to") is given to go on before they are asked to. The turn
@@ -324,6 +365,7 @@ export const REQUEST_REASON = {
   readBack: 'read-back',
   retry: 'retry',
   silenceCheck: 'silence-check',
+  notCaught: 'not-caught',
   selfTalkRecovery: 'self-talk-recovery',
   guardrailRecovery: 'guardrail-recovery',
   guardrailFallback: 'guardrail-fallback',
@@ -376,8 +418,10 @@ export interface TurnRef {
 export interface AskFacts {
   /** The words are a sound of thinking and nothing else, on a turn that is waited on: no reply. */
   readonly hesitation: boolean;
-  /** The words broke off mid-sentence, on an ordinary turn. */
+  /** The words broke off mid-sentence, on an ordinary turn, or are otherwise to be given a moment to go on. */
   readonly unfinished: boolean;
+  /** How long that moment is. Unset: UNFINISHED_WAIT_MS. */
+  readonly waitMs?: number;
   /** They answered a question whose follow-up is known, and it is asked before the save. */
   readonly speakFirst: boolean;
   /** `canDropUnheard` of the response under way (`currentResponse`); false when there is none. */
@@ -425,6 +469,24 @@ export interface ReplyState {
   readonly supersededBelow: number;
   /** The number of a reply asked for because the backend took a yes itself, until it starts. */
   readonly judgedYesSeq: number | null;
+  /**
+   * A reply for a change of plan the judge brought about has been begun, and
+   * the state it will be asked for under is still being read. A second
+   * judgment that lands meanwhile begins no second one: the state is read
+   * after both, and the one reply is asked for under the plan as it then is.
+   * On a real call (ada4611e) two judgments landed 15 ms apart and the reply
+   * was asked for twice.
+   */
+  readonly judgedStarting: boolean;
+  /**
+   * The caller turn whose state is being read for its reply, until it is
+   * ready; null when none is. A change of plan judged meanwhile is in that
+   * state already: the backend's work runs in order, and the reading was
+   * asked for before the judgment came back, so it runs after it.
+   */
+  readonly turnReading: number | null;
+  /** When a reply was last asked of the model; null before the first. A filler is not played hard on the heels of one. */
+  readonly requestedAt: number | null;
   /** The number of the last reply asked for before the caller's latest turn ended. */
   readonly turnSeq: number;
   /** The replies that may answer the caller's latest turn, by response. */
@@ -474,13 +536,33 @@ export type ReplyEvent =
    * is there and holds no recording (`fillers.size === 0`), asked now: the
    * bank fills as the API starts.
    */
-  | { type: 'state.ready'; at: number; turn: TurnRef; ended: boolean; hasState: boolean; key: string | null; wordsIn: boolean; fillersEmpty: boolean; ask: AskFacts }
+  | {
+      type: 'state.ready';
+      at: number;
+      turn: TurnRef;
+      ended: boolean;
+      hasState: boolean;
+      key: string | null;
+      wordsIn: boolean;
+      fillersEmpty: boolean;
+      /** The turn held a voice, by the gateway's own ear: some hundreds of milliseconds of it, not a click. */
+      voiced?: boolean;
+      /**
+       * The turn's words are in, and there are none: two transcribers heard it
+       * and neither made out a word (as `noWords` of the wait for them, below).
+       * `spoke` and `lineReady` as there.
+       */
+      noWords?: boolean;
+      spoke?: boolean;
+      lineReady?: boolean;
+      ask: AskFacts;
+    }
   /**
    * The words of the turn held for them are here, or will not come. `busy`:
    * the caller is speaking again or a hold is on. `noWords`: two transcribers
    * heard the turn and neither made out a word.
    */
-  | { type: 'words.in'; at: number; busy: boolean; noWords: boolean; ask: AskFacts }
+  | { type: 'words.in'; at: number; busy: boolean; noWords: boolean; spoke?: boolean; lineReady?: boolean; ask: AskFacts }
   /**
    * The words of the caller's latest turn are transcribed. `deferred`: said
    * over the receptionist. `unfinished`: they break off mid-sentence.
@@ -489,7 +571,7 @@ export type ReplyEvent =
    */
   | { type: 'words.known'; at: number; busy: boolean; deferred: boolean; unfinished: boolean; replace: boolean; canDrop: boolean; playing: boolean; ask: AskFacts }
   | { type: 'timer.fired'; at: number; name: 'stall' | 'retry' | 'filler' | 'end' }
-  | { type: 'timer.fired'; at: number; name: 'wordsWait'; busy: boolean; noWords: boolean; ask: AskFacts }
+  | { type: 'timer.fired'; at: number; name: 'wordsWait'; busy: boolean; noWords: boolean; spoke?: boolean; lineReady?: boolean; pending?: boolean; ask: AskFacts }
   | { type: 'timer.fired'; at: number; name: 'unfinished'; busy: boolean; ask: AskFacts }
   /** The model has begun a response. `tag`: the request's number, when it had one. */
   | { type: 'response.started'; at: number; responseId: string; tag?: string; kind: RequestKind | null }
@@ -586,7 +668,7 @@ export type ReplyEffect =
   /** The caller broke off mid-sentence and is given a moment. */
   | { type: 'more.wait'; turn: TurnRef }
   /** The turn gets no reply: a sound of thinking, or a noise. */
-  | { type: 'no.reply'; why: 'thinking' | 'noise' }
+  | { type: 'no.reply'; why: 'thinking' | 'noise' | 'unintelligible' }
   /** For the floor, as its `wait.over`. */
   | { type: 'floor.wait.over' }
   /** Send `idle.check` now. Always the last effect of a step. */
@@ -640,6 +722,9 @@ export function initialReply(settings: ReplySettings): ReplyState {
     requestSeq: 0,
     supersededBelow: 0,
     judgedYesSeq: null,
+    judgedStarting: false,
+    turnReading: null,
+    requestedAt: null,
     turnSeq: 0,
     turnReplies: [],
     responding: false,
@@ -884,6 +969,7 @@ function numbered(draft: Draft, effects: ReplyEffect[], at: number, kind: Reques
   if (isGoodbyeKind(kind)) draft.goodbyeRequested = true;
   clearRetry(draft, effects);
   draft.requestSeq += 1;
+  draft.requestedAt = at;
   // The reply just asked for is given time to start before a filler covers the wait.
   if (draft.filler !== null && draft.filler - at < FILLER_AFTER_REQUEST_MS) armFiller(draft, effects, at, FILLER_AFTER_REQUEST_MS);
   return String(draft.requestSeq);
@@ -1045,6 +1131,7 @@ function callerTurn(draft: Draft, effects: ReplyEffect[], at: number): void {
   draft.turnEndedAt = at;
   // Whatever has begun, or was asked for, before now is no reply to this turn.
   draft.turnSeq = draft.requestSeq;
+  draft.judgedStarting = false;
   if (draft.turnReplies.length > 0) draft.turnReplies = [];
   // The silence a clock left over from the reply before was covering is
   // over. A clock counting a reply that has still not started goes on.
@@ -1084,11 +1171,17 @@ function startTurn(draft: Draft, effects: ReplyEffect[], at: number, starting: S
 
   // Owed from the moment the caller stops: the wait for the backend's state is the receptionist's silence too.
   owe(draft, effects);
-  if (reason === 'callerTurn') armFiller(draft, effects, at, FILLER_AFTER_MS);
+  if (reason === 'callerTurn') {
+    armFiller(draft, effects, at, FILLER_AFTER_MS);
+    draft.turnReading = draft.callerTurn;
+  }
   effects.push({ type: 'state.read', turn: { ...starting, turn: draft.callerTurn } });
 }
 
 function stateReady(draft: Draft, effects: ReplyEffect[], event: Extract<ReplyEvent, { type: 'state.ready' }>): void {
+  // The state a judged change of plan was waiting for is here: a judgment from now on is a new change.
+  if (event.turn.reason === 'judgedYes') draft.judgedStarting = false;
+  if (event.turn.reason === 'callerTurn' && event.turn.turn === draft.turnReading) draft.turnReading = null;
   if (draft.closed || draft.ending) return;
   if (event.ended) {
     // The backend gave up waiting for a yes to the read-back.
@@ -1097,7 +1190,29 @@ function stateReady(draft: Draft, effects: ReplyEffect[], event: Extract<ReplyEv
     return;
   }
   if (ordinary(draft, event.turn) && holdForWords(draft, effects, event)) return;
+  // Not held for its words because they are in already, and there are none: a noise, as when the wait for them
+  // finds none (`wordsWaitOver`). On a real call (c2f3acef) OpenAI reported a turn and its transcript in one
+  // batch, a second late; the word was dropped as written for a blip, the reply was asked for all the same, and
+  // "Sorry about that, let's slow down. What kind of car is it" was said to a caller who had said nothing.
+  if (ordinary(draft, event.turn) && event.wordsIn && event.noWords && !draft.toolsRunning && !draft.savePending && draft.replan === null) {
+    wordless(draft, effects, event.at, Boolean(event.spoke), Boolean(event.lineReady));
+    return;
+  }
   askForReply(draft, effects, event.at, event.turn, event.ask, undefined, false);
+}
+
+/**
+ * A turn with no words in it gets no reply of its own. `spoke`: it held a
+ * good half second of voice, so it was no noise: someone said something that
+ * nobody could write down, and they are asked to say it again. That line is
+ * played from its recording by the gateway (`lineReady`); where there is
+ * none, the model is asked to say exactly that. Asked for here, after the
+ * turn has been settled as needing no reply of its own, so that every clock
+ * is left as one request leaves it.
+ */
+function wordless(draft: Draft, effects: ReplyEffect[], at: number, spoke: boolean, lineReady: boolean): void {
+  noReply(draft, effects, spoke ? 'unintelligible' : 'noise');
+  if (spoke && !lineReady && !draft.closed && !draft.ending) request(draft, effects, at, 'notCaught');
 }
 
 /** The caller's own words on their latest turn are the ones to quote. */
@@ -1119,6 +1234,11 @@ function holdForWords(draft: Draft, effects: ReplyEffect[], event: Extract<Reply
   dropWordsWait(draft, effects);
   draft.wordsWait = { key: event.key, turn: event.turn, since: event.at, timer: true };
   effects.push({ type: 'words.hold', turn: event.turn }, { type: 'timer.arm', name: 'wordsWait', ms: left });
+  // The reply is not on its way yet: the sound of listening is played now, not a second from now (`FILLER_WHEN_HELD_MS`).
+  // Not when a reply is being made, or was asked for a moment ago (the one to the turn before, a retry): that one
+  // may be about to start, and the sound would land just ahead of it.
+  const replyNear = draft.responding || (draft.requestedAt !== null && event.at - draft.requestedAt < FILLER_AFTER_REQUEST_MS);
+  if (event.voiced && !replyNear && draft.filler !== null && draft.filler - event.at > FILLER_WHEN_HELD_MS) armFiller(draft, effects, event.at, FILLER_WHEN_HELD_MS);
   return true;
 }
 
@@ -1132,14 +1252,24 @@ function askForReply(draft: Draft, effects: ReplyEffect[], at: number, turn: Tur
   }
   // A sentence broken off: they are given a moment to finish it. Once.
   if (facts.unfinished && !givenTime) {
-    waitForMore(draft, effects, turn);
+    waitForMore(draft, effects, turn, facts.waitMs ?? UNFINISHED_WAIT_MS);
     return;
   }
   // This turn ended over a reply the caller never heard, and is getting a
   // reply of its own: that one is given up. Still being generated, it is
   // dropped now; asked for and not started, when it starts.
-  if (draft.unheardTurn === turn.turn) {
-    draft.unheardTurn = 0;
+  //
+  // The same for any ordinary turn after the first: a reply asked for before
+  // it ended answers less than the caller has now said. No hold marks such a
+  // turn when they spoke again before that reply had begun: on a real call
+  // (be577e89) they said "I'm in the ninety first", stopped for half a
+  // second, and went on "Michael Avenue" while the reply to the first half was
+  // still asked for and not started. Both replies played, one after the
+  // other, and each asked for the make and model. The first turn is left out:
+  // before it, only the greeting is asked for.
+  const unheard = draft.unheardTurn === turn.turn;
+  if (unheard) draft.unheardTurn = 0;
+  if (unheard || (ordinary(draft, turn) && turn.turn > 1)) {
     if (draft.current !== null && !draft.turnReplies.includes(draft.current)) dropUnheard(draft, effects, facts.canDrop);
     draft.supersededBelow = Math.max(draft.supersededBelow, draft.turnSeq + 1);
   }
@@ -1154,7 +1284,7 @@ function askForReply(draft: Draft, effects: ReplyEffect[], at: number, turn: Tur
 }
 
 /** The turn gets no reply: nothing is owed for it, and no filler covers a wait that is the caller's. */
-function noReply(draft: Draft, effects: ReplyEffect[], why: 'thinking' | 'noise'): void {
+function noReply(draft: Draft, effects: ReplyEffect[], why: 'thinking' | 'noise' | 'unintelligible'): void {
   effects.push({ type: 'no.reply', why });
   replyStarted(draft, effects);
   stopStallClock(draft, effects);
@@ -1163,12 +1293,12 @@ function noReply(draft: Draft, effects: ReplyEffect[], why: 'thinking' | 'noise'
   effects.push({ type: 'floor.wait.over' }, { type: 'idle.due' });
 }
 
-function waitForMore(draft: Draft, effects: ReplyEffect[], turn: TurnRef): void {
+function waitForMore(draft: Draft, effects: ReplyEffect[], turn: TurnRef, ms: number): void {
   dropUnfinished(draft, effects);
   effects.push({ type: 'more.wait', turn });
   clearFiller(draft, effects);
   draft.unfinished = { turn, timer: true };
-  effects.push({ type: 'timer.arm', name: 'unfinished', ms: UNFINISHED_WAIT_MS });
+  effects.push({ type: 'timer.arm', name: 'unfinished', ms });
 }
 
 /** The moment given to finish the sentence has passed: unless they are talking again, they are asked to finish it. */
@@ -1205,7 +1335,12 @@ function dropWordsWait(draft: Draft, effects: ReplyEffect[]): void {
 }
 
 /** The caller's words are known, or the wait for them is over: the held reply is asked for. Not while the caller is talking again. */
-function wordsWaitOver(draft: Draft, effects: ReplyEffect[], at: number, facts: { busy: boolean; noWords: boolean; ask: AskFacts }): void {
+function wordsWaitOver(
+  draft: Draft,
+  effects: ReplyEffect[],
+  at: number,
+  facts: { busy: boolean; noWords: boolean; spoke?: boolean; lineReady?: boolean; pending?: boolean; ask: AskFacts },
+): void {
   const wait = draft.wordsWait;
   if (!wait) return;
   if (wait.timer) effects.push({ type: 'timer.clear', name: 'wordsWait' });
@@ -1217,6 +1352,14 @@ function wordsWaitOver(draft: Draft, effects: ReplyEffect[], at: number, facts: 
     }
     draft.wordsWait = { ...wait, timer: true };
     effects.push({ type: 'timer.arm', name: 'wordsWait', ms: WORDS_WAIT_RECHECK_MS });
+    return;
+  }
+  // `pending`: the wait is up, and neither transcriber has answered for the turn yet. Its words are waited for a
+  // little longer (`WORDS_LATE_MS`), once: when they come the reply goes at once (`words.in`), quoting them.
+  const until = draft.settings.wordsWaitMs + WORDS_LATE_MS;
+  if (facts.pending && !draft.closed && !draft.ending && at - wait.since < until) {
+    draft.wordsWait = { ...wait, timer: true };
+    effects.push({ type: 'timer.arm', name: 'wordsWait', ms: until - (at - wait.since) });
     return;
   }
   draft.wordsWait = null;
@@ -1239,7 +1382,7 @@ function wordsWaitOver(draft: Draft, effects: ReplyEffect[], at: number, facts: 
     return;
   }
   if (facts.noWords) {
-    noReply(draft, effects, 'noise');
+    wordless(draft, effects, at, Boolean(facts.spoke), Boolean(facts.lineReady));
     return;
   }
   askForReply(draft, effects, at, wait.turn, facts.ask, at - wait.since, false);
@@ -1386,12 +1529,20 @@ function judged(draft: Draft, effects: ReplyEffect[], event: Extract<ReplyEvent,
   if (!event.changed) return;
   // The tool results' reply carries the fresh state; a caller still talking will start a turn of their own.
   if (draft.toolsRunning || event.holding) return;
+  // So does the reply to a turn of theirs whose state is being read now: that reading comes after this judgment,
+  // and the reply made of it has the caller's latest words besides. On a real call (c2f3acef) "I don't know." and
+  // then "It's an SUV." came a third of a second apart. The reply to the second, which quoted it, was asked for;
+  // the judgment of the first came back twenty milliseconds on and a reply to the change of plan took its place,
+  // with nothing of "It's an SUV." in it. The vehicle was never saved, and the team was sent to ask for it.
+  if (draft.turnReading !== null) return;
   if (draft.responding) {
     // Under way: it runs on under the fresh plan's checks; the plan follows it.
     effects.push({ type: 'plan.adopt' });
     draft.replan = event.said;
     return;
   }
+  // One is on its way already, its state not yet read: that reading comes after this judgment too.
+  if (draft.judgedStarting) return;
   if (draft.owed) {
     // Asked for and not started: the caller has heard none of it.
     draft.supersededBelow = draft.requestSeq + 1;
@@ -1399,7 +1550,9 @@ function judged(draft: Draft, effects: ReplyEffect[], event: Extract<ReplyEvent,
     // The reply has been given, and asked something: the answer starts the next turn.
     return;
   }
+  const before = effects.length;
   startTurn(draft, effects, event.at, { reason: 'judgedYes', overlap: false, answered: event.said });
+  draft.judgedStarting = effects.slice(before).some((effect) => effect.type === 'state.read');
 }
 
 /** The backend has ended the call. Let the model say goodbye, then hang up. */
@@ -1565,6 +1718,15 @@ export function turnEndedAt(state: ReplyState): number | null {
 }
 
 /** The replies that may answer the caller's latest turn. Was `session.turnReplies`: forwardAudio, the floor's resume. */
+/**
+ * Whether a reply has been asked for since the caller's latest turn ended:
+ * that turn is being answered, and a reply asked for before it is no longer
+ * the one to say. Read by the gateway's withholdIfOutrun.
+ */
+export function askedSinceTurn(state: ReplyState): boolean {
+  return state.requestSeq > state.turnSeq;
+}
+
 export function turnReplies(state: ReplyState): readonly string[] {
   return state.turnReplies;
 }

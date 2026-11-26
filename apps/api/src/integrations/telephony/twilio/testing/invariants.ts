@@ -251,7 +251,9 @@ function read(entries: readonly JournalEntry[]): Reading {
         if (!id) continue;
         let item = items.get(id);
         if (!item) {
-          item = { id, kind: 'reply', responseId: current, named: entry, firstMedia: null, truncated: null, texts: [] };
+          // A reply made ahead of time is played under a response of its own, which may start after its sound (said early).
+          const ahead = /^prediction:.*:audio$/.test(id) ? id.slice(0, -':audio'.length) : null;
+          item = { id, kind: 'reply', responseId: ahead ?? current, named: entry, firstMedia: null, truncated: null, texts: [] };
           items.set(id, item);
         }
         const said = text(data.text);
@@ -449,6 +451,9 @@ export const oneVoiceAtATime: Rule = (entries) => {
  *    `decision: 'no reply'` (an acknowledgement, a sound of thinking, a noise);
  *  - the caller's next turn ends, which carries the wait from there;
  *  - the call begins ending, is hung up or is torn down.
+ * A reply made ahead of time may have begun before the turn ended (said on
+ * the gateway's own detector): it is the turn's answer from the moment the
+ * gateway takes it as that (its `onResponseStarted`), if any of it was sent.
  * Audio of an item already under way (a reply talked through, or carried on
  * after a pause) and each mark echoed for it are not the answer to the turn,
  * but the line is not silent: the bound is counted again from each. It is not
@@ -490,7 +495,12 @@ export const noDeadAir: Rule = (entries, options = {}) => {
       }
       if (over(entry) || isOut(entry, 'twilio', 'close') || isIn(entry, 'model', 'onCallerTurn')) break;
 
-      if (isIn(entry, 'model', 'onSpeechStarted')) speaking = true;
+      if (isIn(entry, 'model', 'onResponseStarted')) {
+        // A reply said early, taken now as this turn's reply: the caller has been hearing their answer.
+        const id = text(fields(entry.data).responseId) ?? '';
+        const early = id.startsWith('prediction:') ? reading.items.get(`${id}:audio`) : undefined;
+        if (early?.firstMedia && early.firstMedia.seq < turn.seq && !early.truncated) break;
+      } else if (isIn(entry, 'model', 'onSpeechStarted')) speaking = true;
       else if (isIn(entry, 'model', 'onSpeechStopped')) {
         speaking = false;
         deadline = entry.t + bound;
@@ -810,9 +820,24 @@ export const transcriptInSpeakingOrder: Rule = (entries, options = {}) => {
 
   // A reply the gateway dropped as out of date is no line at all: its words are never written. Left among
   // the candidates, a dropped "Alright." took the place of the recorded "Alright." played after it.
+  // Nor is one given up once it had finished, with nothing of it sent: there is no response left to cancel, so
+  // the journal shows it only as a reply settled `stale` that never reached Twilio (the gateway's `dropWithheld`).
+  const settledStale = entries
+    .filter((entry) => isOut(entry, 'call', 'callSession.logCallEvent'))
+    .map((entry) => fields(fields(entry.data).args))
+    .filter((args) => args.type === 'AI_RESPONSE' && fields(args.payload).stopped === 'stale')
+    .map((args) => text(fields(args.payload).text)?.trim());
+  const neverSent = (item: Item): boolean => {
+    if (item.kind !== 'reply' || item.firstMedia) return false;
+    const index = settledStale.indexOf(item.texts.at(-1)?.text.trim());
+    if (index < 0) return false;
+    settledStale.splice(index, 1);
+    return true;
+  };
   const spoken = [...reading.items.values()]
     .filter((item) => !(item.responseId && reading.responses.get(item.responseId)?.dropped))
-    .sort((a, b) => a.named.seq - b.named.seq);
+    .sort((a, b) => a.named.seq - b.named.seq)
+    .filter((item) => !neverSent(item));
   const written = new Set<string>();
   /** A reply's words when its line was settled: the last before it was stopped, the call was torn down, or the line was written. */
   const finalText = (item: Item, before: number): string | undefined => {

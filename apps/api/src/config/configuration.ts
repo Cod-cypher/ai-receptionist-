@@ -125,11 +125,72 @@ const EnvSchema = z
      * until measured on calls.
      */
     AI_REALTIME_SPEAK_FIRST: z.preprocess(unsetIfBlank, z.enum(['on', 'off']).default('off')),
+    /**
+     * Whose words the call keeps for each caller turn: the call's transcript,
+     * what the backend and the judge read. openai: the realtime session's
+     * own transcription (AI_REALTIME_TRANSCRIPTION_MODEL), as before.
+     * deepgram: the live transcriber's (needs AI_REALTIME_LIVE_WORDS=deepgram),
+     * with the session's where it has none. The reply is the same either way.
+     */
+    AI_REALTIME_TRANSCRIPT: z.preprocess(unsetIfBlank, z.enum(['openai', 'deepgram']).default('openai')),
+    /**
+     * How much longer, in ms, the reply waits after the turn detector has
+     * ended a turn that answers a question people stop and think over (what
+     * happened, where they are, the vehicle, their name, a new number), in
+     * case the caller goes on. What they say in that time is answered as one
+     * turn with what came before. Not after a yes or no, the year, or a
+     * question of theirs. 0 waits no longer than AI_REALTIME_SILENCE_MS.
+     */
+    AI_REALTIME_PATIENCE_MS: z.coerce.number().int().min(0).max(2000).default(0),
+    /**
+     * The gateway's own end-of-turn detector. shadow: it listens to every
+     * call and writes, beside each turn's timing, how much sooner than
+     * OpenAI it would have known the caller had finished; nothing a caller
+     * hears depends on it. off: it does not run.
+     */
+    AI_REALTIME_ENDPOINT: z.preprocess(unsetIfBlank, z.enum(['off', 'shadow']).default('shadow')),
+    /**
+     * Predictive response generation. end: when the gateway's own detector
+     * takes the caller to have finished an answer whose follow-up question is
+     * known, that reply is asked for at once, outside the conversation, kept
+     * back, and said when OpenAI ends the turn, if the caller's finished line
+     * is what it was made for. A reply thrown away is paid for all the same:
+     * at most 8 are made on a call, and none after 3 were thrown away. off:
+     * every reply is asked for after the turn has ended. speech: as end, and
+     * also while the caller is still speaking, once their words so far have
+     * read as a whole answer for a moment. Needs
+     * AI_REALTIME_ENDPOINT, AI_REALTIME_SPEAK_FIRST=on and AI_REALTIME_LIVE_WORDS.
+     */
+    AI_REALTIME_PREDICT: z.preprocess(unsetIfBlank, z.enum(['off', 'end', 'speech']).default('off')),
+    /**
+     * When a reply made ahead of time (AI_REALTIME_PREDICT) may be said.
+     * commit: once OpenAI has ended the turn and the turn's reply has been
+     * decided. guarded: as soon as the gateway's own end-of-turn detector is
+     * sure the caller has finished and they have been quiet 350 ms, or OpenAI
+     * has ended the turn, whichever comes first. It is still checked when the
+     * turn's reply is decided, and stopped if it no longer holds, or at once
+     * if the caller goes on speaking.
+     */
+    AI_REALTIME_RELEASE: z.preprocess(unsetIfBlank, z.enum(['commit', 'guarded']).default('commit')),
+    /**
+     * on: a name that does not come through as a known first name ("It's
+     * travel." for "It's Trevor") is asked to be spelled, once a call. off:
+     * it is saved as the model heard it, with nothing asked and nothing of it
+     * said back.
+     */
+    AI_REALTIME_SPELL_NAME: z.preprocess(unsetIfBlank, z.enum(['on', 'off']).default('off')),
     /** Transcribes the caller for the call record; the realtime model hears the audio itself. */
     // The larger model: on real calls the mini one, though told the language
     // is English, wrote caller lines in Korean, Arabic and Turkish, and the
     // judge reads these lines to take a yes.
     AI_REALTIME_TRANSCRIPTION_MODEL: trimmedString.default('gpt-4o-transcribe'),
+    /**
+     * Where the recorded fillers ("Got it.", "One moment.") and greetings are
+     * kept between starts, so each is asked of the realtime model once and
+     * not at every start. A relative path is taken from where the API is
+     * started (apps/api). `off`: recorded again at each start, as before.
+     */
+    AI_REALTIME_LINES_DIR: z.preprocess(unsetIfBlank, trimmedString.default('./.cache/realtime-lines')),
     /**
      * Where the journal of each call is written: everything the voice gateway
      * received and did, without audio, so the call can be replayed. It holds
@@ -137,8 +198,16 @@ const EnvSchema = z
      * journal is kept.
      */
     CALL_JOURNAL_DIR: optional(trimmedString),
-    /** Journals older than this many days are deleted at boot. 0 keeps them all. */
+    /** Journals older than this many days are deleted at boot, with any audio kept beside them. 0 keeps them all. */
     CALL_JOURNAL_KEEP_DAYS: z.preprocess(unsetIfBlank, z.coerce.number().int().min(0).default(14)),
+    /**
+     * on: the caller's side of each call is also kept as sound, a .wav beside
+     * the journal, so a line a transcriber got wrong can be listened to and
+     * transcribed again (`npm run call:audio`). A recording of the caller:
+     * off by default, only with CALL_JOURNAL_DIR set, and where callers must
+     * be told they are recorded, they must be told before it is turned on.
+     */
+    CALL_JOURNAL_AUDIO: z.preprocess(unsetIfBlank, z.enum(['on', 'off']).default('off')),
 
     /**
      * TypeSafe Jev judges whether a location is precise enough to dispatch to

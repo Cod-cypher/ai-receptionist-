@@ -5,9 +5,11 @@
  * A reply takes a second or more when the model saves a detail before
  * answering (two model round trips), and longer when OpenAI is throttling.
  * A person on the phone fills that with a sound; silence reads as a dropped
- * call. The lines are synthesised once, at start-up, by a realtime session
- * that exists only for this, so they match the voice of every call exactly.
- * If that fails, calls simply run without fillers.
+ * call. The lines are synthesised by a realtime session that exists only for
+ * this, so they match the voice of every call exactly, and each take that
+ * passes the check is kept on disk (line-store.ts): a line is asked of the
+ * model once, not at every start. If recording fails, calls run without the
+ * lines that are missing.
  *
  * The way a line is recorded (`recordLines`) is shared with the greeting
  * bank, which records each business's greeting the same way.
@@ -15,7 +17,9 @@
 
 import { Injectable, Logger } from '@nestjs/common';
 
+import type { LineStore } from './line-store';
 import type { RealtimeConversationFactory } from './openai-realtime-conversation';
+import { RECORDED_LINES } from './spoken-lines';
 
 /**
  * `turn`: a sound of listening, right after any caller turn, before the reply
@@ -57,18 +61,25 @@ export interface Filler {
 export interface FillerPicker {
   /** The next filler of that kind for this call, or null when none is ready. */
   next(kind?: FillerKind): Filler | null;
+  /**
+   * The recording of a whole line said word for word (`RECORDED_LINES`), or
+   * null when none is ready. Never one of the fillers, and never played as one.
+   */
+  line?(text: string): Filler | null;
 }
 
 /** A live warm-up recorded seven lines in 10 s; the twelve now should take about 17 s. */
 const WARM_UP_LIMIT_MS = 45_000;
 /** A filler longer than this is the model adding words of its own, not the line. */
 const MAX_FILLER_MS = 2_500;
+/** The longest take kept for a line: a filler's length, or, for a whole sentence, a slow reading of it. */
+const maxTakeMsOf = (line: string): number => Math.max(MAX_FILLER_MS, 1_000 + line.length * 90);
 /**
  * A take shorter than this is not a line. On a real call "Mm-hm." played as
  * 50 ms of audio: its transcript matched, so it was kept, and the caller
  * heard a click where the sound of listening should have been.
  */
-const MIN_TAKE_MS = 150;
+export const MIN_TAKE_MS = 150;
 /**
  * Tries per line. Asked for "Mm-hm." the model says "Sure, please tell me
  * what kind of issue you're experiencing" about half the time; asked again
@@ -123,7 +134,7 @@ export function recordLines(
   if (lines.length === 0) return Promise.resolve(takes);
   const started = Date.now();
   const noun = options.noun ?? 'Filler';
-  const maxTakeMs = options.maxTakeMs ?? (() => MAX_FILLER_MS);
+  const maxTakeMs = options.maxTakeMs ?? maxTakeMsOf;
   const isLine = options.isLine ?? ((said: string, line: string) => comparable(said) === comparable(line));
 
   return new Promise<Map<string, Filler>>((resolve) => {
@@ -230,8 +241,13 @@ class FillerRotation implements FillerPicker {
   constructor(
     private readonly pool: (kind: FillerKind) => readonly Filler[],
     start: number,
+    private readonly lineOf: (text: string) => Filler | null = () => null,
   ) {
     this.cursors = { turn: start, question: start, detail: start, stall: start };
+  }
+
+  line(text: string): Filler | null {
+    return this.lineOf(text);
   }
 
   next(kind: FillerKind = 'turn'): Filler | null {
@@ -248,11 +264,21 @@ class FillerRotation implements FillerPicker {
 export class RealtimeFillerBank {
   private readonly logger = new Logger('RealtimeFillers');
   private readonly fillers: Filler[] = [];
+  /** Whole lines said word for word (`RECORDED_LINES`), kept apart from the fillers: none is ever picked as one. */
+  private readonly lines: Filler[] = [];
   /** The process-wide rotation behind `next`, for callers without a picker of their own. */
-  private readonly shared = new FillerRotation((kind) => this.pool(kind), 0);
+  private readonly shared = new FillerRotation(
+    (kind) => this.pool(kind),
+    0,
+    (text) => this.line(text),
+  );
   private calls = 0;
 
-  constructor(private readonly createConversation: RealtimeConversationFactory) {}
+  constructor(
+    private readonly createConversation: RealtimeConversationFactory,
+    /** Where takes are kept between starts (AI_REALTIME_LINES_DIR). Without one every line is recorded at each start. */
+    private readonly store: LineStore | null = null,
+  ) {}
 
   get size(): number {
     return this.fillers.length;
@@ -278,12 +304,46 @@ export class RealtimeFillerBank {
   forCall(): FillerPicker {
     const start = this.calls;
     this.calls += 1;
-    return new FillerRotation((kind) => this.pool(kind), start);
+    return new FillerRotation(
+      (kind) => this.pool(kind),
+      start,
+      (text) => this.line(text),
+    );
   }
 
-  /** Synthesises every line through one short-lived session. Resolves when done or given up. */
-  async warmUp(lines: readonly string[] = ALL_FILLER_LINES): Promise<void> {
-    const todo = [...new Set(lines)].filter((line) => !this.fillers.some((filler) => filler.text === line));
+  /** The recording of a whole line said word for word, or null when it is not ready. */
+  line(text: string): Filler | null {
+    return this.lines.find((take) => take.text === text) ?? null;
+  }
+
+  /**
+   * Makes every line ready: from the takes kept on disk where there are any,
+   * and for the rest through one short-lived recording session. Resolves when
+   * done or given up.
+   *
+   * A take that passed the check once is kept and never asked for again
+   * (line-store.ts). On a start with all of them kept, no session is opened
+   * and the lines are ready at once; a line the model would not say last time
+   * is the only one asked for this time.
+   */
+  async warmUp(lines: readonly string[] = [...ALL_FILLER_LINES, ...RECORDED_LINES]): Promise<void> {
+    // A whole line is kept with the lines, a filler with the fillers: a filler is picked by kind, a line by its words.
+    const shelf = (line: string) => (RECORDED_LINES.includes(line) ? this.lines : this.fillers);
+    const ready = (line: string) => shelf(line).some((take) => take.text === line);
+    const wanted = [...new Set(lines)].filter((line) => !ready(line));
+    let kept = 0;
+    for (const line of wanted) {
+      const audio = this.store?.read(line);
+      // Held to what a fresh take is held to: a file that is not the line's length is not played.
+      if (!audio || audio.length / 8 < MIN_TAKE_MS || audio.length / 8 > maxTakeMsOf(line)) continue;
+      shelf(line).push({ text: line, audio });
+      kept += 1;
+    }
+    const todo = wanted.filter((line) => !ready(line));
+    if (kept > 0) {
+      this.logger.log(`${kept} filler line${kept === 1 ? '' : 's'} ready from ${this.store!.where}; ${todo.length === 0 ? 'none to record' : `${todo.length} still to record`}`);
+    }
+    if (todo.length === 0) return;
     await recordLines(this.createConversation, todo, {
       label: 'filler-warm-up',
       instructions:
@@ -293,8 +353,12 @@ export class RealtimeFillerBank {
       maxMs: WARM_UP_LIMIT_MS,
       noun: 'Filler',
       withoutThem: 'Calls will run without them.',
-      // Kept as each one is made, so a call that starts mid warm-up has them.
-      onLine: (take) => this.fillers.push(take),
+      // Kept as each one is made, so a call that starts mid warm-up has them,
+      // and on disk, so the next start does not ask for it again.
+      onLine: (take) => {
+        shelf(take.text).push(take);
+        this.store?.write(take.text, take.audio);
+      },
     });
   }
 

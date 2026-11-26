@@ -373,7 +373,7 @@ describe('reasoning effort', () => {
         input: {
           format: { type: 'audio/pcmu' },
           noise_reduction: { type: 'near_field' },
-          transcription: { model: 'gpt-4o-transcribe', language: 'en' },
+          transcription: { model: 'gpt-4o-transcribe', language: 'en', prompt: 'The speaker is talking in English. Write only English words.' },
           turn_detection: {
             type: 'server_vad',
             threshold: 0.5,
@@ -455,5 +455,78 @@ describe('models OpenAI is shutting down', () => {
       'shuts this model down on 26 Feb 2027. Set AI_REALTIME_TRANSCRIPTION_MODEL=gpt-transcribe before then',
     );
     expect(shutdownWarning('AI_REALTIME_MODEL', 'gpt-realtime-2.1-mini')).toBeUndefined();
+  });
+});
+
+describe("what OpenAI says of the caller's speech beside what the call uses", () => {
+  // Kept for the call's journal: where the turn detector places the speech in
+  // the audio it was sent, and how each transcription ended. Only how long
+  // the speech was used to be handed on.
+  function listening() {
+    const callbacks = {
+      onSpeechStarted: vi.fn(),
+      onSpeechStopped: vi.fn(),
+      onCallerTurn: vi.fn(),
+      onCallerTranscript: vi.fn(),
+      onResponseStarted: vi.fn(),
+      onAudio: vi.fn(),
+      onSpokenText: vi.fn(),
+      onResponseDone: vi.fn(),
+      onError: vi.fn(),
+    };
+    const { socket } = startSession({ callbacks });
+    socket.open();
+    return { socket, callbacks };
+  }
+
+  it('hands on both ends of a stretch of speech as OpenAI placed them, and how long it was as before', () => {
+    const { socket, callbacks } = listening();
+    socket.receive({ type: 'input_audio_buffer.speech_started', audio_start_ms: 9180, item_id: 'item_1' });
+    socket.receive({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: 11784, item_id: 'item_1' });
+
+    expect(callbacks.onSpeechStarted.mock.calls).toEqual([[{ audioStartMs: 9180, itemId: 'item_1' }]]);
+    expect(callbacks.onSpeechStopped.mock.calls).toEqual([[2604, { audioStartMs: 9180, audioEndMs: 11784, itemId: 'item_1' }]]);
+  });
+
+  it('hands on how a transcription ended, and its words as sent where the call does not take them to the letter', () => {
+    const { socket, callbacks } = listening();
+    socket.receive({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_1', content_index: 0, transcript: " He's not signing.\n" });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_2', transcript: 'Jacob' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_3', transcript: '   ' });
+    socket.receive({
+      type: 'conversation.item.input_audio_transcription.failed',
+      item_id: 'item_4',
+      content_index: 0,
+      error: { type: 'transcription_error', code: 'audio_unintelligible', message: 'The audio could not be transcribed.' },
+    });
+
+    expect(callbacks.onCallerTranscript.mock.calls).toEqual([
+      // The call's words are the trimmed ones, as before; what was sent is beside them.
+      ['item_1', "He's not signing.", { status: 'completed', raw: " He's not signing.\n", contentIndex: 0 }],
+      ['item_2', 'Jacob', { status: 'completed' }],
+      ['item_3', null, { status: 'completed', raw: '   ' }],
+      ['item_4', null, { status: 'failed', contentIndex: 0, error: 'audio_unintelligible: The audio could not be transcribed.' }],
+    ]);
+  });
+
+  it('calls as it always did when OpenAI gives none of it, and takes what is not a number for nothing', () => {
+    const { socket, callbacks } = listening();
+    socket.receive({ type: 'input_audio_buffer.speech_started' });
+    socket.receive({ type: 'input_audio_buffer.speech_stopped' });
+    // Fields of another kind than expected: no figure is made of them, and nothing throws.
+    socket.receive({ type: 'input_audio_buffer.speech_started', audio_start_ms: 'soon', item_id: 7 });
+    socket.receive({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: null, item_id: '' });
+    // Only one end known: it is kept, and the length is still 0 as before.
+    socket.receive({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: 4000, item_id: 'item_9' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.failed', item_id: 'item_5' });
+    socket.receive({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item_6', content_index: 'first', transcript: 'Yes.' });
+
+    expect(callbacks.onSpeechStarted.mock.calls).toEqual([[], []]);
+    expect(callbacks.onSpeechStopped.mock.calls).toEqual([[0], [0], [0, { audioEndMs: 4000, itemId: 'item_9' }]]);
+    expect(callbacks.onCallerTranscript.mock.calls).toEqual([
+      ['item_5', null, { status: 'failed' }],
+      ['item_6', 'Yes.', { status: 'completed' }],
+    ]);
+    expect(callbacks.onError).not.toHaveBeenCalled();
   });
 });

@@ -127,6 +127,15 @@ export const MAX_ASKS = 3;
 /** A value the model was not sure it heard is checked with the caller once. */
 export const MAX_CLARIFICATIONS = 1;
 /**
+ * And a call has this many such checks at most, whatever they are about. On
+ * a bad line every other answer can be heard two ways; a caller asked
+ * "Sorry, what was that?" a third time has stopped believing they are being
+ * listened to. Past this, a detail still in doubt stays in doubt: it is
+ * saved as it was heard, marked on the lead as not clearly heard, and left
+ * for the towing team to confirm.
+ */
+export const MAX_CLARIFICATIONS_PER_CALL = 2;
+/**
  * Caller turns spent waiting for a yes to the read-back before the call is
  * finished with the details unconfirmed. Questions get answered on those
  * turns; what does not happen is a fifth "were those details right?".
@@ -220,7 +229,7 @@ const CLOSE_ASK =
  * topic in every sample and no other, or a correct reply is called off-plan:
  * - service: ASK_SERVICE_TYPE, ASK_SERVICE_TYPE:problem, ASK_SERVICE_TYPE:offer, CLARIFY_FIELD:service
  * - location: ASK_LOCATION, ASK_LOCATION_DETAIL, ASK_LOCATION_DETAIL:highway, ASK_LOCATION_DETAIL:street, CLARIFY_FIELD:location
- * - vehicle: ASK_VEHICLE, ASK_VEHICLE_DETAIL, ASK_VEHICLE_DETAIL:again, ASK_VEHICLE_YEAR, ASK_VEHICLE_YEAR:it, CLARIFY_FIELD:vehicle
+ * - vehicle: ASK_VEHICLE, ASK_VEHICLE:kind, ASK_VEHICLE_DETAIL, ASK_VEHICLE_DETAIL:again, ASK_VEHICLE_YEAR, ASK_VEHICLE_YEAR:it, CLARIFY_FIELD:vehicle
  * - condition: ASK_VEHICLE_CONDITION (to a caller "what's wrong with it?" and
  *   "what's going on?" are one question, so `checkReplyAgainstAction` lets
  *   either stand for the other; `questionsIn` still tells them apart)
@@ -291,6 +300,8 @@ export const ASK_PHRASINGS: Record<string, readonly string[]> = {
   // sample each: in passing, before the vehicle was ever asked about ("my
   // truck broke down"), or as their answer to the question above, which
   // they have then just heard.
+  // They said they do not know the make and model (`vehicleNotKnown`): the kind is enough.
+  'ASK_VEHICLE:kind': ['What kind of vehicle is it: a car, an SUV, a truck?'],
   ASK_VEHICLE_DETAIL: ["What's the make and model of the {vehicle}?"],
   'ASK_VEHICLE_DETAIL:again': ['Do you know the make and model?'],
   // The year, asked once, after the name: the vehicle was named turns ago,
@@ -486,10 +497,22 @@ export function confirmationOverdue(ctx: ConversationContext, turn: number | und
   return current && askedBefore(ctx, 'AWAIT_CONFIRMATION', turn) >= MAX_CONFIRMATION_WAITS;
 }
 
-/** A location the caller could not narrow down further counts as settled. */
-export function locationSettled(ctx: ConversationContext, location: LocationAssessment): boolean {
+/**
+ * A location the caller could not narrow down further counts as settled.
+ *
+ * `turn`: the caller's current turn. A request for more is counted as the
+ * turn's plan is issued, before the reply that puts it: so the second one,
+ * counted on this turn, has not been put yet, and the location is not settled
+ * by it until the caller has had a turn to answer. On real calls (c2f3acef,
+ * 0cf1736c) "Where on Michael Avenue, a house number or a cross street?" was
+ * asked once; the answer came back garbled, the plan was made again within
+ * the turn, read "asked 2/2", and moved on: "Got it. What's the make and
+ * model?".
+ */
+export function locationSettled(ctx: ConversationContext, location: LocationAssessment, turn?: number): boolean {
   if (location.status === 'complete') return true;
-  return location.status === 'partial' && (ctx.locationDetailAttempts ?? 0) >= MAX_LOCATION_DETAIL_ATTEMPTS;
+  if (location.status !== 'partial' || (ctx.locationDetailAttempts ?? 0) < MAX_LOCATION_DETAIL_ATTEMPTS) return false;
+  return turn === undefined || ctx.locationDetailLastTurn === undefined || ctx.locationDetailLastTurn < turn;
 }
 
 /**
@@ -542,6 +565,8 @@ interface AskedOnce {
 function makeAndModelDue(ctx: ConversationContext, turn: number | undefined): AskedOnce | null {
   const { vehicleMake, vehicleModel, vehicleType } = ctx.values;
   if ((vehicleMake && vehicleModel) || askedBefore(ctx, 'ASK_VEHICLE_DETAIL', turn) > 0) return null;
+  // They have said they do not know what it is: the kind they then gave is all there is to have.
+  if ((ctx.vehicleNotKnown ?? 0) > 0) return null;
   // Asked "what's the make and model?" already, and answered with the kind: other words for it.
   const heardItAsked = ctx.asked?.ASK_VEHICLE !== undefined;
   return {
@@ -604,7 +629,10 @@ function askFor(id: Exclude<RequirementId, 'customerPhone'>, ctx: ConversationCo
     case 'location':
       return { instruction: 'Ask where they are.', key: 'ASK_LOCATION' };
     case 'vehicle':
-      return { instruction: 'Ask the make and model, or at least the kind.', key: 'ASK_VEHICLE' };
+      // "I don't know" to the make and model: not asked for again, in any words.
+      return (ctx.vehicleNotKnown ?? 0) > 0
+        ? { instruction: "They don't know the make and model: don't ask for those again. Ask only what kind of vehicle it is.", key: 'ASK_VEHICLE:kind' }
+        : { instruction: 'Ask the make and model, or at least the kind.', key: 'ASK_VEHICLE' };
     case 'vehicleCondition':
       return { instruction: "Ask what's wrong with the vehicle: what happened to it, in their words.", key: 'ASK_VEHICLE_CONDITION' };
     case 'vehicleMovable':
@@ -780,7 +808,7 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
   for (const requirement of REQUIREMENTS) {
     if (requirement.id === 'customerPhone') continue;
     if (!requirement.isSatisfied(ctx.values)) continue;
-    if (requirement.id === 'location' && !locationSettled(ctx, location)) continue;
+    if (requirement.id === 'location' && !locationSettled(ctx, location, options.callerTurn)) continue;
     known.add(TOPIC_OF_REQUIREMENT[requirement.id]);
   }
   if (ctx.phoneConfirmed) known.add('callback_number');
@@ -873,7 +901,9 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
     .filter(([key, source]) => source === 'unsure' && ctx.values[key] !== undefined)
     .map(([key]) => key)
     .filter((key) => askedBefore(ctx, `CLARIFY_FIELD:${key}=${String(ctx.values[key])}`, turn) < MAX_CLARIFICATIONS);
-  if (unsure.length > 0) {
+  // The check put on this very turn is the one being decided again here, and does not count against itself.
+  const checksSoFar = (ctx.clarifications?.count ?? 0) - (turn !== undefined && ctx.clarifications?.turn === turn ? 1 : 0);
+  if (unsure.length > 0 && checksSoFar < MAX_CLARIFICATIONS_PER_CALL) {
     const check = clarifyPhrasing(unsure, ctx.values);
     return plan(
       'CLARIFY_FIELD',
@@ -897,6 +927,13 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
       // Asked on three turns and still not had: move on. The towing team
       // gets it when they call, unless the caller, answering again, gives it
       // when asked once more before the read-back.
+      // "I don't know" twice to what they are driving: they have answered, and it is not asked a third time.
+      const notKnown = requirement.id === 'vehicle' && (ctx.vehicleNotKnown ?? 0) >= 2;
+      if (notKnown) {
+        known.add(TOPIC_OF_REQUIREMENT[requirement.id]);
+        facts.push('vehicle: the caller said twice that they do not know: left for the towing team');
+        continue;
+      }
       if (times >= MAX_ASKS) {
         // Nothing about a job has been said at all: the caller has not shown
         // they need help. Moving on would ask someone who is only talking
@@ -925,7 +962,7 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
     // question, though the requirement is met.
     const makeAndModel = requirement.id === 'vehicle' ? makeAndModelDue(ctx, turn) : null;
     if (makeAndModel) return askOnce(makeAndModel);
-    if (requirement.id === 'location' && !locationSettled(ctx, location)) {
+    if (requirement.id === 'location' && !locationSettled(ctx, location, options.callerTurn)) {
       const road = location.road;
       const where = road ? ` on ${road}` : '';
       const key = !road ? 'ASK_LOCATION_DETAIL' : STREET_NAME.test(road) ? 'ASK_LOCATION_DETAIL:street' : 'ASK_LOCATION_DETAIL:highway';

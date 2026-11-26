@@ -8,25 +8,74 @@
  * (which is what ends the turn).
  */
 
+/** One word of a result, as the provider reported it. */
+export interface SttWord {
+  word: string;
+  /** Where the word lies in the audio the provider was sent, in milliseconds from the first byte it was sent. */
+  startMs?: number;
+  endMs?: number;
+  /** How sure the provider is of this word, 0 to 1. */
+  confidence?: number;
+}
+
+/**
+ * What a provider said of one result beside its text, as it said it. For the
+ * record: a listener may keep it, and nothing has to read it.
+ *
+ * The times count the audio this provider was sent, from the first byte it
+ * was sent, on its own clock. Another service fed the same call (the
+ * realtime session's turn detector) counts from what it was sent first, and
+ * the two are not to be taken for one clock. Each field is there only when
+ * the provider gave it.
+ */
+export interface SttResultMeta {
+  /** How sure the provider is of the text, 0 to 1. */
+  confidence?: number;
+  /** Where the stretch of audio this result is about begins and ends. */
+  startMs?: number;
+  endMs?: number;
+  /** The text of this stretch will not change. */
+  isFinal?: boolean;
+  /** The provider takes the caller to have finished speaking. */
+  speechFinal?: boolean;
+  /** The result was forced out by a request to finish, not by the caller pausing. */
+  fromFinalize?: boolean;
+  /**
+   * Audio the provider was given and did not send on, in milliseconds (its
+   * connection was not up, and it keeps only so much). Only when there was
+   * some: its positions are then short of the feeder's count by an amount
+   * nobody can place, and are not to be mapped to it.
+   */
+  droppedMs?: number;
+  /** Its words one by one, where the provider gives them. */
+  words?: SttWord[];
+}
+
+/** When a provider says speech began or ended, on its own clock (see `SttResultMeta`). */
+export interface SttMomentMeta {
+  /** For speech beginning: where in the audio it began. For an utterance ending: where its last word ended. */
+  atMs?: number;
+}
+
 export interface SttSessionCallbacks {
   /**
    * The caller has begun speaking. Fires before any words are recognised.
    * This is the barge-in trigger: if the receptionist is talking, it must stop.
    */
-  onSpeechStarted?: () => void;
+  onSpeechStarted?: (meta?: SttMomentMeta) => void;
   /** A provisional transcript. Useful for interruption, not for extraction. */
-  onInterimTranscript?: (text: string) => void;
+  onInterimTranscript?: (text: string, meta?: SttResultMeta) => void;
   /**
    * A part of the utterance that will not change, reported while the
    * utterance may still be going on. From providers that settle a long
    * utterance in parts; a listener that wants every word as early as it is
    * known reads these instead of waiting for the final transcript.
    */
-  onSettledSegment?: (text: string) => void;
+  onSettledSegment?: (text: string, meta?: SttResultMeta) => void;
   /** A settled transcript for one utterance. This drives a conversation turn. */
-  onFinalTranscript: (text: string, confidence?: number) => void;
+  onFinalTranscript: (text: string, confidence?: number, meta?: SttResultMeta) => void;
   /** The caller has stopped speaking long enough to treat the turn as over. */
-  onUtteranceEnd?: () => void;
+  onUtteranceEnd?: (meta?: SttMomentMeta) => void;
   onError: (error: Error) => void;
   onClose?: () => void;
 }

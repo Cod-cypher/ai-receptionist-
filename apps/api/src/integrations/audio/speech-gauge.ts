@@ -87,6 +87,14 @@ export function newGauge(initialFloor = 60, minVoicedRms = MIN_VOICED_RMS): Gaug
   return { voicedMs: 0, totalMs: 0, trailingSilenceMs: 0, loudestRms: 0, recent: [initialFloor], minVoicedRms };
 }
 
+/**
+ * The same gauge, having already heard `voicedMs` of voice: what a caller
+ * said before the gauge was started for them. Nothing else of it changes.
+ */
+export function gaugeHavingHeard(gauge: GaugeState, voicedMs: number): GaugeState {
+  return voicedMs > 0 ? { ...gauge, voicedMs: gauge.voicedMs + voicedMs, totalMs: gauge.totalMs + voicedMs } : gauge;
+}
+
 /** The noise floor: the quietest fifth of recent frames. */
 export function gaugeFloor(gauge: GaugeState): number {
   const sorted = [...gauge.recent].sort((a, b) => a - b);
@@ -165,6 +173,11 @@ export class SpeechGauge {
     readonly minVoicedRms = MIN_VOICED_RMS,
   ) {
     this.state = newGauge(initialFloor, minVoicedRms);
+  }
+
+  /** Counts `voicedMs` of voice as already heard (`gaugeHavingHeard`). */
+  heardAlready(voicedMs: number): void {
+    this.state = gaugeHavingHeard(this.state, voicedMs);
   }
 
   /** Milliseconds of voiced audio heard since the gauge was created. */

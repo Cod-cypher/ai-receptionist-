@@ -28,6 +28,10 @@ voice-check.wav
 realtime-check.wav
 realtime-eval-results/
 
+# Recorded fillers and greetings (AI_REALTIME_LINES_DIR): made once per voice,
+# read back at each start.
+.cache/
+
 # Journals of real calls (CALL_JOURNAL_DIR): callers' words, names, numbers
 # and locations.
 call-journals/

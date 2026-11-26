@@ -16,7 +16,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 
 import { renderTemplate } from '../../conversation/response-templates';
-import { comparable, recordLines, type Filler } from './filler-bank';
+import { MIN_TAKE_MS, comparable, recordLines, type Filler } from './filler-bank';
+import type { LineStore } from './line-store';
 import type { RealtimeConversationFactory } from './openai-realtime-conversation';
 
 /**
@@ -173,7 +174,24 @@ export class GreetingBank {
     private readonly createConversation: RealtimeConversationFactory,
     /** The call voice, for the logs: it is set per process (AI_REALTIME_VOICE). */
     private readonly voice: string | null = null,
+    /** Where takes are kept between starts (AI_REALTIME_LINES_DIR). Without one every greeting is recorded at each start. */
+    private readonly store: LineStore | null = null,
   ) {}
+
+  /**
+   * The take of a greeting kept on disk from an earlier start, now in the
+   * bank; null when there is none of a greeting's length. A greeting whose
+   * words were changed is another line, and has no take.
+   */
+  private fromStore(text: string): Filler | null {
+    const audio = this.store?.read(text);
+    if (!audio) return null;
+    const ms = audio.length / 8;
+    if (ms < MIN_TAKE_MS || ms > Math.max(MAX_GREETING_MS, greetingWords(text).length * MS_PER_WORD)) return null;
+    const take = { text, audio };
+    this.keep(take);
+    return take;
+  }
 
   get size(): number {
     return this.greetings.size;
@@ -191,9 +209,14 @@ export class GreetingBank {
 
   /** Records every greeting given, in the call voice. Resolves when done or given up; never rejects. */
   async warmUp(greetings: readonly string[]): Promise<void> {
-    const todo = [...new Set(greetings.map((greeting) => greeting.trim()).filter(Boolean))]
+    const wanted = [...new Set(greetings.map((greeting) => greeting.trim()).filter(Boolean))]
       .filter((greeting) => !this.greetings.has(greeting) && !this.recording.has(greeting))
       .slice(0, MAX_GREETINGS);
+    // Recorded on an earlier start: ready now, and nothing is asked of the model.
+    const todo = wanted.filter((greeting) => this.fromStore(greeting) === null);
+    if (wanted.length > todo.length) {
+      this.logger.log(`${wanted.length - todo.length} greeting(s) ready from ${this.store!.where}; ${todo.length === 0 ? 'none to record' : `${todo.length} still to record`}`);
+    }
     if (todo.length === 0) return;
     await this.recordBatch(todo);
   }
@@ -211,6 +234,8 @@ export class GreetingBank {
     if (ready) return Promise.resolve(ready);
     const inFlight = this.recording.get(key);
     if (inFlight) return inFlight;
+    const stored = this.fromStore(key);
+    if (stored) return Promise.resolve(stored);
     const failed = this.failedAt.get(key);
     if (failed !== undefined && Date.now() - failed < RETRY_AFTER_MS) return Promise.resolve(null);
     void this.recordBatch([key]);
@@ -229,6 +254,7 @@ export class GreetingBank {
       this.recording.delete(text);
       if (take) {
         this.keep(take);
+        this.store?.write(take.text, take.audio);
         this.failedAt.delete(text);
       } else {
         this.failedAt.set(text, Date.now());

@@ -4,7 +4,8 @@
  * question, answers on the question's last word, gives the next detail
  * without waiting to be asked, says nothing at all, asks
  * for a moment, wants a person, asks about the business, is in danger, hangs
- * up in the middle of a save, or is heard badly by the transcribers.
+ * up in the middle of a save, is heard badly by the transcribers, or has to
+ * spell their name.
  *
  * They are kept apart from `SCENARIOS` in simulated-call.ts because the
  * golden fingerprints are kept for every call in that list, and a call added
@@ -195,6 +196,24 @@ export const NOISE_AND_A_DROPPED_YES: Scenario = {
   ],
 };
 
+/**
+ * A caller whose name the transcribers do not get: on a real call (579edadd)
+ * "It's Trevor" was written "It's travel.". Asked to spell it, they do.
+ */
+export const SPELLS_THEIR_NAME: Scenario = {
+  name: 'spells-their-name',
+  steps: [
+    TOW,
+    AT_HOLLOWAY,
+    A_CIVIC,
+    say("It's Trevor.", { transcript: "It's travel.", liveTranscript: "It's travel." }),
+    say('T-R-E-V-O-R.', { calls: save({ customerName: 'Trevor' }) }),
+    A_2016,
+    THIS_NUMBER,
+    say("Yes, that's right.", { calls: confirm }),
+  ],
+};
+
 /** The calls written since the first four. */
 export const MORE_SCENARIOS: readonly Scenario[] = [
   TALKS_OVER_GREETING,
@@ -211,6 +230,7 @@ export const MORE_SCENARIOS: readonly Scenario[] = [
   HANGS_UP_WHILE_SAVING,
   HEARD_BADLY,
   NOISE_AND_A_DROPPED_YES,
+  SPELLS_THEIR_NAME,
 ];
 
 /** Every scenario there is: the fuzzer draws from all of them. */

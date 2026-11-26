@@ -282,6 +282,17 @@ describe('speaking order', () => {
   });
 });
 
+describe('a word written for a blip of sound', () => {
+  it('is not a line of the caller\'s: nothing is kept, and the trail says what was written (116f03e7)', () => {
+    const shell = greeted();
+    shell.send(turn('c1', 1));
+    shell.send({ type: 'caller.transcribed', key: 'c1', text: 'The', echo: false, noise: true });
+
+    expect(dropped(shell.log)).toEqual([{ speaker: 'customer', reason: 'noise', text: 'The', turn: 1 }]);
+    expect(callerWords(shell.state, 'c1')).toBeNull();
+  });
+});
+
 describe('a caller line with no words', () => {
   it('records why each is missing: an echo, a failed transcription, one that never came', () => {
     // Gateway: "records why a caller line is missing from the transcript".

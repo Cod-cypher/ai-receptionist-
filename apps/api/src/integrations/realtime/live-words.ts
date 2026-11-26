@@ -10,8 +10,9 @@
  *
  * These words steer the reply (the note quotes them, and they decide whether
  * the line is a question, a detail or a sound of thinking). The call's
- * transcript and the judge still read the realtime session's own
- * transcription, which arrives as before.
+ * transcript and the judge read the realtime session's own transcription,
+ * which arrives as before, unless AI_REALTIME_TRANSCRIPT=deepgram: then they
+ * read these words too (`heardSince`).
  *
  * Never in the way of a call: if the transcriber cannot be reached or fails
  * mid-call, there are simply no live words, and the reply waits as before.
@@ -20,7 +21,7 @@
 import { Logger } from '@nestjs/common';
 
 import { DeepgramSttProvider } from '../stt/deepgram.provider';
-import type { SttProvider, SttSession } from '../stt/stt-provider.interface';
+import type { SttProvider, SttResultMeta, SttSession, SttWord } from '../stt/stt-provider.interface';
 
 /** The transcriber that listens beside the realtime session, when one is set up. */
 export const REALTIME_LIVE_WORDS = Symbol('REALTIME_LIVE_WORDS');
@@ -29,6 +30,33 @@ export type LiveWordsSetting = 'off' | 'deepgram';
 
 /** Audio that arrives before the transcriber's connection is open: 5 s of 20 ms frames. */
 const EARLY_FRAMES = 250;
+/** Caller audio is 8 kHz mu-law: 8 bytes a millisecond. */
+const BYTES_PER_MS = 8;
+
+/** Whether a text carries on from a running text before it: it begins with the same word. A transcriber revises the end of a stretch as it goes, and seldom its first word. */
+function carriesOn(before: string, next: string): boolean {
+  const first = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}' ]+/gu, ' ').trim().split(/\s+/)[0] ?? '';
+  return first(before) !== '' && first(before) === first(next);
+}
+
+/** Whether `shorter` is the start of `longer`, case and punctuation aside: a running text of a stretch already settled. */
+function sameStart(longer: string, shorter: string): boolean {
+  const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const whole = plain(longer);
+  const start = plain(shorter);
+  return start.length > 0 && (whole === start || whole.startsWith(`${start} `));
+}
+
+/** A result's words with a place each, in the call's audio; null when the transcriber gave none, or gave one without a place. */
+function placeWords(words: readonly SttWord[] | undefined, origin: number): Placed['words'] {
+  if (!words || words.length === 0) return null;
+  const placed: NonNullable<Placed['words']> = [];
+  for (const word of words) {
+    if (typeof word.startMs !== 'number' || typeof word.endMs !== 'number') return null;
+    placed.push({ word: word.word, startMs: origin + word.startMs, endMs: origin + word.endMs });
+  }
+  return placed;
+}
 
 /**
  * The transcriber AI_REALTIME_LIVE_WORDS names, or null for none. Deepgram
@@ -47,7 +75,92 @@ export function createLiveWordsProvider(env: { setting?: string; deepgramApiKey?
 interface Heard {
   text: string;
   at: number;
+  /**
+   * When the stretch these words are of was first heard of: its first
+   * running text, or, with none before it, this. A settled text can arrive
+   * long after its stretch was said; where the stretch began is what says
+   * whose turn it is.
+   */
+  firstAt?: number;
+  /** A settled text that no running text came before: nothing says when its stretch began. */
+  bare?: true;
 }
+
+/** What the transcriber has for a turn, going by when its words arrived (`LiveWords.arrived`). */
+export interface ArrivedWords {
+  /** The words of the stretches first heard of since the turn's speech began, settled and running, in order. */
+  text: string;
+  /** None of them is a running text. */
+  final: boolean;
+  /**
+   * A stretch first heard of BEFORE the turn's speech began has had words
+   * arrive since: the end of the turn before, settled late, or one stretch
+   * the turn detector cut in two. Its words cannot be put to either turn by
+   * when they arrived, and none of them is in `text`.
+   */
+  uncertain: boolean;
+}
+
+/** How soon after a settled text the same text again, or a shorter running text of it, is the transcriber repeating itself. */
+const REPEAT_WITHIN_MS = 1_500;
+
+/**
+ * One stretch the transcriber made out on its own, from its first running
+ * text to its settled one: Deepgram's segment. Kept for `heardSince`.
+ */
+interface Segment {
+  /** When its first words came. */
+  firstAt: number;
+  /** Its running texts, oldest first, with when each came. */
+  updates: Heard[];
+  /** Its settled text, once it has one. */
+  settled: Heard | null;
+}
+
+/** Segments kept for `heardSince`: far more than one turn holds. */
+const SEGMENTS_KEPT = 40;
+
+/**
+ * A result the transcriber placed in its audio: the stretch it is about, and
+ * its words one by one where it gave them. Positions are in the CALL's
+ * audio, in milliseconds from the first frame of the caller's audio the
+ * gateway received (`toCall`): never in the transcriber's own count, which
+ * starts where its own stream starts.
+ */
+interface Placed {
+  text: string;
+  startMs: number;
+  endMs: number;
+  words: Array<{ word: string; startMs: number; endMs: number }> | null;
+  confidence?: number;
+  /** Settled: its text will not change. */
+  final: boolean;
+  /** When it arrived, by the gateway's clock: kept for the record, and decides nothing here. */
+  at: number;
+}
+
+/** What the transcriber made of a stretch of the call's audio (`LiveWords.between`). */
+export interface PlacedWords {
+  /** The words whose place in the audio is inside the stretch asked for, in the order they were said. */
+  text: string;
+  /** Every one of them is settled. */
+  final: boolean;
+  /** The least sure the transcriber said it was of any result they are from, 0 to 1, when it said. */
+  confidence?: number;
+  /**
+   * Some result overlaps the stretch and cannot be divided: it lies across
+   * the stretch's edge and came with no place for each word. Its words are
+   * left out, not guessed at.
+   */
+  uncertain: boolean;
+}
+
+/** How far a word may lie outside a stretch and still be taken as in it: the two services do not cut a sound at the same sample. */
+const PLACE_SLACK_MS = 120;
+/** How far apart two results may begin, or end, and still be of the same stretch of audio. */
+const PLACE_SAME_MS = 50;
+/** Results with a place kept: far more than one turn holds. */
+const PLACED_KEPT = 80;
 
 export interface LiveWordsOptions {
   /** The call, for the log. */
@@ -68,6 +181,23 @@ export class LiveWords {
   private interim: Heard | null = null;
   /** The transcriber reports each settled part itself; a whole utterance reported on top of them is not counted twice. */
   private inParts = false;
+  /** Every segment, newest last, for `heardSince`: `clear` and `words` do not touch them. The last is still open until it settles. */
+  private readonly segments: Segment[] = [];
+
+  // Where in the call's audio the transcriber's results lie (`between`).
+  /** Results that came with a place in the audio, oldest first; a running text is replaced by the next of its stretch. */
+  private readonly placed: Placed[] = [];
+  /** Where in the call's audio the transcriber's own count of audio begins; null until it has been sent a frame. */
+  private origin: number | null = null;
+  /** Audio handed to the transcriber so far, in milliseconds: its own position in its own stream. */
+  private sentMs = 0;
+  /**
+   * A frame was not handed on (the connection took longer to open than the
+   * audio kept for it), or a result was placed in audio the transcriber has
+   * not been sent: its count and the call's no longer run together, and no
+   * result is placed by it from then on.
+   */
+  private adrift = false;
 
   constructor(
     provider: SttProvider,
@@ -79,16 +209,31 @@ export class LiveWords {
         sampleRate: 8000,
         language: 'en',
         callbacks: {
-          onInterimTranscript: (text) => {
-            this.interim = { text, at: Date.now() };
+          onInterimTranscript: (text, meta) => {
+            // A running text of a stretch already settled: an event out of its order, which changes nothing.
+            if (this.place(text, meta, false) === 'stale') return;
+            const at = Date.now();
+            // The same, for a transcriber that gives no positions: a running text that is the start of what was
+            // settled a moment ago, with nothing said since, is that stretch again and not a new one.
+            const last = this.lastSettled;
+            if (!meta && this.interim === null && last && at - last.at < REPEAT_WITHIN_MS && sameStart(last.text, text)) return;
+            const segment = meta ? this.openSegment(at) : this.stretchOf(text, at);
+            this.interim = { text, at, firstAt: segment.firstAt };
+            segment.updates.push(this.interim);
             this.options.onWords();
           },
-          onSettledSegment: (text) => {
+          onSettledSegment: (text, meta) => {
             this.inParts = true;
-            this.settle(text);
+            // The same settled text for the same stretch of audio, a second time: it was said once.
+            if (this.place(text, meta, true) === 'again') return;
+            if (!meta && this.repeated(text)) return;
+            this.settle(text, !meta);
           },
-          onFinalTranscript: (text) => {
-            if (!this.inParts) this.settle(text);
+          onFinalTranscript: (text, _confidence, meta) => {
+            if (this.inParts) return;
+            if (this.place(text, meta, true) === 'again') return;
+            if (!meta && this.repeated(text)) return;
+            this.settle(text, !meta);
           },
           onError: (error) => this.fail(error.message),
           onClose: () => {
@@ -108,10 +253,77 @@ export class LiveWords {
       .catch((error: unknown) => this.fail(error instanceof Error ? error.message : String(error)));
   }
 
-  private settle(text: string): void {
-    this.settled.push({ text, at: Date.now() });
+  /** The latest settled text, and when it came: kept through `clear`, to know a repeat of it by. */
+  private lastSettled: Heard | null = null;
+
+  /**
+   * A settled text the transcriber sends a second time, where it gives no
+   * positions to know that by: the same words as the last settled text,
+   * within a moment of it, with no running text in between. Said twice, a
+   * line has a running text of its own before it settles again.
+   */
+  private repeated(text: string): boolean {
+    const last = this.lastSettled;
+    return last !== null && this.interim === null && last.text === text && Date.now() - last.at < REPEAT_WITHIN_MS;
+  }
+
+  /**
+   * The stretch a running text is of, for a transcriber that gives no
+   * positions: the one still open, when this text carries on from its last;
+   * a new one when it does not. Two stretches can be open at once: the
+   * settled text of the first can come after the first words of the second
+   * (a simulated call: "My car won't start. I", then "need", then "need a
+   * tow." settled, then "My car won't start. I" settled). Taken as one
+   * stretch, the first turn's line was kept as "need a tow.".
+   */
+  private stretchOf(text: string, at: number): Segment {
+    const last = this.segments.at(-1);
+    if (!last || last.settled) return this.openSegment(at);
+    const before = last.updates.at(-1)?.text;
+    if (before === undefined || carriesOn(before, text)) return last;
+    return this.newSegment(at);
+  }
+
+  /** The open stretch a settled text is of, newest first, by its running text; a stretch of its own when none is. */
+  private stretchSettledBy(text: string, at: number): Segment {
+    const open = this.segments.filter((segment) => !segment.settled).slice(-3).reverse();
+    const of = open.find((segment) => {
+      const before = segment.updates.at(-1)?.text;
+      return before !== undefined && carriesOn(before, text);
+    });
+    if (of) return of;
+    // None of the open ones says these words: with one stretch open and no other sign, it is that one, as before.
+    if (open.length <= 1) return this.openSegment(at);
+    return this.newSegment(at);
+  }
+
+  private newSegment(at: number): Segment {
+    const segment: Segment = { firstAt: at, updates: [], settled: null };
+    this.segments.push(segment);
+    if (this.segments.length > SEGMENTS_KEPT) this.segments.shift();
+    return segment;
+  }
+
+  /** `unplaced`: the transcriber gave no position with it, and the stretch it settles is found by its words. */
+  private settle(text: string, unplaced = false): void {
+    const at = Date.now();
+    const segment = unplaced ? this.stretchSettledBy(text, at) : this.openSegment(at);
+    const part: Heard = { text, at, firstAt: segment.firstAt, ...(segment.updates.length === 0 ? { bare: true as const } : {}) };
+    this.settled.push(part);
     this.interim = null;
+    segment.settled = part;
+    this.lastSettled = part;
     this.options.onWords();
+  }
+
+  /** The segment being made out now: the last one, unless it has settled, when a new one begins. */
+  private openSegment(at: number): Segment {
+    const last = this.segments.at(-1);
+    if (last && !last.settled) return last;
+    const segment: Segment = { firstAt: at, updates: [], settled: null };
+    this.segments.push(segment);
+    if (this.segments.length > SEGMENTS_KEPT) this.segments.shift();
+    return segment;
   }
 
   private fail(why: string): void {
@@ -121,16 +333,128 @@ export class LiveWords {
     this.logger.warn(`Call ${this.options.label}: the live transcriber is not available (${why}); replies wait for the caller's words as before.`);
   }
 
+  /** When the transcriber last sent any words, running or settled; null before it has. */
+  get updatedAt(): number | null {
+    const last = this.segments.at(-1);
+    if (!last) return null;
+    return Math.max(last.settled?.at ?? 0, last.updates.at(-1)?.at ?? 0) || null;
+  }
+
   /** The transcriber is connected and hearing the call: what it has not made out was probably not said. */
   get listening(): boolean {
     return this.session !== null && !this.failed && !this.closed;
   }
 
-  /** One frame of the caller's audio, as Twilio sent it. */
-  write(frame: Buffer): void {
+  /**
+   * One frame of the caller's audio, as Twilio sent it. `atMs`: where it
+   * begins in the call's audio, counted by the gateway from the first frame
+   * it received. With it, the transcriber's own positions can be turned
+   * into the call's (`between`); without it, nothing is placed.
+   */
+  write(frame: Buffer, atMs?: number): void {
     if (this.closed || this.failed) return;
+    const handedOn = this.session !== null || this.early.length < EARLY_FRAMES;
+    if (!handedOn) {
+      // Not sent, and never will be: from here the transcriber's count runs behind the call's by an amount nothing reports.
+      this.adrift = true;
+      return;
+    }
+    if (atMs === undefined) this.adrift = true;
+    else if (this.origin === null) this.origin = atMs;
+    else if (Math.abs(this.origin + this.sentMs - atMs) > 1) this.adrift = true;
+    this.sentMs += frame.length / BYTES_PER_MS;
     if (this.session) this.session.write(frame);
-    else if (this.early.length < EARLY_FRAMES) this.early.push(frame);
+    else this.early.push(frame);
+  }
+
+  /** Whether the transcriber's results can be placed in the call's audio: it has been sent every frame since its first, and has placed something. */
+  get positioned(): boolean {
+    return !this.failed && !this.adrift && this.origin !== null && this.placed.length > 0;
+  }
+
+  /**
+   * Keeps where a result lies in the call's audio, when the transcriber
+   * said where. `stale`: a running text of a stretch that is already
+   * settled. `again`: a settled text already kept for the same stretch.
+   * Otherwise it is kept, or had no place to keep.
+   */
+  private place(text: string, meta: SttResultMeta | undefined, final: boolean): 'kept' | 'unplaced' | 'stale' | 'again' {
+    const startMs = meta?.startMs;
+    const endMs = meta?.endMs;
+    // The provider did not send on everything it was given: its count is short of the call's by an amount nothing can place.
+    if ((meta?.droppedMs ?? 0) > 0) this.adrift = true;
+    if (this.origin === null || this.adrift || typeof startMs !== 'number' || typeof endMs !== 'number' || !(endMs >= startMs)) return 'unplaced';
+    // Placed in audio it has not been sent: its count is not the one kept here.
+    if (endMs > this.sentMs + PLACE_SLACK_MS) {
+      this.adrift = true;
+      return 'unplaced';
+    }
+    const start = this.origin + startMs;
+    const end = this.origin + endMs;
+    // The same stretch, give or take what a count of frames is out by.
+    const same = (other: Placed) => Math.abs(other.startMs - start) <= PLACE_SAME_MS && Math.abs(other.endMs - end) <= PLACE_SAME_MS;
+    const covers = (other: Placed) => other.startMs <= start + PLACE_SAME_MS && other.endMs >= end - PLACE_SAME_MS;
+    const overlaps = (other: Placed) => other.startMs < end - PLACE_SAME_MS && other.endMs > start + PLACE_SAME_MS;
+    if (final && this.placed.some((other) => other.final && same(other) && other.text === text)) return 'again';
+    if (!final && this.placed.some((other) => other.final && covers(other))) return 'stale';
+    const words = placeWords(meta?.words, this.origin);
+    // A running text is of everything since the last settled one: it gives
+    // way to the next running text over any of its audio, and to the settled
+    // text of it.
+    for (let i = this.placed.length - 1; i >= 0; i -= 1) if (!this.placed[i]!.final && overlaps(this.placed[i]!)) this.placed.splice(i, 1);
+    this.placed.push({ text, startMs: start, endMs: end, words, ...(typeof meta?.confidence === 'number' ? { confidence: meta.confidence } : {}), final, at: Date.now() });
+    if (this.placed.length > PLACED_KEPT) this.placed.shift();
+    return 'kept';
+  }
+
+  /**
+   * What the transcriber made of the call's audio from `fromMs` to `toMs`
+   * (positions in the call's audio): the words that were said in that
+   * stretch, wherever in time their results arrived. Null when its results
+   * cannot be placed (`positioned`): the caller of this then goes by when
+   * they arrived, as before there were positions.
+   *
+   * A turn is a stretch of audio. Words said after it are another turn's,
+   * though they may be here already (the caller went on before the gateway
+   * was told their turn had ended); words said in it are its own, though
+   * they may come late. On a real call (ca8243f5) "Thank you for calling"
+   * was quoted as what the caller said on a turn it was not said on: it had
+   * arrived during that turn.
+   */
+  between(fromMs: number, toMs: number): PlacedWords | null {
+    if (!this.positioned) return null;
+    const from = fromMs - PLACE_SLACK_MS;
+    const to = toMs + PLACE_SLACK_MS;
+    const parts: Array<{ at: number; text: string }> = [];
+    let final = true;
+    let confidence: number | undefined;
+    let uncertain = false;
+    for (const result of [...this.placed].sort((a, b) => a.startMs - b.startMs)) {
+      if (result.endMs <= fromMs || result.startMs >= toMs) continue;
+      let text: string;
+      if (result.words) {
+        // Word by word: each word is where it was said. The stretch a result
+        // is about takes in the quiet around its words, and so lies across
+        // the edge of a turn far more often than its words do.
+        const inside = result.words.filter((word) => (word.startMs + word.endMs) / 2 >= fromMs && (word.startMs + word.endMs) / 2 < toMs);
+        text = inside.length === result.words.length ? result.text : inside.map((word) => word.word).join(' ');
+      } else if (result.startMs >= from && result.endMs <= to) {
+        text = result.text;
+      } else {
+        uncertain = true;
+        continue;
+      }
+      if (!text) continue;
+      parts.push({ at: result.startMs, text });
+      if (!result.final) final = false;
+      if (result.confidence !== undefined) confidence = Math.min(confidence ?? 1, result.confidence);
+    }
+    return { text: parts.map((part) => part.text).join(' ').replace(/\s+/g, ' ').trim(), final: final && parts.length > 0, ...(confidence !== undefined ? { confidence } : {}), uncertain };
+  }
+
+  /** Whether any of what `words(since)` gives is a running text, which the transcriber may still change. */
+  hasInterim(since: number): boolean {
+    return this.interim !== null && this.interim.at >= since;
   }
 
   /**
@@ -146,6 +470,86 @@ export class LiveWords {
     const parts = this.settled.map((part) => part.text);
     if (this.interim && this.interim.at >= since) parts.push(this.interim.text);
     return parts.join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * The same as `words`, held to where each stretch BEGAN and not to when
+   * its words arrived: for a transcriber that does not say where in the audio
+   * its words lie, which is all there is to go by. A settled text that
+   * arrives during a turn is that turn's only if its stretch was first heard
+   * of since the turn's speech began. One first heard of before that is the
+   * turn before's, settled late (on a simulated call "I'm at 3114 Holloway
+   * Street." arrived during a truck going past, and was quoted as what the
+   * caller had just said), or one stretch across two turns: either way its
+   * words are not this turn's to quote, and the turn is marked uncertain so
+   * that none of the live words are quoted for it.
+   *
+   * A settled text that no running text came before gives no sign of where
+   * its stretch began. It is this turn's when nothing of the turn before is
+   * still owed by the transcriber (it had that turn settled as it ended);
+   * `owed`: it had not, and such a text may be that turn's, come late. Then
+   * it too is put to no turn.
+   */
+  arrived(since: number, owed = false): ArrivedWords {
+    if (this.failed) return { text: '', final: true, uncertain: false };
+    while (this.settled.length > 0 && this.settled[0]!.at < since) this.settled.shift();
+    const parts: string[] = [];
+    let uncertain = false;
+    for (const part of this.settled) {
+      if ((part.firstAt ?? part.at) >= since && !(owed && part.bare)) parts.push(part.text);
+      else uncertain = true;
+    }
+    const running = this.interim && this.interim.at >= since ? this.interim : null;
+    if (running) {
+      if ((running.firstAt ?? running.at) >= since) parts.push(running.text);
+      else uncertain = true;
+    }
+    return { text: parts.join(' ').replace(/\s+/g, ' ').trim(), final: running === null, uncertain };
+  }
+
+  /**
+   * What the transcriber made of the caller's speech since `since` (a time
+   * in ms), each segment in its latest text, settled or not, whether or not
+   * `words` has given it out and `clear` let it go. For the line the call
+   * keeps of a turn (AI_REALTIME_TRANSCRIPT=deepgram), read when the
+   * session's own transcript of the turn comes, by which time the
+   * transcriber has usually caught up with the end of it.
+   *
+   * A segment begun before `since` is in it only if its words changed after
+   * then: the turn detector cut it in two, and the caller went on with it.
+   * On a real call (be577e89) "I am in the 91st" ended a turn and "Michael
+   * Avenue" began the next; the transcriber made them one segment, which
+   * grew to "I am I am in the 91st Michael Avenue." while the second turn was
+   * said, and is that turn's line whole. A segment that only settled after
+   * `since`, its words what they were, is the turn before's: on a simulated
+   * call "It's a Honda" settled late, as the caller gave their name, and
+   * taken for the name turn's line it lost the name.
+   *
+   * `until`: when the next turn's speech began, if it has. A segment begun
+   * then is that turn's: a turn whose transcript comes late (a noise said
+   * over a reply, transcribed after the answer that followed it) would
+   * otherwise be given the answer's words, and the answer counted twice.
+   */
+  heardSince(since: number, until = Infinity): string {
+    if (this.failed) return '';
+    const parts: string[] = [];
+    for (const segment of this.segments) {
+      const text = segment.settled?.text ?? segment.updates.at(-1)?.text;
+      if (!text || segment.firstAt >= until) continue;
+      if (segment.firstAt >= since) {
+        parts.push(text);
+        continue;
+      }
+      const before = segment.updates.filter((update) => update.at < since).at(-1)?.text ?? '';
+      if (segment.updates.some((update) => update.at >= since && update.text !== before)) parts.push(text);
+    }
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  /** Whether everything `heardSince` gives for that span is settled: no stretch in it is still a running text. */
+  settledSince(since: number, until = Infinity): boolean {
+    if (this.failed) return false;
+    return this.segments.filter((segment) => segment.firstAt >= since && segment.firstAt < until).every((segment) => segment.settled !== null);
   }
 
   /** The words so far have been used, or belong to no turn: the next turn starts from nothing. */

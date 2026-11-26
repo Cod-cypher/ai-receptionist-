@@ -86,23 +86,56 @@ import { CallEventType } from '@towai/shared';
 
 import { CallSessionService, type IntakeOperationResult } from '../../../call-session/call-session.service';
 import { checkReply } from '../../../conversation/guardrails';
-import type { IntakeSnapshot } from '../../../conversation/intake';
+import type { IntakeOperation, IntakeSnapshot } from '../../../conversation/intake';
 import { ASKED_AS_ONE, type NextActionPlan, type Topic } from '../../../conversation/next-action';
+import { initialEndpoint, shapeOf, step as stepEndpoint, type EndpointEvent, type EndpointState } from '../../realtime/kernel/endpoint';
+import {
+  initialPrediction,
+  pending as pendingPrediction,
+  saidEarly,
+  step as stepPrediction,
+  type DiscardReason,
+  type PredictionEffect,
+  type PredictionEvent,
+  type PredictionState,
+} from '../../realtime/kernel/prediction';
 import { checkReplyAgainstAction, questionsIn } from '../../../conversation/response-check';
 import { DEFAULT_FLOW_LIMITS } from '../../../conversation/types';
 import { BusinessConfigService } from '../../../modules/businesses/business-config.service';
 import { frameRms } from '../../audio/speech-gauge';
 import { CALL_JUDGE, type CallJudge } from '../../judgment/judgment.interface';
 import { OVERLAP_ACKNOWLEDGEMENT_CEILING, OVERLAP_ANSWER_FLOOR } from '../../judgment/typesafe-questions';
-import { NEEDS_REPLY, answersQuestion, classifyCallerWords, inLatinScript, readYesNo, type CallerWordsKind } from '../../realtime/caller-words';
+import {
+  NEEDS_REPLY,
+  answersQuestion,
+  classifyCallerWords,
+  answerInDispute,
+  completeAnswer,
+  fieldsInDispute,
+  hearingOf,
+  readTurn,
+  sameWords,
+  type TurnHearing,
+  inLatinScript,
+  nameAnswer,
+  readYesNo,
+  replyStillAnswers,
+  sameInformation,
+  spelledName,
+  type CallerWordsKind,
+  type NameAnswer,
+} from '../../realtime/caller-words';
 import { RealtimeFillerBank, type Filler, type FillerKind, type FillerPicker } from '../../realtime/filler-bank';
 import { CALL_JOURNAL_SINK, CallJournal, type JournalInputSource, type JournalSettings, type JournalSink } from '../../realtime/journal/call-journal';
+import { CallerAudio } from '../../realtime/journal/caller-audio';
 import {
   endpointMs,
   endpoints,
   initialFloor,
   isCallerSpeaking,
+  holdPhase,
   isCallerTalking,
+  isSounding,
   isHeld,
   isHolding,
   isOverlap,
@@ -110,6 +143,7 @@ import {
   overlapKeys,
   overlapsWaiting,
   pauses,
+  lastVoicedAt,
   speechBeganAt,
   spokeOverSilence,
   step as floorStep,
@@ -126,6 +160,8 @@ import {
   canDropUnheard,
   fillersPlayed,
   hasAudio,
+  isSayingSomething,
+  withheldResponse,
   heardOf,
   heardPortion,
   initialPlayback,
@@ -171,6 +207,8 @@ import {
   isOwed,
   isReplanning,
   isResponding,
+  askedSinceTurn,
+  callerTurns,
   isStale,
   kindOfReason,
   mayAnswer,
@@ -186,11 +224,12 @@ import {
   type RequestKind,
   type TurnRef,
 } from '../../realtime/kernel/reply';
-import { LiveWords, REALTIME_LIVE_WORDS } from '../../realtime/live-words';
+import { LiveWords, REALTIME_LIVE_WORDS, type PlacedWords } from '../../realtime/live-words';
 import { GreetingBank } from '../../realtime/greeting-bank';
 import {
   REALTIME_CONVERSATION_FACTORY,
   alreadySaidNote,
+  type CallerSpeechTiming,
   type RealtimeConversation,
   type RealtimeConversationCallbacks,
   type RealtimeConversationFactory,
@@ -203,6 +242,7 @@ import {
   SAFE_FALLBACK_LINE,
   SELF_TALK_RECOVERY_INSTRUCTIONS,
   SILENCE_CHECK_LINE,
+  NOT_CAUGHT_LINE,
   SILENCE_GOODBYE_INSTRUCTIONS,
   TURN_LIMIT_GOODBYE_INSTRUCTIONS,
   UNCONFIRMED_GOODBYE_INSTRUCTIONS,
@@ -219,12 +259,18 @@ import {
   isHesitation,
   isPresenceCheck,
   redirectNote,
+  heardNameSpeakFirstInstructions,
+  nameSpeakFirstInstructions,
   remarkInstructions,
   saveAfterInstructions,
+  saveHeardNameInstructions,
+  saveNameInstructions,
   speakFirstInstructions,
+  spellNameInstructions,
+  spelledNameInstructions,
   renderReadBack,
 } from '../../realtime/realtime-instructions';
-import { TOOL, createToolExecutor, type ToolExecutor } from '../../realtime/realtime-tools';
+import { TOOL, createToolExecutor, toIntakeOperation, type ToolExecutor } from '../../realtime/realtime-tools';
 import { addResponseUsage, addTranscriptionUsage, emptyUsage, type UsageTotals } from '../../realtime/usage';
 import type { SttProvider, SttSessionCallbacks } from '../../stt/stt-provider.interface';
 import type { MediaSocket } from './media-stream.gateway';
@@ -267,6 +313,184 @@ const WORDS_WAIT_MAX_MS = 2_000;
 export const REALTIME_SPEAK_FIRST = Symbol('REALTIME_SPEAK_FIRST');
 /** The words wait, when a module provides it; without one, AI_REALTIME_WORDS_WAIT_MS is read. */
 export const REALTIME_WORDS_WAIT_MS = Symbol('REALTIME_WORDS_WAIT_MS');
+/** Whose words the call keeps for each caller turn, when a module provides it; without one, AI_REALTIME_TRANSCRIPT is read. */
+export const REALTIME_TRANSCRIPT = Symbol('REALTIME_TRANSCRIPT');
+/** How the caller's answers are waited for and taken (`AnswerSettings`), when a module provides it; without one, the environment is read. */
+export const REALTIME_ANSWERS = Symbol('REALTIME_ANSWERS');
+
+/**
+ * How the caller's answers are waited for and taken.
+ *
+ * `patienceMs` (AI_REALTIME_PATIENCE_MS): how much longer the reply waits,
+ * after the turn detector has ended a turn that answers a question people
+ * stop and think over (`THOUGHT_OVER`), for the caller to go on. What they
+ * say in that time is read with what they said before, as one answer. On a
+ * real call (40098d72) "I am in 70", a pause of 1.3 s, "Second Street on
+ * Broadway Avenue": the turn ended at 1.2 s, and the receptionist asked for
+ * a cross street over the rest of the address. 0 waits no longer than the
+ * turn detector.
+ *
+ * `spellNames` (AI_REALTIME_SPELL_NAME=on): a name that did not come through
+ * as one is asked to be spelled (`SPELL_YOUR_NAME`). Off, it is saved as the
+ * model heard it, with nothing asked, and not said back.
+ */
+export interface AnswerSettings {
+  patienceMs: number;
+  spellNames: boolean;
+  /**
+   * The gateway's own end-of-turn detector (kernel/endpoint.ts,
+   * AI_REALTIME_ENDPOINT). `shadow`: it listens to every call and writes what
+   * it would have said beside each turn's timing; nothing a caller hears
+   * depends on it. `off`: it does not run.
+   */
+  endpoint: 'off' | 'shadow';
+  /**
+   * Predictive response generation (kernel/prediction.ts,
+   * AI_REALTIME_PREDICT). `end`: when the gateway's own detector takes the
+   * caller to have finished an answer whose follow-up question is known, the
+   * reply is asked for at once, outside the conversation, and kept back; it
+   * is said when OpenAI ends the turn, if what the caller said by then is
+   * what it was made for. `off`: every reply is asked for after the turn
+   * has ended, as before. Needs the detector (`endpoint`) and the reply
+   * that asks the next question first (AI_REALTIME_SPEAK_FIRST). `speech`:
+   * as `end`, and also while they are still speaking, as soon as the live
+   * transcriber's words have read as a whole answer for a moment
+   * (`PREDICT_STEADY_MS`): a reply ready before they have stopped.
+   */
+  predict: 'off' | 'end' | 'speech';
+  /**
+   * When a reply made ahead of time may be said (AI_REALTIME_RELEASE).
+   * `commit`: once the turn has ended and its reply has been decided, as
+   * any reply is. `guarded`: as soon as the gateway's own detector is sure
+   * the caller has finished and EARLY_QUIET_MS have passed since their last
+   * sound, or OpenAI has ended the turn, whichever is first; it is checked
+   * when the turn's reply is decided all the same, and stopped if it no
+   * longer holds.
+   */
+  release: 'commit' | 'guarded';
+}
+
+/** What became of a reply made ahead of time, for the timing of the turn it was made for. */
+/** A reply made ahead of time, as the gateway holds it. */
+interface PredictedReply {
+  generationId: number;
+  /** The caller turn it was made for. */
+  turn: number;
+  audio: Buffer[];
+  text: string;
+  responseId: string;
+  itemId: string;
+  /** Its sound is going to the caller. */
+  released: boolean;
+  /** Released ahead of the check, and not yet checked: nobody's reply so far. */
+  early: boolean;
+  /** The reply machine has it as a reply: said when its turn had ended, or adopted after an early release. */
+  adopted: boolean;
+  releasedAt: number | null;
+  /** The conversation has made all of it, or stopped making it. */
+  done: boolean;
+  /** Its end has been told to the reply machine. */
+  finished: boolean;
+  /** Said early, and its playing over before the check: what the caller heard of it. */
+  played: { heard: string } | null;
+}
+
+export interface PredictionOutcome {
+  outcome: 'released' | 'discarded';
+  /** Why it was thrown away. */
+  reason?: string;
+  /** How long before the turn's reply was wanted it had been asked for. */
+  aheadMs?: number;
+  /** How far it had got: still being made, or all of it ready. */
+  phase: string;
+  /** It was said before the turn's reply was decided (`release: 'guarded'`). */
+  early?: true;
+}
+
+/** Questions whose answer is not taken on one transcriber's word (a name, an address): no reply is made ahead of time on it. */
+const NOT_PREDICTED = /^(?:ASK_CUSTOMER_NAME|ASK_LOCATION|ASK_LOCATION_DETAIL|CONFIRM_|AWAIT_CONFIRMATION|HANDLE_SAFETY|CLARIFY_FIELD)/;
+
+/** How long the live transcriber's words must have stood unchanged, while the caller is still speaking, before a reply is made on them (`predict: 'speech'`). */
+const PREDICT_STEADY_MS = 200;
+
+/**
+ * The quiet after the caller's last sound before a reply made ahead of time
+ * is said on the gateway's own detector (`release: 'guarded'`). OpenAI puts
+ * speech that begins within about 600 ms of the last into the same turn
+ * (measured 26 Nov 2026: 200 to 500 ms merged, 600 ms did not). A reply sent
+ * after this much quiet is heard about 600 ms after their last sound (the
+ * trip to the phone is 270 to 320 ms), and they cannot answer it before they
+ * hear it: what they say to it is a turn of its own.
+ */
+const EARLY_QUIET_MS = 350;
+
+/** The item and the response a predicted reply is played as: names of the gateway's own, which the conversation never had. */
+const PREDICTION_PREFIX = 'prediction:';
+const PREDICTION_AUDIO = ':audio';
+
+/** The response a predicted reply's item is played under, or null for any other item. */
+function predictionResponse(itemId: string): string | null {
+  return itemId.startsWith(PREDICTION_PREFIX) && itemId.endsWith(PREDICTION_AUDIO) ? itemId.slice(0, -PREDICTION_AUDIO.length) : null;
+}
+
+/** What the gateway's own detector had made of the stretch of speech a turn was, when OpenAI ended it. */
+export interface EndpointSaid {
+  band: 'likely' | 'sure';
+  /** The quiet after their last sound when it got there. */
+  quietMs: number;
+  /** How long before OpenAI's end of the turn reached the gateway. */
+  beforeMs: number;
+  /** What the live transcriber's words were, for the purpose: a whole answer, or not. */
+  shape: string;
+  /** They had gone on speaking after an earlier judgment of the same stretch, this long into the quiet. */
+  wentOnAfterMs?: number;
+}
+
+/** Why a turn's reply waits for the caller to go on: a sentence broken off, a name being spelled, an answer people think over. */
+type WaitReason = 'broke off' | 'spelling' | 'thinking it over';
+
+/** Longest patience a setting may ask for: past this a caller who has finished waits in silence. */
+const PATIENCE_MAX_MS = 2_000;
+
+/** A patience from a setting: unset or unreadable is none; never negative, never past the cap. */
+export function readPatience(value: unknown): number {
+  const ms = typeof value === 'string' && value.trim() === '' ? NaN : Number(value);
+  return Number.isFinite(ms) && ms > 0 ? Math.min(Math.round(ms), PATIENCE_MAX_MS) : 0;
+}
+
+/**
+ * The questions whose answers callers stop and think over, or give in
+ * pieces: what happened, where they are, the vehicle, their name, a number.
+ * Not a yes or no, nor the year, which are said at once.
+ */
+const THOUGHT_OVER: ReadonlySet<string> = new Set([
+  'ASK_SERVICE_TYPE',
+  'ASK_LOCATION',
+  'ASK_LOCATION_DETAIL',
+  'ASK_VEHICLE',
+  'ASK_VEHICLE_DETAIL',
+  'ASK_VEHICLE_CONDITION',
+  'ASK_CUSTOMER_NAME',
+  'ASK_CALLBACK_NUMBER',
+]);
+
+/**
+ * Whose words the call keeps for a caller turn: the line in the call's
+ * transcript, the words the backend reads (the name and the year it keeps,
+ * what it notes), the words the judge reads, and the words said over the
+ * receptionist that decide whether they need a reply.
+ *
+ * openai: the realtime session's own transcription, as always. deepgram: the
+ * live transcriber's (AI_REALTIME_LIVE_WORDS), with the session's where it
+ * has none. On a real call (be577e89) the session's wrote "Schaut zu" for
+ * "South Street" and "Die Kunst" for "Yeah", and the live transcriber had
+ * both right. The reply is not affected: it already quotes the live words.
+ */
+export type TranscriptSource = 'openai' | 'deepgram';
+
+export function readTranscriptSource(value: unknown): TranscriptSource {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'deepgram' ? 'deepgram' : 'openai';
+}
 
 /** A words wait from a setting: unset or unreadable is the default; never negative, never past the cap. */
 export function readWordsWait(value: unknown): number {
@@ -282,6 +506,80 @@ const ECHO_MIN_WORDS = 4;
  * said on the turn is left out.
  */
 const LIVE_WORDS_LOOKBACK_MS = 15_000;
+/**
+ * How much of the end of the caller's speech the live transcriber may have
+ * sent nothing about, as the turn ends, for its words to be quoted at once.
+ * On the four recorded real calls, of the turns whose live words were quoted
+ * at once, the two quoted wrong were 330 and 275 ms behind (ca8243f5: "Thank
+ * you for calling" for "Yeah, how's it going?", and "Yeah. My card" for
+ * "Yeah, my car is stuck."); every turn quoted right was 174 ms behind or
+ * less. Fitted to those four calls.
+ */
+const LIVE_WORDS_BEHIND_MS = 250;
+
+/**
+ * How old the session's word of a turn's end may be, in the call's audio:
+ * the turn's last audio to the audio received when the word comes. On real
+ * calls that is the way back from the session, a third of a second. Further
+ * out than this, or ahead of the audio received, and its positions are not
+ * in the count kept here: no turn is placed by them (`turnHeard`).
+ */
+const TURN_NEWS_MAX_MS = 3_000;
+
+/**
+ * How much voice a turn must have held for it to have been someone speaking,
+ * when neither transcriber made out a word of it. Under this it is taken for
+ * a noise (a click, a cough, a door), and gets no reply. From it up, the
+ * caller said something nobody could write down, and is asked to say it
+ * again: on a real call (ada4611e) a second and a half of speech came back
+ * from one transcriber in another script and from the other as nothing, was
+ * taken for a noise, and the caller heard nothing for eight seconds.
+ */
+const UNHEARD_SPEECH_VOICED_MS = 500;
+/**
+ * How much voice a turn must have held for the sound of listening to be
+ * played early on it (`FILLER_WHEN_HELD_MS`): a word, however short. Two
+ * clicks the turn detector took for speech measured 60 ms each on a real
+ * call; "What?" measured 220.
+ */
+const LISTENED_TO_VOICED_MS = 200;
+/**
+ * A turn whose longest unbroken sound was shorter than this was a blip, or
+ * two, not a word: when the
+ * session's transcriber writes a word or two for it all the same, and the
+ * live transcriber heard nothing in that stretch of the audio, what was
+ * written is not what was said, because nothing was. On a real call
+ * (116f03e7) two sounds of 80 ms each came back as "The" and "I"; they were
+ * taken for a sentence the caller had broken off, the question they had just
+ * asked was never answered, and eight seconds later they were asked "Sorry,
+ * the I what?". A yes, a no or an "okay" is kept however short it measured:
+ * a real one clipped by the line is worth more than a noise dropped.
+ */
+const BLIP_VOICED_MS = 120;
+/**
+ * The same, for a turn said over the receptionist, where the gateway's ear is
+ * not to be trusted with the length of a sound (the reply may be in the
+ * line): by how long the session's own turn detector says the speech was.
+ * That figure has its padding in it. A click measures 844 to 940 ms, the
+ * least it gives; a single word, "Mike" or "Yep.", 1,228 and up. On a real
+ * call (0cf1736c) a click of 61 ms was written "Go away." as a reply was
+ * about to play, and the caller was told "I'm sorry you're feeling that way".
+ */
+const BLIP_SPOKEN_MS = 1_000;
+const BLIP_MAX_WORDS = 2;
+/** How many earlier turns nobody answered are quoted with the latest: what was said longer ago than that is not what a reply is to. */
+const UNANSWERED_TURNS_MAX = 4;
+
+/**
+ * The details that are not taken as heard from a turn two settled
+ * transcripts disagree on, unless both bear them out: a wrong one sends a
+ * truck to the wrong place, for the wrong vehicle, or the lead to nobody.
+ * Such a detail is saved as not clearly heard, checked with the caller once
+ * (`CLARIFY_FIELD`), and marked on the lead if it is never confirmed.
+ */
+const NOT_TAKEN_ON_ONE_READING: readonly string[] = ['customerName', 'customerPhone', 'location', 'destination', 'vehicleMake', 'vehicleModel', 'vehicleType', 'vehicleMovable', 'serviceType'];
+/** How far ahead of the audio received a position may be and still be taken: a frame or two in flight. */
+const TURN_NEWS_AHEAD_MS = 60;
 /** A reply this short, with no question in it, is an acknowledgement and nothing else ("Exit 12, got it."). */
 const BARE_ACK_MAX_WORDS = 6;
 /** Caller lines that may carry an answer: the kinds whose reply is told to save with a short ack. */
@@ -318,7 +616,10 @@ function withoutState(result: { callId: string; output: unknown }): { callId: st
  * (`unask` in intake.ts); it used to be given up for good, and the lead said
  * it had been given.
  */
-const COUNTED_ASK = /^(?:ASK_|CONFIRM_CALLBACK_NUMBER$|HANDLE_SAFETY$)/;
+const COUNTED_ASK = /^(?:ASK_|CONFIRM_CALLBACK_NUMBER$|HANDLE_SAFETY$|CLARIFY_FIELD$)/;
+
+/** Among them, the plain questions: asked up to `MAX_ASKS` times and then left, with no count of their own besides. */
+const PLAIN_ASK = /^ASK_(?!LOCATION_DETAIL$)/;
 
 /** Plans that put a question to the caller, whose answer starts the next turn. */
 const PUTS_A_QUESTION = /^(?:ASK_|CLARIFY_FIELD$|CONFIRM_CALLBACK_NUMBER$)/;
@@ -358,6 +659,12 @@ const comparable =(text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/g
 
 /** An error as one line for the log. */
 const describe = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** Whether the judge's reading of a caller line says what help they need, or names kinds of help it could be. */
+function saysWhatIsNeeded(op: Awaited<ReturnType<CallSessionService['judgeCallerLine']>>): boolean {
+  const service = op?.kind === 'judgment' ? op.judgments.service : undefined;
+  return service !== undefined && (service.service !== 'unclear' || service.alternatives.length > 0);
+}
 
 /** What reached a call, in words, for the log when handling it failed. */
 const ENTERED: Record<JournalInputSource, (name: string) => string> = {
@@ -464,6 +771,10 @@ export interface TurnTiming {
   fillers: number;
   /** When the recorded ack for a silent save was played. */
   ackAt?: number;
+  /** What the gateway's own end-of-turn detector had said of the turn before OpenAI ended it, when it had said anything. */
+  endpoint?: EndpointSaid;
+  /** What became of a reply made ahead of time for the turn, when one was. */
+  prediction?: PredictionOutcome;
 }
 
 /** A turn's timing as it is recorded: every figure in milliseconds. */
@@ -494,6 +805,8 @@ export function turnTimingPayload(timing: TurnTiming): Record<string, unknown> {
         : {}),
     sinceLastSound: timing.lastSoundAt !== null,
     fillers: timing.fillers,
+    ...(timing.endpoint ? { endpoint: timing.endpoint } : {}),
+    ...(timing.prediction ? { prediction: timing.prediction } : {}),
   };
 }
 
@@ -612,6 +925,20 @@ function journalledConversation(journal: CallJournal, inner: RealtimeConversatio
       journal.output('model', 'close', {});
       inner.close();
     },
+    // Only a conversation that can make a reply ahead of time is asked to.
+    ...(inner.predict && inner.cancelPrediction
+      ? {
+          predict: (request) => {
+            const tag = inner.predict!(request);
+            journal.output('model', 'predict', { tag, request });
+            return tag;
+          },
+          cancelPrediction: (tag) => {
+            journal.output('model', 'cancelPrediction', { tag });
+            inner.cancelPrediction!(tag);
+          },
+        }
+      : {}),
   };
 }
 
@@ -689,19 +1016,25 @@ class RealtimeCallSession {
    * reply after a bare ack. `tripped`: the rule a reply broke. `judging`: the
    * plan and state a judgment gave. `done`: the response that has just finished.
    * `spokeFirst`: the words answered by the reply that asked the next question
-   * first, and what that reply said once it is done.
+   * first, what that reply said once it is done, and the name it said back
+   * when they were the caller's name.
    */
   asking: { reply: TurnReply; words: CallerJustSaid | undefined } | null = null;
   held: TurnReply | null = null;
-  broken: { reply: TurnReply; words: CallerJustSaid } | null = null;
+  /**
+   * The turn whose reply waits for the caller to go on (`more.wait`), with
+   * the latest words of it (the session's transcript replaces the live
+   * words when it comes), and why it waits.
+   */
+  broken: { reply: TurnReply; words: CallerJustSaid; why: WaitReason } | null = null;
   starting: TurnOptions | null = null;
   redirecting: { asked: Topic; heard: string; plan: NextActionPlan } | null = null;
-  rewording: { pinned: { state: IntakeSnapshot; options: ActionNoteOptions; turn: number }; text: string; kind: CallerWordsKind; needsReply: boolean } | null = null;
+  rewording: { pinned: { state: IntakeSnapshot; options: ActionNoteOptions; turn: number }; text: string; kind: CallerWordsKind; other?: string; needsReply: boolean } | null = null;
   acking: ReplyDetail | null = null;
   tripped: { violations: string[]; detail: string; suppressed: string; heard: string; heardMs: number } | null = null;
   judging: { plan: NextActionPlan | null; state: IntakeSnapshot | undefined } | null = null;
   done: RealtimeResponseSummary | null = null;
-  spokeFirst: { words: CallerJustSaid; said: string } | null = null;
+  spokeFirst: { words: CallerJustSaid; said: string; name?: string; nameAsHeard?: true } | null = null;
   /** The tools of a reply have been run: what goes back with their results, worked out and sent when the reply machine says. */
   resultsDue: ((closing: boolean, callerSpokeMeanwhile: boolean) => void) | null = null;
   resultsSubmit: ((kind: RequestKind | null, tag: string | null) => void) | null = null;
@@ -722,8 +1055,70 @@ class RealtimeCallSession {
    * own transcript comes about half a second later.
    */
   readonly liveText = new Map<string, string>();
+  /**
+   * What is known of the live words kept for a turn, by its audio item:
+   * settled or a running text, how sure the transcriber said it was, and how
+   * they were put to the turn (by where they lie in the call's audio, or by
+   * when they arrived).
+   */
+  readonly liveHeard = new Map<string, { final: boolean; confidence?: number; placedBy: 'audio' | 'arrival'; uncertain?: true }>();
+  /** Turns for which live words arrived that could not be put to a turn (no positions, and a stretch begun before the turn): none is quoted for them. */
+  readonly liveUnplaced = new Set<string>();
   /** From when the live transcriber's words belong to the caller's latest turn. */
   liveSince = 0;
+
+  // Where things lie in the call's audio. One count, the gateway's own: the
+  // caller audio received, in milliseconds from the first frame. The model's
+  // session and the live transcriber each count the audio THEY were sent,
+  // from where their own stream begins; neither count is ever set against
+  // the other. Each is turned into this one first, by where its stream began
+  // in it, and only while that is known to hold.
+  /** Caller audio received so far, in milliseconds: where in the call's audio the next frame begins. */
+  callerAudioMs = 0;
+  /** Where in the call's audio the first frame given to the model's session began; null until one is. */
+  modelAudioFrom: number | null = null;
+  /** The session placed speech where the call cannot have had it: no turn is placed by its positions from then on. */
+  modelAudioAdrift = false;
+  /** The stretch of speech the session's turn detector last reported, in the call's audio, until the turn it becomes is committed. */
+  heardSpan: { fromMs: number; toMs: number; spokenMs?: number; itemId?: string } | null = null;
+  /** The stretch of the call's audio each caller turn holds, by its audio item. A turn with none is placed by arrival, as before. */
+  readonly turnSpans = new Map<string, { fromMs: number; toMs: number }>();
+  /** Where the latest caller turn's audio ended: the next turn's begins no earlier. */
+  turnEndedAtMs = 0;
+  /**
+   * The session's own transcript of each caller turn, as it came (less what
+   * is in another script), whichever transcriber's words the call keeps for
+   * the line: with AI_REALTIME_TRANSCRIPT=deepgram the line kept is the live
+   * transcriber's, and this is the only place the other reading is.
+   */
+  readonly sessionText = new Map<string, string | null>();
+  /** When each caller turn was committed, by its audio item. */
+  readonly turnCommittedAt = new Map<string, number>();
+  /** The same, for each caller turn by its audio item: where the line the call keeps of it begins (AI_REALTIME_TRANSCRIPT=deepgram). */
+  readonly turnSince = new Map<string, number>();
+  // Which reply was made knowing what. A response is made from everything in
+  // the conversation when it starts: every caller turn committed by then,
+  // whichever turn it was asked for.
+  /** The caller turn each audio item was committed as. */
+  readonly turnOfItem = new Map<string, number>();
+  /** How many caller turns had been committed when each response started. */
+  readonly responseBeganAfter = new Map<string, number>();
+  /** The most caller turns any reply the caller has heard some of was made knowing. */
+  heardReplyKnew = 0;
+  /** How much voice each caller turn held, by its audio item, as the gateway's own ear measured it. */
+  readonly turnVoiced = new Map<string, number>();
+  /** The longest unbroken stretch of voice each caller turn held, by its audio item: what tells a word from a click or two (`isBlip`). */
+  readonly turnLongest = new Map<string, number>();
+  /** How long the session's turn detector says each caller turn's speech was, padding and all, by its audio item. */
+  readonly turnSpoken = new Map<string, number>();
+  /** What the model saved on each caller turn it saved anything on. */
+  readonly savedOn = new Map<number, Record<string, unknown>>();
+  /** Details kept as not clearly heard because two transcripts of their turn disagree, as `turn:field`: none is held back twice. */
+  readonly heldBack = new Set<string>();
+  /** The turn whose reply is waiting for settled words, its only words being a running text that reads as a whole answer, and since when. */
+  settling: { key: string; since: number } | null = null;
+  /** Live words found behind the caller as their turn ended, and the turn's audio item: not taken while they come again unchanged. */
+  behindWords: { key: string; text: string } | null = null;
   /** The audio item of the caller's latest turn: the line whose words the reply to it may still be waiting on. */
   turnKey: string | null = null;
   /**
@@ -731,9 +1126,68 @@ class RealtimeCallSession {
    * the audio item of the turn that finishes it: that turn is quoted whole.
    */
   carried: { key: string; text: string } | null = null;
+  /**
+   * For a caller turn, by its audio item: the turns before it that no reply
+   * had been asked for when it began, oldest first. Their words are quoted
+   * with its own (`wordsOf`): the reply to a turn answers everything said
+   * that nothing has been asked for yet, not the last piece of it. On a real
+   * call (116f03e7) "Ah, where am I? In a bad place?" was followed by a
+   * click the turn detector made a turn of; the reply was for the click, and
+   * the question was never answered.
+   */
+  readonly unansweredBefore = new Map<string, string[]>();
+  /** Caller turns let pass with no reply, by audio item: a sound of thinking, a noise. Nothing in them is waiting for an answer. */
+  readonly passed = new Set<string>();
+  /** The gateway's own end-of-turn detector, listening (`AnswerSettings.endpoint`). */
+  endpoint: EndpointState = initialEndpoint();
+  /** The furthest it has got with the stretch of speech now open, and when; null when it has said nothing of it. */
+  endpointSaid: { band: 'likely' | 'sure'; at: number; quietMs: number; shape: string } | null = null;
+  /** They went on after it had judged the open stretch over: how long into the quiet. */
+  endpointWentOn: number | null = null;
+  /** What it had said of the turn OpenAI has just ended, until that turn's timing is begun. */
+  endpointOfTurn: EndpointSaid | null = null;
+  /** Replies made ahead of time (`AnswerSettings.predict`): which is live, and how far it has got. */
+  prediction: PredictionState = initialPrediction();
+  /** What each one has made so far, by the conversation's tag for it: kept back until it is released. */
+  readonly predicted = new Map<string, PredictedReply>();
+  /** What the caller heard of replies said early and stopped before their turn had ended: the receptionist's words, put in the conversation once that turn is in it. */
+  readonly heardEarly: string[] = [];
+  /** The reply a prediction would stand in for, while it is being checked: what the reply machine asked for, and with what. */
+  releasing: { tag: string; instructions: string; detail: ReplyDetail } | null = null;
+  /** Where in the caller's audio the detector's words last changed: a reply is made on words that have stood a moment (`PREDICT_STEADY_MS`). */
+  endpointWordsAtMs = 0;
+  /** What became of the prediction made for a turn, until that turn's timing can take it. */
+  predictionOutcome: (PredictionOutcome & { turn: number }) | null = null;
+  /**
+   * The model's callbacks as the call takes them in, journal and all, for a reply the gateway plays itself (a
+   * prediction released): its start, its words, its sound and its end go in by the same door as any reply's, so
+   * the journal has them under the same names and everything that reads a journal reads a predicted reply too.
+   */
+  modelHandlers: RealtimeConversationCallbacks | null = null;
+  /** Words said over the receptionist, and what a second transcriber made of the same turns where the two disagree: quoted with them in the note of the reply that answers them. */
+  overlapSecond: { said: string; other: string } | null = null;
+  /**
+   * The questions counted as asked on each caller turn: every plan the
+   * backend issued on it whose asks are counted (`COUNTED_ASK`). A turn can
+   * have two, the one its state was read under and the one a save on it led
+   * to, and the caller hears the question of one at most
+   * (`takeBackUnputQuestion`).
+   */
+  readonly plansOn = new Map<number, Array<{ action: string; topic?: Topic }>>();
+  /** Caller turns whose reply only asked them to finish a sentence they had broken off: that is not the plan's question, put. */
+  readonly finishAsked = new Set<number>();
+  /**
+   * The caller has been asked to spell their name (`SPELL_YOUR_NAME`). Once
+   * a call: a second name that does not come through is the model's to save
+   * as it heard it, and a spelling is given a moment to go on, since callers
+   * stop between letters and the turn detector ends the turn there.
+   */
+  spellAsked = false;
 
   /** The recorded ack played for a reply that saves in silence, and which reply, so its results' note says it was said. */
   savedAck: { responseId: string; text: string } | null = null;
+  /** The latest response to have begun a tool call: while it is under way, what it saves would be lost if it were cancelled. */
+  toolCallIn: string | null = null;
   /** This call's rotation through the filler lines, so two calls do not both open with "Mm-hm.". */
   fillers: FillerPicker | null = null;
   /** Caller turn end to first reply audio, per turn. */
@@ -790,6 +1244,14 @@ class RealtimeCallSession {
 
   /** Everything this call received and did, in order, when journals are kept; null when they are not. */
   journal: CallJournal | null = null;
+  /** The caller's side of the call as sound, when the sink keeps it (CALL_JOURNAL_AUDIO=on); null when it does not. Handed over with the journal. */
+  callerAudio: CallerAudio | null = null;
+  /**
+   * What was sent to the caller, as sound: every frame sent to Twilio, in the order sent, kept as the caller's is
+   * and handed over with it. The journal's `twilio media` outputs say when each was sent, and its `clear`s which
+   * were dropped unplayed: the two together are what the caller heard, and when (receptionist-audio.ts).
+   */
+  sentAudio: CallerAudio | null = null;
   /** The journal has gone to the sink. What happens after that (a late result, a timer) is still written in it. */
   journalHandedOver = false;
 
@@ -814,6 +1276,10 @@ export class RealtimeVoiceGateway {
    * longer on a real call (61fb40a9: voice at 1.7 s, the question at 2.5 s).
    */
   private readonly speakFirst: boolean;
+  /** Whose words the call keeps for each caller turn (AI_REALTIME_TRANSCRIPT); deepgram only takes effect with a live transcriber. */
+  private readonly transcript: TranscriptSource;
+  /** How the caller's answers are waited for and taken (AI_REALTIME_PATIENCE_MS, AI_REALTIME_SPELL_NAME). */
+  private readonly answers: AnswerSettings;
   /** The collaborators as they were given: what a call with no journal talks to. */
   private readonly services: Collaborators;
 
@@ -854,9 +1320,21 @@ export class RealtimeVoiceGateway {
      * Without one no journal is kept, and a call costs what it did before.
      */
     @Optional() @Inject(CALL_JOURNAL_SINK) private readonly journalSink?: JournalSink | null,
+    /** Whose words the call keeps for each caller turn. Not given: AI_REALTIME_TRANSCRIPT. */
+    @Optional() @Inject(REALTIME_TRANSCRIPT) transcript?: TranscriptSource,
+    /** How the caller's answers are waited for and taken. Not given: AI_REALTIME_PATIENCE_MS and AI_REALTIME_SPELL_NAME. */
+    @Optional() @Inject(REALTIME_ANSWERS) answers?: Partial<AnswerSettings>,
   ) {
     this.wordsWaitMs = readWordsWait(wordsWaitMs ?? process.env.AI_REALTIME_WORDS_WAIT_MS);
     this.speakFirst = speakFirst ?? process.env.AI_REALTIME_SPEAK_FIRST === 'on';
+    this.transcript = readTranscriptSource(transcript ?? process.env.AI_REALTIME_TRANSCRIPT);
+    this.answers = {
+      patienceMs: readPatience(answers?.patienceMs ?? process.env.AI_REALTIME_PATIENCE_MS),
+      spellNames: answers?.spellNames ?? process.env.AI_REALTIME_SPELL_NAME === 'on',
+      endpoint: answers?.endpoint ?? (process.env.AI_REALTIME_ENDPOINT === 'off' ? 'off' : 'shadow'),
+      predict: answers?.predict ?? (process.env.AI_REALTIME_PREDICT === 'end' ? 'end' : process.env.AI_REALTIME_PREDICT === 'speech' ? 'speech' : 'off'),
+      release: answers?.release ?? (process.env.AI_REALTIME_RELEASE === 'guarded' ? 'guarded' : 'commit'),
+    };
     this.services = {
       callSession: this.callSession,
       businessConfig: this.businessConfig,
@@ -871,6 +1349,13 @@ export class RealtimeVoiceGateway {
     this.server = new WebSocketServer({ server: httpServer, path: REALTIME_STREAM_PATH, maxPayload: STREAM_MAX_PAYLOAD_BYTES });
     this.server.on('connection', (socket, request) => this.handleConnection(socket, request));
     this.logger.log(`Realtime voice gateway listening on ${REALTIME_STREAM_PATH}${this.gate ? '' : ' (no stream gate: streams are not checked)'}`);
+    if (this.transcript === 'deepgram') {
+      this.logger.log(
+        this.liveWordsProvider
+          ? "The call's transcript, the backend and the judge read the live transcriber's words (AI_REALTIME_TRANSCRIPT=deepgram)."
+          : "AI_REALTIME_TRANSCRIPT=deepgram needs AI_REALTIME_LIVE_WORDS=deepgram; the session's own transcript is read, as before.",
+      );
+    }
   }
 
   handleConnection(socket: MediaSocket, _request?: IncomingMessage): void {
@@ -881,6 +1366,10 @@ export class RealtimeVoiceGateway {
       // Read when asked, not kept: a replay puts its own clock in place of `Date`.
       const journal = new CallJournal(this.journalSettings(), () => Date.now());
       session.journal = journal;
+      if (this.journalSink.keepsAudio) {
+        session.callerAudio = new CallerAudio();
+        session.sentAudio = new CallerAudio();
+      }
       session.services = journalled(journal, this.services);
       if (session.fillers) session.fillers = journalledFillers(journal, session.fillers);
     }
@@ -915,6 +1404,10 @@ export class RealtimeVoiceGateway {
       gate: Boolean(this.gate),
       greetings: Boolean(this.greetings),
       judge: Boolean(this.judge),
+      // Only when set: a journal of a call on the session's transcript is written as it always was.
+      ...(this.transcript === 'deepgram' ? { transcript: 'deepgram' as const } : {}),
+      ...(this.answers.patienceMs > 0 ? { patienceMs: this.answers.patienceMs } : {}),
+      ...(this.answers.spellNames ? { spellNames: true as const } : {}),
     };
   }
 
@@ -1007,11 +1500,17 @@ export class RealtimeVoiceGateway {
     const enter = (name: string, data: unknown, work: () => void) => this.enter(session, 'model', name, data, work);
     // Audio and running text come many times a second: what is written of them is only put together when a journal is kept.
     const kept = session.journal !== null;
+    // What the provider said beside what the call uses (`meta`) is written
+    // with the entry. Where it places the speech in the audio it was sent is
+    // handed on, for putting the live transcriber's words to the right turn
+    // (`turnHeard`); how a transcription ended goes no further. An entry
+    // with none reads as it always did.
+    const withMeta = (data: Record<string, unknown>, meta: object | undefined) => (meta && Object.keys(meta).length > 0 ? { ...data, meta } : data);
     return {
-      onSpeechStarted: () => enter('onSpeechStarted', undefined, () => to.onSpeechStarted()),
-      onSpeechStopped: (durationMs) => enter('onSpeechStopped', { durationMs }, () => to.onSpeechStopped?.(durationMs)),
+      onSpeechStarted: (heard) => enter('onSpeechStarted', heard ? withMeta({}, heard) : undefined, () => to.onSpeechStarted()),
+      onSpeechStopped: (durationMs, heard) => enter('onSpeechStopped', withMeta({ durationMs }, heard), () => to.onSpeechStopped?.(durationMs, heard)),
       onCallerTurn: (itemId) => enter('onCallerTurn', { itemId }, () => to.onCallerTurn(itemId)),
-      onCallerTranscript: (itemId, text) => enter('onCallerTranscript', { itemId, text }, () => to.onCallerTranscript(itemId, text)),
+      onCallerTranscript: (itemId, text, meta) => enter('onCallerTranscript', withMeta({ itemId, text }, meta), () => to.onCallerTranscript(itemId, text)),
       onResponseStarted: (responseId, requested, reason, tag) =>
         enter('onResponseStarted', { responseId, requested, reason, tag }, () => to.onResponseStarted(responseId, requested, reason, tag)),
       onToolCallStarted: (responseId, name) => enter('onToolCallStarted', { responseId, name }, () => to.onToolCallStarted?.(responseId, name)),
@@ -1020,6 +1519,9 @@ export class RealtimeVoiceGateway {
       onSpokenText: (itemId, text) => enter('onSpokenText', kept ? { itemId, text } : undefined, () => to.onSpokenText(itemId, text)),
       onResponseDone: (response) => enter('onResponseDone', { response }, () => to.onResponseDone(response)),
       onUsage: (reported) => enter('onUsage', { kind: reported.kind, usage: reported.usage }, () => to.onUsage?.(reported)),
+      onPredictionAudio: (tag, chunk) => enter('onPredictionAudio', kept ? { tag, bytes: chunk.length } : undefined, () => to.onPredictionAudio?.(tag, chunk)),
+      onPredictionText: (tag, text) => enter('onPredictionText', kept ? { tag, text } : undefined, () => to.onPredictionText?.(tag, text)),
+      onPredictionDone: (tag, status) => enter('onPredictionDone', { tag, status }, () => to.onPredictionDone?.(tag, status)),
       onError: (error) => enter('onError', { message: describe(error) }, () => to.onError(error)),
       onClose: () => enter('onClose', undefined, () => to.onClose?.()),
     };
@@ -1036,12 +1538,20 @@ export class RealtimeVoiceGateway {
       name: provider.name,
       open: (options) => {
         const to = options.callbacks;
+        // As for the model's: the transcriber's own account of a result (how
+        // sure, which stretch of the audio it was sent, settled or not, word
+        // by word) is written with the entry, and handed to `LiveWords`, which
+        // places its words in the call's audio by it. On a real call
+        // (4dbce454) the wrong "So it's not static." came with a confidence of
+        // 0.68 and the right "It's not starting." with 0.99, and neither
+        // figure was kept anywhere.
+        const withMeta = (data: Record<string, unknown>, meta: object | undefined) => (meta && Object.keys(meta).length > 0 ? { ...data, meta } : data);
         const callbacks: SttSessionCallbacks = {
-          onSpeechStarted: () => enter('onSpeechStarted', undefined, () => to.onSpeechStarted?.()),
-          onInterimTranscript: (text) => enter('onInterimTranscript', { text }, () => to.onInterimTranscript?.(text)),
-          onSettledSegment: (text) => enter('onSettledSegment', { text }, () => to.onSettledSegment?.(text)),
-          onFinalTranscript: (text, confidence) => enter('onFinalTranscript', { text, confidence }, () => to.onFinalTranscript(text, confidence)),
-          onUtteranceEnd: () => enter('onUtteranceEnd', undefined, () => to.onUtteranceEnd?.()),
+          onSpeechStarted: (meta) => enter('onSpeechStarted', meta ? withMeta({}, meta) : undefined, () => to.onSpeechStarted?.()),
+          onInterimTranscript: (text, meta) => enter('onInterimTranscript', withMeta({ text }, meta), () => to.onInterimTranscript?.(text, meta)),
+          onSettledSegment: (text, meta) => enter('onSettledSegment', withMeta({ text }, meta), () => to.onSettledSegment?.(text, meta)),
+          onFinalTranscript: (text, confidence, meta) => enter('onFinalTranscript', withMeta({ text, confidence }, meta), () => to.onFinalTranscript(text, confidence, meta)),
+          onUtteranceEnd: (meta) => enter('onUtteranceEnd', meta ? withMeta({}, meta) : undefined, () => to.onUtteranceEnd?.()),
           onError: (error) => enter('onError', { message: describe(error) }, () => to.onError(error)),
           onClose: () => enter('onClose', undefined, () => to.onClose?.()),
         };
@@ -1086,8 +1596,16 @@ export class RealtimeVoiceGateway {
           // Measured once, here. The journal keeps the level and the length, never the audio.
           const rms = this.loudness(frame);
           session.journal?.input('twilio', 'media', { bytes: frame.length, rms });
+          // The audio itself only where it was asked for, and frame for frame
+          // with the journal's entries: those say where in it any moment is.
+          session.callerAudio?.push(frame);
+          // Where this frame lies in the call's audio, and where each listener's own count of it begins.
+          const atMs = session.callerAudioMs;
+          session.callerAudioMs += frame.length / BYTES_PER_MS;
+          if (session.conversation && session.modelAudioFrom === null) session.modelAudioFrom = atMs;
           session.conversation?.appendAudio(frame);
-          session.liveWords?.write(frame);
+          session.liveWords?.write(frame, atMs);
+          if (this.answers.endpoint !== 'off') this.hearEndpoint(session, atMs, rms, frame.length / BYTES_PER_MS);
           // The floor hears every frame: the line's noise, the caller's own
           // level, their last sound and, while a hold is on, whether this is
           // an interruption yet. 50 times a second: the event is built whole
@@ -1184,28 +1702,64 @@ export class RealtimeVoiceGateway {
     if (typeof maxSilences === 'number' && maxSilences > 0) session.maxSilences = maxSilences;
     // The tools act on this call and no other, and confirmations are checked
     // against the caller turns counted here; nothing the model says changes that.
-    session.execute = createToolExecutor({
+    const execute = createToolExecutor({
       callSession: session.services.callSession,
       businessId: session.businessId,
       callId: session.callId,
       callerTurn: () => session.callerTurn,
       callerSaid: () => this.turnWords(session)?.text,
+      callerSaidOther: () => this.turnWords(session)?.other,
+      // A save made on a turn two transcripts disagree on is held to that (`heldToTheHearing`).
+      disputed: (slots) => this.disputeOf(session, slots),
     });
+    session.execute = (name, rawArguments) => {
+      // What was saved on this turn: its question has had an answer (`takeBackDisputedAsk`), and a
+      // second transcript that comes after the save is still held against it (`holdBackSaved`).
+      const op = name === TOOL.UPDATE ? toIntakeOperation(name, rawArguments) : null;
+      if (op?.kind === 'update') session.savedOn.set(session.callerTurn, { ...(session.savedOn.get(session.callerTurn) ?? {}), ...op.slots });
+      return execute(name, rawArguments);
+    };
 
     const conversation = this.createConversation({
       label: session.callId,
       instructions: session.instructions,
       // No vocabulary prompt for the transcriber: on the first real call it
       // turned line noise into "Hello, this is Liberty Towing", twice.
-      callbacks: this.fromModel(session, {
+      callbacks: (session.modelHandlers = this.fromModel(session, {
+        onPredictionAudio: (tag, chunk) => this.predictionAudio(session, tag, chunk),
+        onPredictionText: (tag, text) => this.predictionText(session, tag, text),
+        onPredictionDone: (tag, status) => {
+          const made = session.predicted.get(tag);
+          if (made) made.done = true;
+          this.toPrediction(session, { type: 'done', tag, status });
+        },
         // Fires on every speech onset: a hold begins if a reply is playing or being generated.
-        onSpeechStarted: () => this.toFloor(session, { type: 'speech.started', playing: isPlaying(session.playback), responding: isResponding(session.reply) }),
+        // `listeningOnly`: all that is playing is a sound of listening, which their speech is no interruption of.
+        // With the "Mm-hm." played as soon as a turn is held for its words, a caller who went on with their sentence
+        // as it began was taken to have spoken over a reply: their words were put aside until it had finished, and
+        // answered late (a simulated call: "It's a", "Mm-hm.", "2019."). Their turn is an ordinary one.
+        onSpeechStarted: () => {
+          const playing = isPlaying(session.playback);
+          this.toFloor(session, {
+            type: 'speech.started',
+            playing,
+            responding: isResponding(session.reply),
+            ...(playing && !isSayingSomething(session.playback) ? { listeningOnly: true } : {}),
+          });
+        },
         // OpenAI's own verdict on how long the caller spoke, which ends a hold still judging.
-        onSpeechStopped: (durationMs) => this.toFloor(session, { type: 'speech.stopped', durationMs }),
+        onSpeechStopped: (durationMs, heard) => {
+          this.turnHeard(session, heard);
+          // A reply under way that has begun a tool call is saving: given up, what it saves would be lost.
+          const current = currentResponse(session.reply);
+          const saving = isResponding(session.reply) && current !== null && session.toolCallIn === current;
+          this.toFloor(session, { type: 'speech.stopped', durationMs, ...(saving ? { saving } : {}) });
+        },
         onCallerTurn: (itemId) => this.callerTurn(session, itemId),
         onCallerTranscript: (itemId, text) => this.callerTranscript(session, itemId, text),
         onResponseStarted: (responseId, requested, reason, tag) => {
           session.responseReasons.set(responseId, reason ?? (requested ? 'requested' : 'not requested'));
+          session.responseBeganAfter.set(responseId, session.callerTurn);
           const timed = tag === undefined ? undefined : session.timing?.replies.find((reply) => reply.tag === tag);
           if (timed) timed.responseId = responseId;
           if (requested && session.awaitingGreeting) {
@@ -1245,7 +1799,7 @@ export class RealtimeVoiceGateway {
           if (!session.closed && !isEnding(session.reply)) this.fail(session, 'OpenAI realtime session closed mid-call');
           else if (!session.closed) this.hangUp(session);
         },
-      }),
+      })),
     });
     session.conversation = session.journal ? journalledConversation(session.journal, conversation) : conversation;
 
@@ -1305,6 +1859,12 @@ export class RealtimeVoiceGateway {
       ...(oneOff ? { instructions: oneOff } : {}),
       ...detail,
     });
+    // A reply is being asked for now: one kept back from before the caller's latest turn is no longer the one to say.
+    this.dropWithheld(session);
+    // Nor is one made ahead of time, if it has not been released by now: this is the reply the turn gets.
+    if (pendingPrediction(session.prediction)) this.toPrediction(session, { type: 'invalidate', reason: 'not the reply this turn gets' });
+    // One being said early is stopped where they have heard it to: two replies are never said at once.
+    if (saidEarly(session.prediction)) this.toPrediction(session, { type: 'retract', reason: 'not the reply this turn gets' });
     session.conversation?.requestResponse(this.tagged(session, tag, request));
   }
 
@@ -1470,19 +2030,41 @@ export class RealtimeVoiceGateway {
         return;
 
       case 'more.wait': {
-        // The caller broke off mid-sentence. No filler covers the wait: the
-        // pause is theirs, and a sound from the receptionist would land on
-        // the rest of their sentence.
+        // The caller broke off mid-sentence, is spelling their name, or has
+        // answered a question people think over. No filler covers the wait:
+        // the pause is theirs, and a sound from the receptionist would land
+        // on the rest of what they say.
         const asking = session.asking;
         if (!asking?.words) return;
         const { reply, words } = asking;
-        this.logger.log(`Call ${session.callId}: the caller broke off at "${words.text}"; giving them ${UNFINISHED_WAIT_MS}ms to go on`);
-        this.logEvent(session, CallEventType.OVERLAP_DECIDED, { said: words.text, by: 'word lists', decision: 'wait', why: 'broke off mid-sentence: given a moment to go on', unfinished: true, waitMs: UNFINISHED_WAIT_MS });
-        session.broken = { reply, words };
+        const wait = this.waitForMore(session, reply.state, words) ?? { ms: UNFINISHED_WAIT_MS, why: 'broke off' as const };
+        if (wait.why === 'broke off') {
+          this.logger.log(`Call ${session.callId}: the caller broke off at "${words.text}"; giving them ${wait.ms}ms to go on`);
+          this.logEvent(session, CallEventType.OVERLAP_DECIDED, { said: words.text, by: 'word lists', decision: 'wait', why: 'broke off mid-sentence: given a moment to go on', unfinished: true, waitMs: wait.ms });
+        } else {
+          this.logger.log(`Call ${session.callId}: the caller said "${words.text}" (${wait.why}); giving them ${wait.ms}ms to go on`);
+          this.logEvent(session, CallEventType.OVERLAP_DECIDED, {
+            said: words.text,
+            by: 'word lists',
+            decision: 'wait',
+            why: wait.why === 'spelling' ? 'spelling their name: given a moment to go on' : 'an answer people stop and think over: given a moment to go on',
+            ...(wait.why === 'spelling' ? { spelling: true } : { patience: true }),
+            waitMs: wait.ms,
+          });
+        }
+        session.broken = { reply, words, why: wait.why };
         return;
       }
 
       case 'no.reply': {
+        if (effect.why === 'unintelligible') {
+          this.notCaught(session);
+          return;
+        }
+        // The turn gets no reply of its own: a reply kept back for it is still the one to say.
+        this.releaseWithheld(session);
+        // And nothing in it waits for an answer: the turn after it does not quote it (`unansweredBefore`).
+        if (session.turnKey !== null) session.passed.add(session.turnKey);
         if (effect.why === 'thinking') {
           const said = session.asking?.words?.text ?? '';
           this.logger.log(`Call ${session.callId}: the caller said "${said}", still thinking; no reply`);
@@ -1572,7 +2154,7 @@ export class RealtimeVoiceGateway {
 
       case 'plan.adopt':
         // The reply under way runs on under the fresh plan's checks.
-        if (session.judging?.plan) session.activePlan = session.judging.plan;
+        if (session.judging?.plan) this.adoptPlan(session, session.judging.plan, session.callerTurn);
         return;
     }
   }
@@ -1585,7 +2167,9 @@ export class RealtimeVoiceGateway {
     }
     if (name === 'unfinished') {
       const line = waitingForMore(session.reply) ? session.broken : null;
-      const busy = isCallerSpeaking(session.floor) || isHolding(session.floor);
+      // Also while the line is loud with them and OpenAI has not said so yet: its word comes some 400 ms after
+      // they begin, and a wait that runs out in that time used to end with a reply over what they went on to say.
+      const busy = isCallerSpeaking(session.floor) || isHolding(session.floor) || isSounding(session.floor);
       this.toReplyAbout(session, line?.reply ?? null, line?.words, { type: 'timer.fired', name, busy, ask: this.askFacts(session, line?.reply ?? null, line?.words) });
       return;
     }
@@ -1641,7 +2225,12 @@ export class RealtimeVoiceGateway {
         // cut short: the caller's answer is saved now, in a reply of its own.
         const first = session.spokeFirst;
         if (first && session.done) first.said = heardOf(session.playback, session.done.id);
-        const instructions = saveAfterInstructions(first?.words.text ?? '');
+        // A name is saved as the name that was said back: told to save the words, the model kept "It's travel." as a note (579edadd).
+        const instructions = first?.name
+          ? saveNameInstructions(first.name)
+          : first?.nameAsHeard
+            ? saveHeardNameInstructions(first.words.text)
+            : saveAfterInstructions(first?.words.text ?? '');
         this.send(session, tag, this.rightNow(session, { reason, toolChoice: 'required', instructions }), instructions);
         return;
       }
@@ -1649,8 +2238,8 @@ export class RealtimeVoiceGateway {
       case 'callerWords': {
         const again = session.rewording;
         if (!again) return;
-        const { pinned, text, kind: said, needsReply } = again;
-        const options: ActionNoteOptions = { ...pinned.options, callerJustSaid: { text, kind: said } };
+        const { pinned, text, kind: said, other, needsReply } = again;
+        const options: ActionNoteOptions = { ...pinned.options, callerJustSaid: { text, kind: said, ...(other ? { other } : {}) } };
         this.note(session, 'state', buildActionNote(pinned.state, options), { pinned: true, action: pinned.state.nextAction });
         session.pinned = { ...pinned, options };
         this.logger.log(`Call ${session.callId}: the caller said "${text}" (${said}); asking for the reply again with their words`);
@@ -1669,6 +2258,11 @@ export class RealtimeVoiceGateway {
 
       case 'silenceCheck':
         exact(exactLineInstructions(SILENCE_CHECK_LINE));
+        return;
+
+      case 'notCaught':
+        // Only where no recording of the line is ready (`notCaught`).
+        exact(exactLineInstructions(NOT_CAUGHT_LINE));
         return;
 
       case 'silenceGoodbye':
@@ -1730,9 +2324,39 @@ export class RealtimeVoiceGateway {
 
   /** The caller's turn ended and its audio is in the conversation. */
   private callerTurn(session: RealtimeCallSession, itemId: string): void {
+    // A reply said early for the turn before this one, and never taken as that turn's reply: this turn has overtaken it.
+    const early = saidEarly(session.prediction);
+    if (early && early.turn <= session.callerTurn) this.toPrediction(session, { type: 'retract', reason: 'another turn' });
+    // What they heard of a reply said early and stopped: the turn it was said in is in the conversation now, and this comes after it.
+    for (const heard of session.heardEarly.splice(0)) session.conversation?.addAssistantMessage?.(heard);
+    this.endpointTurnEnded(session);
+    this.takeBackDisputedAsk(session);
+    // The turn before this one, if no reply has been asked for since it ended: its reply was held for its words,
+    // or for the rest of a sentence, and this turn's reply takes its place (`startTurn` in the reply machine).
+    // Its words are this turn's to answer too. Not words said over the receptionist, which are answered or let
+    // go on their own; not a turn let pass on purpose (`passed`); and not one whose reply is on its way, which
+    // is still that turn's answer unless this one needs another. The start of a sentence they broke off is among
+    // them: this turn quotes it from `carried`, set just below, and the turn after, if this one goes unanswered
+    // too, from here.
+    const before = session.turnKey;
+    if (before !== null && before !== itemId && !isOverlap(session.floor, before) && !session.passed.has(before) && !askedSinceTurn(session.reply)) {
+      session.unansweredBefore.set(itemId, [...(session.unansweredBefore.get(before) ?? []), before].slice(-UNANSWERED_TURNS_MAX));
+    }
     session.turnKey = itemId;
+    // The stretch of audio the turn detector just reported is this turn's, unless it named another item.
+    const span = session.heardSpan;
+    session.heardSpan = null;
+    if (span && (span.itemId === undefined || span.itemId === itemId)) {
+      session.turnSpans.set(itemId, { fromMs: span.fromMs, toMs: span.toMs });
+      if (span.spokenMs !== undefined) session.turnSpoken.set(itemId, span.spokenMs);
+      session.turnEndedAtMs = span.toMs;
+    }
     // The speech this turn holds began at the first onset since the last turn.
+    // Counted here as the reply machine counts it just below: the turn this item is.
+    session.turnOfItem.set(itemId, session.callerTurn + 1);
+    session.turnCommittedAt.set(itemId, Date.now());
     session.liveSince = speechBeganAt(session.floor) ?? Date.now() - LIVE_WORDS_LOOKBACK_MS;
+    if (this.keepsLiveLines(session)) session.turnSince.set(itemId, session.liveSince);
     this.takeLiveWords(session, itemId);
     // They went on with a sentence they had broken off: this turn finishes it.
     if (waitingForMore(session.reply) && session.broken) session.carried = { key: itemId, text: session.broken.words.text };
@@ -1757,6 +2381,8 @@ export class RealtimeVoiceGateway {
     // reply they spoke over (`overlap.due`) or to be answered (`turn.start`).
     // All of it is carried out in afterFloor.
     this.toFloor(session, { type: 'caller.turn', key: itemId }, endedAt);
+    // OpenAI has ended the turn: a reply made ahead for it need not wait for the turn's reply to be decided.
+    this.releaseEarly(session);
   }
 
   /**
@@ -1771,18 +2397,571 @@ export class RealtimeVoiceGateway {
   private takeBackUnputQuestion(session: RealtimeCallSession): void {
     const turn = session.callerTurn;
     const plan = session.activePlan;
-    if (turn < 1 || isEnding(session.reply) || !plan?.topic || !COUNTED_ASK.test(plan.action)) return;
+    const issued = session.plansOn.get(turn) ?? [];
+    session.plansOn.delete(turn);
+    const finishOnly = session.finishAsked.delete(turn);
+    if (turn < 1 || isEnding(session.reply)) return;
+    const heard = questionsHeardOn(session.transcript, turn);
+    const about = (topic: Topic | undefined) => [topic, topic ? ASKED_AS_ONE[topic] : undefined].some((wanted) => wanted !== undefined && heard?.has(wanted));
+
+    // A turn can be counted as an ask of two questions: the one its state was read under, and the one a save
+    // on it led to. The caller heard the second at most. On a real call (116f03e7) the vehicle was "asked" on
+    // the turn they gave the street, where the reply asked which part of the street; asked aloud twice after
+    // that, it was given up as asked three times, on the turn they answered it. The first is taken back unless
+    // it is what they heard. Plain questions only: the request for more of a location and the check of a
+    // detail keep counts of their own, which say when to stop asking, and safety advice becomes due again.
+    for (const earlier of issued) {
+      if (earlier.action === plan?.action || !PLAIN_ASK.test(earlier.action) || about(earlier.topic)) continue;
+      this.takeBack(session, earlier.action, turn);
+    }
+
+    if (!plan?.topic || !COUNTED_ASK.test(plan.action)) return;
+    // All they were asked on the turn was to finish their sentence ("Sorry, the what?"): that is no asking of
+    // the plan's question, whether or not they heard it out.
+    if (finishOnly && !about(plan.topic)) {
+      this.takeBack(session, plan.action, turn);
+      return;
+    }
     // Still being said: whether they hear the question is not known yet.
     if (replyBeingSaid(session.playback)) return;
-    const heard = questionsHeardOn(session.transcript, turn);
-    const wanted = [plan.topic, ASKED_AS_ONE[plan.topic]];
     // A question in words the lists do not know counts as put: left out, a
     // model that keeps asking that way would never run out of asks.
-    if (heard && (heard.has('unplaced') || wanted.some((topic) => topic !== undefined && heard.has(topic)))) return;
+    if (heard && (heard.has('unplaced') || about(plan.topic))) return;
     this.takeBack(session, plan.action, turn);
   }
 
+  /**
+   * One frame of the caller's audio, for the gateway's own end-of-turn
+   * detector. In the quiet after speech it is given the live transcriber's
+   * words for the stretch as they stand, placed by where they lie in the
+   * audio: what it makes of the quiet depends on them.
+   */
+  private hearEndpoint(session: RealtimeCallSession, atMs: number, rms: number, ms: number): void {
+    const before = session.endpoint;
+    if (before.open && before.startedAtMs !== null && before.band !== 'sure' && session.liveWords) {
+      const placed = session.liveWords.between(before.startedAtMs - 200, atMs + ms);
+      const text = placed?.text ? inLatinScript(placed.text) : null;
+      const words = text ? { text, settled: placed!.final, utteranceEnd: false } : null;
+      if ((words?.text ?? '') !== (before.words?.text ?? '') || (words?.settled ?? false) !== (before.words?.settled ?? false)) {
+        session.endpointWordsAtMs = atMs;
+        this.toEndpoint(session, { type: 'words', words });
+      }
+    }
+    this.toEndpoint(session, { type: 'frame', atMs, rms, ms });
+    // Still speaking, and what they have said so far has read as a whole answer for a moment: a reply is made on it now.
+    const now = session.endpoint;
+    if (this.answers.predict === 'speech' && now.open && now.band === 'wait' && now.words && atMs - session.endpointWordsAtMs >= PREDICT_STEADY_MS && atMs - session.endpointWordsAtMs < PREDICT_STEADY_MS + ms) {
+      if (shapeOf(now.action, now.words) === 'whole') this.predict(session);
+    }
+    this.releaseEarly(session);
+  }
+
+  /** Steps the detector, and keeps what it says of the stretch of speech now open. */
+  private toEndpoint(session: RealtimeCallSession, event: EndpointEvent): void {
+    const next = stepEndpoint(session.endpoint, event);
+    session.endpoint = next.state;
+    for (const effect of next.effects) {
+      if (effect.type === 'speech') {
+        session.endpointSaid = null;
+        session.endpointWentOn = null;
+        // A new stretch of speech: a reply made ready in the one before, and not said, was made for less than they are saying.
+        const waiting = pendingPrediction(session.prediction);
+        if (waiting && waiting.epoch !== effect.epoch) this.toPrediction(session, { type: 'invalidate', reason: 'new speech' });
+        this.wentOnOverEarly(session, 'new speech');
+      } else if (effect.type === 'endpoint' && effect.band !== 'wait') {
+        session.endpointSaid = { band: effect.band, at: Date.now(), quietMs: effect.quietMs, shape: effect.shape };
+        this.predict(session);
+      } else if (effect.type === 'resumed') {
+        // They went on: whatever it had said of the stretch was early.
+        session.endpointSaid = null;
+        session.endpointWentOn = effect.afterQuietMs;
+        this.toPrediction(session, { type: 'invalidate', reason: 'caller went on' });
+        this.wentOnOverEarly(session, 'caller went on');
+      } else if (effect.type === 'closed' && effect.by === 'quiet') {
+        session.endpointSaid = null;
+        session.endpointWentOn = null;
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Replies made ahead of time (kernel/prediction.ts)                       */
+  /* ------------------------------------------------------------------------ */
+
+  /**
+   * The detector takes the caller to have finished, or nearly: if what they
+   * said answers the question on the table and the question after it is
+   * known, the reply that asks it is made now, outside the conversation, and
+   * kept back. It is the same reply the turn would get once it has ended
+   * (`speak-first`), made of the same instructions: a second or so earlier.
+   */
+  private predict(session: RealtimeCallSession): void {
+    if (this.answers.predict === 'off' || !this.speakFirst || !session.conversation?.predict) return;
+    const state = session.pinned?.state;
+    const text = session.endpoint.words?.text.trim();
+    if (!state?.ifAnswered || !text || NOT_PREDICTED.test(state.nextAction)) return;
+    const quoted = readTurn(text);
+    const reply: TurnReply = { reason: 'caller-turn', options: { reason: 'caller-turn' }, callerTurn: session.callerTurn + 1, state, plan: session.activePlan };
+    const facts = this.askFacts(session, reply, quoted);
+    if (!facts.speakFirst || facts.unfinished || facts.hesitation) return;
+    this.toPrediction(session, {
+      type: 'predict',
+      at: Date.now(),
+      epoch: session.endpoint.epoch,
+      turn: session.callerTurn + 1,
+      basis: { text: quoted.text, action: state.nextAction, sample: state.ifAnswered.sample, name: null },
+      // Not while anything else is being said or made, nor once the call is ending: a reply of its own is not what comes next.
+      blocked: session.closed || isEnding(session.reply) || areToolsRunning(session.reply) || isResponding(session.reply) || isPlaying(session.playback),
+    });
+  }
+
+  /** Steps the prediction machine and carries out what it asks. Gives the effects, for a caller that needs to know what was decided. */
+  private toPrediction(session: RealtimeCallSession, event: PredictionEvent): PredictionEffect[] {
+    const next = stepPrediction(session.prediction, event);
+    session.prediction = next.state;
+    for (const effect of next.effects) this.afterPrediction(session, effect);
+    return next.effects;
+  }
+
+  private afterPrediction(session: RealtimeCallSession, effect: PredictionEffect): void {
+    switch (effect.type) {
+      case 'ask': {
+        const state = session.pinned?.state;
+        const conversation = session.conversation;
+        if (!state || !conversation?.predict) {
+          this.toPrediction(session, { type: 'invalidate', reason: 'failed' });
+          return;
+        }
+        const quoted = readTurn(effect.basis.text);
+        const instructions = this.rightNow(session, { instructions: speakFirstInstructions(effect.basis.text, effect.basis.sample) }).instructions ?? '';
+        // Everything the reply is made from: the state of the call as the caller's answer finds it, and their words.
+        const tag = conversation.predict({
+          instructions,
+          input: [
+            { role: 'system', text: buildActionNote(state, { beforeSave: true, callerJustSaid: quoted }) },
+            { role: 'user', text: effect.basis.text },
+          ],
+        });
+        session.predicted.set(tag, {
+          generationId: effect.generationId,
+          turn: session.callerTurn + 1,
+          audio: [],
+          text: '',
+          responseId: `${PREDICTION_PREFIX}${tag}`,
+          itemId: `${PREDICTION_PREFIX}${tag}${PREDICTION_AUDIO}`,
+          released: false,
+          early: false,
+          adopted: false,
+          releasedAt: null,
+          done: false,
+          finished: false,
+          played: null,
+        });
+        this.logger.log(`Call ${session.callId}: a reply to "${effect.basis.text}" is being made ahead of the end of the turn (${tag})`);
+        this.toPrediction(session, { type: 'asked', generationId: effect.generationId, tag });
+        return;
+      }
+
+      case 'cancel':
+        if (effect.tag === null) return;
+        session.conversation?.cancelPrediction?.(effect.tag);
+        session.predicted.delete(effect.tag);
+        return;
+
+      case 'release': {
+        const made = session.predicted.get(effect.tag);
+        const asked = session.releasing;
+        const handlers = session.modelHandlers;
+        if (effect.early) {
+          // Ahead of the check: its sound goes out now, and it is nobody's reply until the turn's reply is decided (`adopt`).
+          if (!made || !handlers) return;
+          made.released = true;
+          made.early = true;
+          made.releasedAt = Date.now();
+          this.logger.log(`Call ${session.callId}: the reply made ahead (${effect.tag}) is said now, before the turn's reply has been decided`);
+          if (made.text) handlers.onSpokenText(made.itemId, made.text);
+          const kept = made.audio;
+          made.audio = [];
+          for (const chunk of kept) handlers.onAudio(made.itemId, chunk);
+          return;
+        }
+        if (!made || !asked || !handlers) return;
+        this.logEvent(session, CallEventType.REPLY_REQUESTED, {
+          reason: 'speak-first',
+          toolChoice: 'none',
+          instructions: asked.instructions,
+          ...asked.detail,
+          predicted: true,
+          aheadMs: effect.aheadMs,
+        });
+        this.dropWithheld(session);
+        session.lastRequested = { reason: 'speak-first', toolChoice: 'none', tag: asked.tag };
+        session.timing?.replies.push({ reason: 'speak-first', tag: asked.tag, requestedAt: Date.now() });
+        made.released = true;
+        made.adopted = true;
+        made.releasedAt = Date.now();
+        // From here it is a reply like any other: started, heard as text and sound, and done.
+        handlers.onResponseStarted(made.responseId, true, 'speak-first', asked.tag);
+        if (made.text) handlers.onSpokenText(made.itemId, made.text);
+        const kept = made.audio;
+        made.audio = [];
+        for (const chunk of kept) handlers.onAudio(made.itemId, chunk);
+        return;
+      }
+
+      case 'adopt': {
+        // Said early, and it is what this turn's reply would have been: it is that reply from here.
+        const made = session.predicted.get(effect.tag);
+        const asked = session.releasing;
+        const handlers = session.modelHandlers;
+        if (!made || !asked || !handlers) return;
+        const releasedAt = made.releasedAt ?? Date.now();
+        this.logEvent(session, CallEventType.REPLY_REQUESTED, {
+          reason: 'speak-first',
+          toolChoice: 'none',
+          instructions: asked.instructions,
+          ...asked.detail,
+          predicted: true,
+          early: true,
+          saidMsAgo: Date.now() - releasedAt,
+        });
+        this.dropWithheld(session);
+        session.lastRequested = { reason: 'speak-first', toolChoice: 'none', tag: asked.tag };
+        session.timing?.replies.push({ reason: 'speak-first', tag: asked.tag, requestedAt: releasedAt, audioAt: releasedAt });
+        made.early = false;
+        made.adopted = true;
+        handlers.onResponseStarted(made.responseId, true, 'speak-first', asked.tag);
+        // What a reply's first sound does as it goes out, which this one's did before it was anyone's reply.
+        session.heardReplyKnew = Math.max(session.heardReplyKnew, session.callerTurn);
+        if (coversSilence(session.reply) && mayAnswer(session.reply, made.responseId)) this.toReply(session, { type: 'reply.heard', responseId: made.responseId });
+        // No more of it is to come: nothing will say that the turn's reply has reached them, so it is said here.
+        if (made.done || effect.played) {
+          const endedAt = turnEndedAt(session.reply);
+          const last = lastSoundAt(session.floor);
+          if (endedAt !== null) session.latencies.push(Math.max(0, releasedAt - endedAt));
+          if (last !== null) {
+            session.heardAfter.push(Math.max(0, releasedAt - last));
+            this.toFloor(session, { type: 'wait.over' });
+          }
+          this.toReply(session, { type: 'reply.reached' });
+        }
+        if (effect.played && made.played) {
+          const heard = made.played.heard;
+          if (heard) session.conversation?.addAssistantMessage?.(heard);
+          made.finished = true;
+          session.predicted.delete(effect.tag);
+          handlers.onResponseDone({ id: made.responseId, status: made.done ? 'completed' : 'cancelled', toolCalls: [] });
+        }
+        return;
+      }
+
+      case 'retract': {
+        const made = session.predicted.get(effect.tag);
+        if (!made) return;
+        made.early = false;
+        this.logger.log(`Call ${session.callId}: the reply said early (${effect.tag}) is not this turn's reply after all: ${effect.reason}`);
+        if (made.played) {
+          // Its playing is over already: what they heard of it is the receptionist's own words.
+          session.predicted.delete(effect.tag);
+          this.recordHeard(session, made.played.heard, made.turn);
+          return;
+        }
+        // Stopped where they have heard it to; what that leaves is settled as for any item (`predictionSettled`).
+        this.toPlayback(session, { type: 'stop', reason: 'stale', only: made.itemId });
+        return;
+      }
+
+      case 'forward':
+        // Its sound is passed on where it arrives (`predictionAudio`).
+        return;
+
+      case 'finish': {
+        const made = session.predicted.get(effect.tag);
+        if (!made || made.finished || !made.released) return;
+        made.finished = true;
+        session.modelHandlers?.onResponseDone({ id: made.responseId, status: 'completed', toolCalls: [] });
+        return;
+      }
+
+      case 'outcome': {
+        const said: PredictionOutcome = {
+          outcome: effect.outcome,
+          ...(effect.reason ? { reason: effect.reason } : {}),
+          ...(effect.aheadMs !== undefined ? { aheadMs: effect.aheadMs } : {}),
+          phase: effect.phase,
+          ...(effect.early ? { early: true as const } : {}),
+        };
+        if (effect.outcome === 'discarded') this.logger.log(`Call ${session.callId}: the reply made ahead for "${effect.basis.text}" was thrown away: ${effect.reason ?? ''}`);
+        session.predictionOutcome = { ...said, turn: effect.turn };
+        this.timePrediction(session);
+        return;
+      }
+    }
+  }
+
+  /** Puts what became of a prediction beside the timing of the turn it was made for, once that turn has one. */
+  private timePrediction(session: RealtimeCallSession): void {
+    const outcome = session.predictionOutcome;
+    if (!outcome || !session.timing || session.timing.turn !== outcome.turn) return;
+    const { turn: _turn, ...said } = outcome;
+    session.timing.prediction = said;
+    session.predictionOutcome = null;
+  }
+
+  /**
+   * The turn has ended and the reply it gets is the one that asks the next
+   * question first. If that reply was made ahead of time and still holds, it
+   * is said from what was kept; true then. It holds when the question on the
+   * table and the one after it are those it was made for, and the caller's
+   * finished line says what it was made from (`sameInformation`): anything
+   * added or taken back, and the reply is made afresh from all they said.
+   */
+  private releasePrediction(session: RealtimeCallSession, asked: { tag: string; instructions: string; detail: ReplyDetail }, turn: number, state: IntakeSnapshot, said: string): boolean {
+    const early = saidEarly(session.prediction);
+    const waiting = early ?? pendingPrediction(session.prediction);
+    if (!waiting) return false;
+    const same = sameInformation(waiting.basis.text, said);
+    // The same answer, or that answer finished off ("It's a Honda", "It's a Honda Civic."). One already being heard
+    // is not stopped for a difference of spelling between two transcribers either.
+    const answers = replyStillAnswers(waiting.basis.text, said, early !== null);
+    // A reply of the model's is still being made (the save for the turn before, a reply not yet done): asked for
+    // in the ordinary way, this one would wait its turn behind that. Said now, the two would be sent at once, one
+    // voice over the other (a simulated call, seed 594). It is given up, and the ordinary request waits as it should.
+    const verdict: 'holds' | DiscardReason = isResponding(session.reply)
+      ? 'another reply under way'
+      : waiting.basis.action !== state.nextAction
+        ? 'not the reply this turn gets'
+        : waiting.basis.sample !== state.ifAnswered?.sample
+          ? 'another question follows'
+          : answers
+            ? 'holds'
+            : same === 'extension'
+              ? 'more was said'
+              : 'different words';
+    session.releasing = asked;
+    try {
+      return this.toPrediction(session, { type: 'validate', at: Date.now(), turn, verdict }).some((effect) => effect.type === 'release' || effect.type === 'adopt');
+    } finally {
+      session.releasing = null;
+    }
+  }
+
+  /**
+   * The guarded early release (`release: 'guarded'`). A reply made ahead of
+   * time, some of whose sound is here, is said before the turn's reply has
+   * been decided, when either:
+   *
+   *   - the gateway's own detector is sure the caller has finished, and they
+   *     have been quiet EARLY_QUIET_MS: OpenAI has not ended the turn yet; or
+   *   - OpenAI has ended the turn, and the turn is an ordinary one still
+   *     waiting for its reply: the state read and the wait for the turn's
+   *     words are not waited for.
+   *
+   * Either way the caller's words as they stand must be what it was made
+   * for, nothing else may be sounding, being made or owed, and its words
+   * must pass the guardrails. It is nobody's reply yet: when the turn's
+   * reply is decided it is checked like any prediction, and adopted as that
+   * reply or stopped where they have heard it to (`releasePrediction`).
+   * If they go on speaking before their turn has ended, it is stopped at
+   * once (`wentOnOverEarly`). Called on every frame of the caller's audio,
+   * as sound of a prediction arrives, and as a turn ends.
+   */
+  private releaseEarly(session: RealtimeCallSession): void {
+    if (this.answers.release !== 'guarded') return;
+    const waiting = pendingPrediction(session.prediction);
+    if (!waiting || waiting.tag === null) return;
+    const made = session.predicted.get(waiting.tag);
+    if (!made || made.audio.length === 0 || !made.text.trim()) return;
+    if (session.closed || isEnding(session.reply) || areToolsRunning(session.reply) || isResponding(session.reply) || isOwed(session.reply)) return;
+    if (isPlaying(session.playback) || isHolding(session.floor)) return;
+    let words: string | undefined;
+    if (session.callerTurn < waiting.turn) {
+      // Their turn has not ended by OpenAI's account: our own detector's word is taken, once it is sure.
+      const now = session.endpoint;
+      if (!now.open || now.band !== 'sure' || now.epoch !== waiting.epoch || now.lastVoicedAtMs === null) return;
+      if (session.callerAudioMs - now.lastVoicedAtMs < EARLY_QUIET_MS || isSounding(session.floor)) return;
+      words = now.words?.text;
+    } else {
+      const key = session.turnKey;
+      if (session.callerTurn !== waiting.turn || key === null || askedSinceTurn(session.reply)) return;
+      if (isOverlap(session.floor, key) || overlapsWaiting(session.floor) || session.passed.has(key) || isCallerSpeaking(session.floor)) return;
+      words = this.turnWords(session)?.text;
+    }
+    if (!words || !replyStillAnswers(waiting.basis.text, words)) return;
+    if (waiting.basis.action !== session.pinned?.state.nextAction) return;
+    const verdict = checkReply(made.text, { allowPricing: session.pricingAllowed });
+    if (!verdict.ok && verdict.violations.some((violation) => violation.code !== 'too_long')) return;
+    this.toPrediction(session, { type: 'release.early', at: Date.now() });
+  }
+
+  /** The caller turn a reply made ahead of time was made for, by its item; 0 for any other item. */
+  private predictedTurn(session: RealtimeCallSession, key: string): number {
+    if (!key.startsWith(PREDICTION_PREFIX)) return 0;
+    for (const made of session.predicted.values()) if (made.itemId === key) return made.turn;
+    return 0;
+  }
+
+  /** The caller is speaking again before their turn has ended: a reply said early was made for less than they are saying, and is stopped. */
+  private wentOnOverEarly(session: RealtimeCallSession, reason: DiscardReason): void {
+    const early = saidEarly(session.prediction);
+    if (early && session.callerTurn < early.turn) this.toPrediction(session, { type: 'retract', reason });
+  }
+
+  /**
+   * What the caller heard of a reply the conversation never had goes into it
+   * as the receptionist's own words: now, if the turn it was said for is in
+   * the conversation, and after that turn otherwise (`callerTurn`).
+   */
+  private recordHeard(session: RealtimeCallSession, heard: string, turn: number): void {
+    if (!heard) return;
+    if (session.callerTurn >= turn) session.conversation?.addAssistantMessage?.(heard);
+    else session.heardEarly.push(heard);
+  }
+
+  /** Sound of a prediction: kept back, or passed straight on once it has been released. */
+  private predictionAudio(session: RealtimeCallSession, tag: string, chunk: Buffer): void {
+    const made = session.predicted.get(tag);
+    if (!made) return;
+    const through = this.toPrediction(session, { type: 'audio', tag }).some((effect) => effect.type === 'forward');
+    if (through && made.released) session.modelHandlers?.onAudio(made.itemId, chunk);
+    else {
+      made.audio.push(chunk);
+      this.releaseEarly(session);
+    }
+  }
+
+  private predictionText(session: RealtimeCallSession, tag: string, text: string): void {
+    const made = session.predicted.get(tag);
+    if (!made) return;
+    made.text = text;
+    if (made.released) session.modelHandlers?.onSpokenText(made.itemId, text);
+  }
+
+  /**
+   * A released prediction has been said, or stopped. The conversation never
+   * had it: what the caller heard of it is added now as the receptionist's
+   * own words, so the model carries on from it. Stopped while it was still
+   * being made, the rest is not made, and its response is ended as one cut
+   * short is.
+   */
+  private predictionSettled(session: RealtimeCallSession, item: ReplySettledEffect): void {
+    const entry = [...session.predicted].find(([, made]) => made.itemId === item.key);
+    if (!entry) return;
+    const [tag, made] = entry;
+    const heard = (item.stopped ? heardPortion(item.text, item.bytesPlayed, item.bytesReceived) : item.text).trim();
+    if (made.early) {
+      // Said early, and over before the turn's reply was decided: it waits for that as it is (`adopt`, `retract`).
+      made.played = { heard };
+      if (!made.done) session.conversation?.cancelPrediction?.(tag);
+      this.toPrediction(session, { type: 'settled', generationId: made.generationId });
+      return;
+    }
+    this.recordHeard(session, heard, made.turn);
+    if (made.adopted && !made.finished) {
+      made.finished = true;
+      session.conversation?.cancelPrediction?.(tag);
+      session.modelHandlers?.onResponseDone({ id: made.responseId, status: 'cancelled', toolCalls: [] });
+    } else if (!made.adopted && !made.done) {
+      // Never anyone's reply: the rest of it is not made.
+      session.conversation?.cancelPrediction?.(tag);
+    }
+    session.predicted.delete(tag);
+    this.toPrediction(session, { type: 'settled', generationId: made.generationId });
+  }
+
+  /** OpenAI has ended the caller's turn: what the detector had said of it by now is kept for the turn's timing, and its stretch is closed. */
+  private endpointTurnEnded(session: RealtimeCallSession): void {
+    if (this.answers.endpoint === 'off') return;
+    const said = session.endpointSaid;
+    session.endpointOfTurn = said
+      ? { band: said.band, quietMs: said.quietMs, beforeMs: Date.now() - said.at, shape: said.shape, ...(session.endpointWentOn !== null ? { wentOnAfterMs: session.endpointWentOn } : {}) }
+      : null;
+    session.endpointSaid = null;
+    session.endpointWentOn = null;
+    this.toEndpoint(session, { type: 'turn.ended', atMs: session.callerAudioMs });
+  }
+
+  /** The backend issued `plan` on caller turn `turn`: the call goes by it from here, and its ask is counted on that turn (`plansOn`). */
+  private adoptPlan(session: RealtimeCallSession, plan: NextActionPlan, turn: number): void {
+    session.activePlan = plan;
+    if (this.answers.endpoint !== 'off') this.toEndpoint(session, { type: 'question', action: plan.action });
+    if (!COUNTED_ASK.test(plan.action)) return;
+    const issued = session.plansOn.get(turn);
+    if (!issued) session.plansOn.set(turn, [{ action: plan.action, ...(plan.topic ? { topic: plan.topic } : {}) }]);
+    else if (!issued.some((earlier) => earlier.action === plan.action)) issued.push({ action: plan.action, ...(plan.topic ? { topic: plan.topic } : {}) });
+  }
+
   /** Takes back the ask counted for `action` on `turn`, once. */
+  /**
+   * A turn whose two transcripts disagreed, and on which nothing was saved,
+   * was no answer anyone could take: the question put again after it is not
+   * counted against the caller. Three counted asks and a question is given
+   * up; on a real call (4dbce454) the asks for what they needed were used up
+   * by three turns that were each transcribed two ways, both wrong. Called
+   * as the next turn begins, for the turn just ended.
+   */
+  private takeBackDisputedAsk(session: RealtimeCallSession): void {
+    const key = session.turnKey;
+    const turn = session.callerTurn;
+    const plan = session.activePlan;
+    if (key === null || turn < 1 || isEnding(session.reply) || !plan || !COUNTED_ASK.test(plan.action)) return;
+    if (session.savedOn.has(turn) || !this.hearingOfTurn(session, key).disputed) return;
+    this.logger.log(`Call ${session.callId}: two transcripts of turn ${turn} disagree and nothing was saved on it; the question asked again is not counted`);
+    this.takeBack(session, plan.action, turn);
+  }
+
+  /**
+   * What the two transcripts of the caller's latest turn disagree on, for a
+   * save or a confirmation the model is making on it: the details among
+   * `slots` that they do not both bear out, and whether they disagree on a
+   * yes or a no. Null when they are not in dispute. Nothing here says which
+   * is right: the judge reads the same text, not the audio, and how sure a
+   * transcriber says it is decides nothing.
+   */
+  private disputeOf(session: RealtimeCallSession, slots: Readonly<Record<string, unknown>>): { fields: string[]; answer: boolean } | null {
+    const key = session.turnKey;
+    if (key === null || isOverlap(session.floor, key)) return null;
+    const hearing = this.hearingOfTurn(session, key);
+    if (!hearing.disputed) return null;
+    const fields = fieldsInDispute(slots, hearing, NOT_TAKEN_ON_ONE_READING);
+    for (const field of fields) session.heldBack.add(`${session.callerTurn}:${field}`);
+    const answer = answerInDispute(hearing);
+    if (fields.length > 0 || answer) {
+      this.logger.log(
+        `Call ${session.callId}: two transcripts of the turn disagree ("${hearing.openai ?? ''}" / "${hearing.live ?? ''}")${fields.length > 0 ? `; ${fields.join(', ')} kept as not clearly heard` : ''}${answer ? '; a yes or no on it is not taken' : ''}`,
+      );
+    }
+    return { fields, answer };
+  }
+
+  /**
+   * The session's transcript of a turn has come, and with the live
+   * transcriber's settled words it makes two readings that disagree; the
+   * model saved on the turn before that was known (the live words are here
+   * as the turn ends, the transcript half a second later). What it saved
+   * that the two do not both bear out is kept as not clearly heard from
+   * here, as it would have been had the save come after (`disputeOf`).
+   * Only while the turn is still the caller's latest: once they have spoken
+   * again they may have confirmed it, or put it right.
+   */
+  private holdBackSaved(session: RealtimeCallSession, turn: number | undefined, hearing: TurnHearing): void {
+    if (turn === undefined || turn !== session.callerTurn || !hearing.disputed || !hearing.openai || !hearing.live) return;
+    if (!session.businessId || !session.callId || session.closed || isEnding(session.reply)) return;
+    const saved = session.savedOn.get(turn);
+    if (!saved) return;
+    const fields = fieldsInDispute(saved, hearing, NOT_TAKEN_ON_ONE_READING).filter((field) => !session.heldBack.has(`${turn}:${field}`));
+    if (fields.length === 0) return;
+    for (const field of fields) session.heldBack.add(`${turn}:${field}`);
+    const { businessId, callId } = session;
+    const op: IntakeOperation = { kind: 'heard_two_ways', fields: fields as Extract<IntakeOperation, { kind: 'heard_two_ways' }>['fields'], readings: [hearing.openai, hearing.live] };
+    this.logger.log(`Call ${callId}: the transcript of turn ${turn} ("${hearing.openai}") disagrees with the live words ("${hearing.live}") it was saved from; ${fields.join(', ')} kept as not clearly heard`);
+    void this.enqueue(session, async () => {
+      const result = await session.services.callSession.applyIntakeOperation(businessId, callId, op, { callerTurn: turn, judge: false });
+      // The plan has changed behind the model: it is told when the caller can be spared a reply under the old one.
+      this.judged(session, result, hearing.selected ?? '');
+    });
+  }
+
   private takeBack(session: RealtimeCallSession, action: string, turn: number): void {
     if (!session.businessId || !session.callId) return;
     const key = `${action}@${turn}`;
@@ -1837,12 +3016,15 @@ export class RealtimeVoiceGateway {
         // Once the call is ending, only the goodbye is wanted.
         if (session.closed || isEnding(session.reply)) return;
         const ended = Boolean(result?.ended);
-        if (!ended && result?.plan) session.activePlan = result.plan;
+        if (!ended && result?.plan) this.adoptPlan(session, result.plan, callerTurn);
         const reply: TurnReply = { reason, options, callerTurn, state: result?.output.state as IntakeSnapshot | undefined, plan: result?.plan ?? null };
         // The caller's own words on their latest turn. Words said over the
         // receptionist are the overlap's to quote.
         const words = isOrdinary(session.reply, turn) ? this.turnWords(session) : undefined;
         const key = session.turnKey;
+        // A running text that reads as a whole answer: the settled words are waited for (`awaitsSettledWords`).
+        const settling = key !== null && !transcribed(session.transcript, key) && this.awaitsSettledWords(session, reply, words);
+        if (settling && key !== null && session.settling?.key !== key) session.settling = { key, since: Date.now() };
         this.toReplyAbout(session, reply, words, {
           type: 'state.ready',
           turn,
@@ -1850,11 +3032,14 @@ export class RealtimeVoiceGateway {
           hasState: Boolean(reply.state),
           key,
           // Transcribed already, or failed: nothing to wait for.
-          wordsIn: key !== null && (transcribed(session.transcript, key) || session.liveText.has(key)),
+          wordsIn: key !== null && (transcribed(session.transcript, key) || (session.liveText.has(key) && !settling)),
           // With no filler recorded there is nothing to cover the wait: on a real
           // call (fe228d39) the recordings had failed at start-up, and every reply
           // came about 400 ms later into plain silence.
           fillersEmpty: (this.fillers as { size?: number } | undefined)?.size === 0,
+          voiced: key !== null && (session.turnVoiced.get(key) ?? 0) >= LISTENED_TO_VOICED_MS,
+          // The words are in and there are none: a turn that gets no reply, as when the wait for them finds none.
+          ...(isOrdinary(session.reply, turn) ? this.wordless(session, key, reply, words) : {}),
           ask: this.askFacts(session, reply, words),
         });
       })
@@ -1869,7 +3054,8 @@ export class RealtimeVoiceGateway {
    */
   private askFacts(session: RealtimeCallSession, reply: TurnReply | null, words: CallerJustSaid | undefined): AskFacts {
     const current = currentResponse(session.reply);
-    const canDrop = current !== null && canDropUnheard(session.playback, current);
+    // Never one that has begun a tool call: it is saving, and given up, what it saves would be lost.
+    const canDrop = current !== null && canDropUnheard(session.playback, current) && session.toolCallIn !== current;
     if (!reply) return { hesitation: false, unfinished: false, speakFirst: false, canDrop };
     const { reason, options, state } = reply;
     const quoted = state ? words : undefined;
@@ -1882,12 +3068,101 @@ export class RealtimeVoiceGateway {
     // They answered a question whose follow-up is known: it is asked now,
     // and their answer saved in a reply of its own straight after.
     const next = this.speakFirst && plain && state?.ifAnswered && quoted ? state.ifAnswered : null;
+    // A name is asked about first when it is one, or, with no spelling asked
+    // for, whatever it is: then it is not said back (`nameHeard`).
+    const name = plain ? this.nameHeard(session, state, quoted) : null;
+    const answers =
+      state?.nextAction === 'ASK_CUSTOMER_NAME'
+        ? name !== null && (name !== 'unclear' || !this.answers.spellNames)
+        : Boolean(state && quoted && answersQuestion(state.nextAction, quoted.text));
+    const wait = plain ? this.waitForMore(session, state, quoted) : null;
     return {
       hesitation: Boolean(plain && quoted && waitingOnThem && isHesitation(quoted.text)),
-      unfinished: plain && quoted?.kind === 'unfinished',
-      speakFirst: Boolean(next && quoted && state && answersQuestion(state.nextAction, quoted.text)),
+      unfinished: wait !== null,
+      ...(wait ? { waitMs: wait.ms } : {}),
+      speakFirst: Boolean(next && answers),
       canDrop,
     };
+  }
+
+  /**
+   * How long a plain turn's reply waits for the caller to go on, and why, or
+   * null for no wait: a sentence broken off and a name being spelled out are
+   * given UNFINISHED_WAIT_MS; an answer to a question people think over, the
+   * patience (`AnswerSettings`). What they say in that time is read with
+   * these words, as one turn (`carried`).
+   */
+  private waitForMore(
+    session: RealtimeCallSession,
+    state: IntakeSnapshot | undefined,
+    words: CallerJustSaid | undefined,
+  ): { ms: number; why: WaitReason } | null {
+    if (!state || !words) return null;
+    if (words.kind === 'unfinished') return { ms: UNFINISHED_WAIT_MS, why: 'broke off' };
+    if (this.spellingName(session, state, words)) return { ms: UNFINISHED_WAIT_MS, why: 'spelling' };
+    // Not a line they want answered: a question, a complaint, a check of the line.
+    if (this.answers.patienceMs > 0 && THOUGHT_OVER.has(state.nextAction) && !NEEDS_REPLY.includes(words.kind)) {
+      // An answer that is whole has nothing to go on with: "Yes.", "Jacob.",
+      // "A Honda Civic.", "5532 Hazeldon Road." On real calls the patience
+      // was paid on every such turn (0.6 s each on bdb29285) and caught
+      // nothing. Whether the words are RIGHT is another matter, and not
+      // this one's: a whole answer two transcripts disagree on is still not
+      // confirmed (`TurnHearing`).
+      if (completeAnswer(state.nextAction, words.text)) return null;
+      // What the turn already waited for its settled words is patience spent.
+      const settling = session.settling;
+      const spent = settling && settling.key === session.turnKey ? Date.now() - settling.since : 0;
+      const ms = this.answers.patienceMs - spent;
+      return ms > 0 ? { ms, why: 'thinking it over' } : null;
+    }
+    return null;
+  }
+
+  /**
+   * A turn whose only words are a running text that reads as a whole answer
+   * to a question people think over. A running text can still grow ("5532"
+   * then "5532 Hazeldon Road and"), so it is not taken as whole on its own
+   * word: the reply waits for settled words, as it does on a turn with none
+   * (AI_REALTIME_WORDS_WAIT_MS at most, less than the patience it replaces),
+   * and is decided on those.
+   */
+  private awaitsSettledWords(session: RealtimeCallSession, reply: TurnReply, words: CallerJustSaid | undefined): boolean {
+    const { reason, options, state } = reply;
+    if (!state || !words?.interim || this.answers.patienceMs <= 0) return false;
+    if (reason !== 'caller-turn' || options.overlap || options.answered) return false;
+    return THOUGHT_OVER.has(state.nextAction) && !NEEDS_REPLY.includes(words.kind) && completeAnswer(state.nextAction, words.text);
+  }
+
+  /**
+   * What the caller's words give in answer to the name question, when that
+   * is the question pending (`nameAnswer`), or null. Where both transcribers
+   * have the turn and make different names of it, one of them misheard it,
+   * and the name is unclear: said back wrong, it tells the caller they were
+   * not listened to, and asking them to spell it costs one turn.
+   */
+  private nameHeard(session: RealtimeCallSession, state: IntakeSnapshot | undefined, words: CallerJustSaid | undefined): NameAnswer {
+    if (state?.nextAction !== 'ASK_CUSTOMER_NAME' || !words) return null;
+    const answer = nameAnswer(words.text);
+    const key = session.turnKey;
+    // A spelling is its own check, and a sentence finished on this turn is more than either reading of the turn alone.
+    if (answer === null || answer === 'unclear' || answer.spelled || key === null || session.carried?.key === key) return answer;
+    // The same name is a word in common: "Trevor" and "Trevor Smith" agree, "Trevor" and "Kevin" do not.
+    const ours = new Set(answer.name.toLowerCase().split(/\s+/));
+    for (const other of [callerWords(session.transcript, key), this.liveOf(session, key)]) {
+      const theirs = other ? nameAnswer(other) : null;
+      if (theirs === 'unclear' || (theirs !== null && !theirs.name.toLowerCase().split(/\s+/).some((word) => ours.has(word)))) return 'unclear';
+    }
+    return answer;
+  }
+
+  /**
+   * A name being spelled out, after the caller was asked to spell it. Callers
+   * stop between letters, and the turn detector ends the turn at a pause:
+   * the turn is given a moment to go on, like a sentence broken off, and the
+   * letters that follow are read with these.
+   */
+  private spellingName(session: RealtimeCallSession, state: IntakeSnapshot | undefined, words: CallerJustSaid | undefined): boolean {
+    return session.spellAsked && state?.nextAction === 'ASK_CUSTOMER_NAME' && words !== undefined && spelledName(words.text) !== null;
   }
 
   /**
@@ -1904,8 +3179,17 @@ export class RealtimeVoiceGateway {
     const { overlap, answered } = options;
     const { tag, waitedMs } = effect;
     const quoted = state ? words : undefined;
+    // The caller's answer to the name question: said back, or asked to be spelled (`nameHeard`).
+    const name = reason === 'caller-turn' && !overlap && !answered ? this.nameHeard(session, state, quoted) : null;
+    const named = name !== null && name !== 'unclear' ? name : null;
+    const spell = name === 'unclear' && this.answers.spellNames && !session.spellAsked;
     if (state) {
-      const noteOptions: ActionNoteOptions = answered ? { answered, overlap } : quoted ? { beforeSave: true, callerJustSaid: quoted } : { beforeSave: true, overlap };
+      // Not quoted when they are to spell it: the note would say to save what is in the transcript.
+      const noteOptions: ActionNoteOptions = answered
+        ? { answered, overlap }
+        : quoted && !spell
+          ? { beforeSave: true, callerJustSaid: quoted }
+          : { beforeSave: true, overlap, ...(overlap && session.overlapSecond?.said === overlap ? { overlapOther: session.overlapSecond.other } : {}) };
       this.note(session, 'state', buildActionNote(state, noteOptions), { pinned: true, action: state.nextAction });
       session.pinned = { state, options: noteOptions, turn: callerTurn };
     }
@@ -1920,14 +3204,37 @@ export class RealtimeVoiceGateway {
     const endedAfterMs = endpointMs(session.floor);
     const detail = {
       ...(quoted ? { said: quoted.text, kind: quoted.kind } : {}),
+      ...(quoted?.other ? { other: quoted.other } : {}),
       ...(live ? { live: true } : {}),
+      ...this.heardHow(session, quoted),
       ...(waitedMs !== undefined ? { waitedMs } : {}),
       ...(reason === 'caller-turn' && session.callerTurn === callerTurn && endedAfterMs !== null ? { endpointMs: endedAfterMs } : {}),
     };
     if (effect.kind === 'speakFirst' && quoted && state?.ifAnswered) {
-      const instructions = speakFirstInstructions(quoted.text, state.ifAnswered.sample);
-      this.send(session, tag, this.rightNow(session, { reason: 'speak-first', toolChoice: 'none', instructions }), instructions, detail);
-      session.spokeFirst = { words: quoted, said: '' };
+      // A name not known as one, with no spelling asked for, is thanked for and not said back: it is saved as the model heard it.
+      const asHeard = name === 'unclear';
+      const instructions = named
+        ? nameSpeakFirstInstructions(named.name, state.ifAnswered.sample)
+        : asHeard
+          ? heardNameSpeakFirstInstructions(quoted.text, state.ifAnswered.sample)
+          : speakFirstInstructions(quoted.text, state.ifAnswered.sample);
+      // Made ahead of time, and still what this turn's reply would be: it is said now, with no wait for the model.
+      const predicted = !named && !asHeard && this.releasePrediction(session, { tag, instructions, detail }, callerTurn, state, quoted.text);
+      if (!predicted) this.send(session, tag, this.rightNow(session, { reason: 'speak-first', toolChoice: 'none', instructions }), instructions, detail);
+      session.spokeFirst = { words: quoted, said: '', ...(named ? { name: named.name } : asHeard ? { nameAsHeard: true } : {}) };
+      return;
+    }
+    if (spell && quoted) {
+      // Nothing of it is said back, and nothing saved: on a real call (579edadd) "Travel, got it" and "Okay, Tavern" were said to a Trevor.
+      const instructions = spellNameInstructions(quoted.text);
+      session.spellAsked = true;
+      this.logger.log(`Call ${session.callId}: "${quoted.text}" did not come through as a name; the caller is asked to spell it`);
+      this.send(session, tag, this.rightNow(session, { reason, toolChoice: 'none', instructions }), instructions, detail);
+      return;
+    }
+    if (named?.spelled) {
+      const instructions = spelledNameInstructions(named.name);
+      this.send(session, tag, this.rightNow(session, { reason, instructions }), instructions, detail);
       return;
     }
     // What to do about the caller's words also goes with the reply itself
@@ -1936,9 +3243,31 @@ export class RealtimeVoiceGateway {
     // A line the word lists could not place, long enough to be someone
     // talking: answered like a person too, with tools still allowed.
     const remark = !oneOff && state && quoted && !answered ? remarkInstructions(state, quoted) : null;
+    // Asked only to finish the sentence they broke off: the question the plan has is not put by this reply (`takeBackUnputQuestion`).
+    if (oneOff && quoted?.kind === 'unfinished') session.finishAsked.add(callerTurn);
     if (oneOff) this.send(session, tag, this.rightNow(session, { reason, toolChoice: 'none', instructions: oneOff }), oneOff, detail);
     else if (remark) this.send(session, tag, this.rightNow(session, { reason, instructions: remark }), remark, detail);
     else this.send(session, tag, { reason, ...toolChoice }, undefined, detail);
+  }
+
+  /**
+   * How the words a reply quotes were heard, for the trail, where it is
+   * anything but two settled readings that agree or one settled reading: a
+   * running text, a dispute, words put to the turn by their place in the
+   * audio, and the live transcriber's own figure for how sure it was (its
+   * scale, and no measure of who is right).
+   */
+  private heardHow(session: RealtimeCallSession, quoted: CallerJustSaid | undefined): Record<string, unknown> {
+    const key = session.turnKey;
+    if (!quoted || key === null) return {};
+    const facts = session.liveHeard.get(key);
+    return {
+      ...(quoted.interim ? { interim: true } : {}),
+      ...(quoted.disputed ? { disputed: true } : {}),
+      ...(facts?.placedBy === 'audio' ? { placedBy: 'audio' } : {}),
+      ...(facts?.uncertain ? { uncertain: true } : {}),
+      ...(facts?.confidence !== undefined ? { liveConfidence: facts.confidence } : {}),
+    };
   }
 
   /**
@@ -1949,17 +3278,42 @@ export class RealtimeVoiceGateway {
   private wordsWaitOver(session: RealtimeCallSession, fromTimer: boolean): void {
     const held = heldForWords(session.reply);
     const reply = held ? session.held : null;
+    // Live words held back as behind the caller are better than none, now the wait is over and the session's transcript has none.
+    if (held && !this.wordsOf(session, held.key)) this.takeLiveWords(session, held.key, true);
     const words = held ? this.wordsOf(session, held.key) : undefined;
+    const none = this.wordless(session, held?.key ?? null, reply, words);
     const facts = {
-      busy: isCallerSpeaking(session.floor) || isHolding(session.floor),
+      // The line loud with them, before OpenAI has said so, holds a reply that has no words to go on. One whose
+      // words are known goes on to be decided on them: a half sentence is then waited on, and joined to the rest.
+      busy: isCallerSpeaking(session.floor) || isHolding(session.floor) || (isSounding(session.floor) && !words),
       // Two transcribers heard the turn and neither made out a word: it was a
       // noise the turn detector took for speech. On a real call (a0b7d66e) one
       // wrote it down in Japanese, the other wrote nothing, and the reply to it
       // ("Can I get your first name?") began as the caller started to speak.
-      noWords: Boolean(held && reply && !words && session.liveWords?.listening && transcribed(session.transcript, held.key) && reply.reason === 'caller-turn' && !reply.options.overlap),
+      ...none,
+      // The wait is up and the session's transcriber has not answered for the turn at all, nor the live one given a
+      // word: the transcript is only late. Waited for a little longer, where asking now and then asking again for
+      // what the words turn out to be costs far more (`WORDS_LATE_MS`).
+      pending: Boolean(fromTimer && held && reply && !words && !transcribed(session.transcript, held.key) && reply.reason === 'caller-turn' && !reply.options.overlap),
       ask: this.askFacts(session, reply, words),
     };
     this.toReplyAbout(session, reply, words, fromTimer ? { type: 'timer.fired', name: 'wordsWait', ...facts } : { type: 'words.in', ...facts });
+  }
+
+  /**
+   * Whether the turn `key` is settled as having no words, for the reply
+   * machine. `noWords`: two transcribers heard it and neither made out a
+   * word, the session's own having answered (with nothing, or with a word
+   * dropped as written for a blip). `spoke`: with a good half second of voice
+   * in it, that was no noise: they spoke, and nobody caught it. `lineReady`:
+   * the line that asks them to say it again can be played from its recording;
+   * if not, the model is asked for it.
+   */
+  private wordless(session: RealtimeCallSession, key: string | null, reply: TurnReply | null, words: CallerJustSaid | undefined): { noWords: boolean; spoke: boolean; lineReady: boolean } {
+    const noWords = Boolean(key !== null && reply && !words && session.liveWords?.listening && transcribed(session.transcript, key) && reply.reason === 'caller-turn' && !reply.options.overlap);
+    const spoke = Boolean(key !== null && !words && (session.turnVoiced.get(key) ?? 0) >= UNHEARD_SPEECH_VOICED_MS);
+    // Looked for only where it would be played: a turn that has words, or may yet, is asked nothing of the kind.
+    return { noWords, spoke, lineReady: noWords && spoke && Boolean(session.fillers?.line?.(NOT_CAUGHT_LINE)) };
   }
 
   /**
@@ -1980,10 +3334,116 @@ export class RealtimeVoiceGateway {
    * finishes one they had broken off.
    */
   private wordsOf(session: RealtimeCallSession, key: string): CallerJustSaid | undefined {
-    const own = (callerWords(session.transcript, key) ?? session.liveText.get(key))?.trim();
-    if (!own) return undefined;
-    const text = session.carried?.key === key ? `${session.carried.text} ${own}` : own;
-    return { text, kind: classifyCallerWords(text) };
+    const hearing = this.hearingOfTurn(session, key);
+    const own = hearing.selected;
+    // What they said before it that nobody has answered: the start of a sentence they broke off, or whole turns
+    // no reply reached them for. A turn with no words of its own (a noise) is then quoted as those alone.
+    const before = session.carried?.key === key ? session.carried.text : this.unansweredWords(session, key);
+    // Only once it is settled that the turn has none: while its own words are still on their way, it has no words yet.
+    if (!own) return before && transcribed(session.transcript, key) ? readTurn(before) : undefined;
+    const live = hearing.live;
+    const whole = (words: string) => (before ? `${before} ${words}` : words);
+    // Both transcribers have the turn: where they read it differently, the reply is told so (`readTurn`).
+    const reading = readTurn(whole(own), live && live !== own ? whole(live) : undefined);
+    return { ...reading, ...(hearing.final ? {} : { interim: true as const }), ...(hearing.disputed ? { disputed: true as const } : {}) };
+  }
+
+  /** The words of the turns before `key` that no reply had reached the caller for when it began (`unansweredBefore`), as one line; empty when there are none. */
+  private unansweredWords(session: RealtimeCallSession, key: string): string {
+    const earlier = session.unansweredBefore.get(key);
+    if (!earlier) return '';
+    return earlier
+      .map((turn) => this.hearingOfTurn(session, turn).selected?.trim() ?? '')
+      .filter(Boolean)
+      .join(' ');
+  }
+
+  /**
+   * Everything the two transcribers made of a caller turn, each reading as
+   * it came, and the one the call goes by (`hearingOf`). The session's
+   * transcript is the one kept, once it is here; nothing is chosen for being
+   * the surer.
+   */
+  private hearingOfTurn(session: RealtimeCallSession, key: string): TurnHearing {
+    const live = this.liveOf(session, key) ?? null;
+    const facts = session.liveHeard.get(key);
+    // Where the call keeps the live transcriber's words for its lines, the line in the transcript is not the
+    // session's reading: that one was kept apart as it came, and is the one compared with the live words here.
+    const keepsLive = this.keepsLiveLines(session);
+    const openai = keepsLive ? (session.sessionText.has(key) ? session.sessionText.get(key) : undefined) : callerWords(session.transcript, key);
+    return hearingOf({
+      openai,
+      ...(keepsLive ? { kept: 'live' as const } : {}),
+      live,
+      liveFinal: facts?.final ?? false,
+      ...(facts?.confidence !== undefined ? { liveConfidence: facts.confidence } : {}),
+      ...(facts ? { placedBy: facts.placedBy } : {}),
+    });
+  }
+
+  /**
+   * The session's turn detector reported a stretch of the caller's speech,
+   * in ITS count of the caller audio. Kept in the call's count, for the turn
+   * the stretch is about to be committed as (`callerTurn`).
+   *
+   * The session counts from the first audio it was sent: the first frame
+   * the gateway gave it (`modelAudioFrom`), less whatever of the earliest
+   * audio was let go before the session was ready (`lostMs`). That is its
+   * documented meaning, and it is checked against the one thing known here
+   * for certain: a turn that has just ended cannot lie ahead of the audio
+   * received, nor seconds behind it. A position that fails the check is not
+   * used, and nor is any after it: the turn is then placed by when the
+   * words arrived, as before there were positions.
+   */
+  private turnHeard(session: RealtimeCallSession, heard: CallerSpeechTiming | undefined): void {
+    session.heardSpan = null;
+    if (!heard || session.modelAudioAdrift || session.modelAudioFrom === null) return;
+    const { audioStartMs, audioEndMs } = heard;
+    if (audioStartMs === undefined || audioEndMs === undefined || audioEndMs < audioStartMs) return;
+    const origin = session.modelAudioFrom + (heard.lostMs ?? 0);
+    const toMs = origin + audioEndMs;
+    const behind = session.callerAudioMs - toMs;
+    if (behind < -TURN_NEWS_AHEAD_MS || behind > TURN_NEWS_MAX_MS) {
+      session.modelAudioAdrift = true;
+      this.logger.warn(
+        `Call ${session.callId}: the session placed the end of a turn ${Math.round(behind)} ms behind the audio received; its positions are not used, and live words are put to turns by when they arrive`,
+      );
+      return;
+    }
+    // No earlier than the end of the turn before: the lead-in the session adds to a turn is not that turn's speech.
+    session.heardSpan = { fromMs: Math.max(origin + audioStartMs, session.turnEndedAtMs), toMs, spokenMs: audioEndMs - audioStartMs, ...(heard.itemId ? { itemId: heard.itemId } : {}) };
+  }
+
+  /**
+   * What the live transcriber made of the stretch of the call's audio a turn
+   * holds, or null when either side cannot be placed in that audio (the turn
+   * has no stretch, or the transcriber's count is not the call's).
+   */
+  private placedWords(session: RealtimeCallSession, key: string): PlacedWords | null {
+    const span = session.turnSpans.get(key);
+    return span && session.liveWords ? session.liveWords.between(span.fromMs, span.toMs) : null;
+  }
+
+  /**
+   * The live transcriber's words for a turn, as they stand now. Where the
+   * turn can be placed in the audio they are read again each time: its
+   * settled text for that stretch, or a second reading of a turn whose
+   * transcript came first, may have arrived since. Words not yet taken for a
+   * turn that still waits for its transcript are `takeLiveWords`'s to take.
+   */
+  private liveOf(session: RealtimeCallSession, key: string): string | undefined {
+    const placed = this.placedWords(session, key);
+    const text = placed?.text ? inLatinScript(placed.text) : null;
+    if (placed && text && (session.liveText.has(key) || transcribed(session.transcript, key)) && !this.isEcho(session, text)) {
+      session.liveText.set(key, text);
+      session.liveHeard.set(key, {
+        final: placed.final,
+        ...(placed.confidence !== undefined ? { confidence: placed.confidence } : {}),
+        placedBy: 'audio',
+        ...(placed.uncertain ? { uncertain: true as const } : {}),
+      });
+    }
+    return session.liveText.get(key)?.trim() || undefined;
   }
 
   /**
@@ -1993,15 +3453,79 @@ export class RealtimeVoiceGateway {
    * another script is taken out, and the receptionist's own words heard
    * back are no line at all. True if the turn now has words.
    */
-  private takeLiveWords(session: RealtimeCallSession, key: string): boolean {
+  private takeLiveWords(session: RealtimeCallSession, key: string, fallback = false): boolean {
     const live = session.liveWords;
-    if (!live || session.liveText.has(key) || transcribed(session.transcript, key)) return false;
-    const heard = live.words(session.liveSince);
+    if (!live || session.liveText.has(key)) return false;
+    // As a fallback, also once the session's transcript has come with no words.
+    if (fallback ? callerWords(session.transcript, key) : transcribed(session.transcript, key)) return false;
+    // By where they lie in the call's audio, when that is known: the words
+    // said in this turn's stretch, whenever they arrived. A caller who has
+    // gone on already (on real calls, one turn in eleven) has words here
+    // that are their next turn's; words of this turn that come late are
+    // still this turn's. With nothing placed in the stretch, the turn has
+    // no live words yet: what arrived during it was said elsewhere.
+    const placed = this.placedWords(session, key);
+    // By when they arrived, where there are no positions: only the stretches first heard of since this turn's
+    // speech began. With words here whose stretch began before that, they cannot be put to a turn: none of the
+    // live words is quoted for this one, and the reply waits for the session's transcript as on a turn with none.
+    const arrived = placed ? null : live.arrived(session.liveSince, this.liveOwesTheTurnBefore(session, key));
+    if (arrived?.uncertain) {
+      if (!session.liveUnplaced.has(key)) {
+        session.liveUnplaced.add(key);
+        this.logger.log(`Call ${session.callId}: live words arrived during this turn from a stretch that began before it; they are put to no turn, and none is quoted for it`);
+      }
+      // Used up all the same: left, they would be found again for the turn after.
+      live.clear();
+      return false;
+    }
+    const interim = arrived ? !arrived.final : false;
+    const heard = placed ? placed.text : arrived!.text;
     const text = heard ? inLatinScript(heard) : null;
     if (!text || this.isEcho(session, text)) return false;
+    if (!fallback && this.liveWordsBehind(session, key, text)) return false;
     session.liveText.set(key, text);
+    session.liveHeard.set(
+      key,
+      placed
+        ? { final: placed.final, ...(placed.confidence !== undefined ? { confidence: placed.confidence } : {}), placedBy: 'audio', ...(placed.uncertain ? { uncertain: true as const } : {}) }
+        : { final: !interim, placedBy: 'arrival' },
+    );
+    session.behindWords = null;
     // Used: what is said from here on belongs to the next turn.
     live.clear();
+    return true;
+  }
+
+  /**
+   * Whether the live transcriber may still owe words of the turn before
+   * `key`: it was listening, and had not settled that turn when its words
+   * were taken (a running text, or nothing). A settled text that then arrives
+   * with no running text before it may be that turn's, come late.
+   */
+  private liveOwesTheTurnBefore(session: RealtimeCallSession, key: string): boolean {
+    const turn = session.turnOfItem.get(key);
+    if (turn === undefined || turn < 2) return false;
+    const before = [...session.turnOfItem.entries()].find(([, number]) => number === turn - 1)?.[0];
+    if (before === undefined) return false;
+    return session.liveHeard.get(before)?.final !== true;
+  }
+
+  /**
+   * Whether the live transcriber's words for a turn are behind the caller:
+   * as the turn ends, it has sent nothing for the last LIVE_WORDS_BEHIND_MS
+   * or more of their speech; or they are the words already found behind,
+   * sent again unchanged. The reply then waits for the session's transcript
+   * (AI_REALTIME_WORDS_WAIT_MS), or for the live transcriber to catch up,
+   * and takes these words only if neither has any (`wordsWaitOver`).
+   */
+  private liveWordsBehind(session: RealtimeCallSession, key: string, text: string): boolean {
+    const known = session.behindWords;
+    if (known && known.key === key && known.text === text) return true;
+    const voiced = lastVoicedAt(session.floor);
+    const updated = session.liveWords?.updatedAt ?? null;
+    if (voiced === null || updated === null || voiced - updated <= LIVE_WORDS_BEHIND_MS) return false;
+    session.behindWords = { key, text };
+    this.logger.log(`Call ${session.callId}: the live transcriber's "${text}" is ${voiced - updated} ms behind the caller; the reply waits for the transcript`);
     return true;
   }
 
@@ -2014,7 +3538,12 @@ export class RealtimeVoiceGateway {
   private liveWordsHeard(session: RealtimeCallSession): void {
     const held = heldForWords(session.reply);
     if (!held || session.closed || isEnding(session.reply) || isCallerSpeaking(session.floor) || isHolding(session.floor)) return;
-    if (this.takeLiveWords(session, held.key)) this.wordsWaitOver(session, false);
+    if (this.takeLiveWords(session, held.key)) {
+      this.wordsWaitOver(session, false);
+      return;
+    }
+    // The turn was waiting for its running text to settle (`awaitsSettledWords`), and it has.
+    if (session.settling?.key === held.key && this.liveOf(session, held.key) && session.liveHeard.get(held.key)?.final) this.wordsWaitOver(session, false);
   }
 
   /**
@@ -2073,13 +3602,28 @@ export class RealtimeVoiceGateway {
       // under way was asked for as if it did: that one was told to save nothing.
       (needsReply || Boolean(before && NEEDS_REPLY.includes(before.kind)));
     const current = currentResponse(session.reply);
-    session.rewording = pinned ? { pinned, text, kind, needsReply } : null;
+    session.rewording = pinned ? { pinned, text, kind, ...(said.other ? { other: said.other } : {}), needsReply } : null;
+    // Still waited on, once the session's transcript is in: a sentence still
+    // broken off, a name still being spelled, an answer still in the moment
+    // it was given. Not a sentence that comes whole into the wait for its
+    // end: on a real call (bdb29285) the live words "Yeah. It's a" were held
+    // for, the transcript "Yeah, it's a corona." came half a second later and
+    // was taken for an answer to be given its patience as well, and when the
+    // wait ran out the caller was asked "Sorry, it's a what?".
+    // Nor a reply asked for while they are going on already: their next turn finishes what they were saying (`carried`).
+    const wait = broken ? this.waitForMore(session, broken.reply.state, said) : null;
+    const stillWaiting =
+      kind === 'unfinished' ||
+      (broken !== null && isCallerSpeaking(session.floor)) ||
+      (wait !== null && (wait.why !== 'thinking it over' || broken?.why === 'thinking it over'));
+    // What is waited on is these words from now on: the reply asked for when the wait is over quotes them, not the live words it began with.
+    if (broken && stillWaiting) session.broken = { ...broken, words: said };
     try {
       this.toReplyAbout(session, broken?.reply ?? null, said, {
         type: 'words.known',
-        busy: isHolding(session.floor) || isCallerSpeaking(session.floor),
+        busy: isHolding(session.floor) || isCallerSpeaking(session.floor) || isSounding(session.floor),
         deferred,
-        unfinished: kind === 'unfinished',
+        unfinished: stillWaiting,
         replace,
         canDrop: current !== null && canDropUnheard(session.playback, current),
         playing: isPlaying(session.playback),
@@ -2115,6 +3659,58 @@ export class RealtimeVoiceGateway {
 
 
   /**
+   * Says a whole line word for word, from its recording (`RECORDED_LINES`).
+   * False when none is ready, or the line cannot be said now: the caller is
+   * talking, something is playing, the call is ending. The model is told it
+   * was said, as it is of a recorded greeting, so that it carries on from
+   * it; and it is written to the transcript as a line of the receptionist's,
+   * under what it was said for, not as a filler.
+   */
+  private sayLine(session: RealtimeCallSession, text: string, why: 'silence-check' | 'not-caught'): boolean {
+    const socket = session.socket;
+    if (session.closed || isEnding(session.reply) || isPlaying(session.playback) || isHolding(session.floor)) return false;
+    if (isCallerSpeaking(session.floor) || isSounding(session.floor)) return false;
+    if (!session.streamSid || socket.readyState !== socket.OPEN) return false;
+    const take = session.fillers?.line?.(text);
+    if (!take) return false;
+    this.logEvent(session, CallEventType.REPLY_REQUESTED, { reason: why, recorded: true, instructions: `Said from a recording: "${text}"` });
+    this.toPlayback(session, { type: 'recording.played', kind: 'filler', text: take.text, bytes: take.audio.length, line: why }, take.audio);
+    session.conversation?.addAssistantMessage?.(take.text);
+    return true;
+  }
+
+  /**
+   * The caller spoke, and neither transcriber made out a word of it. Nothing
+   * is known of what they said, so nothing is saved, nothing is taken as an
+   * answer, and the question they were asked stands, uncounted: they are
+   * asked to say it again, once, in one fixed line. From its recording where
+   * one is ready; where none is, the model is asked to say exactly that.
+   */
+  private notCaught(session: RealtimeCallSession): void {
+    // Nothing is asked of anyone once the call is over or ending: only the goodbye is wanted then.
+    if (session.closed || isEnding(session.reply)) return;
+    const key = session.turnKey;
+    const voicedMs = key === null ? 0 : Math.round(session.turnVoiced.get(key) ?? 0);
+    this.logger.log(`Call ${session.callId}: neither transcriber made out a word of ${voicedMs} ms of speech; the caller is asked to say it again`);
+    this.logEvent(session, CallEventType.OVERLAP_DECIDED, {
+      said: '',
+      by: 'transcribers',
+      decision: 'ask again',
+      why: 'neither transcriber made out a word of it, and it was speech, not a noise',
+      unintelligible: true,
+      voicedMs,
+    });
+    // A reply kept back from before this turn answers less than they have now said, and is not the one to say.
+    this.dropWithheld(session);
+    // The question read out for this turn was not answered by it: it is not counted against them.
+    const plan = session.activePlan;
+    if (plan && COUNTED_ASK.test(plan.action)) this.takeBack(session, plan.action, session.callerTurn);
+    // From its recording, where one is ready. Where none is, the reply machine has asked the model for the line
+    // (`wordsWaitOver`); a recording that cannot be played now (they are talking again) is left unsaid.
+    this.sayLine(session, NOT_CAUGHT_LINE, 'not-caught');
+  }
+
+  /**
    * `stalled`: the reply is long overdue, so a filler is played whether or
    * not a caller turn is waiting on it. `kind`: the line to play, where the
    * caller's words do not decide it. Returns what was said, or null if
@@ -2128,6 +3724,13 @@ export class RealtimeVoiceGateway {
     // Nor on top of the caller. With nothing playing as they began there is
     // no hold to say so, and a filler that came due used to play over them.
     if (isCallerTalking(session.floor)) return null;
+    // Nor while OpenAI hears them speaking, or the line is loud with them and
+    // OpenAI has not said so yet. A line due while they speak was due for the
+    // turn BEFORE the one they are now in: on a real call (ada4611e) "Mm-hm."
+    // and "Got it." were each played a third of a second after the caller's
+    // last word, in the middle of what they were saying, and "Alright." was
+    // played 160 ms into their next sentence.
+    if (isCallerSpeaking(session.floor) || isSounding(session.floor)) return null;
     if (!stalled && turnEndedAt(session.reply) === null) return null;
     if (!session.streamSid || socket.readyState !== socket.OPEN) return null;
     const filler = session.fillers?.next(stalled ? 'stall' : (kind ?? this.fillerKind(session)));
@@ -2174,6 +3777,7 @@ export class RealtimeVoiceGateway {
    * until some 600 ms later, and the caller waited that out in silence.
    */
   private toolCallStarted(session: RealtimeCallSession, responseId: string, name: string | null): void {
+    session.toolCallIn = responseId;
     if (name !== TOOL.UPDATE || session.closed || isEnding(session.reply) || isStale(session.reply, responseId)) return;
     if (session.savedAck?.responseId === responseId) return;
     // The model spoke first in this reply: the caller has their ack.
@@ -2227,6 +3831,37 @@ export class RealtimeVoiceGateway {
       .filter((text): text is string => Boolean(text))
       .join(' ')
       .trim();
+    // Where a second transcriber read any of it differently, its reading of the whole goes with them (`overlapOther`).
+    const hearings = keys.map((id) => ({ kept: callerWords(session.transcript, id), hearing: this.hearingOfTurn(session, id) }));
+    const other = hearings.some(({ hearing }) => hearing.disputed && hearing.live)
+      ? hearings
+          .map(({ kept, hearing }) => (hearing.disputed && hearing.live ? hearing.live : kept))
+          .filter((text): text is string => Boolean(text))
+          .join(' ')
+          .trim()
+      : '';
+    session.overlapSecond = said && other && other !== said ? { said, other } : null;
+    // Words said over one reply, and put aside until the caller had heard the
+    // rest: by now they may have heard another, made after those words were in
+    // the conversation. That reply was made knowing them, and has answered
+    // them: answered again here, the caller hears a second reply to what they
+    // said once. On simulated calls (seeds 89, 740) "It's a Honda", then
+    // "Civic." said over a reply: the vehicle was saved and the name asked
+    // for, and then "Civic." was answered by itself, with the make and model
+    // asked for again. Not a question, a complaint or a check of the line:
+    // one of those is answered unless a reply is known to have answered it.
+    const latest = Math.max(0, ...keys.map((id) => session.turnOfItem.get(id) ?? Infinity));
+    const asksSomething = said ? ['question', 'complaint', 'line_check'].includes(classifyCallerWords(said)) : false;
+    if (keys.length > 0 && Number.isFinite(latest) && session.heardReplyKnew >= latest && !asksSomething) {
+      this.logEvent(session, CallEventType.OVERLAP_DECIDED, {
+        said,
+        by: 'what they have heard since',
+        decision: 'no reply',
+        why: 'a reply made after these words were said has been heard since: it answered them',
+      });
+      this.noReplyNeeded(socket, session, said);
+      return;
+    }
     if (known && said && session.services.judge) {
       this.judgeOverlap(socket, session, said).catch((error: unknown) => this.abandon(session, 'judging words said over the receptionist', error));
       return;
@@ -2346,7 +3981,8 @@ export class RealtimeVoiceGateway {
         // Its place in the transcript, taken as it begins. A message of the
         // model's is said in reply to the caller turn before it, so it can be
         // judged against that turn's line; a recording replies to no turn.
-        this.toTranscript(session, { type: 'reply.expected', key: effect.key, ...(effect.synthetic ? {} : { callerTurn: session.callerTurn }) });
+        // (One made ahead of time, and said before its turn had ended, is still said in reply to that turn.)
+        this.toTranscript(session, { type: 'reply.expected', key: effect.key, ...(effect.synthetic ? {} : { callerTurn: Math.max(session.callerTurn, this.predictedTurn(session, effect.key)) }) });
         return;
 
       case 'audio.keep': {
@@ -2385,10 +4021,17 @@ export class RealtimeVoiceGateway {
           const responseId = itemOf(session.playback, effect.key)?.responseId;
           if (responseId && mayAnswer(session.reply, responseId)) this.toReply(session, { type: 'reply.heard', responseId });
         }
+        // A reply of the model's is reaching them: what it was made knowing, they have now been answered on.
+        if (effect.from === 0) {
+          const item = itemOf(session.playback, effect.key);
+          if (item && item.synthetic === false && item.responseId) session.heardReplyKnew = Math.max(session.heardReplyKnew, session.responseBeganAfter.get(item.responseId) ?? 0);
+        }
         // The reply they spoke over the silence of is reaching them after all.
         if (spokeOverSilence(session.floor) && itemOf(session.playback, effect.key)?.synthetic === false) this.toFloor(session, { type: 'reply.sent' });
         const frame = this.audioOf(session, effect.key, effect.from, effect.to);
         session.journal?.output('twilio', 'media', { item: effect.key, bytes: frame.length });
+        // In step with the journal: a frame is kept exactly when it is written there.
+        session.sentAudio?.push(frame);
         socket.send(JSON.stringify({ event: 'media', streamSid: session.streamSid, media: { payload: frame.toString('base64') } }));
         return;
       }
@@ -2412,7 +4055,8 @@ export class RealtimeVoiceGateway {
 
       case 'model.truncate':
         // The model's memory of its own message, cut to what the caller heard of it.
-        session.conversation?.truncate(effect.key, effect.audioEndMs);
+        // A reply made ahead of time was never an item of the conversation: what was heard of it is told to the model as it settles.
+        if (!effect.key.startsWith(PREDICTION_PREFIX)) session.conversation?.truncate(effect.key, effect.audioEndMs);
         return;
 
       case 'audio.forget':
@@ -2466,6 +4110,68 @@ export class RealtimeVoiceGateway {
    * reply that was stopped or dropped, and none while playback is paused for
    * the caller's speech (that is sent when the hold ends).
    */
+  /**
+   * The first audio of a reply that was asked for before the caller's latest
+   * turn, while that turn is still waiting for its own reply: it answers less
+   * than the caller has now said, and it is not known yet whether it is still
+   * the one to say. Its audio is kept and not sent (`PlaybackState.withheld`).
+   *
+   * It is given up when a reply to the turn is asked for (`send`, and the
+   * reply machine's own `dropUnheard`): the caller hears one reply, to all
+   * they said. It is said after all when the turn turns out to need no reply
+   * (a noise, a sound of thinking): then it is still the one to say
+   * (`releaseWithheld`). Until one or the other, nothing of it is heard.
+   *
+   * Before this, such a reply was only given up once the turn's reply was
+   * asked for, and by then it had often played: the turn was waiting for its
+   * words, or for the caller to go on. On simulated calls (seeds 279, 566,
+   * 869) the caller said "My name", paused, and said "is Jacob."; the reply
+   * to "My name" played after "is Jacob.", and then the reply to that.
+   *
+   * Only its sound is kept back or given up here: a reply that is saving
+   * (it has begun a tool call) is never cancelled for it, and what it saves
+   * is saved (`askFacts`, `canDrop`). Never one the caller has heard any of:
+   * speaking over a reply being heard is the floor's to judge. The first turn is left out, as in
+   * `askForReply`: before it only the greeting is asked for.
+   */
+  private withholdIfOutrun(session: RealtimeCallSession, itemId: string): void {
+    const current = currentResponse(session.reply);
+    if (current === null || session.closed || isEnding(session.reply)) return;
+    // Only at its first audio (its words may well be here before that), and only one at a time.
+    if (withheldResponse(session.playback) !== null || hasAudio(session.playback, current)) return;
+    // A turn of the caller's is waiting for its reply, and this is not it.
+    if (callerTurns(session.reply) < 2 || turnEndedAt(session.reply) === null || turnReplies(session.reply).includes(current)) return;
+    // (One that is saving is kept back like any other: only its sound is, and what it saves is saved all the same.)
+    if (isStale(session.reply, current)) return;
+    // Said over the receptionist, and put aside until the caller has heard the rest: that reply is the one being said.
+    const key = session.turnKey;
+    if (key === null || isOverlap(session.floor, key) || overlapsWaiting(session.floor)) return;
+    // The turn's own reply has been asked for already: this one is not said. What it is saving, if anything, is still saved.
+    if (askedSinceTurn(session.reply)) {
+      this.logger.log(`Call ${session.callId}: a reply asked for before the caller's latest turn has begun to arrive after that turn's own was asked for; it is not said`);
+      this.toPlayback(session, { type: 'response.dropped', responseId: current });
+      return;
+    }
+    this.logger.log(`Call ${session.callId}: a reply asked for before the caller's latest turn has begun to arrive; it is kept back until that turn is answered or found to need no answer`);
+    this.toPlayback(session, { type: 'response.withheld', responseId: current });
+  }
+
+  /** The reply kept back is given up: a reply to the caller's latest turn has been asked for. */
+  private dropWithheld(session: RealtimeCallSession): void {
+    const responseId = withheldResponse(session.playback);
+    if (responseId === null) return;
+    this.logger.log(`Call ${session.callId}: dropping a reply asked for before the caller's latest turn; that turn is getting its own`);
+    this.toPlayback(session, { type: 'response.dropped', responseId });
+  }
+
+  /** The reply kept back is the one to say after all: the caller's latest turn needs no reply of its own. */
+  private releaseWithheld(session: RealtimeCallSession): void {
+    const responseId = withheldResponse(session.playback);
+    if (responseId === null) return;
+    this.logger.log(`Call ${session.callId}: the caller's latest turn needs no reply; the reply kept back for it is said`);
+    this.toPlayback(session, { type: 'response.released', responseId, turnEndedAt: turnEndedAt(session.reply), lastSoundAt: lastSoundAt(session.floor), replies: turnReplies(session.reply) });
+  }
+
   private forwardAudio(socket: MediaSocket, session: RealtimeCallSession, itemId: string, audio: Buffer): void {
     // A message that begins while the caller is talking, with no hold
     // judging them: the floor is told before the audio goes anywhere, and
@@ -2473,7 +4179,13 @@ export class RealtimeVoiceGateway {
     // instant (`reply.begins`). Whether they are talking and whether a hold
     // is judging them is the floor's to say; it is asked here first, so that
     // on most chunks nothing more is looked at.
-    if (isCallerTalking(session.floor) && !isHeld(session.floor)) {
+    this.withholdIfOutrun(session, itemId);
+    // Also with a hold on that so far only watches (they spoke over a filler, or a word or two over the reply
+    // before): this message must not begin over them either, and the floor stops playback for it.
+    // And with their speech still under way by OpenAI's account, though they are quiet this instant: the message
+    // begins, and is watched in case they go on.
+    const talkingNow = isCallerTalking(session.floor) || isSounding(session.floor);
+    if ((talkingNow && (!isHeld(session.floor) || holdPhase(session.floor) === 'watching')) || (!talkingNow && isCallerSpeaking(session.floor) && holdPhase(session.floor) === null)) {
       const current = currentResponse(session.reply);
       const stale = current !== null && isStale(session.reply, current);
       if (!stale && !session.closed && (itemOf(session.playback, itemId)?.bytesReceived ?? 0) === 0) this.toFloor(session, { type: 'reply.begins' });
@@ -2483,7 +4195,7 @@ export class RealtimeVoiceGateway {
       {
         type: 'audio.received',
         key: itemId,
-        responseId: currentResponse(session.reply),
+        responseId: predictionResponse(itemId) ?? currentResponse(session.reply),
         bytes: audio.length,
         open: !session.closed && Boolean(session.streamSid) && socket.readyState === socket.OPEN,
         turnEndedAt: turnEndedAt(session.reply),
@@ -2588,7 +4300,7 @@ export class RealtimeVoiceGateway {
         }
         results.push({ callId: call.callId, output: result.output });
         ended ||= result.ended;
-        if (result.plan) session.activePlan = result.plan;
+        if (result.plan) this.adoptPlan(session, result.plan, session.callerTurn);
         latestState = (result.output.state as IntakeSnapshot | undefined) ?? latestState;
         if (call.name === TOOL.BUSINESS && typeof result.output.fact === 'string' && result.output.fact.startsWith('Pricing')) {
           session.pricingAllowed = true;
@@ -2676,6 +4388,14 @@ export class RealtimeVoiceGateway {
         // once it was ending, is the goodbye, unless it has been asked for
         // already; a caller who is answering a question asked with the save is
         // asked nothing more. Which, and its number, is the reply machine's to say.
+        // A yes that was not taken: all that is left to do is say so. Left free to call a tool, the model asked
+        // for the same completion again, and again, and said nothing: on a real call (116f03e7) three times in
+        // a row, and the caller hung up on four seconds of silence after their yes. The reply to a refusal is
+        // spoken, and says what the refusal says to say.
+        const refusedYes = ended ? undefined : results.map((result) => result.output as { needsConfirmation?: unknown; reason?: unknown } | null).find((output) => output?.needsConfirmation === true);
+        const speakOnly = refusedYes
+          ? `Do not call a tool in this reply: speak. The caller's yes could not be taken. ${typeof refusedYes.reason === 'string' ? refusedYes.reason : 'Ask them once more, in a few words, whether the details are right.'}`
+          : undefined;
         session.resultsSubmit = (kind, tag) => {
           const asked: ResponseRequest | null =
             kind === 'toolResultsGoodbye'
@@ -2685,12 +4405,14 @@ export class RealtimeVoiceGateway {
               : kind === 'readBack' && readBack
                 ? readBack
                 : kind === 'toolResults'
-                  ? // After the recorded ack, the rule against a second one goes
-                    // with the reply itself: in the note alone it was not followed
-                    // (3 save turns in 11 opened with another ack on a live run).
-                    acked
-                    ? this.rightNow(session, { reason: 'tool-results', instructions: NO_SECOND_ACK_INSTRUCTIONS })
-                    : { reason: 'tool-results' }
+                  ? speakOnly
+                    ? this.rightNow(session, { reason: 'tool-results', toolChoice: 'none', instructions: speakOnly })
+                    : // After the recorded ack, the rule against a second one goes
+                      // with the reply itself: in the note alone it was not followed
+                      // (3 save turns in 11 opened with another ack on a live run).
+                      acked
+                      ? this.rightNow(session, { reason: 'tool-results', instructions: NO_SECOND_ACK_INSTRUCTIONS })
+                      : { reason: 'tool-results' }
                   : null;
           const request = asked && tag !== null ? this.tagged(session, tag, asked) : null;
           // The note carries the state, and is replaced each turn; a copy in
@@ -2708,10 +4430,12 @@ export class RealtimeVoiceGateway {
           }
           if (request) {
             const oneOff = closing ? goodbyeLine : readBackLine;
-            const noSecondAck = !oneOff && request.instructions ? NO_SECOND_ACK_INSTRUCTIONS : undefined;
+            const toSpeak = !oneOff && kind === 'toolResults' ? speakOnly : undefined;
+            const noSecondAck = !oneOff && !toSpeak && request.instructions ? NO_SECOND_ACK_INSTRUCTIONS : undefined;
             this.logEvent(session, CallEventType.REPLY_REQUESTED, {
               reason: request.reason ?? 'tool-results',
               ...(oneOff ? { toolChoice: 'none', instructions: oneOff } : {}),
+              ...(toSpeak ? { toolChoice: 'none', instructions: toSpeak } : {}),
               ...(noSecondAck ? { instructions: noSecondAck } : {}),
             });
           }
@@ -2967,8 +4691,21 @@ export class RealtimeVoiceGateway {
         // written first, its event would sit in the operations queue ahead of
         // the state read, and the record of the wait would add to the wait.
         const finished = session.timing;
+        if (session.turnKey !== null) {
+          session.turnVoiced.set(session.turnKey, effect.voicedMs);
+          session.turnLongest.set(session.turnKey, effect.longestMs);
+        }
         // The turn's end was set as the turn was counted (callerTurn), just before the floor was told of it.
-        session.timing = { turn: session.callerTurn, endedAt: turnEndedAt(session.reply) ?? Date.now(), lastSoundAt: effect.lastSoundAt, replies: [], fillers: 0 };
+        session.timing = {
+          turn: session.callerTurn,
+          endedAt: turnEndedAt(session.reply) ?? Date.now(),
+          lastSoundAt: effect.lastSoundAt,
+          replies: [],
+          fillers: 0,
+          ...(session.endpointOfTurn ? { endpoint: session.endpointOfTurn } : {}),
+        };
+        session.endpointOfTurn = null;
+        this.timePrediction(session);
         if (finished) queueMicrotask(() => this.protect(session, "recording a turn's timing", () => this.recordTiming(session, finished)));
         return;
       }
@@ -2987,6 +4724,8 @@ export class RealtimeVoiceGateway {
         // over. It used to be cancelled by that reply's audio being taken for
         // the reply to this turn.
         if (!effect.waited) this.toReply(session, { type: 'overlap.turn' });
+        // Answered or let go on its own account from here: the turn after it does not quote it (`unansweredBefore`).
+        if (session.turnKey !== null) session.passed.add(session.turnKey);
         this.answerDeferred(session, effect.waited);
         return;
 
@@ -3038,7 +4777,7 @@ export class RealtimeVoiceGateway {
   private monitorSpeech(session: RealtimeCallSession, itemId: string, text: string): void {
     // Taken unless the message has been stopped or dropped, and then checked
     // against the guardrails and the required action (`words.check`).
-    this.toPlayback(session, { type: 'words.received', key: itemId, responseId: currentResponse(session.reply), text });
+    this.toPlayback(session, { type: 'words.received', key: itemId, responseId: predictionResponse(itemId) ?? currentResponse(session.reply), text });
   }
 
   /** Prices, arrival times, dispatch, availability. True if the reply was stopped. */
@@ -3167,7 +4906,10 @@ export class RealtimeVoiceGateway {
     const ended = result ? result.ended : session.silences >= session.maxSilences;
     if (!result) this.logger.error(`Call ${callId}: silence ${session.silences} in a row could not be counted by the backend; ${ended ? 'ending the call' : 'checking on the caller'} all the same.`);
 
-    // One too many: the call ends and the goodbye is asked for. Otherwise the caller is checked on.
+    // One too many: the call ends and the goodbye is asked for. Otherwise the caller is checked on: in the
+    // recorded line, word for word, where one is ready. Asked of the model, the line has come out as another
+    // (real call ada4611e: "Sure. What's the make and model?").
+    if (!ended && this.sayLine(session, SILENCE_CHECK_LINE, 'silence-check')) return;
     this.toReply(session, { type: 'silence', ended });
   }
 
@@ -3261,7 +5003,12 @@ export class RealtimeVoiceGateway {
         // Judged beside the call: every operation for a call runs in order,
         // and the next reply must not queue behind a judgment of the last line.
         // What it finds can move the call on (`judged`): a failure there is the call's.
-        this.judgeLine(session, this.wordsToJudge(session, effect.key, effect.text), turn).catch((error: unknown) => this.abandon(session, 'judging a caller line', error));
+        const read = this.wordsToJudge(session, effect.key, effect.text);
+        const hearing = this.hearingOfTurn(session, effect.key);
+        const dispute = hearing.disputed ? (answerInDispute(hearing) ? ('answer' as const) : ('words' as const)) : undefined;
+        this.judgeLine(session, read, turn, this.otherReading(session, effect.key, effect.text, read), dispute).catch((error: unknown) =>
+          this.abandon(session, 'judging a caller line', error),
+        );
         return;
       }
 
@@ -3270,10 +5017,31 @@ export class RealtimeVoiceGateway {
         const { businessId, callId } = session;
         const { key, text } = effect;
         const turn = effect.turn !== undefined ? { callerTurn: effect.turn } : {};
+        // Everything heard of the turn goes with the line: each transcript as
+        // it came, which the call went by, and whether they disagree. Only
+        // where a second transcriber heard it; a line with one reading is
+        // written as it always was.
+        const hearing = this.hearingOfTurn(session, key);
+        const heard = hearing.live
+          ? {
+              heard: {
+                live: hearing.live,
+                liveFinal: hearing.liveFinal,
+                ...(hearing.liveConfidence !== undefined ? { liveConfidence: hearing.liveConfidence } : {}),
+                ...(hearing.placedBy ? { placedBy: hearing.placedBy } : {}),
+                // The session's own reading, where the line kept is the live transcriber's.
+                ...(hearing.source === 'live' && hearing.openai ? { openai: hearing.openai } : {}),
+                source: hearing.source ?? 'openai',
+                disputed: hearing.disputed,
+              },
+            }
+          : {};
+        const op: IntakeOperation = { kind: 'caller_speech', text, ...(hearing.disputed ? { disputed: true as const } : {}), ...heard };
         void this.enqueue(session, async () => {
-          const result = await session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'caller_speech', text }, { ...turn, judge: false });
+          const result = await session.services.callSession.applyIntakeOperation(businessId, callId, op, { ...turn, judge: false });
           this.toTranscript(session, { type: 'callerLine.saved', key, ended: result.ended });
         });
+        this.holdBackSaved(session, effect.turn, hearing);
         return;
       }
 
@@ -3303,11 +5071,86 @@ export class RealtimeVoiceGateway {
   }
 
   /** The session's transcriber has answered for a caller line: its words, or null when it could make none out. */
-  private callerTranscript(session: RealtimeCallSession, itemId: string, text: string | null): void {
+  private callerTranscript(session: RealtimeCallSession, itemId: string, given: string | null): void {
+    // A word written for a blip of sound that held none is nobody's reading of the turn.
+    const noise = this.isBlip(session, itemId, keptWords(given));
+    if (noise) this.logger.log(`Call ${session.callId}: the transcriber wrote "${given ?? ''}" for a sound of ${Math.round(session.turnLongest.get(itemId) ?? 0)} ms the live transcriber heard nothing in; taken for a noise`);
+    // Kept as it came, beside whatever line the call keeps: the two readings are compared from here (`hearingOfTurn`).
+    if (!session.sessionText.has(itemId)) session.sessionText.set(itemId, noise ? null : keptWords(given));
+    const text = this.keepsLiveLines(session) ? this.liveLine(session, itemId, given) : given;
     // The receptionist's own words heard back are no line of the caller's.
     // Asked of the words that are kept, once anything in another script is out.
     const kept = keptWords(text);
-    this.toTranscript(session, { type: 'caller.transcribed', key: itemId, text, echo: kept ? this.isEcho(session, kept) : false });
+    this.toTranscript(session, { type: 'caller.transcribed', key: itemId, text, echo: kept ? this.isEcho(session, kept) : false, ...(noise ? { noise } : {}) });
+  }
+
+  /**
+   * Whether what the session's transcriber wrote for a turn was written for
+   * a blip of sound and not for speech (`BLIP_VOICED_MS`): no stretch of
+   * voice in the turn was long enough to be a word, by the gateway's own ear,
+   * the words are one or two and
+   * no answer, and a second transcriber, listening and placed in the same
+   * audio, has nothing at all in that stretch. Every one of those: with no
+   * second transcriber, or one whose words cannot be placed, the words stand.
+   */
+  private isBlip(session: RealtimeCallSession, itemId: string, kept: string | null): boolean {
+    if (!kept || !session.liveWords?.listening) return false;
+    if (isOverlap(session.floor, itemId)) {
+      // Said over the receptionist: by the session's own measure of the speech (`BLIP_SPOKEN_MS`).
+      const spoken = session.turnSpoken.get(itemId);
+      if (spoken === undefined || spoken >= BLIP_SPOKEN_MS) return false;
+    } else {
+      const longest = session.turnLongest.get(itemId);
+      if (longest === undefined || longest >= BLIP_VOICED_MS) return false;
+    }
+    if (kept.trim().split(' ').filter(Boolean).length > BLIP_MAX_WORDS) return false;
+    if (readYesNo(kept) !== null || isBackchannel(kept)) return false;
+    const placed = this.placedWords(session, itemId);
+    return placed !== null && !placed.uncertain && placed.text === '';
+  }
+
+  /** Whether the call keeps the live transcriber's words for its caller lines (AI_REALTIME_TRANSCRIPT=deepgram, with one listening). */
+  private keepsLiveLines(session: RealtimeCallSession): boolean {
+    return this.transcript === 'deepgram' && session.liveWords !== null;
+  }
+
+  /**
+   * The line the call keeps of a caller turn, with AI_REALTIME_TRANSCRIPT=
+   * deepgram: what the live transcriber made of the turn's speech, read as
+   * the session's own transcript of it comes, so nothing waits any longer
+   * than before. The session's words where the live transcriber has none of
+   * its own (it is down, or heard nothing): a turn the turn detector found and
+   * neither transcriber made out stays a line of no words, as before.
+   */
+  private liveLine(session: RealtimeCallSession, key: string, given: string | null): string | null {
+    const since = session.turnSince.get(key);
+    const live = session.liveWords;
+    if (since === undefined || !live?.listening) return given;
+    // By where the turn lies in the call's audio, when that is known: its settled words, and no other turn's.
+    const placed = this.placedWords(session, key);
+    if (placed) {
+      const text = placed.text && placed.final && !placed.uncertain ? inLatinScript(placed.text) : null;
+      if (text && text !== given) this.logger.log(`Call ${session.callId}: the line kept is the live transcriber's "${text}"; the session's was "${given ?? ''}"`);
+      if (text) {
+        session.liveText.set(key, text);
+        session.liveHeard.set(key, { final: true, ...(placed.confidence !== undefined ? { confidence: placed.confidence } : {}), placedBy: 'audio' });
+      }
+      return text || given;
+    }
+    // Up to where the next turn's speech began, if it has: its words are its own.
+    const turns = [...session.turnSince.keys()];
+    const next = turns[turns.indexOf(key) + 1];
+    // And nothing first heard of once this turn had been committed: that is what they said next, whether or not
+    // it has become a turn yet. Read as this turn's transcript came, the turn after had often begun and not ended,
+    // and its first words were kept as the end of this turn's line.
+    const until = Math.min(next === undefined ? Infinity : (session.turnSince.get(next) ?? Infinity), (session.turnCommittedAt.get(key) ?? Infinity) + 1);
+    const heard = inLatinScript(live.heardSince(since, until));
+    if (!heard) return given;
+    if (heard !== given) this.logger.log(`Call ${session.callId}: the line kept is the live transcriber's "${heard}"; the session's was "${given ?? ''}"`);
+    // The live reading of the turn, as kept, and whether all of it is settled: the session's own is beside it (`sessionText`).
+    session.liveText.set(key, heard);
+    session.liveHeard.set(key, { final: live.settledSince(since, until), placedBy: 'arrival' });
+    return heard;
   }
 
   /**
@@ -3321,6 +5164,7 @@ export class RealtimeVoiceGateway {
     // written again, even when the caller spoke over it: its words, which stop
     // being transcribed when it is cut off, are the greeting or the start of
     // it. A greeting the model reworded is still written.
+    if (item.key.startsWith(PREDICTION_PREFIX)) this.predictionSettled(session, item);
     const isGreeting = item.responseId !== null && item.responseId === session.greetingResponseId;
     const asStored = Boolean(session.greeting) && comparable(session.greeting ?? '').startsWith(comparable(item.text));
     // The line gets its text, and everything the receptionist said, played
@@ -3336,6 +5180,7 @@ export class RealtimeVoiceGateway {
       audioMs: item.audioMs,
       synthetic: item.synthetic,
       ...(item.saveAck ? { saveAck: true } : {}),
+      ...(item.line ? { line: item.line } : {}),
       ...(isGreeting ? { greeting: asStored ? ('as-stored' as const) : ('reworded' as const) } : {}),
       requestedFor: (item.responseId && session.responseReasons.get(item.responseId)) ?? null,
       ...(item.wait ? { wait: item.wait } : {}),
@@ -3374,25 +5219,51 @@ export class RealtimeVoiceGateway {
    * them. The call's transcript stays the session's.
    */
   private wordsToJudge(session: RealtimeCallSession, key: string, text: string): string {
-    const live = session.liveText.get(key);
+    const live = this.liveOf(session, key);
     if (!live || readYesNo(text) !== null || readYesNo(live) === null) return text;
     this.logger.log(`Call ${session.callId}: the live transcriber heard "${live}" where the transcript has "${text}"; the judge reads the first`);
     return live;
   }
 
-  private async judgeLine(session: RealtimeCallSession, text: string, turn: { callerTurn?: number }): Promise<void> {
+  /**
+   * The other transcriber's words for a caller line, when it read the line
+   * differently from the words the judge is given (`sameWords`), or
+   * undefined. The judge reads both then (`judgeLine`).
+   */
+  private otherReading(session: RealtimeCallSession, key: string, transcript: string, read: string): string | undefined {
+    const live = this.liveOf(session, key);
+    const other = read === transcript ? live : transcript.trim();
+    return other && !sameWords(read, other) ? other : undefined;
+  }
+
+  /**
+   * Has the judge read a caller line, and folds what it found into the call.
+   *
+   * With `other`, a second transcript of the line that disagrees with the
+   * first, the judge reads both at once, and where the first tells nothing
+   * of what the caller needs and the second does, the second is the one
+   * folded in. On a real call (4dbce454) the judge was given "I don't know,
+   * it's frustrating." and found nothing; the other transcriber had "I don't
+   * know. It's not starting.", which nobody read. Only for what help they
+   * need and what is wrong: a yes or a no is taken from the second reading by
+   * `wordsToJudge`, under its own rule.
+   */
+  private async judgeLine(session: RealtimeCallSession, text: string, turn: { callerTurn?: number }, other?: string, dispute?: 'words' | 'answer'): Promise<void> {
     if (!session.businessId || !session.callId) return;
     const { businessId, callId } = session;
-    let judgment: Awaited<ReturnType<CallSessionService['judgeCallerLine']>> = null;
-    try {
-      judgment = await session.services.callSession.judgeCallerLine(businessId, callId, text);
-    } catch {
-      return;
+    const ask = (words: string) => session.services.callSession.judgeCallerLine(businessId, callId, words).catch(() => null);
+    let [judgment, second] = await Promise.all([ask(text), other ? ask(other) : null]);
+    let read = text;
+    if (other && second && saysWhatIsNeeded(second) && !(judgment && saysWhatIsNeeded(judgment))) {
+      this.logger.log(`Call ${callId}: the judge found what the caller needs in "${other}" and not in "${text}", two transcripts of one line; the first of these is folded in`);
+      judgment = second;
+      read = other;
     }
     if (!judgment || session.closed || isEnding(session.reply)) return;
-    const op = judgment;
+    // The judge read text, one transcript or both, and never the audio: where two settled transcripts of the line disagree, it cannot say which was spoken.
+    const op: IntakeOperation = judgment.kind === 'judgment' && dispute ? { ...judgment, disputed: dispute } : judgment;
     const result = await this.enqueue(session, () => session.services.callSession.applyIntakeOperation(businessId, callId, op, turn));
-    if (result) this.judged(session, result, text);
+    if (result) this.judged(session, result, read);
   }
 
   /**
@@ -3481,7 +5352,11 @@ export class RealtimeVoiceGateway {
     session.journalHandedOver = true;
     const failed = (error: unknown) => this.logger.error(`Call ${session.callId ?? '(not started)'}: its journal could not be kept: ${describe(error)}`);
     try {
-      const written = this.journalSink.write(journal);
+      const audio = session.callerAudio;
+      const sent = session.sentAudio;
+      session.callerAudio = null;
+      session.sentAudio = null;
+      const written = this.journalSink.write(journal, audio && audio.bytes > 0 ? audio.mulaw() : undefined, sent && sent.bytes > 0 ? sent.mulaw() : undefined);
       if (written) written.catch(failed);
     } catch (error) {
       failed(error);
@@ -3497,6 +5372,7 @@ export class RealtimeVoiceGateway {
     this.toReply(session, { type: 'teardown' });
     // The floor lets go of the hold and of its two timers; from here it begins no hold and hands no overlap on.
     this.toFloor(session, { type: 'teardown' });
+    this.toPrediction(session, { type: 'teardown' });
     session.conversation?.close();
     session.liveWords?.close();
     session.liveWords = null;

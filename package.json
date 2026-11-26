@@ -34,6 +34,8 @@
     "call:trace": "npm run call:trace -w @towai/api --",
     "call:replay": "npm run call:replay -w @towai/api --",
     "call:fuzz": "npm run call:fuzz -w @towai/api --",
+    "call:audio": "npm run call:audio -w @towai/api --",
+    "call:timing": "npm run call:timing -w @towai/api --",
     "typesafe:check": "npm run typesafe:check -w @towai/api --"
   },
   "devDependencies": {

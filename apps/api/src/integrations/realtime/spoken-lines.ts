@@ -27,6 +27,19 @@ export function greetingInstructions(greeting: string): string {
 
 /** Said word for word when the caller goes quiet: on a real call the model dressed this up and asked for a confirmation it had never read back. */
 export const SILENCE_CHECK_LINE = 'Still there?';
+/**
+ * Said when the caller spoke and nobody could make out a word of it. One
+ * line, always the same: nothing in it is taken from what they may have
+ * said, because nothing is known of it.
+ */
+export const NOT_CAUGHT_LINE = "Sorry, I didn't catch that. Could you repeat that?";
+/**
+ * The lines said word for word from a recording where one is ready (the
+ * recorded-lines cache), and by the model, told to say exactly this, where
+ * none is. On a real call (ada4611e) the model, told to say "Still there?"
+ * and nothing else, said "Sure. What's the make and model?".
+ */
+export const RECORDED_LINES: readonly string[] = [SILENCE_CHECK_LINE, NOT_CAUGHT_LINE];
 
 /** What every goodbye leaves out. "They'll call you soon" passes the arrival-time rule, so "soon" is named. */
 const NOTHING_MORE = 'Ask nothing, don\'t read the details again, and don\'t say when the team will call, not even "soon".';

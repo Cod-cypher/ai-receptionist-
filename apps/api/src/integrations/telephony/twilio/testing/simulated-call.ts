@@ -58,11 +58,12 @@ import type {
 import {
   NO_SECOND_ACK_INSTRUCTIONS,
   SILENCE_GOODBYE_INSTRUCTIONS,
+  SPELL_YOUR_NAME,
   TURN_LIMIT_GOODBYE_INSTRUCTIONS,
   UNCONFIRMED_GOODBYE_INSTRUCTIONS,
 } from '../../../realtime/realtime-instructions';
 import { TOOL } from '../../../realtime/realtime-tools';
-import type { SttProvider, SttSession, SttSessionCallbacks, SttSessionOptions } from '../../../stt/stt-provider.interface';
+import type { SttProvider, SttResultMeta, SttSession, SttSessionCallbacks, SttSessionOptions } from '../../../stt/stt-provider.interface';
 import { RealtimeVoiceGateway, WORDS_WAIT_MS } from '../realtime-voice.gateway';
 import { Seeded, type Range } from './seeded';
 
@@ -166,6 +167,26 @@ export interface Timings {
   sttLateSettleMs: Range;
   /** The length of the greeting, when it is played from a recording (`SimulationOptions.recordedGreeting`). */
   greetingMs: Range;
+
+  // The turn detector as the gateway meets it on a real call (see `MEASURED_TIMINGS`). Both are nothing by
+  // default, and then drawn from no generator: a call that does not ask for them goes as it always did.
+
+  /**
+   * From the turn detector deciding something (speech has begun, speech has
+   * ended) to the gateway hearing of it. On a real call OpenAI decides on the
+   * audio it has been sent, and its word comes back over the network: by then
+   * the caller may have done something else. Nothing: the gateway hears at
+   * the instant of the decision, as the simulator always had it.
+   */
+  vadEventLagMs: Range;
+  /**
+   * The quiet after which the live transcriber takes a stretch of speech to
+   * be over and settles it (Deepgram's `endpointing`, 400 in the provider).
+   * A pause shorter than this does not settle anything: the running text goes
+   * on growing across it. Nothing: each line is settled once it has been said
+   * in full, whatever its pauses, as the simulator always had it.
+   */
+  sttEndpointMs: number;
 }
 
 export const DEFAULT_TIMINGS: Timings = {
@@ -209,6 +230,73 @@ export const DEFAULT_TIMINGS: Timings = {
   sttSettleMs: { min: 60, max: 420 },
   sttLateSettleMs: { min: 600, max: 2_600 },
   greetingMs: { min: 2_400, max: 3_400 },
+  vadEventLagMs: { min: 0, max: 0 },
+  sttEndpointMs: 0,
+};
+
+/**
+ * The delays of a real call, as its journal shows them: fitted to the seven
+ * real calls journalled from 22 to 25 November 2026 with the turn detector at
+ * its current setting (`server_vad`, `silence_duration_ms` 450), 80 caller
+ * turns in all. `real-call-timing.ts` has the figures and what each was
+ * measured from; `realistic-calls.test.ts` holds a simulated call to them.
+ *
+ * WHAT THE 450 IS, AND IS NOT. `turnSilenceMs` is the silence the detector
+ * is told to wait for. It is not when the gateway learns a turn has ended.
+ * On those calls the gateway heard of the end a median 925 ms after the
+ * caller's last sound (791 to 993 for the middle four fifths), and of the
+ * start of speech a median 405 ms after their first sound. Three things lie
+ * between the caller going quiet and the gateway knowing:
+ *
+ *  - the silence itself, 450 ms;
+ *  - what the detector adds to it (`turnSilenceJitterMs`). The journals show
+ *    it as the pauses that did and did not end a turn: of the pauses inside
+ *    one turn the longest were 489 to 701 ms, and the shortest that ended a
+ *    turn were 552 and 561 ms. So a pause ends the turn somewhere from 490 to
+ *    700 ms, not at 450: the detector hears speech a little longer than the
+ *    gateway's own gauge does;
+ *  - the way back to the gateway (`vadEventLagMs`).
+ *
+ * The journals give the two totals and the pauses. They do not say how the
+ * rest divides between the detector and the network, since no journal of
+ * those days kept where in its audio OpenAI placed each event (they do from
+ * 25 November: `meta` in call-journal.ts). The division here is the one that
+ * fits all four figures at once: with 260 to 370 ms for the way back, the end
+ * of a turn arrives 750 to 1,070 ms after the last sound and the start of
+ * speech 310 to 500 ms after the first. It is a fit, not a measurement.
+ *
+ * What follows from it is what the simulator had no way to show before: the
+ * caller is often talking again when the gateway is told their turn has
+ * ended. On those calls that was 7 turns of 80, by 24 to 363 ms.
+ */
+export const MEASURED_TIMINGS: Timings = {
+  ...DEFAULT_TIMINGS,
+  // The detector's own share of noticing speech; with the way back, 310 to 500 ms (measured: 354 to 469, median 405).
+  speechStartMs: { min: 50, max: 130 },
+  turnSilenceMs: 450,
+  turnSilenceJitterMs: { min: 40, max: 250 },
+  vadEventLagMs: { min: 260, max: 370 },
+  // Measured: median 1 ms, nine in ten within 2.
+  commitMs: { min: 0, max: 4 },
+  // Measured: 340 to 559 for the middle four fifths, median 443 (least 244, most 707).
+  transcriptMs: { min: 300, max: 600 },
+  // Measured: 261 to 339, median 311.
+  responseCreatedMs: { min: 250, max: 350 },
+  // Measured: 290 to 466, median 373. With the line above: 530 to 830 from the request (measured 592 to 841, median 682).
+  firstAudioMs: { min: 280, max: 480 },
+  // Measured: 192 to 357, median 276; then 72 to 163, median 98.
+  toolCallStartMs: { min: 190, max: 360 },
+  toolCallDoneMs: { min: 70, max: 170 },
+  // Measured for a state read: 20 to 65, median 38. A write of a trail event is quicker (6 to 27), a save slower.
+  backendMs: { min: 10, max: 65 },
+  // The live transcriber. Its last settled segment came a median 1,031 ms after the caller's last sound (834 for the
+  // quickest tenth, 1,503 for three in four, 2,359 for nine in ten): its own 400 ms of quiet, then this.
+  sttEndpointMs: 400,
+  sttSettleMs: { min: 330, max: 700 },
+  sttLateSettleMs: { min: 700, max: 2_900 },
+  // Not measured: no journal of those days has where in the audio a running text had got to. The last running text
+  // before a turn was committed came a median 489 ms before it, which with the 925 above puts it about 440 ms behind.
+  sttInterimMs: { min: 250, max: 550 },
 };
 
 /**
@@ -290,6 +378,14 @@ export interface Misbehaviour {
    * what the gateway makes of it.
    */
   transcriptBeforeTurn: number;
+
+  // What the session's transcriber does with its one event per turn. Decided
+  // by a generator of their own, like the session's faults above.
+
+  /** A caller turn's transcript is reported a second time, a moment after the first. */
+  duplicateTranscript: number;
+  /** A caller turn's transcript never comes at all: neither words nor a failure. */
+  missingTranscript: number;
 }
 
 export const OBEDIENT: Misbehaviour = {
@@ -312,6 +408,8 @@ export const OBEDIENT: Misbehaviour = {
   skipsSave: 0,
   forgetsCutSave: 0,
   transcriptBeforeTurn: 0,
+  duplicateTranscript: 0,
+  missingTranscript: 0,
 };
 
 /**
@@ -397,9 +495,70 @@ export type When =
   /** While the model's tool call is with the backend: a hang-up in the middle of a save. Needs a backend slow enough to be caught at it (`slowSaves`). */
   | { at: 'while-saving' };
 
+/**
+ * A point in what follows a pause of the caller's, for a caller who goes on
+ * at that point and not after a set time (`SpeechPart.pause`). Each is a
+ * separate moment of a real call, and on a real call they are far apart:
+ *
+ *   detector-decided   the turn detector has decided their speech is over. The gateway does not know yet.
+ *   speech-stopped     the gateway has been told so (`onSpeechStopped`).
+ *   committed          the gateway has been given the turn (`onCallerTurn`).
+ *   transcript         the session's transcript of that turn has reached the gateway.
+ *   requested          the gateway has asked the model for a reply since that turn.
+ *   response-started   the model has reported that reply started.
+ *   first-audio        the reply's first audio is due at the gateway. With a negative `plusMs`: that long before it.
+ *   heard              the reply's first audio has reached the caller's line.
+ */
+export type Stage = 'detector-decided' | 'speech-stopped' | 'committed' | 'transcript' | 'requested' | 'response-started' | 'first-audio' | 'heard';
+
+/** A pause that lasts until something has happened on the call, and `plusMs` after it. */
+export interface PauseUntil {
+  until: Stage;
+  /** How long after that point they go on. Negative only for `first-audio`. Default: at once. */
+  plusMs?: number;
+  /** They go on after this long whatever has or has not happened: a stage that never comes must not hold the call. Default: 8 s. */
+  atMostMs?: number;
+}
+
+/**
+ * One stretch of a caller's line, said without a break. A line said in parts
+ * is sound, quiet, sound: the turn detector hears each quiet for itself, and
+ * a quiet long enough ends the turn there, with only the parts said so far
+ * in it. Nothing joins them back up but what the gateway does.
+ */
+export interface SpeechPart {
+  text: string;
+  /** How long this part takes to say. Left out: from its words (`Timings.callerMsPerWord`). */
+  ms?: number;
+  /** The quiet before this part, after the one before it: a length, or until something has happened. Not on the first part. */
+  pause?: number | PauseUntil;
+  /** What the session's transcriber writes for this part, when not the part itself; null for nothing. */
+  transcript?: string | null;
+  /** What the live transcriber makes of it, when it differs from the session's own; null for nothing. */
+  liveTranscript?: string | null;
+  /** How sure the live transcriber says it is of this part, 0 to 1. Default 0.98. */
+  liveConfidence?: number;
+  /** What the model should save once it has heard this part, with everything before it. */
+  calls?: ScriptedToolCall[];
+  /**
+   * What the model saves if their turn is ended after this part, with the
+   * rest of the line still to come: half an address taken for the whole. On
+   * a real call (be577e89) "I'm in the ninety first" was saved as where they
+   * were while they went on to say the street.
+   */
+  ifCut?: ScriptedToolCall[];
+}
+
 export interface SayStep {
   kind: 'say';
   text: string;
+  /**
+   * The line as the stretches it is said in, with the pauses between them.
+   * `text` is then all of them together, for the logs. Each part keeps its
+   * own words, transcripts and saves: which turn a part ends up in is for
+   * the turn detector to decide, not for the script.
+   */
+  parts?: SpeechPart[];
   /** How long the line takes to say. Left out: from its words (`Timings.callerMsPerWord`). */
   ms?: number;
   /** Default: after the reply, a pause later. */
@@ -429,9 +588,26 @@ export interface Scenario {
   /** The greeting the voice webhook chose. Default: the eval's. */
   greeting?: string;
   steps: CallerStep[];
+  /**
+   * What the lead must hold when the caller has said yes to the read-back:
+   * the details as the caller last gave them, a correction in place of what
+   * it corrected. Checked by `checkCall` (call-invariants.ts) on a call that
+   * got that far, whatever the timing did to it on the way.
+   */
+  expect?: { values: Record<string, unknown> };
 }
 
 export const say = (text: string, extra: Partial<Omit<SayStep, 'kind' | 'text'>> = {}): SayStep => ({ kind: 'say', text, ...extra });
+
+/**
+ * A line said in parts, with a pause before each part after the first:
+ * `sayInParts(["I'm at 5532", { text: 'Big River Drive.', pause: 500 }])`.
+ * A string is a part with nothing else to it.
+ */
+export function sayInParts(parts: ReadonlyArray<string | SpeechPart>, extra: Partial<Omit<SayStep, 'kind' | 'text' | 'parts'>> = {}): SayStep {
+  const made = parts.map((part) => (typeof part === 'string' ? { text: part } : part));
+  return { kind: 'say', text: made.map((part) => part.text).join(' '), parts: made, ...extra };
+}
 export const save = (args: Record<string, unknown>): ScriptedToolCall[] => [{ tool: TOOL.UPDATE, args }];
 export const confirm: ScriptedToolCall[] = [{ tool: TOOL.COMPLETE, args: { callerConfirmed: true } }];
 
@@ -541,6 +717,61 @@ export interface SpokenReply {
   reason?: string;
 }
 
+/**
+ * One stretch of the caller's speech, as it was said: a whole line, or one
+ * part of a line said in parts. Kept as it was spoken, with when, whatever
+ * turn the turn detector then puts it in.
+ */
+export interface HeardPart {
+  /** The step of the scenario it is, or is part of, counted from 0. */
+  step: number;
+  /** Which part of that step, counted from 0: 0 for a line said whole. */
+  part: number;
+  /** Nothing of the line comes after it. */
+  last: boolean;
+  text: string;
+  /** What the session's transcriber writes for it, when not `text`; null for nothing. */
+  transcript?: string | null;
+  /** What the live transcriber makes of it, when it differs; null for nothing. */
+  liveTranscript?: string | null;
+  liveConfidence?: number;
+  calls?: ScriptedToolCall[];
+  ifCut?: ScriptedToolCall[];
+  /** When its first and its last sound were made, in milliseconds into the call. */
+  beganAt: number;
+  endedAt: number;
+}
+
+/**
+ * One caller turn as the turn detector made it, with every moment of it
+ * that a real call keeps apart, in milliseconds into the call. Null: it has
+ * not happened (the call ended first, or the transcript never came).
+ */
+export interface SimulatedTurn {
+  /** The audio item it was committed as. */
+  item: string | null;
+  /** The stretches of speech that are in it, in the order they were said: none for a sound with no words to it. */
+  parts: HeardPart[];
+  /** The caller's first and last sound in it. */
+  firstSoundAt: number | null;
+  lastSoundAt: number;
+  /** The turn detector decided the speech was over. Nobody on the gateway's side knows yet. */
+  decidedAt: number;
+  /** The gateway was told the speech had stopped (`onSpeechStopped`). */
+  stoppedAt: number | null;
+  /** The gateway was given the turn (`onCallerTurn`). */
+  committedAt: number | null;
+  /** The session's transcript of it reached the gateway, the first time. */
+  transcriptAt: number | null;
+  /** What that transcript said: null for none, or for one that failed. */
+  transcript: string | null;
+  /** The gateway asked the model for a reply, the first time after the turn. */
+  requestedAt: number | null;
+  /** The model reported that reply started, and when its first audio was due at the gateway. */
+  responseStartedAt: number | null;
+  firstAudioDueAt: number | null;
+}
+
 /** What a reply will hold, decided when it is asked for. */
 interface Content {
   say?: string;
@@ -579,6 +810,8 @@ const FOR_A_MAKE_AND_MODEL = /[Ii]f it's a make and model: save it/;
 const FINISH_LINE = /Ask them to finish, like: "(.*)" Say only that/;
 /** The question asked before the answer is saved (`speakFirstInstructions`). */
 const SPEAK_FIRST_LINE = /ask exactly: "(.*)"$/m;
+/** The thanks a name is said back in, ahead of that question (`nameSpeakFirstInstructions`). */
+const NAME_THANKS_LINE = /^Say "([^"]*)" and then ask exactly/m;
 const REQUIRED_ACTION = /REQUIRED ACTION: (\w+)/;
 /** The gateway sends one-off instructions after the receptionist's own, under this heading (`rightNow`). */
 const RIGHT_NOW = '\n\nRIGHT NOW\n';
@@ -652,14 +885,17 @@ class Brain {
     if (REQUIRED_ACTION.test(text)) this.directive = text;
   }
 
-  /** The caller's turn is in the conversation: the model has heard these lines. */
-  heard(lines: readonly SayStep[]): void {
+  /** The caller's turn is in the conversation: the model has heard these lines, or these parts of lines. */
+  heard(lines: readonly HeardPart[]): void {
     for (const line of lines) {
       const calls = line.calls ?? [];
       // Heard, and not taken for a detail: it is never saved.
       if (calls.length > 0 && this.more.chance(this.misbehaviour.skipsSave)) continue;
       this.pending.push(...calls);
     }
+    // The turn was ended part-way through a line: the model takes what it has for the whole of it.
+    const cut = lines.at(-1);
+    if (cut && !cut.last && cut.ifCut) this.pending.push(...cut.ifCut);
   }
 
   /**
@@ -705,6 +941,10 @@ class Brain {
       if (goodbye) return { say: goodbye };
       const first = SPEAK_FIRST_LINE.exec(oneOff)?.[1];
       if (first !== undefined && oneOff.startsWith('The caller just answered your question:')) return { say: join(ack, first) };
+      // Thanked by name, then the question (`nameSpeakFirstInstructions`).
+      const thanks = NAME_THANKS_LINE.exec(oneOff)?.[1];
+      if (first !== undefined && thanks !== undefined && oneOff.startsWith('The caller just told you their name:')) return { say: join(thanks, first) };
+      if (oneOff.includes(SPELL_YOUR_NAME)) return { say: SPELL_YOUR_NAME };
     }
 
     const action = REQUIRED_ACTION.exec(this.directive ?? '')?.[1] ?? null;
@@ -767,7 +1007,14 @@ class Brain {
     const note = this.directive ?? '';
     // Instructions about the caller's own words (`replyInstructions`, `remarkInstructions`) carry the rule and the ask themselves.
     const told = oneOff !== null && oneOff.startsWith('The caller just said: "') ? oneOff : null;
-    if (oneOff !== null && told === null && oneOff !== NO_SECOND_ACK_INSTRUCTIONS && !oneOff.startsWith('Now save what the caller said')) {
+    const saving = ['Now save what the caller said', "Now save the caller's name", 'The caller just spelled their name'].some((start) => oneOff?.startsWith(start));
+    // A yes that was not taken: it says what the refusal says to say, the line in quotes at its end.
+    if (oneOff?.startsWith('Do not call a tool in this reply: speak.')) {
+      const close = oneOff.lastIndexOf('"');
+      const open = close > 0 ? oneOff.lastIndexOf('"', close - 1) : -1;
+      return { text: open >= 0 ? oneOff.slice(open + 1, close) : 'Sorry, is that all correct?', scripted: false };
+    }
+    if (oneOff !== null && told === null && oneOff !== NO_SECOND_ACK_INSTRUCTIONS && !saving) {
       this.unread(`instructions the scripted model does not know: "${oneOff.slice(0, 80)}"`);
     }
     // In the note the rule for the caller's words is the last line: the model does the last thing it reads.
@@ -818,6 +1065,9 @@ export class ScriptedModel implements RealtimeConversation {
   readonly spoken: SpokenReply[] = [];
   /** Caller turns committed so far: the gateway's own count. */
   callerTurns = 0;
+  private predictions = 0;
+  /** Replies being made ahead of time, by tag: what is still to come of each. */
+  private readonly predicting = new Map<string, Array<ReturnType<typeof setTimeout>>>();
 
   private readonly brain: Brain;
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
@@ -840,6 +1090,8 @@ export class ScriptedModel implements RealtimeConversation {
   private assistantItems = 0;
   /** When each spoken reply's first audio left the model. */
   private readonly audioStarts: number[] = [];
+  /** When each reply made ahead of time was reported as said. */
+  private readonly saidAhead: number[] = [];
 
   // Voice activity.
   private sounding = false;
@@ -848,13 +1100,25 @@ export class ScriptedModel implements RealtimeConversation {
   private lastSoundAt = 0;
   private onsetTimer: ReturnType<typeof setTimeout> | null = null;
   private silenceTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Lines said in full in the speech now being heard: they go with the turn that ends it. */
-  private stretch: SayStep[] = [];
+  /** Lines, or parts of lines, said in full in the speech now being heard: they go with the turn that ends it. */
+  private stretch: HeardPart[] = [];
   private callerItems = 0;
   /** Decides the newer kinds of misbehaviour, and their delays: nothing above draws from it. */
   private readonly more: Seeded;
   /** Tool calls handed to the gateway whose results are not back. */
   private readonly outstanding = new Set<string>();
+
+  /** Every caller turn the turn detector has made, in order, with when each moment of it came (`SimulatedTurn`). */
+  readonly turns: SimulatedTurn[] = [];
+  /** How long the turn detector's word takes to reach the gateway, and what the transcriber does with its event: generators of their own. */
+  private readonly lagRng: Seeded;
+  private readonly providers: Seeded;
+  /** No word of the turn detector reaches the gateway before this: they arrive in the order they were decided. */
+  private deliverAfter = 0;
+  /** The caller turn the reply now starting is the first reply to, if it is one. */
+  private replyOf: SimulatedTurn | null = null;
+  /** The caller audio the gateway has passed on, in bytes: the session's own count of it, which its events are placed by. */
+  private audioBytes = 0;
 
   constructor(
     private readonly callbacks: RealtimeConversationCallbacks,
@@ -868,20 +1132,33 @@ export class ScriptedModel implements RealtimeConversation {
     private readonly epoch: number,
     /** Set before every id of a second session on one call: OpenAI's ids are never the same twice. */
     private readonly idPrefix = '',
+    /**
+     * Whether each report of the caller's speech comes with what OpenAI says
+     * beside it (`CallerSpeechTiming`, `CallerTranscriptMeta`): where it
+     * places the speech in the audio it was sent, how the transcription
+     * ended. Off unless asked for: the gateway writes it in its journal, and
+     * the journals of the calls kept as fingerprints have none.
+     */
+    private readonly withMeta = false,
   ) {
     this.more = unruly.fork('more');
+    this.lagRng = rng.fork('vad-lag');
+    this.providers = unruly.fork('providers');
     this.brain = new Brain(unruly.fork('words'), misbehaviour, (what) => this.errors.push(what), this.more.fork('words'), idPrefix);
     this.readyAt = Date.now() + rng.in(timings.sessionReadyMs);
   }
 
   /* ---- What the gateway asks of it: RealtimeConversation ---------------- */
 
-  appendAudio(_chunk: Buffer): void {
+  appendAudio(chunk: Buffer): void {
     // The driver says when the caller is making sound (`hear`): the frames are not listened to here.
+    // They are counted: where the session places its events is a position in the audio it was sent.
+    this.audioBytes += chunk.length;
   }
 
   requestResponse(request: ResponseRequest = {}): void {
     this.record('gateway', 'requestResponse', { reason: request.reason, tag: request.tag, toolChoice: request.toolChoice, oneOff: Boolean(request.instructions) });
+    this.requested();
     this.ask(request);
   }
 
@@ -893,7 +1170,14 @@ export class ScriptedModel implements RealtimeConversation {
     }
     if (note) this.brain.note(note);
     if (request === null) return;
+    this.requested();
     this.ask({ ...request, reason: request?.reason ?? 'tool-results' });
+  }
+
+  /** The gateway has asked for a reply: the first one since the latest turn it was given is that turn's. */
+  private requested(): void {
+    const turn = this.turns.at(-1);
+    if (turn && turn.committedAt !== null && turn.requestedAt === null) turn.requestedAt = Date.now() - this.epoch;
   }
 
   addNote(text: string, options: { pinned?: boolean } = {}): void {
@@ -903,6 +1187,61 @@ export class ScriptedModel implements RealtimeConversation {
 
   addAssistantMessage(text: string): void {
     this.record('gateway', 'addAssistantMessage', { text });
+    // A reply made ahead of time never passes through here as a reply: the gateway says it, and tells the
+    // conversation afterwards what the caller heard. That is how this side knows one was said.
+    if (this.predictions > 0) this.saidAhead.push(Date.now());
+  }
+
+  /** When a reply made ahead of time was first reported as said, at or after `since`; null if none was. */
+  saidAheadSince(since: number): number | null {
+    for (const at of this.saidAhead) if (at >= since) return at;
+    return null;
+  }
+
+  /**
+   * A reply asked for ahead of time, outside the conversation (the real
+   * session's `predict`). Made from its instructions alone: the model has
+   * not heard the turn it is for. It comes as any reply does, its words and
+   * then its audio in pieces, under its own tag, and is nobody's until the
+   * gateway says so.
+   */
+  predict(request: { instructions: string; input: ReadonlyArray<{ role: string; text: string }> }): string {
+    const tag = `pred-${++this.predictions}`;
+    this.record('gateway', 'predict', { tag, said: request.input.at(-1)?.text });
+    if (this.closed || this.gone) return tag;
+    const oneOff = request.instructions.includes(RIGHT_NOW) ? request.instructions.slice(request.instructions.lastIndexOf(RIGHT_NOW) + RIGHT_NOW.length) : request.instructions;
+    const first = SPEAK_FIRST_LINE.exec(oneOff)?.[1];
+    if (first === undefined) this.unreadable(`a prediction with instructions the scripted model does not know: "${oneOff.slice(0, 80)}"`);
+    const text = `Okay. ${first ?? 'Go ahead.'}`;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    this.predicting.set(tag, timers);
+    const started = this.rng.in(this.timings.responseCreatedMs) + this.rng.in(this.timings.firstAudioMs);
+    const pieces = 3;
+    for (let i = 0; i < pieces; i += 1) {
+      timers.push(
+        this.later(started + i * 120, () => {
+          if (i === 0) this.emit('onPredictionText', tag, text);
+          this.emit('onPredictionAudio', tag, Buffer.alloc(400 * 8, 0xff));
+        }),
+      );
+    }
+    timers.push(
+      this.later(started + pieces * 120 + 60, () => {
+        this.predicting.delete(tag);
+        this.emit('onPredictionDone', tag, 'completed');
+      }),
+    );
+    return tag;
+  }
+
+  cancelPrediction(tag: string): void {
+    this.record('gateway', 'cancelPrediction', { tag });
+    for (const timer of this.predicting.get(tag) ?? []) this.forget(timer);
+    this.predicting.delete(tag);
+  }
+
+  private unreadable(what: string): void {
+    this.errors.push(what);
   }
 
   cancelResponse(options: { keepQueued?: boolean } = {}): void {
@@ -1000,6 +1339,10 @@ export class ScriptedModel implements RealtimeConversation {
     if (requested) this.awaitingRequest = null;
     // A reply the model started itself drops a request held for later (`response.created` in the real session).
     else if (this.queued) this.queued = null;
+    const turn = this.turns.at(-1);
+    const forTurn = requested && turn !== undefined && turn.requestedAt !== null && turn.responseStartedAt === null ? turn : null;
+    if (forTurn) forTurn.responseStartedAt = Date.now() - this.epoch;
+    this.replyOf = forTurn;
     this.emit('onResponseStarted', live.id, requested, requested ? request.reason : undefined, requested ? request.tag : undefined);
     // The gateway may have cancelled it as it started: a reply asked for under a plan that has changed.
     if (live.done || (live.cancelRequested && !live.lateCancel)) return;
@@ -1051,6 +1394,8 @@ export class ScriptedModel implements RealtimeConversation {
     // All the words are out by about three fifths of the way through the audio.
     const wordsBy = Math.max(1, Math.ceil(chunks.length * 0.6));
     const first = this.rng.in(this.timings.firstAudioMs);
+    // When the caller's turn can first be answered in sound: known from here, though nothing has arrived yet.
+    if (this.replyOf && this.replyOf.firstAudioDueAt === null) this.replyOf.firstAudioDueAt = Date.now() - this.epoch + first;
     // When each piece arrives, counted from the start of the reply.
     const due: number[] = [];
     let at = first;
@@ -1137,12 +1482,33 @@ export class ScriptedModel implements RealtimeConversation {
 
   /* ---- Voice activity ---------------------------------------------------- */
 
-  /** A caller line has been said in full: it goes with the turn that ends the speech it is part of. */
-  lineEnded(line: SayStep): void {
-    if (this.onsetTimer || this.speaking) this.stretch.push(line);
+  /**
+   * A caller line, or one part of a line said in parts, has been said in
+   * full: it goes with the turn that ends the speech it is part of. Which
+   * turn that is, the turn detector decides: a part said before a pause long
+   * enough to end the turn is in that turn, and the rest of its line in the
+   * next.
+   */
+  partEnded(part: HeardPart): void {
+    if (this.onsetTimer || this.speaking) this.stretch.push(part);
   }
 
-  /** One 20 ms frame of the caller's line: are they making sound? */
+  /**
+   * One 20 ms frame of the caller's line: are they making sound?
+   *
+   * THE TURN DETECTOR, AS IT IS STOOD IN FOR. This is not OpenAI's voice
+   * activity detection. It is told whether each frame is sound or quiet (the
+   * script's word for it, the same one the frame's bytes are made from) and
+   * keeps OpenAI's two clocks: speech is reported once sound has gone on for
+   * `speechStartMs`, and a turn is ended once quiet has gone on for
+   * `turnSilenceMs` and what the detector adds to it. What it decides
+   * (`speaking`) changes at that instant. The gateway hears of it
+   * `vadEventLagMs` later (`lagged`), by which time the caller may already be
+   * doing something else: on a real call the gateway is told a turn has ended
+   * some 925 ms after the caller's last sound, 450 of it the silence asked
+   * for. Nothing here knows how OpenAI's detector tells speech from a
+   * cough, a breath or a noisy line: for that there is only real audio.
+   */
   hear(loud: boolean): void {
     const now = Date.now();
     if (loud) {
@@ -1159,7 +1525,8 @@ export class ScriptedModel implements RealtimeConversation {
         this.onsetTimer = this.later(this.whenReady(this.rng.in(this.timings.speechStartMs)), () => {
           this.onsetTimer = null;
           this.speaking = true;
-          this.emit('onSpeechStarted');
+          const heard = this.withMeta && this.stretchBeganAt !== null ? { audioStartMs: Math.max(0, this.audioAt(this.stretchBeganAt) - this.timings.vadPrefixPaddingMs) } : null;
+          this.lagged(() => (heard ? this.emit('onSpeechStarted', heard) : this.emit('onSpeechStarted')));
         });
       }
       return;
@@ -1181,21 +1548,71 @@ export class ScriptedModel implements RealtimeConversation {
     }
   }
 
+  /** Where a moment of the call lies in the audio the session has been sent, in milliseconds of that audio: its own clock. */
+  private audioAt(time: number): number {
+    return Math.max(0, Math.round(this.audioBytes / 8 - (Date.now() - time)));
+  }
+
+  /**
+   * The turn detector has decided something: the gateway is told
+   * `vadEventLagMs` later, and never before what was decided before it. With
+   * no lag asked for it is told on the instant, in the same step, and no
+   * number is drawn: the call is the one it was before there was any lag.
+   */
+  private lagged(tell: () => void): void {
+    const range = this.timings.vadEventLagMs;
+    if (range.max <= 0) {
+      tell();
+      return;
+    }
+    const at = Math.max(this.deliverAfter, Date.now() + this.lagRng.in(range));
+    this.deliverAfter = at;
+    this.later(at - Date.now(), tell);
+  }
+
   private speechEnded(silence: number): void {
     this.speaking = false;
     // OpenAI's measure: the sound, the padding before it and the silence that ended it.
     const duration = this.lastSoundAt - (this.stretchBeganAt ?? this.lastSoundAt) + this.timings.vadPrefixPaddingMs + silence;
+    const turn: SimulatedTurn = {
+      item: null,
+      parts: this.stretch,
+      firstSoundAt: this.stretchBeganAt === null ? null : this.stretchBeganAt - this.epoch,
+      lastSoundAt: this.lastSoundAt - this.epoch,
+      decidedAt: Date.now() - this.epoch,
+      stoppedAt: null,
+      committedAt: null,
+      transcriptAt: null,
+      transcript: null,
+      requestedAt: null,
+      responseStartedAt: null,
+      firstAudioDueAt: null,
+    };
+    const heard =
+      this.withMeta && this.stretchBeganAt !== null
+        ? { audioStartMs: Math.max(0, this.audioAt(this.stretchBeganAt) - this.timings.vadPrefixPaddingMs), audioEndMs: this.audioAt(Date.now()) }
+        : null;
     this.stretchBeganAt = null;
     const lines = this.stretch;
     this.stretch = [];
-    this.emit('onSpeechStopped', duration);
-    this.later(this.rng.in(this.timings.commitMs), () => this.commit(lines));
+    this.turns.push(turn);
+    this.lagged(() => {
+      turn.stoppedAt = Date.now() - this.epoch;
+      if (heard) this.emit('onSpeechStopped', duration, heard);
+      else this.emit('onSpeechStopped', duration);
+      const commitIn = this.rng.in(this.timings.commitMs);
+      // The turn follows the end of its speech, and the start of whatever they say next follows the turn.
+      if (this.timings.vadEventLagMs.max > 0) this.deliverAfter = Math.max(this.deliverAfter, Date.now() + commitIn + 1);
+      this.later(commitIn, () => this.commit(lines, turn));
+    });
   }
 
   /** The turn is in the conversation; its transcript follows. */
-  private commit(lines: SayStep[]): void {
+  private commit(lines: HeardPart[], turn: SimulatedTurn): void {
     const itemId = `item_${this.idPrefix}c${++this.callerItems}`;
     this.callerTurns += 1;
+    turn.item = itemId;
+    turn.committedAt = Date.now() - this.epoch;
     this.brain.heard(lines);
     const m = this.misbehaviour;
     const early = this.more.chance(m.transcriptBeforeTurn);
@@ -1216,13 +1633,30 @@ export class ScriptedModel implements RealtimeConversation {
     const unasked = this.unruly.chance(this.misbehaviour.speaksUnasked);
     const transcriptIn = this.rng.in(late ? this.timings.lateTranscriptMs : this.timings.transcriptMs);
     const unaskedIn = this.rng.in(this.timings.unaskedAfterMs);
+    // What the transcriber does with its one event: from a generator of its own, drawn whether or not it is asked for.
+    const missing = this.providers.chance(m.missingTranscript);
+    const twice = this.providers.chance(m.duplicateTranscript);
+    const againIn = this.providers.between(5, 400);
+    const report = (): void => {
+      const words = failed ? null : text;
+      if (turn.transcriptAt === null) {
+        turn.transcriptAt = Date.now() - this.epoch;
+        turn.transcript = words;
+      }
+      if (this.withMeta) this.emit('onCallerTranscript', itemId, words, { status: failed ? 'failed' : 'completed' });
+      else this.emit('onCallerTranscript', itemId, words);
+    };
     if (early) {
       // The words first, and the turn they belong to a moment after.
-      this.emit('onCallerTranscript', itemId, failed ? null : text);
+      report();
       this.later(this.more.between(1, 40), () => this.emit('onCallerTurn', itemId));
     } else {
       this.emit('onCallerTurn', itemId);
-      this.later(transcriptIn, () => this.emit('onCallerTranscript', itemId, failed ? null : text));
+      if (!missing) {
+        this.later(transcriptIn, report);
+        // The same event a second time: a session that sends it twice.
+        if (twice) this.later(transcriptIn + againIn, report);
+      }
     }
     if (unasked) this.later(unaskedIn, () => this.speakUnasked());
   }
@@ -1233,6 +1667,31 @@ export class ScriptedModel implements RealtimeConversation {
   firstAudioSince(since: number): number | null {
     for (const at of this.audioStarts) if (at >= since) return at;
     return null;
+  }
+
+  /**
+   * When the turn that a pause begun at `since` caused reached `stage`, on
+   * the call's clock; null while it has not, or if that pause ended no turn.
+   * For a caller who goes on at that point (`PauseUntil`).
+   */
+  stageAt(stage: Exclude<Stage, 'heard'>, since: number): number | null {
+    const turn = this.turns.find((made) => made.decidedAt >= since - this.epoch);
+    if (!turn) return null;
+    const at =
+      stage === 'detector-decided'
+        ? turn.decidedAt
+        : stage === 'speech-stopped'
+          ? turn.stoppedAt
+          : stage === 'committed'
+            ? turn.committedAt
+            : stage === 'transcript'
+              ? turn.transcriptAt
+              : stage === 'requested'
+                ? turn.requestedAt
+                : stage === 'response-started'
+                  ? turn.responseStartedAt
+                  : turn.firstAudioDueAt;
+    return at === null ? null : at + this.epoch;
   }
 
   /** A reply is on its way or still arriving: the receptionist has not finished. */
@@ -1364,6 +1823,17 @@ class TwilioLine extends PlaybackSocket {
     return this.playedUntil - Date.now();
   }
 
+  /** When audio first reached the line at or after `since`, on the call's clock; null if none has. */
+  firstMediaSince(since: number): number | null {
+    let found: number | null = null;
+    for (let i = this.sent.length - 1; i >= 0; i -= 1) {
+      const sent = this.sent[i]!;
+      if (sent.t + this.epoch < since) break;
+      if (sent.event === 'media') found = sent.t + this.epoch;
+    }
+    return found;
+  }
+
   override send(data: string): void {
     const message = JSON.parse(data) as { event: string; media?: { payload: string }; mark?: { name: string } };
     const now = Date.now();
@@ -1443,7 +1913,8 @@ export const NO_TWILIO_FAULTS: TwilioFaults = { lostMark: 0, lateMark: 0 };
 /** What the scripted caller did, `t` milliseconds into the call. */
 export interface CallerLogEntry {
   t: number;
-  what: 'began' | 'finished' | 'silent' | 'hung up' | 'gave up';
+  /** `paused` and `resumed`: between the parts of a line said in parts, with the part just said or about to be. */
+  what: 'began' | 'finished' | 'silent' | 'hung up' | 'gave up' | 'paused' | 'resumed';
   text?: string;
 }
 
@@ -1472,6 +1943,10 @@ class ScriptedCaller {
   private drawn: { pause: number; into: number; patience: number } | null = null;
   /** The line being said, and when it began. */
   private saying: { step: SayStep; began: number; ms: number } | null = null;
+  /** A line being said in parts: the part being said, or the pause before it. */
+  private inParts: { step: SayStep; at: number; pausing: boolean; began: number; ms: number; pauseBegan: number } | null = null;
+  /** Every stretch of speech said so far, as it was said and when: what was said, whatever anyone made of it. */
+  readonly segments: HeardPart[] = [];
   /** For a silent step: when the silence is over, once it has begun. */
   private silentUntil: number | null = null;
   private readonly givesUpAfter: number;
@@ -1483,8 +1958,8 @@ class ScriptedCaller {
     private readonly timings: Timings,
     private readonly rng: Seeded,
     private readonly epoch: number,
-    /** Told of each line as the caller begins it, with how long it takes to say: what a live transcriber hears. */
-    private readonly onLine: (step: SayStep, ms: number) => void = () => undefined,
+    /** Told of each line, or each part of a line said in parts, as the caller begins it, with how long it takes to say: what a live transcriber hears. */
+    private readonly onLine: (said: HeardPart, ms: number) => void = () => undefined,
     /** When the greeting began to play, if it is a recording: no reply of the model's, but the caller hears it as one. */
     private readonly recordedGreetingAt: number | null = null,
     /** Whether a reply cut off mid-sentence is waited out, and not answered as if it had been heard (`SimulationOptions.callerWaitsOutCutOffs`). */
@@ -1499,6 +1974,8 @@ class ScriptedCaller {
     const playing = this.line.playing;
     if (playing) this.quietSince = now + FRAME_MS;
 
+    if (this.inParts) return this.partFrame(now);
+
     if (this.saying) {
       const { step, began, ms } = this.saying;
       const at = now - began;
@@ -1506,7 +1983,9 @@ class ScriptedCaller {
       const length = ms + pauses.reduce((sum, pause) => sum + pause.ms, 0);
       if (at < length) return pauses.some((pause) => at >= pause.atMs && at < pause.atMs + pause.ms) ? 'quiet' : 'loud';
       this.saying = null;
-      this.model()?.lineEnded(step);
+      const said = this.whole(step, began, now);
+      this.segments.push(said);
+      this.model()?.partEnded(said);
       this.note(now, 'finished', step.text);
       this.next(now, true);
       return 'quiet';
@@ -1538,12 +2017,108 @@ class ScriptedCaller {
       this.note(now, 'hung up');
       return 'hangup';
     }
+    if (step.parts && step.parts.length > 0) {
+      // Said in parts: each is its own stretch of sound, and what the pauses between them do is not decided here.
+      const ms = this.lengthOf(step.parts[0]!);
+      this.inParts = { step, at: 0, pausing: false, began: now, ms, pauseBegan: 0 };
+      this.note(now, 'began', step.text);
+      this.onLine(this.part(step, 0, now, now + ms), ms);
+      return 'loud';
+    }
     const words = step.text.split(/\s+/).filter(Boolean).length;
     const ms = Math.max(FRAME_MS, Math.round((step.ms ?? words * this.rng.in(this.timings.callerMsPerWord)) / FRAME_MS) * FRAME_MS);
     this.saying = { step, began: now, ms };
     this.note(now, 'began', step.text);
-    this.onLine(step, ms + (step.pauses ?? []).reduce((sum, pause) => sum + pause.ms, 0));
+    const length = ms + (step.pauses ?? []).reduce((sum, pause) => sum + pause.ms, 0);
+    this.onLine(this.whole(step, now, now + length), length);
     return 'loud';
+  }
+
+  /** The next 20 ms of a line said in parts: the part being said, or the quiet before the next. */
+  private partFrame(now: number): 'loud' | 'quiet' {
+    const saying = this.inParts!;
+    const parts = saying.step.parts!;
+    if (saying.pausing) {
+      if (!this.pauseOver(parts[saying.at]!.pause, saying.pauseBegan, now)) return 'quiet';
+      saying.pausing = false;
+      saying.began = now;
+      saying.ms = this.lengthOf(parts[saying.at]!);
+      this.note(now, 'resumed', parts[saying.at]!.text);
+      this.onLine(this.part(saying.step, saying.at, now, now + saying.ms), saying.ms);
+      return 'loud';
+    }
+    if (now - saying.began < saying.ms) return 'loud';
+    // This part has been said: it is what it is, whatever follows it and whenever.
+    const said = this.part(saying.step, saying.at, saying.began, now);
+    this.segments.push(said);
+    this.model()?.partEnded(said);
+    if (saying.at + 1 < parts.length) {
+      saying.at += 1;
+      saying.pausing = true;
+      saying.pauseBegan = now;
+      this.note(now, 'paused', said.text);
+      return 'quiet';
+    }
+    this.inParts = null;
+    this.note(now, 'finished', saying.step.text);
+    this.next(now, true);
+    return 'quiet';
+  }
+
+  /** Whether the quiet before a part, begun at `began`, is over: a set time, or something having happened on the call. */
+  private pauseOver(pause: SpeechPart['pause'], began: number, now: number): boolean {
+    if (pause === undefined) return true;
+    if (typeof pause === 'number') return now - began >= pause;
+    if (now - began >= (pause.atMostMs ?? 8_000)) return true;
+    const model = this.model();
+    let at: number | null;
+    if (pause.until === 'heard') {
+      // The reply to the turn their pause caused has reached the line.
+      const due = model?.stageAt('first-audio', began) ?? null;
+      at = due === null ? null : this.line.firstMediaSince(due);
+    } else {
+      at = model?.stageAt(pause.until, began) ?? null;
+    }
+    return at !== null && now >= at + (pause.plusMs ?? 0);
+  }
+
+  /** How long a part takes to say, in whole frames. */
+  private lengthOf(part: SpeechPart): number {
+    const words = part.text.split(/\s+/).filter(Boolean).length;
+    return Math.max(FRAME_MS, Math.round((part.ms ?? words * this.rng.in(this.timings.callerMsPerWord)) / FRAME_MS) * FRAME_MS);
+  }
+
+  /** One part of a line said in parts, as it is said, from `began` to `ended` on the call's clock. */
+  private part(step: SayStep, at: number, began: number, ended: number): HeardPart {
+    const part = step.parts![at]!;
+    return {
+      step: this.index,
+      part: at,
+      last: at === step.parts!.length - 1,
+      text: part.text,
+      ...(part.transcript !== undefined ? { transcript: part.transcript } : {}),
+      ...(part.liveTranscript !== undefined ? { liveTranscript: part.liveTranscript } : {}),
+      ...(part.liveConfidence !== undefined ? { liveConfidence: part.liveConfidence } : {}),
+      ...(part.calls ? { calls: part.calls } : {}),
+      ...(part.ifCut ? { ifCut: part.ifCut } : {}),
+      beganAt: began - this.epoch,
+      endedAt: ended - this.epoch,
+    };
+  }
+
+  /** A line said whole, as one stretch. */
+  private whole(step: SayStep, began: number, ended: number): HeardPart {
+    return {
+      step: this.index,
+      part: 0,
+      last: true,
+      text: step.text,
+      ...(step.transcript !== undefined ? { transcript: step.transcript } : {}),
+      ...(step.liveTranscript !== undefined ? { liveTranscript: step.liveTranscript } : {}),
+      ...(step.calls ? { calls: step.calls } : {}),
+      beganAt: began - this.epoch,
+      endedAt: ended - this.epoch,
+    };
   }
 
   private due(when: When, now: number, playing: boolean): boolean {
@@ -1567,7 +2142,9 @@ class ScriptedCaller {
       replyAt = model?.firstAudioSince(cutAt + 1) ?? (this.line.lastMediaAt !== null && this.line.lastMediaAt > cutAt ? this.line.lastMediaAt : null);
     }
     // The reply left the model, reached the line, and nothing of it is still to come or to play.
-    const heard = replyAt !== null && this.line.lastMediaAt !== null && this.line.lastMediaAt >= replyAt && !playing && !model?.busy;
+    // (Or it was made ahead of time and said by the gateway: reported as said once it has played.)
+    const ahead = model?.saidAheadSince(this.anchorAt) ?? null;
+    const heard = ((replyAt !== null && this.line.lastMediaAt !== null && this.line.lastMediaAt >= replyAt) || ahead !== null) && !playing && !model?.busy;
     // No reply at all: they go on without one.
     const tired = !playing && now - this.waitingSince >= patience;
     if (when.at === 'when-quiet') {
@@ -1639,10 +2216,29 @@ export interface LiveTranscription {
   hearsNothing: number;
   /** The connection goes down while a line is being said. */
   drops: number;
+
+  // Decided by a generator of their own: switching one on moves none of the draws above.
+
+  /** A stretch is settled and not called final: Deepgram's `is_final` without `speech_final`. */
+  noSpeechFinal: number;
+  /** A running text of a stretch arrives after the stretch was settled: an event out of its order. */
+  staleInterim: number;
+  /** The settled text of a stretch arrives a second time. */
+  duplicateFinal: number;
 }
 
-export const STEADY_TRANSCRIBER: LiveTranscription = { failsToOpen: 0, lateSettle: 0, neverSettles: 0, hearsNothing: 0, drops: 0 };
-export const FLAKY_TRANSCRIBER: LiveTranscription = { failsToOpen: 0.1, lateSettle: 0.25, neverSettles: 0.1, hearsNothing: 0.1, drops: 0.03 };
+export const STEADY_TRANSCRIBER: LiveTranscription = { failsToOpen: 0, lateSettle: 0, neverSettles: 0, hearsNothing: 0, drops: 0, noSpeechFinal: 0, staleInterim: 0, duplicateFinal: 0 };
+export const FLAKY_TRANSCRIBER: LiveTranscription = { ...STEADY_TRANSCRIBER, failsToOpen: 0.1, lateSettle: 0.25, neverSettles: 0.1, hearsNothing: 0.1, drops: 0.03 };
+/**
+ * The live transcriber as the real calls show it (`MEASURED_TIMINGS`, with
+ * its `sttEndpointMs`): of 80 caller turns it settled 7 not at all, made
+ * nothing whatever of 5, called 14 of the 73 it settled not final, and
+ * settled one in four later than 1.5 s after the caller's last sound. With
+ * the delays there, it has a turn settled before the turn is committed about
+ * one time in three, as on those calls (27 of 80): the rest of the time the
+ * gateway decides on a running text, or on nothing.
+ */
+export const MEASURED_TRANSCRIBER: LiveTranscription = { ...STEADY_TRANSCRIBER, lateSettle: 0.25, neverSettles: 0.03, hearsNothing: 0.06, noSpeechFinal: 0.19 };
 
 /**
  * The streaming transcriber beside the session, scripted: it is told each
@@ -1662,13 +2258,25 @@ class LiveTranscriber implements SttProvider {
   /** Closed by the gateway, or gone down by itself: nothing more comes from it. */
   private over = false;
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  /** What it does with its events beyond being late: a generator of its own. */
+  private readonly extra: Seeded;
+  /**
+   * The stretch it has not settled yet (`Timings.sttEndpointMs`): the parts
+   * heard in it, when its quiet will have lasted long enough to settle it,
+   * and whether it has been settled.
+   */
+  private open_: { parts: Array<{ text: string; confidence: number; beganAt: number; endedAt: number }>; endpointAt: number; settle: ReturnType<typeof setTimeout> | null; settled: boolean } | null = null;
 
   constructor(
     private readonly timings: Timings,
     private readonly behaviour: LiveTranscription,
     private readonly rng: Seeded,
     private readonly errors: string[],
-  ) {}
+    /** Whether each result comes with what Deepgram says beside its text (`SttResultMeta`). Off unless asked for. */
+    private readonly withMeta = false,
+  ) {
+    this.extra = rng.fork('extra');
+  }
 
   open(options: SttSessionOptions): Promise<SttSession> {
     this.callbacks = options.callbacks;
@@ -1694,8 +2302,8 @@ class LiveTranscriber implements SttProvider {
     });
   }
 
-  /** The caller begins a line that takes `ms` to say. */
-  hear(step: SayStep, ms: number): void {
+  /** The caller begins a line, or one part of a line said in parts, that takes `ms` to say. */
+  hear(step: HeardPart, ms: number): void {
     const b = this.behaviour;
     // Drawn for every line, whatever comes of it, so one line's fate does not move the next one's.
     const nothing = this.rng.chance(b.hearsNothing);
@@ -1709,6 +2317,10 @@ class LiveTranscriber implements SttProvider {
     if (drops) this.later(dropAt, () => this.goDown());
 
     const text = step.liveTranscript !== undefined ? step.liveTranscript : step.transcript !== undefined ? step.transcript : step.text;
+    if (this.timings.sttEndpointMs > 0) {
+      this.hearStretch(step, ms, text && !nothing ? text : null, { interimIn, settleIn, never });
+      return;
+    }
     if (!text || nothing) return;
     const words = text.split(/\s+/).filter(Boolean);
     const line = { settled: false };
@@ -1724,6 +2336,107 @@ class LiveTranscriber implements SttProvider {
       this.report('onSettledSegment', text);
       this.report('onFinalTranscript', text, 0.98);
     });
+  }
+
+  /**
+   * The same, as Deepgram does it (`Timings.sttEndpointMs`): it settles a
+   * stretch of speech only once the caller has been quiet for its own
+   * endpointing time, and its word of that comes `settleIn` later. A part
+   * that begins before that quiet is up belongs to the stretch still open:
+   * the running text carries on from what was said before the pause, and
+   * nothing is settled between the two. A part that begins after it starts a
+   * stretch of its own, and the settled text of the one before may still be
+   * on its way. Neither has anything to do with where the session's turn
+   * detector ended a turn: the two listen to the same sound and cut it by
+   * rules of their own.
+   */
+  private hearStretch(step: HeardPart, ms: number, text: string | null, drawn: { interimIn: number; settleIn: number; never: boolean }): void {
+    const b = this.behaviour;
+    const notFinal = this.extra.chance(b.noSpeechFinal);
+    const stale = this.extra.chance(b.staleInterim);
+    const twice = this.extra.chance(b.duplicateFinal);
+    const againIn = this.extra.between(20, 600);
+    const now = Date.now();
+    const endsAt = now + ms;
+
+    // Still inside the quiet that would have settled it: the stretch goes on.
+    let stretch = this.open_;
+    if (stretch && !stretch.settled && now < stretch.endpointAt) {
+      if (stretch.settle) {
+        clearTimeout(stretch.settle);
+        this.timers.delete(stretch.settle);
+      }
+      stretch.settle = null;
+    } else {
+      stretch = { parts: [], endpointAt: 0, settle: null, settled: false };
+      this.open_ = stretch;
+    }
+    const before = stretch.parts.map((part) => part.text).join(' ');
+    stretch.endpointAt = endsAt + this.timings.sttEndpointMs;
+    if (text) stretch.parts.push({ text, confidence: step.liveConfidence ?? 0.98, beganAt: now, endedAt: endsAt });
+    const mine = stretch;
+
+    if (text) {
+      const words = text.split(/\s+/).filter(Boolean);
+      // The running text, every other word: each holds everything said in the stretch so far.
+      for (let said = 1; said <= words.length; said += 2) {
+        this.later(this.onceOpen((ms * said) / words.length + drawn.interimIn), () => {
+          if (mine.settled) return;
+          const soFar = [before, words.slice(0, said).join(' ')].filter(Boolean).join(' ');
+          this.report('onInterimTranscript', soFar, undefined, this.meta(mine, false, false, now + (ms * said) / words.length));
+        });
+      }
+    }
+    if (drawn.never || mine.parts.length === 0) return;
+    const settleAt = this.onceOpen(ms + this.timings.sttEndpointMs + drawn.settleIn);
+    mine.settle = this.later(settleAt, () => {
+      mine.settle = null;
+      mine.settled = true;
+      const whole = mine.parts.map((part) => part.text).join(' ');
+      const confidence = Math.min(...mine.parts.map((part) => part.confidence));
+      const final = !notFinal;
+      const settle = (): void => {
+        this.report('onSettledSegment', whole, undefined, this.meta(mine, true, final));
+        if (final) this.report('onFinalTranscript', whole, confidence, this.meta(mine, true, true));
+      };
+      settle();
+      // The same settled text again, and a running text that comes after its stretch was settled.
+      if (twice) this.later(againIn, settle);
+      if (stale) this.later(againIn, () => this.report('onInterimTranscript', whole.split(/\s+/).slice(0, -1).join(' ') || whole, undefined, this.meta(mine, false, false)));
+    });
+  }
+
+  /**
+   * What Deepgram says of a result beside its text, when asked for: how sure
+   * it is, and where the stretch lies in the audio it was sent, which is its
+   * own count of that audio and nobody else's.
+   */
+  private meta(stretch: NonNullable<LiveTranscriber['open_']>, isFinal: boolean, speechFinal: boolean, upTo?: number): SttResultMeta | undefined {
+    if (!this.withMeta || stretch.parts.length === 0) return undefined;
+    const first = stretch.parts[0]!;
+    const last = stretch.parts.at(-1)!;
+    // Each word where it was said: a part's words spread evenly over the time it took. Of a running text, those begun so far.
+    const words = stretch.parts.flatMap((part) => {
+      const said = part.text.split(/\s+/).filter(Boolean);
+      const each = (part.endedAt - part.beganAt) / Math.max(1, said.length);
+      return said
+        .map((word, index) => ({ word, from: part.beganAt + each * index, to: part.beganAt + each * (index + 1), confidence: part.confidence }))
+        .filter((word) => upTo === undefined || word.from < upTo)
+        .map((word) => ({ word: word.word, startMs: this.audioAt(word.from), endMs: this.audioAt(word.to), confidence: word.confidence }));
+    });
+    return {
+      confidence: Math.min(...stretch.parts.map((part) => part.confidence)),
+      startMs: this.audioAt(first.beganAt),
+      endMs: this.audioAt(upTo !== undefined ? Math.min(upTo, last.endedAt) : last.endedAt),
+      isFinal,
+      speechFinal,
+      ...(words.length > 0 ? { words } : {}),
+    };
+  }
+
+  /** Where a moment of the call lies in the audio this transcriber has been sent, in milliseconds of that audio. */
+  private audioAt(time: number): number {
+    return Math.max(0, Math.round(this.frames * FRAME_MS - (Date.now() - time)));
   }
 
   /** `ms` from now, or just after the connection opens if that is later: audio from before it is transcribed once it is up. */
@@ -1747,22 +2460,27 @@ class LiveTranscriber implements SttProvider {
     this.clearTimers();
   }
 
-  private report(name: 'onInterimTranscript' | 'onSettledSegment' | 'onFinalTranscript', text: string, confidence?: number): void {
+  private report(name: 'onInterimTranscript' | 'onSettledSegment' | 'onFinalTranscript', text: string, confidence?: number, meta?: SttResultMeta): void {
     if (!this.opened || this.over || !this.callbacks) return;
     try {
-      if (name === 'onFinalTranscript') this.callbacks.onFinalTranscript(text, confidence);
+      // With nothing beside the text, each is called as it always was.
+      if (name === 'onFinalTranscript') {
+        if (meta) this.callbacks.onFinalTranscript(text, confidence, meta);
+        else this.callbacks.onFinalTranscript(text, confidence);
+      } else if (meta) this.callbacks[name]?.(text, meta);
       else this.callbacks[name]?.(text);
     } catch (error) {
       this.errors.push(`the live transcriber's ${name} threw: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
-  private later(ms: number, work: () => void): void {
+  private later(ms: number, work: () => void): ReturnType<typeof setTimeout> {
     const timer = setTimeout(() => {
       this.timers.delete(timer);
       work();
     }, Math.max(0, Math.round(ms)));
     this.timers.add(timer);
+    return timer;
   }
 
   private clearTimers(): void {
@@ -1788,6 +2506,16 @@ export interface SimulationOptions {
   wordsWaitMs?: number;
   /** Whether the next question may be asked before the answer is saved. Default: off. */
   speakFirst?: boolean;
+  /** Whose words the call keeps for each caller turn (AI_REALTIME_TRANSCRIPT). Default: the session's own; deepgram needs `liveWords`. */
+  transcript?: 'openai' | 'deepgram';
+  /** The wait after an answer to a question people think over (AI_REALTIME_PATIENCE_MS). Default: none. */
+  patienceMs?: number;
+  /** Whether a name that did not come through is asked to be spelled (AI_REALTIME_SPELL_NAME). Default: off. */
+  spellNames?: boolean;
+  /** Replies made ahead of time (AI_REALTIME_PREDICT). Needs `speakFirst`, `liveWords` and `providerMeta`. Default: off. */
+  predict?: 'off' | 'end' | 'speech';
+  /** When a reply made ahead of time may be said (AI_REALTIME_RELEASE). Default: commit. */
+  release?: 'commit' | 'guarded';
   /** Simulated time after which a call still up is cut off, and `endedBy` says so. Default: five minutes. */
   limitMs?: number;
   /** Have the gateway keep its journal of the call. Default: yes. */
@@ -1826,6 +2554,14 @@ export interface SimulationOptions {
   callerWaitsOutCutOffs?: boolean;
   /** The chance that the backend is slow over a tool call's operation (`Timings.backendSlowMs`), as when the judge is asked on the way. Default: never. */
   slowSaves?: number;
+  /**
+   * Both providers say what they say beside their words, as their clients
+   * pass it on since 25 November 2026: where each places the caller's speech
+   * in the audio it was sent (two counts, each its own), how sure the live
+   * transcriber is, how each result ended. The gateway writes it in its
+   * journal (`meta`) and does nothing else with it. Default: not.
+   */
+  providerMeta?: boolean;
 }
 
 /** A line the receptionist said, from the gateway's own record of it (its AI_RESPONSE event). */
@@ -1862,6 +2598,19 @@ export interface SimulatedCall {
   /** The receptionist's lines as the gateway recorded them, in order. */
   receptionist: ReceptionistLine[];
   caller: CallerLogEntry[];
+  /**
+   * What the caller said, stretch by stretch, as it was said and when: every
+   * line, and every part of a line said in parts. The script's own record,
+   * which no transcriber and no turn detector has touched.
+   */
+  segments: HeardPart[];
+  /**
+   * Every caller turn the turn detector made, with the stretches of speech
+   * in it and when each moment of it came (`SimulatedTurn`): the caller's
+   * last sound, the detector's decision, the gateway being told, the turn,
+   * its transcript, the request for a reply, the reply starting.
+   */
+  turns: SimulatedTurn[];
   /** `limit`: still up at the simulated-time limit, and cut off there. `failure`: the gateway gave up on the model. */
   endedBy: 'receptionist' | 'caller' | 'failure' | 'limit';
   /** The gateway's teardown ran to its end: the call was finalised with the backend. */
@@ -2030,10 +2779,10 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
       judgeReply: (...args: Parameters<InMemoryCallSession['judgeReply']>) => slow(() => session.judgeReply(...args)),
       appendAiTranscriptLine: () => slow(() => session.appendAiTranscriptLine()),
       logCallEvent: (...args: Parameters<InMemoryCallSession['logCallEvent']>) => slow(() => session.logCallEvent(...args)),
-      handleEvent: (_businessId: string, _callId: string, input?: { kind?: string }) =>
+      handleEvent: (...args: Parameters<InMemoryCallSession['handleEvent']>) =>
         slow(async () => {
-          if (input?.kind === 'PROVIDER_ERROR') failure = true;
-          const result = await session.handleEvent();
+          if (args[2].kind === 'PROVIDER_ERROR') failure = true;
+          const result = await session.handleEvent(...args);
           tornDown = true;
           return result;
         }),
@@ -2051,7 +2800,7 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
     const unruly = seeded.fork('misbehaviour');
     const factory: RealtimeConversationFactory = ({ callbacks }) => {
       // A second session on one call is a fault of its own (a repeated start): its ids are its own, as OpenAI's would be.
-      model = new ScriptedModel(callbacks, timings, misbehaviour, modelDelays, unruly, SIMULATION_EPOCH, models.length === 0 ? '' : `s${models.length + 1}_`);
+      model = new ScriptedModel(callbacks, timings, misbehaviour, modelDelays, unruly, SIMULATION_EPOCH, models.length === 0 ? '' : `s${models.length + 1}_`, options.providerMeta ?? false);
       models.push(model);
       return model;
     };
@@ -2075,7 +2824,7 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
       : null;
     const greetings = greetingClip ? { get: (text: string) => (text === greetingClip.text ? greetingClip : null), record: async () => undefined } : undefined;
     const transcriber = options.liveWords
-      ? new LiveTranscriber(timings, { ...STEADY_TRANSCRIBER, ...(options.liveWords === true ? {} : options.liveWords) }, seeded.fork('transcriber'), errors)
+      ? new LiveTranscriber(timings, { ...STEADY_TRANSCRIBER, ...(options.liveWords === true ? {} : options.liveWords) }, seeded.fork('transcriber'), errors, options.providerMeta ?? false)
       : null;
 
     // With nothing asked for: no gate, no greeting bank, no live transcriber. Twilio's side is ours, and the model speaks the greeting.
@@ -2091,6 +2840,8 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
       transcriber,
       options.speakFirst ?? false,
       options.journal === false ? null : sink,
+      options.transcript ?? 'openai',
+      { patienceMs: options.patienceMs ?? 0, spellNames: options.spellNames ?? false, predict: options.predict ?? 'off', release: options.release ?? 'commit' },
     );
     const twilioFaults: TwilioFaults = { ...NO_TWILIO_FAULTS, ...options.twilio };
     const line = new TwilioLine(SIMULATION_EPOCH, seeded.fork('twilio').in(timings.markEchoMs), twilioFaults, options.twilio ? seeded.fork('twilio-faults') : null, timings.lateMarkMs);
@@ -2155,6 +2906,8 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
       spoken: scripted?.spoken ?? [],
       receptionist: receptionistLines(session.events),
       caller: caller.log,
+      segments: caller.segments,
+      turns: models.flatMap((opened) => opened.turns),
       endedBy: endedBy === 'receptionist' && failure ? 'failure' : endedBy,
       tornDown,
       timersLeft,

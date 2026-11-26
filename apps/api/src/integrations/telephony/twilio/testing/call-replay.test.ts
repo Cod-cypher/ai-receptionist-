@@ -552,6 +552,77 @@ async function recordAQuietCaller(): Promise<ParsedJournal> {
   return journalOf(rig);
 }
 
+/** What each provider said of one caller line beside its words, as on the real call 4dbce454: the two disagreed. */
+const HEARD = {
+  // OpenAI's turn detector: its own count of the audio it was sent.
+  onset: { audioStartMs: 9_180, itemId: 'c1' },
+  end: { audioStartMs: 9_180, audioEndMs: 11_784, itemId: 'c1' },
+  transcribed: { status: 'completed', raw: " He's not signing.\n", contentIndex: 0 },
+  // The live transcriber: its own count, from another origin.
+  interim: { confidence: 0.52, startMs: 8_900, endMs: 9_900, isFinal: false, speechFinal: false, words: [{ word: 'So', startMs: 9_310, endMs: 9_470, confidence: 0.52 }] },
+  settled: {
+    confidence: 0.68,
+    startMs: 8_900,
+    endMs: 11_020,
+    isFinal: true,
+    speechFinal: true,
+    words: [
+      { word: 'So', startMs: 9_310, endMs: 9_470, confidence: 0.71 },
+      { word: "it's", startMs: 9_470, endMs: 9_700, confidence: 0.83 },
+      { word: 'not', startMs: 9_700, endMs: 9_950, confidence: 0.97 },
+      { word: 'static.', startMs: 9_950, endMs: 10_520, confidence: 0.41 },
+    ],
+  },
+} as const;
+
+/**
+ * A caller says one line and hangs up, with a live transcriber listening.
+ * `meta`: each provider's callbacks come with what it said beside the words,
+ * as its client now passes it; without, they come as they always did.
+ */
+async function recordAHeardCaller(meta: boolean): Promise<ParsedJournal> {
+  const rig = record({ wordsWaitMs: 0, liveWords: true });
+  const model = () => rig.model().callbacks;
+  const transcriber = () => rig.transcriber.callbacks!;
+
+  rig.socket.fromTwilio({ event: 'start', streamSid: 'MZ4', start: { callSid: 'CA4', customParameters: { businessId: 'biz-1', callId: 'call-1', greeting: GREETING } } });
+  await rig.rest();
+  pass(180);
+  rig.transcriber.open();
+  await rig.rest();
+  pass(600);
+  rig.model().say('g1', GREETING, { chunks: 6 });
+  await rig.rest();
+  await heard(rig, 1_500);
+
+  if (meta) model().onSpeechStarted({ ...HEARD.onset });
+  else model().onSpeechStarted();
+  callerAudio(rig, LOUD, 500);
+  if (meta) transcriber().onInterimTranscript?.('So', { ...HEARD.interim, words: [...HEARD.interim.words] });
+  else transcriber().onInterimTranscript?.('So');
+  callerAudio(rig, LOUD, 900);
+  if (meta) transcriber().onSettledSegment?.("So it's not static.", { ...HEARD.settled, words: [...HEARD.settled.words] });
+  else transcriber().onSettledSegment?.("So it's not static.");
+  if (meta) transcriber().onFinalTranscript("So it's not static.", 0.68, { ...HEARD.settled, words: [...HEARD.settled.words] });
+  else transcriber().onFinalTranscript("So it's not static.", 0.68);
+  callerAudio(rig, QUIET, 400);
+  if (meta) model().onSpeechStopped?.(2_604, { ...HEARD.end });
+  else model().onSpeechStopped?.(2_604);
+  model().onCallerTurn('c1');
+  await rig.rest();
+  pass(440);
+  if (meta) model().onCallerTranscript('c1', "He's not signing.", { ...HEARD.transcribed });
+  else model().onCallerTranscript('c1', "He's not signing.");
+  await rig.rest();
+  rig.model().say('a1', 'Sorry, what happened with the car?', { chunks: 5 });
+  await rig.rest();
+  await heard(rig, 900);
+
+  rig.socket.fromTwilio({ event: 'stop' });
+  await rig.rest();
+  return journalOf(rig);
+}
+
 /**
  * The start of the reply is playing when the caller says a word or two over
  * it: playback pauses and carries on. `echo`: when Twilio's report of the
@@ -868,6 +939,66 @@ describe.skipIf(ONE_FILE)('a recorded call, replayed', () => {
     expectSame(result);
     expect(result.notes).toEqual([]);
     expect(serializeJournal(result.replayed)).toBe(serializeJournal(recorded));
+  });
+
+  describe('what the providers say beside what the call uses (`meta`)', () => {
+    const metaOf = (recorded: ParsedJournal, source: string, name: string) =>
+      recorded.entries.filter((entry) => entry.dir === 'in' && entry.source === source && entry.name === name).map((entry) => (entry.data as { meta?: unknown }).meta);
+    /**
+     * What the model and the live transcriber reported, in order, with when
+     * each came. Not the whole journal to the letter: the two transcribers
+     * disagree on this call, so the judge is asked about both readings at
+     * once, and a backend that answers in no time at all has both answers
+     * back before the next thing is done, which a replay hands over one at a
+     * time. What the gateway did is compared by `expectSame`.
+     */
+    const said = (journal: Pick<ParsedJournal, 'entries'>) =>
+      journal.entries
+        .filter((entry) => entry.dir === 'in' && (entry.source === 'model' || entry.source === 'stt'))
+        .map(({ source, name, t, data }) => ({ source, name, t, data: (data ?? {}) as Record<string, unknown> }));
+    /** A journal's entries with no `meta` in any of them, and no `t`: what was done, whatever was written beside it. */
+    const withoutMeta = (recorded: ParsedJournal) =>
+      recorded.entries.map(({ t: _t, data, ...entry }) => {
+        const { meta: _meta, ...rest } = (data ?? {}) as Record<string, unknown>;
+        return { ...entry, data: rest };
+      });
+
+    it('is in the journal as each provider gave it, and a call with it replays to the letter', { timeout: REPLAY_TIMEOUT_MS }, async () => {
+      const recorded = await recordAHeardCaller(true);
+
+      expect(metaOf(recorded, 'model', 'onSpeechStarted')).toEqual([HEARD.onset]);
+      expect(metaOf(recorded, 'model', 'onSpeechStopped')).toEqual([HEARD.end]);
+      expect(metaOf(recorded, 'model', 'onCallerTranscript')).toEqual([HEARD.transcribed]);
+      expect(metaOf(recorded, 'stt', 'onInterimTranscript')).toEqual([HEARD.interim]);
+      expect(metaOf(recorded, 'stt', 'onSettledSegment')).toEqual([HEARD.settled]);
+      expect(metaOf(recorded, 'stt', 'onFinalTranscript')).toEqual([HEARD.settled]);
+      // The transcript fields the call reads are where they were.
+      const transcript = recorded.entries.find((entry) => entry.name === 'onCallerTranscript')!;
+      expect(transcript.data).toMatchObject({ itemId: 'c1', text: "He's not signing." });
+      const final = recorded.entries.find((entry) => entry.name === 'onFinalTranscript')!;
+      expect(final.data).toMatchObject({ text: "So it's not static.", confidence: 0.68 });
+
+      const result = await replayJournal(recorded);
+      expectSame(result);
+      expect(result.notes).toEqual([]);
+      // Every word of either provider is in the replay's own journal as it was recorded, `meta` and all, at the same time.
+      expect(said(result.replayed)).toEqual(said(recorded));
+      expect(said(recorded).filter((entry) => 'meta' in entry.data)).toHaveLength(6);
+    });
+
+    it('changes nothing the call does: the same call without it is the same journal but for `meta`', { timeout: REPLAY_TIMEOUT_MS }, async () => {
+      const withIt = await recordAHeardCaller(true);
+      const without = await recordAHeardCaller(false);
+
+      // No entry of the plain call has one, as on every journal kept before.
+      expect(without.entries.some((entry) => 'meta' in ((entry.data ?? {}) as object))).toBe(false);
+      expect(withoutMeta(withIt)).toEqual(withoutMeta(without));
+      // And such a journal replays as it always did.
+      const result = await replayJournal(without);
+      expectSame(result);
+      expect(result.notes).toEqual([]);
+      expect(said(result.replayed)).toEqual(said(without));
+    });
   });
 
   it.each([7, 23, 60, 140])('does again what it did when the backend took about %i ms over each answer', { timeout: REPLAY_TIMEOUT_MS }, async (backendMs) => {

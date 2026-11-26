@@ -96,3 +96,64 @@ describe('realtime tools', () => {
     expect(applyIntakeOperation).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * A save or a confirmation the model makes on a turn two settled transcripts
+ * disagree on. The model heard the caller; nothing else bears it out.
+ */
+describe('a save on a turn two transcripts disagree on', () => {
+  const bound = (disputed: { fields: string[]; answer: boolean } | null) => {
+    const applyIntakeOperation = vi.fn().mockResolvedValue({ output: {}, ended: false, outcome: null, plan: null });
+    const asked: Array<Readonly<Record<string, unknown>>> = [];
+    const execute = createToolExecutor({
+      callSession: { applyIntakeOperation },
+      businessId: 'biz-1',
+      callId: 'call-1',
+      callerTurn: () => 4,
+      disputed: (slots) => {
+        asked.push(slots);
+        return disputed;
+      },
+    });
+    const sent = () => applyIntakeOperation.mock.calls.at(-1)![2] as Record<string, unknown>;
+    return { execute, sent, asked };
+  };
+
+  it('keeps the details in dispute as not clearly heard, and the rest as said', async () => {
+    const { execute, sent, asked } = bound({ fields: ['location'], answer: false });
+    await execute(TOOL.UPDATE, JSON.stringify({ location: '5532 Big River Drive', customerName: 'Jacob' }));
+
+    expect(asked).toEqual([{ location: '5532 Big River Drive', customerName: 'Jacob' }]);
+    expect(sent()).toEqual({ kind: 'update', slots: { location: '5532 Big River Drive', customerName: 'Jacob' }, callerIdConfirmed: null, unsure: ['location'] });
+  });
+
+  it('adds to what the model itself was unsure of, and names nothing twice', async () => {
+    const { execute, sent } = bound({ fields: ['location', 'customerName'], answer: false });
+    await execute(TOOL.UPDATE, JSON.stringify({ location: '5532 Big River Drive', customerName: 'Jacob', unsureFields: ['customerName'] }));
+    expect(sent().unsure).toEqual(['customerName', 'location']);
+  });
+
+  it('does not take a yes or a no to the number that only one transcript has', async () => {
+    const { execute, sent } = bound({ fields: [], answer: true });
+    await execute(TOOL.UPDATE, JSON.stringify({ callerIdConfirmed: true }));
+    expect(sent()).toEqual({ kind: 'update', slots: {}, callerIdConfirmed: null });
+  });
+
+  it('marks a yes to the read-back as disputed, so it is asked for again', async () => {
+    const { execute, sent } = bound({ fields: [], answer: true });
+    await execute(TOOL.COMPLETE, JSON.stringify({ callerConfirmed: true }));
+    expect(sent()).toEqual({ kind: 'complete', callerConfirmed: true, disputed: true });
+  });
+
+  it('leaves a save as it is on a turn that is not in dispute, or disputed only in what was not saved', async () => {
+    const none = bound(null);
+    await none.execute(TOOL.UPDATE, JSON.stringify({ location: '5532 Big River Drive', callerIdConfirmed: true }));
+    expect(none.sent()).toEqual({ kind: 'update', slots: { location: '5532 Big River Drive' }, callerIdConfirmed: true });
+
+    const elsewhere = bound({ fields: [], answer: false });
+    await elsewhere.execute(TOOL.UPDATE, JSON.stringify({ customerName: 'Jacob' }));
+    expect(elsewhere.sent()).toEqual({ kind: 'update', slots: { customerName: 'Jacob' }, callerIdConfirmed: null });
+    await elsewhere.execute(TOOL.COMPLETE, JSON.stringify({ callerConfirmed: true }));
+    expect(elsewhere.sent()).toEqual({ kind: 'complete', callerConfirmed: true });
+  });
+});

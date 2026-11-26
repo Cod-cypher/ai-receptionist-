@@ -123,6 +123,24 @@ function missingReason(ctx: ConversationContext): string {
     : `Call ended before all details were collected. Still needed: ${missing.join(', ')}.`;
 }
 
+/**
+ * At the end of a call with no name saved: the one the caller was heard to
+ * give in answer to the name question (`heardName`, set by the realtime
+ * pipeline's intake), if any. Here, in `finish`, so that every way a call
+ * ends uses it: on a real call (be577e89) the caller hung up, the hang-up
+ * came through `reduce`, not through the intake's own ending, and a name
+ * that had been heard was left out; the call became a callback for "their
+ * name" alone.
+ */
+function withHeardName(ctx: ConversationContext): { context: ConversationContext; effects: Effect[] } {
+  if (ctx.values.customerName || !ctx.heardName) return { context: ctx, effects: [] };
+  const { name, said } = ctx.heardName;
+  return {
+    context: { ...ctx, values: { ...ctx.values, customerName: name }, fieldSources: { ...(ctx.fieldSources ?? {}), customerName: 'stated' } },
+    effects: [log(CallEventType.FIELD_EXTRACTED, { field: 'customerName', value: name, source: `the caller's answer to the name question, saved by nobody before the call ended: "${said}"` })],
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /*  Terminal transitions                                                      */
 /* -------------------------------------------------------------------------- */
@@ -136,18 +154,20 @@ function missingReason(ctx: ConversationContext): string {
  * is the "never miss a lead" promise expressed as code.
  */
 export function finish(
-  ctx: ConversationContext,
+  original: ConversationContext,
   opts: { spoken: boolean; reason?: string; preferCallback?: boolean },
 ): TurnDecision {
-  if (ctx.finalised) {
+  if (original.finalised) {
     return {
-      context: { ...ctx, state: ConversationState.ENDED },
+      context: { ...original, state: ConversationState.ENDED },
       directive: { kind: 'SILENT_END' },
       effects: [{ type: 'END_CALL', outcome: CallOutcome.LEAD_CREATED, reason: 'the lead was already created' }],
     };
   }
 
-  const effects: Effect[] = [];
+  const named = withHeardName(original);
+  const ctx = named.context;
+  const effects: Effect[] = [...named.effects];
   let outcome: CallOutcome;
 
   const complete = isIntakeComplete(ctx.values);

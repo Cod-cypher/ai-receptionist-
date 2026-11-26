@@ -57,8 +57,17 @@ const VAGUE_TARGET =
 const VAGUE =
   /\b(?:somewhere|downtown|in town|the city|middle of nowhere|out here|around here|not sure|no idea|don'?t know|side of the road|shoulder|off ?ramp|on ?ramp|on the road)\b/i;
 const HEDGE = /\b(?:somewhere|not sure|no idea|don'?t know|i think|roughly)\b/i;
-/** Up to four words with no digit in them, after a leading "in", "at" or "around": a name, and nothing a driver can find. */
-const PLACE_NAME_ONLY = /^(?:(?:in|at|around)\s+)?[a-z.'’-]+(?:\s+[a-z.'’-]+){0,3}[.,!]?$/i;
+/**
+ * Up to four words with no digit in them: a name, and nothing a driver can
+ * find. After the words a caller puts before a place ("I am in the", "it's
+ * on", "at"): "I am in the ninety first" was a real caller's whole answer
+ * (be577e89), cut off by the turn detector before the street.
+ */
+const PLACE_NAME_ONLY =
+  /^(?:(?:i am|i'm|im|we are|we're|it is|it's|my car is|the car is)\s+)?(?:(?:in|at|on|around)\s+)?(?:the\s+)?[a-z.'’-]+(?:\s+[a-z.'’-]+){0,3}[.,!]?$/i;
+
+/** What `classifyLocation` says when no rule knows the text. */
+const NO_RULE = 'treated as a specific place';
 
 function roadIn(text: string): string | null {
   return (
@@ -133,7 +142,7 @@ export function classifyLocation(
   for (const rule of LOCATION_RULES) {
     if (rule.test(text, options)) return { status: rule.status, reason: rule.name, road: roadIn(text) };
   }
-  return { status: 'complete', reason: 'treated as a specific place', road: roadIn(text) };
+  return { status: 'complete', reason: NO_RULE, road: roadIn(text) };
 }
 
 /**
@@ -141,18 +150,26 @@ export function classifyLocation(
  * this text and the model was sure enough, otherwise the rules above. Jev
  * can overrule the rules both ways: "Dakolani" is judged too vague, and a
  * landmark the rules do not know is judged precise.
+ *
+ * Where no rule knows the text, the rules' "complete" is a default, not a
+ * finding, and Jev's reading of the same text is taken however sure it is.
+ * On a real call (be577e89) "I am in the ninety first" was judged not
+ * precise at 0.31, went to the default, and the caller was never asked for
+ * the street.
  */
 export function assessLocation(ctx: ConversationContext, options: LocationOptions = {}): LocationAssessment {
   const text = (ctx.values.location ?? '').trim();
   const judged = ctx.judgments?.location;
-  if (text && judged && judged.text === ctx.values.location && judged.confidence >= LOCATION_CONFIDENCE_FLOOR) {
-    return {
-      status: judged.status,
-      reason: `judged ${judged.status} (confidence ${judged.confidence.toFixed(2)})`,
-      road: roadIn(text),
-    };
+  const ruled = classifyLocation(ctx.values.location, options);
+  if (text && judged && judged.text === ctx.values.location) {
+    if (judged.confidence >= LOCATION_CONFIDENCE_FLOOR) {
+      return { status: judged.status, reason: `judged ${judged.status} (confidence ${judged.confidence.toFixed(2)})`, road: roadIn(text) };
+    }
+    if (ruled.reason === NO_RULE) {
+      return { status: judged.status, reason: `judged ${judged.status} (confidence ${judged.confidence.toFixed(2)}), where no rule knows the text`, road: roadIn(text) };
+    }
   }
-  return classifyLocation(ctx.values.location, options);
+  return ruled;
 }
 
 /**

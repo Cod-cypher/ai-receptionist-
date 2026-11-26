@@ -12,6 +12,8 @@
 
 import { saysOnlyNoVehicle } from '../../conversation/no-vehicle';
 
+import { FIRST_NAMES } from './first-names';
+
 export type CallerWordsKind =
   | 'question'
   | 'complaint'
@@ -35,7 +37,7 @@ export const NEEDS_REPLY: readonly CallerWordsKind[] = ['question', 'complaint',
  * changes words run together with no space ("okok"), which no transcript has.
  */
 const BACKCHANNEL =
-  /^(?:(?:ok(?:ay)?|yes|yeah|yep|yup|yea|mm+|m+hm+|mm-?hmm?|uh-?huh|right|sure|alright|all right|got it|i see|go ahead|go on|fine|cool|great|perfect|thanks|thank you|okay then|please)\b[,.!?\s]*)+$/i;
+  /^(?:(?:ok(?:ay)?|yes|yeah|yep|yup|yea|ya|yah|yeh|mm+|m+hm+|mm-?hmm?|uh-?huh|right|sure|alright|all right|got it|i see|go ahead|go on|fine|cool|great|perfect|thanks|thank you|okay then|please)\b[,.!?\s]*)+$/i;
 
 /** True if `text` is only acknowledgement words. */
 export function isBackchannel(text: string): boolean {
@@ -319,13 +321,17 @@ const PROPER_NOUN_ASKED = /^([A-Z][a-z'-]+)\?+$/;
 /** Words that start a capitalised line without naming anything. */
 const NOT_A_NAME = new Set(
   (
-    'hello hallo hi hey okay ok yes yeah yep yup yea no nope nah naw right sure alright fine cool great perfect thanks thank ' +
+    'hello hallo hi hey okay ok yes yeah yep yup yea ya yah yeh no nope nah naw right sure alright fine cool great perfect thanks thank ' +
     'please mm mhm mm-hmm uh-huh hmm um uh oh ah wait sorry what why how who where when which whose huh pardon really seriously ' +
     'again now today tomorrow tonight soon later me you it that this here there anyone anybody someone somebody nothing everything ' +
     'anything nobody done ready good nice awesome excellent wonderful lovely brilliant understood gotcha exactly absolutely definitely ' +
     'maybe probably whatever well so and but or correct incorrect wrong true same both never always help stop listen look hold hang ' +
     "go continue excuse bye goodbye cheers wow oops ugh jeez geez man dude bro sir ma'am madam hurry honestly anyway eh hm i i'm " +
-    'the a an my your is are was can could do does did will would should have has price cost time name number address location'
+    'the a an my your is are was can could do does did will would should have has price cost time name number address location ' +
+    // "It's travel.": a line the transcriber began with a capital, and the
+    // name it went on to give written in lower case. Taken for a bare name,
+    // "It's" was the name (real call 579edadd).
+    "it's that's there's here's he's she's what's let's i'd i'll i've we're they're you're"
   ).split(' '),
 );
 
@@ -366,7 +372,7 @@ function carriesDetail(line: string): boolean {
  * path handles it.
  */
 const YES_NO_HEAD =
-  /^(?:yes|yeah|yep|yup|yea|no(?! (?:one|way)\b)|nope|nah|naw|correct|incorrect|exactly|absolutely|definitely|certainly|of course|negative|affirmative|not really|not at all|not exactly|that'?s (?:right|correct|wrong|incorrect|not right|not correct|the one|not it|not the one|not my \w+)|that is (?:right|correct|wrong|not right|not correct)|it is|it isn'?t|it'?s not|it is not|it does|it doesn'?t|it can|it can'?t|it cannot|it will|it won'?t|it did|it didn'?t|i think so|i don'?t think so|i do not think so|i guess so|i guess not|i hope so|i believe so|i said (?:yes|yeah|yep|no|nope)|you got it|you'?ve got it|you have it|sure is|sure does|sure can)\b/i;
+  /^(?:yes|yeah|yep|yup|yea|ya|yah|yeh|no(?! (?:one|way)\b)|nope|nah|naw|correct|incorrect|exactly|absolutely|definitely|certainly|of course|negative|affirmative|not really|not at all|not exactly|that'?s (?:right|correct|wrong|incorrect|not right|not correct|the one|not it|not the one|not my \w+)|that is (?:right|correct|wrong|not right|not correct)|it is|it isn'?t|it'?s not|it is not|it does|it doesn'?t|it can|it can'?t|it cannot|it will|it won'?t|it did|it didn'?t|i think so|i don'?t think so|i do not think so|i guess so|i guess not|i hope so|i believe so|i said (?:yes|yeah|yep|no|nope)|you got it|you'?ve got it|you have it|sure is|sure does|sure can)\b/i;
 
 /** "No, but are you capable of helping me?": the no is not an answer, the rest is the line. */
 const BUT = /^but\b[\s,.]*/i;
@@ -378,7 +384,7 @@ const BUT = /^but\b[\s,.]*/i;
  * "Thank you so much" with nothing else is a backchannel.
  */
 const ACKNOWLEDGEMENT =
-  /^(?:(?:ok(?:ay)?|yes|yeah|yep|yup|yea|mm+|m+hm+|mm-?hmm?|uh-?huh|right|sure|alright|all right|got it|i see|go ahead|go on|fine|cool|great|perfect|thanks|thank you|okay then|please|thank you so much|thanks so much|thank you very much|thanks a lot|thanks a bunch|thanks again|thank you again|appreciate it|i appreciate (?:it|that|you)|much appreciated|no problem|no worries|sounds good|that works|will do|understood|gotcha|got you|i got you|awesome|excellent|wonderful|lovely|brilliant|nice|good|very good|okie dokie|cheers|sir|ma'am|buddy)\b[,.!?\s]*)+$/i;
+  /^(?:(?:ok(?:ay)?|yes|yeah|yep|yup|yea|ya|yah|yeh|mm+|m+hm+|mm-?hmm?|uh-?huh|right|sure|alright|all right|got it|i see|go ahead|go on|fine|cool|great|perfect|thanks|thank you|okay then|please|thank you so much|thanks so much|thank you very much|thanks a lot|thanks a bunch|thanks again|thank you again|appreciate it|i appreciate (?:it|that|you)|much appreciated|no problem|no worries|sounds good|that works|will do|understood|gotcha|got you|i got you|awesome|excellent|wonderful|lovely|brilliant|nice|good|very good|okie dokie|cheers|sir|ma'am|buddy)\b[,.!?\s]*)+$/i;
 
 /** Checks of the line the anchored helper does not take: "Hello, can you hear me okay?", "did I lose you?". */
 const LINE_CHECK =
@@ -629,6 +635,15 @@ export function classifyCallerWords(text: string): CallerWordsKind {
         const after = rest.replace(BUT, '');
         return after ? withoutDetail(after) : 'unfinished';
       }
+      // "Yeah. So": the yes opens a sentence the caller has not finished. On a
+      // real call (ca8243f5) they went on, after 1.1 s, "what do you guys
+      // do?", and the receptionist had already answered the "Yeah. So".
+      if (rest && isUnfinished(rest, rest.replace(LEADING_FILLER, ''))) return 'unfinished';
+      // "Yeah, how's it going?": the yes is a greeting, and the line small
+      // talk with nothing to save. Taken for a detail, the model was told to
+      // save it first and tried to save it as a note (be577e89), and the
+      // caller waited through that before hearing "Doing well".
+      if (rest && SMALL_TALK.test(rest) && !carriesDetail(rest)) return 'small_talk';
       // "No, I asked you something else": the no pushes back, it answers nothing.
       if (!COMPLAINT.test(rest)) return 'detail';
     }
@@ -636,8 +651,44 @@ export function classifyCallerWords(text: string): CallerWordsKind {
   return withoutDetail(line);
 }
 
+/**
+ * "What?", "Sorry?", "Pardon?": the caller did not catch what was said and
+ * asks to hear it again. A bare "sorry" only with a question mark: "Sorry."
+ * is an apology.
+ */
+const SAY_AGAIN =
+  /^(?:(?:um+|uh+|oh|hmm+|sorry|i'?m sorry|excuse me)[,.!]*\s+)?(?:what|huh|pardon(?: me)?|excuse me|come again|say again|say that again|what was that|what did you say|what'?s that|i didn'?t (?:catch|hear|get) (?:that|you|it)|(?:can|could) you (?:repeat|say) that(?: again)?(?: please)?|repeat that(?: please)?|one more time|i can'?t hear you)[\s,.!?]*$/i;
+const SORRY_ASKED = /^(?:i'?m )?sorry\s*\?+$/i;
+
+/**
+ * Whether the caller asks to hear again what the receptionist said. Not an
+ * answer, nor a question of their own: the question they were asked is put
+ * again, plainly, and is not counted as asked (`notCaught` in intake.ts).
+ * On a real call (ca8243f5) two "What?"s were each counted as a try at
+ * finding out what help the caller needed, and the receptionist had given
+ * up on it before they said "My car is stuck".
+ */
+export function asksToHearAgain(text: string): boolean {
+  const line = normalise(text);
+  return SAY_AGAIN.test(line) || SORRY_ASKED.test(line);
+}
+
+const DOES_NOT_KNOW =
+  /^(?:(?:no|nope|nah|um+|uh+|oh|well|honestly|sorry)[,.!\s]+)*(?:i(?:'m| am)? not (?:sure|certain)|not (?:sure|certain)|i (?:do not|don'?t|wouldn'?t) know|i dunno|dunno|don'?t know|(?:i(?:'ve| have)? )?(?:got )?no (?:idea|clue)|i can'?t (?:remember|recall|tell))(?:\s+(?:that|it|what it is|what kind|the (?:make|model|year)(?: (?:or|and) (?:the )?(?:make|model|year))?|off ?hand|exactly|honestly|really|sorry|actually|to be honest))*[\s,.!]*$/i;
+
+/**
+ * "I'm not sure.", "No, I don't know.": the caller has answered the question,
+ * and the answer is that they do not know. Only a line that says nothing
+ * else: "I don't know, it's not starting" tells what is wrong.
+ */
+export function saysDoesNotKnow(text: string): boolean {
+  return DOES_NOT_KNOW.test(normalise(text));
+}
+
 /** What a line with no detail and no yes-or-no answer is. */
 function withoutDetail(line: string): CallerWordsKind {
+  // Asked to hear it again: a question, to be answered by putting the last one again.
+  if (asksToHearAgain(line)) return 'question';
   if (ACKNOWLEDGEMENT.test(line) || isBackchannel(line)) return 'backchannel';
   if (isPresenceCheck(line) || LINE_CHECK.test(line)) return 'line_check';
   if (isAskingForTime(line)) return 'asking_for_time';
@@ -681,17 +732,22 @@ const NAME_GIVEN = /\b(?:[Mm]y name is|[Mm]y name's|[Tt]he name is|[Tt]he name's
  * net (`nameFromSpeech` in intake.ts), when nobody else saved the answer:
  * "My name is Ali." and "Michael." give a name; "It's a Honda City." and
  * "Yes." do not. Two words at most, and only words the transcript wrote with
- * a capital.
+ * a capital, or a name spelled out ("T-R-E-V-O-R." is "Trevor"). A word in
+ * capitals throughout is a name written as spelled: "TREVOR" is "Trevor".
  */
 export function nameIn(text: string): string | null {
   const line = text.trim();
-  if (!line || line.includes('?') || !answersQuestion('ASK_CUSTOMER_NAME', line)) return null;
+  if (!line || line.includes('?')) return null;
+  const spelled = spelledName(line);
+  if (spelled) return spelled;
+  if (!givesAName(normalise(line))) return null;
   const given = NAME_GIVEN.exec(line)?.[1];
   const name = given ?? (BARE_NAME.test(line) ? line.replace(/[.!]$/, '') : null);
   if (!name) return null;
   const words = name.split(/\s+/).filter((word) => /^\p{Lu}/u.test(word)).slice(0, 2);
   if (words.length === 0 || NOT_A_NAME.has(words[0]!.toLowerCase())) return null;
-  return words.join(' ');
+  // Initials ("TJ") keep their capitals.
+  return words.map((word) => (word.length > 2 && word === word.toUpperCase() ? word.charAt(0) + word.slice(1).toLowerCase() : word)).join(' ');
 }
 
 /**
@@ -718,13 +774,176 @@ export function answersQuestion(action: string, text: string): boolean {
       return MOVABLE.test(line) || answer === 'yes' || answer === 'no';
     }
     case 'ASK_CUSTOMER_NAME': {
-      if (NAME.test(line) || NAME_INTRO.test(line)) return true;
-      const first = (BARE_NAME.exec(line)?.[0] ?? '').split(/\s+/)[0]?.replace(/[.!]$/, '').toLowerCase();
-      return Boolean(first) && !NOT_A_NAME.has(first!) && !isBackchannel(line) && readYesNo(line) === null;
+      // Only a name that can be said back: one that did not come through as a name is asked to be spelled.
+      const answer = nameAnswer(line);
+      return answer !== null && answer !== 'unclear';
     }
     default:
       return false;
   }
+}
+
+/** A house number and then a named road: "5532 Big River Drive", "at 3114 Holloway Street". A number alone, or a road alone, is half of one. */
+const NUMBER_AND_ROAD =
+  /\b\d{1,6}\s+(?:[a-z][\w'.-]*\s+){0,4}?(?:street|st|road|rd|avenue|ave|boulevard|blvd|lane|ln|drive|dr|way|court|ct|place|pl|circle|terrace|trail|parkway|pkwy|highway|hwy|route)\b/i;
+
+/**
+ * Whether what the caller said is the whole of an answer to the question
+ * they were asked (`action`): nothing more of it is to be waited for.
+ *
+ * The turn detector ends a turn on a pause, and a caller who is still
+ * thinking is given a moment to go on (AI_REALTIME_PATIENCE_MS). That moment
+ * was given by the question alone: on a real call (4dbce454) "Jacob", "No."
+ * and "It's a SUV." each waited 600 ms that nothing could have filled, on 10
+ * turns of 17. Here it is the answer that says whether there may be more.
+ *
+ * An answer is whole when it holds what its question asks for, as the word
+ * lists already know it: a yes or a no with nothing after it, "I don't
+ * know", a name, a make or model or a kind of vehicle, what is wrong, what
+ * help is wanted, a house number with its road, a telephone number in full.
+ * "I am in 70" has a number and no road; "It's a" names nothing: those are
+ * not whole, and wait as before. A sentence that breaks off (`isUnfinished`)
+ * is never whole, whatever is in it.
+ *
+ * Whole is not the same as heard right. "Jacob." is a whole answer whether or
+ * not it is what the caller said: whether a transcript can be trusted is
+ * another question, asked elsewhere (`readTurn`), and nothing here answers it.
+ */
+/** The questions answered with a detail, in the caller's own words: never with a bare yes or no. */
+const ASKS_FOR_A_DETAIL: ReadonlySet<string> = new Set([
+  'ASK_CUSTOMER_NAME',
+  'ASK_VEHICLE',
+  'ASK_VEHICLE_DETAIL',
+  'ASK_VEHICLE_CONDITION',
+  'ASK_SERVICE_TYPE',
+  'ASK_LOCATION',
+  'ASK_LOCATION_DETAIL',
+  'ASK_CALLBACK_NUMBER',
+]);
+
+export function completeAnswer(action: string, text: string): boolean {
+  const line = normalise(text);
+  if (!line || line.includes('?') || isHesitation(line)) return false;
+  if (isUnfinished(line, line.replace(LEADING_FILLER, ''))) return false;
+  const answer = readYesNo(line);
+  // "Yes.", "No.", "Yeah, that's right.": said, and done, where a yes or a no
+  // is what was asked for. To "Where are you right now?" it is no answer at
+  // all, and whoever said it has not begun theirs: on a real call (ada4611e)
+  // a muttered "No." was taken as whole, the reply to it was asked for at
+  // once, and it came out over the address the caller then gave.
+  if ((answer === 'yes' || answer === 'no') && line.split(' ').length <= 4) return !ASKS_FOR_A_DETAIL.has(action);
+  if (saysDoesNotKnow(line)) return true;
+  switch (action) {
+    case 'ASK_CUSTOMER_NAME': {
+      const given = nameAnswer(line);
+      return given !== null && given !== 'unclear';
+    }
+    case 'ASK_VEHICLE':
+    case 'ASK_VEHICLE_DETAIL':
+      return VEHICLE.test(line) || VEHICLE_BY_NAME.test(line);
+    case 'ASK_VEHICLE_CONDITION':
+      return PROBLEM.test(line);
+    case 'ASK_SERVICE_TYPE':
+      return TOW.test(line) || PROBLEM.test(line);
+    case 'ASK_LOCATION':
+    case 'ASK_LOCATION_DETAIL':
+      return NUMBER_AND_ROAD.test(line);
+    case 'ASK_CALLBACK_NUMBER':
+      return (line.match(/\d/g) ?? []).length >= 10;
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether a line reads as the caller giving a name, by its form: "My name is
+ * Ali", "It's Mike", "Michael.", but not "Yes.", "Okay." or "It's travel.",
+ * whose name is in lower case. Says nothing of whether the name is one.
+ */
+function givesAName(line: string): boolean {
+  if (!line || line.split(' ').length > 14 || isHesitation(line) || COMPLAINT.test(line)) return false;
+  if (NAME.test(line) || NAME_INTRO.test(line)) return true;
+  const first = (BARE_NAME.exec(line)?.[0] ?? '').split(/\s+/)[0]?.replace(/[.!]$/, '').toLowerCase();
+  return Boolean(first) && !NOT_A_NAME.has(first!) && !isBackchannel(line) && readYesNo(line) === null;
+}
+
+/**
+ * A name spelled out letter by letter, as the name: "T-R-E-V-O-R",
+ * "T R E V O R", "t. r. e. v. o. r.", "It's T-R-E-V-O-R." are "Trevor". The
+ * longest run of single letters, three at least: two are initials ("TJ"),
+ * which a caller says as a name. Null when there is none.
+ */
+export function spelledName(text: string): string | null {
+  let best: string[] = [];
+  let run: string[] = [];
+  // "T as in Tom": the letter.
+  const letters = normalise(text).replace(/\b(\p{L})\s+as in\s+\p{L}+/giu, '$1');
+  for (const token of letters.split(/[\s.,;:!?-]+/)) {
+    if (/^\p{L}$/u.test(token)) {
+      run.push(token);
+      if (run.length > best.length) best = [...run];
+    } else if (token) {
+      run = [];
+    }
+  }
+  if (best.length < 3) return null;
+  const word = best.join('').toLowerCase();
+  return word.charAt(0).toUpperCase() + word.slice(1);
+}
+
+/** Whether `word` is a known first name (`FIRST_NAMES`), accents, apostrophes and case aside: "Zoë", "D'Angelo", "Mary-Jane". */
+export function isFirstName(word: string): boolean {
+  const plain = (part: string) =>
+    part
+      .normalize('NFD')
+      .replace(/\p{M}/gu, '')
+      .replace(/['’]/g, '')
+      .toLowerCase();
+  return FIRST_NAMES.has(plain(word).replace(/-/g, '')) || word.split('-').some((part) => part !== '' && FIRST_NAMES.has(plain(part)));
+}
+
+/**
+ * "It's travel.", "My name is tavern": the words a caller gives a name with,
+ * and one or two words after them that the transcriber did not write as a
+ * name. "My name is" is followed by a name whatever comes next; "it's" and
+ * "this is" only by a word that could be one ("It's urgent." is not).
+ */
+const NAME_ATTEMPT_STRONG = /^(?:(?:yeah|yes|okay|ok|um+|uh+|so|oh|well|sure)[,.]?\s+)*(?:my name is|my name's|the name is|the name's|name's|call me)\s+(\p{L}[\p{L}'-]*)(?:\s+\p{L}[\p{L}'-]*){0,2}[.!]?$/iu;
+const NAME_ATTEMPT_WEAK = /^(?:(?:yeah|yes|okay|ok|um+|uh+|so|oh|well|sure)[,.]?\s+)*(?:it'?s|it is|this is)\s+(\p{L}[\p{L}'-]*)(?:\s+\p{L}[\p{L}'-]*)?[.!]?$/iu;
+/** Words after "it's" that describe something rather than name anyone. */
+const NOT_A_NAME_AFTER_IT =
+  /^(?:for|about|from|on|in|at|to|with|not|just|still|only|urgent|important|broken|stuck|dead|gone|over|off|done|late|cold|dark|raining|bad|okay|fine|good|great|here|there|me|him|her|them|us|mine|his|hers|ours|theirs)$/i;
+
+/** A caller's answer to "who am I speaking with?", as `nameAnswer` reads it. */
+export type NameAnswer = { name: string; spelled: boolean } | 'unclear' | null;
+
+/**
+ * What a line said in answer to the name question gives.
+ *
+ *  - `{ name }`: a name the receptionist can say back. Spelled out
+ *    ("T-R-E-V-O-R."), or written as a name (`nameIn`) with a known first
+ *    name in it (`isFirstName`): "My name is Trevor.", "Trevor Smith.",
+ *    "It's Priya.", "Big Michael".
+ *  - `'unclear'`: an attempt at a name that did not come through as one. On a
+ *    real call (579edadd) "It's Trevor" was written "It's travel.", "It's
+ *    terrible." and "It's Tavern.", and the receptionist said "Travel, got it"
+ *    and "Okay, Tavern". A person on the phone asks them to spell it. A real
+ *    name missing from the list is asked to be spelled too, which costs a
+ *    turn and puts nothing wrong on the lead.
+ *  - null: no name in it at all (a question, a yes, "hold on", a refusal):
+ *    the other rules deal with the line.
+ */
+export function nameAnswer(text: string): NameAnswer {
+  const line = normalise(text);
+  if (!line || line.includes('?')) return null;
+  const spelled = spelledName(line);
+  if (spelled) return { name: spelled, spelled: true };
+  const name = nameIn(line);
+  // Either word: "Big Michael", "Trevor Smith".
+  if (name) return name.split(' ').some(isFirstName) ? { name, spelled: false } : 'unclear';
+  if (NAME_ATTEMPT_STRONG.test(line)) return 'unclear';
+  const after = NAME_ATTEMPT_WEAK.exec(line)?.[1];
+  return after && !NOT_A_NAME.has(after.toLowerCase()) && !NOT_A_NAME_AFTER_IT.test(after) ? 'unclear' : null;
 }
 
 /** A yes said with doubt is not one the backend can complete a request on. */
@@ -739,11 +958,11 @@ const NOT_A_NO = /^no (?:problem|worries|rush|hurry|doubt|need|thanks|thank you)
  * clear yes; after a no ("No, no, that's right") it is not a clear no.
  */
 const AFFIRMATIVE_ONLY =
-  /^(?:(?:yes|yeah|yep|yup|yea|ok(?:ay)?|alright|all right|right|sure|correct|exactly|absolutely|definitely|certainly|perfect|great|good|fine|cool|thanks|thank you|please|sir|ma'am|indeed|of course|uh-?huh|mm-?hmm?|m+hm+|that'?s (?:all )?(?:right|correct|it|good|fine|perfect|great|me)|that is (?:all )?(?:right|correct)|it is|it'?s (?:all )?(?:right|correct|good|fine)|(?:it'?s |that'?s )?(?:all|everything) (?:is )?(?:correct|right|good|fine)|everything'?s (?:correct|right|good|fine)|that'?s (?:my|the) (?:number|one|best number|right number)|(?:this|that) (?:number|one)(?: is (?:fine|good|best|right))?|sounds (?:good|right|great|perfect|about right)|looks (?:good|right)|you got it|you'?ve got it|that works|spot on|no problem|no worries)\b[,.!?\s]*)+$/i;
+  /^(?:(?:yes|yeah|yep|yup|yea|ya|yah|yeh|ok(?:ay)?|alright|all right|right|sure|correct|exactly|absolutely|definitely|certainly|perfect|great|good|fine|cool|thanks|thank you|please|sir|ma'am|indeed|of course|uh-?huh|mm-?hmm?|m+hm+|that'?s (?:all )?(?:right|correct|it|good|fine|perfect|great|me)|that is (?:all )?(?:right|correct)|it is|it'?s (?:all )?(?:right|correct|good|fine)|(?:it'?s |that'?s )?(?:all|everything) (?:is )?(?:correct|right|good|fine)|everything'?s (?:correct|right|good|fine)|that'?s (?:my|the) (?:number|one|best number|right number)|(?:this|that) (?:number|one)(?: is (?:fine|good|best|right))?|sounds (?:good|right|great|perfect|about right)|looks (?:good|right)|you got it|you'?ve got it|that works|spot on|no problem|no worries)\b[,.!?\s]*)+$/i;
 
 /** Among those, the ones that say yes on their own. "Okay." and "Uh-huh." may only be listening. */
 const STRONG_YES =
-  /\b(?:yes|yeah|yep|yup|yea|sure|correct|exactly|absolutely|definitely|certainly|perfect|of course|all good|spot on|that'?s (?:all )?(?:right|it|me)|that is (?:all )?right|it is|sounds (?:good|right|great|perfect)|you(?:'ve)? got it)\b/i;
+  /\b(?:yes|yeah|yep|yup|yea|ya|yah|yeh|sure|correct|exactly|absolutely|definitely|certainly|perfect|of course|all good|spot on|that'?s (?:all )?(?:right|it|me)|that is (?:all )?right|it is|sounds (?:good|right|great|perfect)|you(?:'ve)? got it)\b/i;
 
 /**
  * Whether `text` answers a yes-or-no question, by its words alone: `yes`
@@ -776,4 +995,343 @@ export function readYesNo(text: string): YesNo | null {
   if (!rest || AFFIRMATIVE_ONLY.test(rest)) return 'yes';
   if (BUT.test(rest) || /\bbut\b/i.test(rest) || rest.includes('?')) return 'yes_but';
   return null;
+}
+
+/** The words of a line, without case or punctuation. */
+function wordSet(text: string): Set<string> {
+  return new Set(
+    normalise(text)
+      .toLowerCase()
+      // One number written in two pieces is that number ("1 73rd Street" is 173rd Street), and "I'm" is "I am":
+      // on a real call (7a0baa79) those two made "I am at 173rd Street." and "I'm at 1 73rd Street." two readings,
+      // and the caller was asked "Sorry, where was that?" for an address both transcribers had right.
+      .replace(/(\d) (?=\d)/g, '$1')
+      .replace(/\b(i|you|we|they)'m\b/g, '$1 am')
+      .replace(/[^\p{L}\p{N}' ]+/gu, ' ')
+      .split(' ')
+      .filter(Boolean),
+  );
+}
+
+/** The share of their words two readings of a turn must have in common to count as one reading. */
+const SAME_WORDS_FLOOR = 0.6;
+
+/**
+ * Whether two transcripts of one caller turn read it the same way. They do
+ * when one holds the other (a transcriber still catching up has the start of
+ * the line), when both are a bare yes or a bare no, or when most of their
+ * words are shared. "At 5532 Big River Drive?" and "5532 Big River Drive."
+ * are one reading; "He's not signing." and "So it's not static." are two,
+ * and neither is what the caller said.
+ */
+export function sameWords(a: string, b: string): boolean {
+  const first = wordSet(a);
+  const second = wordSet(b);
+  if (first.size === 0 || second.size === 0) return true;
+  if (isBackchannel(a) && isBackchannel(b)) return true;
+  if (first.size <= 2 && second.size <= 2) {
+    const answer = readYesNo(a);
+    if (answer !== null && answer === readYesNo(b)) return true;
+  }
+  let shared = 0;
+  for (const word of first) if (second.has(word)) shared += 1;
+  if (shared === Math.min(first.size, second.size)) return true;
+  return shared / (first.size + second.size - shared) >= SAME_WORDS_FLOOR;
+}
+
+/** Words that carry nothing a reply depends on: the sounds and courtesies around what was said. */
+const NO_INFORMATION = new Set(
+  (
+    "um uh er erm hmm mm well so like okay ok oh ah please thanks thank you it's its it is a an the my our i i'm im we we're that's this that " +
+    "there there's got have i've just really actually"
+  ).split(' '),
+);
+/** Words that take back, or set against, what was said before them. */
+const CORRECTION = /\b(?:actually|i mean|no,|not|sorry,|wait|rather|instead|scratch that)\b/i;
+
+/** The words of a line that say something, in order, as plain lower-case tokens. */
+function informationOf(text: string): string[] {
+  return normalise(text)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}' -]+/gu, ' ')
+    .split(/\s+/)
+    .filter((word) => word && !NO_INFORMATION.has(word));
+}
+
+/**
+ * Whether a caller's finished line carries the information a reply was
+ * prepared for (`basis`, what was heard of the line when the reply was
+ * predicted).
+ *
+ *   same       nothing a reply depends on differs: the same words that say
+ *              something, in the same order, the same yes or no, the same
+ *              figures, and nothing in the finished line that takes any of it
+ *              back. "Honda Civic" and "It's a Honda Civic."
+ *   extension  the finished line is the basis and then more: "I need a tow"
+ *              and "I need a tow because the car won't start". The more may
+ *              be the answer to the very question the reply would ask.
+ *   different  anything else, a correction above all: "Honda Civic" and
+ *              "Actually, it's a Toyota Corolla"; "19th Avenue" and "19th
+ *              Avenue, not 19th Street".
+ *
+ * Only `same` lets a predicted reply be said. The caller's last word on a
+ * thing is the one that counts, and only the reply made from the whole of
+ * what they said can be held to that.
+ */
+export function sameInformation(basis: string, finished: string): 'same' | 'extension' | 'different' {
+  const before = informationOf(basis);
+  const after = informationOf(finished);
+  if (before.length === 0 || after.length === 0) return 'different';
+  // A word that takes something back, where the basis had none: whatever else matches, it is not the same line.
+  if (CORRECTION.test(finished) && !CORRECTION.test(basis)) return 'different';
+  if (readYesNo(basis) !== readYesNo(finished) || numbersDiffer(basis, finished)) return 'different';
+  if (basis.replace(/\D/g, '').length === 0 !== (finished.replace(/\D/g, '').length === 0)) return 'different';
+  const starts = before.every((word, i) => after[i] === word);
+  if (starts && after.length === before.length) return 'same';
+  return starts ? 'extension' : 'different';
+}
+
+/** The most words a line may have gained and still be the answer a reply was made for. */
+const EXTENSION_WORDS_MAX = 3;
+/**
+ * Words that open something new after an answer: a reason, a second thing, a
+ * place, a time. What follows one may be the answer to the very question the
+ * reply would go on to ask.
+ */
+const OPENS_MORE = new Set(
+  'and but because cause cuz also plus then except though although if when while where at on in near by to from for with about until since before after or'.split(' '),
+);
+
+/**
+ * Whether a finished line that says more than a reply was made for
+ * (`sameInformation` gave `extension`) only finishes the same answer: a word
+ * or two more of the thing they were naming, and nothing new begun. "It's a
+ * Honda" and "It's a Honda Civic."; "I need a tow" and "I need a tow truck".
+ * On a real call (073065aa) the reply made for "It's a Honda" was thrown
+ * away for the "Civic" that followed, and the same reply was then made again
+ * from scratch.
+ *
+ * Not when what was added opens something more ("I need a tow because it
+ * won't start", "a Honda at the Shell on Fifth"), has a figure in it, or
+ * runs past EXTENSION_WORDS_MAX words: any of those may answer the next
+ * question, and only the reply made from the whole line can know.
+ */
+export function harmlessExtension(basis: string, finished: string): boolean {
+  if (sameInformation(basis, finished) !== 'extension') return false;
+  const added = informationOf(finished).slice(informationOf(basis).length);
+  if (added.length === 0 || added.length > EXTENSION_WORDS_MAX) return false;
+  return !added.some((word) => OPENS_MORE.has(word) || /\d/.test(word));
+}
+
+/**
+ * Whether a reply made for `basis` still answers `finished`: the same
+ * information, or the same answer finished off (`harmlessExtension`).
+ *
+ * `heard`: the reply is already being said (released early). It is then
+ * stopped only for a difference a caller would notice, not for one of
+ * wording between two transcribers ("A gray Honda Civic", "A Honda Civic"): the
+ * two read as one line (`sameWords`), with the same figures and the same
+ * yes or no, and nothing in the finished line that takes anything back.
+ */
+export function replyStillAnswers(basis: string, finished: string, heard = false): boolean {
+  if (sameInformation(basis, finished) === 'same' || harmlessExtension(basis, finished)) return true;
+  if (!heard) return false;
+  if (CORRECTION.test(finished) && !CORRECTION.test(basis)) return false;
+  if (readYesNo(basis) !== readYesNo(finished) || numbersDiffer(basis, finished)) return false;
+  if (basis.replace(/\D/g, '').length === 0 !== (finished.replace(/\D/g, '').length === 0)) return false;
+  const before = informationOf(basis);
+  const after = informationOf(finished);
+  // Read as one line, and no longer than the answer finished off would be.
+  return sameWords(basis, finished) && after.length - before.length <= EXTENSION_WORDS_MAX && !after.slice(before.length).some((word) => OPENS_MORE.has(word));
+}
+
+/**
+ * Whether two transcripts of one turn have different numbers in them: each
+ * has figures, and the figures are not the same ones. "5532 Big River
+ * Drive" and "5530 Big River Drive" are the same words but for one, which
+ * `sameWords` lets pass, and two different places; a phone number one digit
+ * out reaches nobody. Figures only against figures: "2" and "two" are not
+ * compared, and a transcript with no figures at all says nothing here.
+ */
+export function numbersDiffer(a: string, b: string): boolean {
+  const first = a.replace(/\D/g, '');
+  const second = b.replace(/\D/g, '');
+  return first.length > 0 && second.length > 0 && first !== second;
+}
+
+/** Whether two transcripts of one turn say the same thing: the same words (`sameWords`), with the same figures in them. */
+function agree(a: string, b: string): boolean {
+  return sameWords(a, b) && !numbersDiffer(a, b);
+}
+
+/** A caller's turn as the reply is told of it: the words, the kind of line, and a second reading that disagrees. */
+export interface TurnReading {
+  text: string;
+  kind: CallerWordsKind;
+  /** What the other transcriber made of the same turn, when the two read it differently (`sameWords`). */
+  other?: string;
+  /**
+   * The words are a running text of the live transcriber, which it may
+   * still change: neither transcriber has settled the turn yet. Left out for
+   * words that are settled.
+   */
+  interim?: true;
+  /**
+   * Both transcribers have settled the turn and read it differently: what
+   * was said is not known from the transcripts. A detail saved on such a
+   * turn is not taken for confirmed (`TurnHearing`). Left out otherwise:
+   * a running text that differs from a settled one is not yet a dispute.
+   */
+  disputed?: true;
+}
+
+/**
+ * Everything the transcribers made of one caller turn, each reading kept as
+ * it came, and the one the call goes by. Nothing here says what the caller
+ * said: two transcripts are two readings of audio neither of them is. The
+ * realtime model heard that audio; the judge (Jev) reads text, the same text
+ * as is here, and cannot settle between two readings of a sound it never
+ * had.
+ */
+export interface TurnHearing {
+  /** The session's own transcript: undefined while it has not come, null when it came with no words. */
+  openai?: string | null;
+  /** The live transcriber's words for the turn, or null for none. */
+  live: string | null;
+  /** Those words are settled, not a running text. */
+  liveFinal: boolean;
+  /** How sure the live transcriber said it was, 0 to 1, when it said. Its own scale: not to be set against anyone else's. */
+  liveConfidence?: number;
+  /** How its words were put to this turn: by where in the call's audio they lie, or by when they arrived. */
+  placedBy?: 'audio' | 'arrival';
+  /** The words the call goes by, and whose they are. */
+  selected: string | null;
+  source: 'openai' | 'live' | null;
+  /** The selected words are settled. */
+  final: boolean;
+  /** Two settled readings that differ in substance (`sameWords`). */
+  disputed: boolean;
+}
+
+/**
+ * The reading the call goes by, from everything heard of a turn. The
+ * session's transcript once it is here: it is of the whole turn, and settled.
+ * Until then the live transcriber's words. A reading is never chosen for
+ * being the surer of the two: one transcriber's confidence says nothing of
+ * the other's, and a transcriber can be sure and wrong (on a real call,
+ * 4dbce454, both were wrong on the same turn).
+ */
+export function hearingOf(heard: {
+  openai?: string | null;
+  live: string | null;
+  liveFinal: boolean;
+  liveConfidence?: number;
+  placedBy?: 'audio' | 'arrival';
+  /**
+   * Whose words the call keeps for its caller lines (AI_REALTIME_TRANSCRIPT).
+   * `live`: the live transcriber's settled words where it has any, and the
+   * session's where it has none. The other reading is kept beside it either
+   * way, and the two are compared the same.
+   */
+  kept?: 'openai' | 'live';
+}): TurnHearing {
+  const openai = heard.openai?.trim() || (heard.openai === undefined ? undefined : null);
+  const live = heard.live?.trim() || null;
+  const liveFirst = heard.kept === 'live' && live !== null && heard.liveFinal;
+  const selected = liveFirst ? live : (openai ?? live);
+  const source = liveFirst ? 'live' : openai ? 'openai' : live ? 'live' : null;
+  return {
+    ...(openai !== undefined ? { openai } : {}),
+    live,
+    liveFinal: heard.liveFinal,
+    ...(heard.liveConfidence !== undefined ? { liveConfidence: heard.liveConfidence } : {}),
+    ...(heard.placedBy ? { placedBy: heard.placedBy } : {}),
+    selected: selected ?? null,
+    source,
+    final: source === 'openai' || (source === 'live' && heard.liveFinal),
+    disputed: Boolean(openai && live && heard.liveFinal && !agree(openai, live)),
+  };
+}
+
+/** The words and numbers of a text, as they are compared between a saved value and a transcript. */
+function tokensOf(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/['’]/g, '')
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length > 1 || /\d/.test(token));
+}
+
+/** Whether a transcript has everything a saved value says: each of its words, or, for a number, its digits in a row. */
+function borneOutBy(value: string, reading: string): boolean {
+  const digits = value.replace(/\D/g, '');
+  // A phone number, however each side wrote it down: its last ten digits, so a country code one side left out is no difference.
+  if (digits.length >= 7 && digits.length >= value.replace(/\s/g, '').length - 4) return reading.replace(/\D/g, '').includes(digits.slice(-10));
+  const said = new Set(tokensOf(reading));
+  // "jump_start", "5532 Big River Drive", "Ford".
+  return tokensOf(value.replace(/_/g, ' ')).every((token) => said.has(token));
+}
+
+/**
+ * Which of the details saved on a turn the two transcripts of it do not
+ * both bear out, where they are in dispute (`TurnHearing.disputed`); none
+ * where they are not. Asked only of `keys`, the details a wrong value of
+ * which sends a truck to the wrong place or the wrong person.
+ *
+ * A detail both transcripts have is not in dispute, though the turn is:
+ * "I'm Jacob, it's a Ford" and "I'm Jacob, it's afford" agree on the name.
+ * A yes or a no (whether the vehicle moves) is borne out when both read the
+ * same answer. This says nothing of which transcript is right, and does not
+ * use how sure either transcriber was: it only finds what cannot be taken
+ * as heard, so that it is checked with the caller and not written down as
+ * said.
+ */
+export function fieldsInDispute(slots: Readonly<Record<string, unknown>>, hearing: Pick<TurnHearing, 'openai' | 'live' | 'disputed'>, keys: readonly string[]): string[] {
+  const { openai, live } = hearing;
+  if (!hearing.disputed || !openai || !live) return [];
+  return keys.filter((key) => {
+    const value = slots[key];
+    if (typeof value === 'boolean') {
+      const answer = readYesNo(openai);
+      return answer === null || answer !== readYesNo(live);
+    }
+    if (typeof value !== 'string' || !value.trim()) return false;
+    return !(borneOutBy(value, openai) && borneOutBy(value, live));
+  });
+}
+
+/**
+ * Whether the two transcripts of a turn in dispute disagree on the answer
+ * itself: one has a yes, or a no, that the other does not have.
+ */
+export function answerInDispute(hearing: Pick<TurnHearing, 'openai' | 'live' | 'disputed'>): boolean {
+  if (!hearing.disputed || !hearing.openai || !hearing.live) return false;
+  return readYesNo(hearing.openai) !== readYesNo(hearing.live);
+}
+
+/**
+ * What kind of line a caller's turn is, from one transcript or from two.
+ *
+ * Two transcribers listen to a call, and on a phone line they often
+ * disagree. On a real call (4dbce454) the caller said "It's not starting"
+ * three times and "A tow" once; one transcript had "He's not signing.",
+ * "I don't know, it's frustrating." and "Artó?", the other "So it's not
+ * static.", "I don't know. It's not starting." and "At Coke.". The first
+ * was taken as what they said every time: "Artó?" was a question, answered
+ * without tools ("I can't check that from here"), and the receptionist asked
+ * what they needed for 50 seconds. The model had heard "a tow" itself.
+ *
+ * Where the two disagree, neither is a fact. A detail in either is a detail:
+ * the model saves what it heard. Otherwise the line is of no known kind,
+ * whatever one transcript makes of it, unless both make the same of it (a
+ * question in other words is still a question). Such a line keeps its
+ * tools, and the reply is told the transcripts disagree.
+ */
+export function readTurn(text: string, other?: string): TurnReading {
+  const kind = classifyCallerWords(text);
+  if (!other || agree(text, other)) return { text, kind };
+  const second = classifyCallerWords(other);
+  if (kind === 'detail' || second === 'detail') return { text, kind: 'detail', other };
+  if (kind === second && kind !== 'unknown') return { text, kind };
+  return { text, kind: 'unknown', other };
 }

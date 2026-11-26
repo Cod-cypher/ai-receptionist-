@@ -37,6 +37,10 @@ describe('classifyLocation', () => {
     ['Springfield'],
     ['at Oak Hill'],
     ['Piney Woods'],
+    // A real caller's whole answer (be577e89), the street cut off.
+    ['I am in the ninety first'],
+    ["I'm on the Riverside"],
+    ["it's at Oak Hill"],
   ])('asks for more detail on %j', (text) => {
     expect(classifyLocation(text, { knownAreas: AREAS }).status).toBe('partial');
   });
@@ -94,6 +98,16 @@ describe('assessLocation', () => {
 
   it('ignores a judgment below the confidence floor', () => {
     expect(assessLocation(ctx('I-95', judged('I-95', 'complete', 0.4))).status).toBe('partial');
+    expect(assessLocation(ctx('123 Main Street', judged('123 Main Street', 'partial', 0.4))).status).toBe('complete');
+  });
+
+  it('takes a judgment of any confidence where no rule knows the text', () => {
+    // No rule knows it: the rules' "complete" is only their default.
+    const unknown = 'I am in the ninety first heading north to the lake';
+    expect(classifyLocation(unknown).reason).toBe('treated as a specific place');
+    expect(assessLocation(ctx(unknown, judged(unknown, 'partial', 0.31))).status).toBe('partial');
+    expect(assessLocation(ctx(unknown, judged(unknown, 'complete', 0.31))).status).toBe('complete');
+    expect(assessLocation(ctx(unknown)).status).toBe('complete');
   });
 
   it('falls back to the rules with no judgment, and still names the road', () => {

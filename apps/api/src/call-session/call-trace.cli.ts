@@ -13,9 +13,8 @@
 
 import '../database/load-env';
 
-import { Client } from 'pg';
-
-import { renderTimeline, type TraceCall, type TraceEvent, type TraceTranscriptLine } from './trace-format';
+import { renderTimeline } from './trace-format';
+import { readTrace } from './trace-read';
 
 interface Args {
   call: string;
@@ -56,60 +55,16 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const client = new Client({ connectionString: url });
-  await client.connect();
-  try {
-    await client.query('SET default_transaction_read_only = on');
-    if (args.business) await client.query(`SELECT set_config('app.business_id', $1, false)`, [args.business]);
-
-    const callRows =
-      args.call === 'latest'
-        ? await client.query(
-            `SELECT id, from_number, started_at, duration_seconds, outcome, final_state, error FROM calls ORDER BY started_at DESC LIMIT 1`,
-          )
-        : await client.query(
-            `SELECT id, from_number, started_at, duration_seconds, outcome, final_state, error FROM calls WHERE id = $1`,
-            [args.call],
-          );
-    const row = callRows.rows[0] as Record<string, unknown> | undefined;
-    if (!row) {
-      console.error(`\n✗ No call ${args.call === 'latest' ? 'found' : args.call}.\n`);
-      process.exit(1);
-    }
-    const call: TraceCall = {
-      id: String(row.id),
-      fromNumber: row.from_number as string | null,
-      startedAt: row.started_at as Date | null,
-      durationSeconds: row.duration_seconds as number | null,
-      outcome: row.outcome as string | null,
-      finalState: row.final_state as string | null,
-      error: row.error as string | null,
-    };
-
-    const transcript: TraceTranscriptLine[] = (
-      await client.query(`SELECT turn_index, speaker, text, created_at FROM transcripts WHERE call_id = $1 ORDER BY turn_index`, [call.id])
-    ).rows.map((r: Record<string, unknown>) => ({
-      turnIndex: Number(r.turn_index),
-      speaker: String(r.speaker),
-      text: String(r.text),
-      createdAt: r.created_at as Date,
-    }));
-    const events: TraceEvent[] = (
-      await client.query(`SELECT sequence, type, payload, created_at FROM call_events WHERE call_id = $1 ORDER BY sequence`, [call.id])
-    ).rows.map((r: Record<string, unknown>) => ({
-      sequence: Number(r.sequence),
-      type: String(r.type),
-      payload: (r.payload as Record<string, unknown> | null) ?? null,
-      createdAt: r.created_at as Date,
-    }));
-
-    if (args.json) {
-      console.log(JSON.stringify({ call, transcript, events }, null, 2));
-    } else {
-      console.log(renderTimeline(call, transcript, events, { notes: args.notes, only: args.only }));
-    }
-  } finally {
-    await client.end();
+  const trace = await readTrace(url, args.call, args.business);
+  if (!trace) {
+    console.error(`\n✗ No call ${args.call === 'latest' ? 'found' : args.call}.\n`);
+    process.exit(1);
+  }
+  const { call, transcript, events } = trace;
+  if (args.json) {
+    console.log(JSON.stringify({ call, transcript, events }, null, 2));
+  } else {
+    console.log(renderTimeline(call, transcript, events, { notes: args.notes, only: args.only }));
   }
 }
 

@@ -14,9 +14,12 @@ import { Logger } from '@nestjs/common';
 import WebSocket from 'ws';
 
 import type {
+  SttMomentMeta,
   SttProvider,
+  SttResultMeta,
   SttSession,
   SttSessionOptions,
+  SttWord,
 } from './stt-provider.interface';
 
 export interface DeepgramOptions {
@@ -38,19 +41,89 @@ const ENDPOINTING_MS = 400;
  */
 const KEEP_ALIVE_MS = 4_000;
 
+interface DeepgramWord {
+  word?: string;
+  punctuated_word?: string;
+  start?: number;
+  end?: number;
+  confidence?: number;
+}
+
 interface DeepgramTranscriptMessage {
   type?: string;
   is_final?: boolean;
   speech_final?: boolean;
+  from_finalize?: boolean;
+  /** Where the stretch of audio a result is about begins, and how long it is, in seconds of the audio sent. */
+  start?: number;
+  duration?: number;
+  /** On `SpeechStarted`: where in the audio speech began, in seconds. */
+  timestamp?: number;
+  /** On `UtteranceEnd`: where the last word ended, in seconds. */
+  last_word_end?: number;
   channel?: {
-    alternatives?: Array<{ transcript?: string; confidence?: number }>;
+    alternatives?: Array<{ transcript?: string; confidence?: number; words?: DeepgramWord[] }>;
   };
+}
+
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+/** Deepgram counts in seconds; everything else here counts in milliseconds. */
+const ms = (seconds: number): number => Math.round(seconds * 1000);
+
+/**
+ * What Deepgram said of one result beside its text, as it said it: how sure
+ * it is, which stretch of the audio the result is about, whether the text is
+ * settled and whether it takes the caller to have finished, and the words
+ * one by one. Each only where the message has it and it is of the kind
+ * expected: a message of another shape gives what it has, never a throw.
+ * Undefined when it has none of them.
+ */
+export function deepgramResultMeta(message: unknown): SttResultMeta | undefined {
+  if (typeof message !== 'object' || message === null) return undefined;
+  const result = message as DeepgramTranscriptMessage;
+  const channel = typeof result.channel === 'object' && result.channel !== null ? result.channel : undefined;
+  const first: unknown = Array.isArray(channel?.alternatives) ? channel.alternatives[0] : undefined;
+  const alternative = typeof first === 'object' && first !== null ? (first as { confidence?: unknown; words?: unknown }) : undefined;
+  const words = Array.isArray(alternative?.words)
+    ? alternative.words.flatMap((given: unknown): SttWord[] => {
+        if (typeof given !== 'object' || given === null) return [];
+        const one = given as DeepgramWord;
+        // The word as it stands in the text, where Deepgram gives that form; else as it gives it.
+        const word = typeof one.punctuated_word === 'string' ? one.punctuated_word : typeof one.word === 'string' ? one.word : null;
+        if (word === null) return [];
+        return [
+          {
+            word,
+            ...(isCount(one.start) ? { startMs: ms(one.start) } : {}),
+            ...(isCount(one.end) ? { endMs: ms(one.end) } : {}),
+            ...(isCount(one.confidence) ? { confidence: one.confidence } : {}),
+          },
+        ];
+      })
+    : [];
+  const meta: SttResultMeta = {
+    ...(isCount(alternative?.confidence) ? { confidence: alternative.confidence } : {}),
+    ...(isCount(result.start) ? { startMs: ms(result.start) } : {}),
+    ...(isCount(result.start) && isCount(result.duration) ? { endMs: ms(result.start + result.duration) } : {}),
+    ...(typeof result.is_final === 'boolean' ? { isFinal: result.is_final } : {}),
+    ...(typeof result.speech_final === 'boolean' ? { speechFinal: result.speech_final } : {}),
+    ...(typeof result.from_finalize === 'boolean' ? { fromFinalize: result.from_finalize } : {}),
+    ...(words.length > 0 ? { words } : {}),
+  };
+  return Object.keys(meta).length > 0 ? meta : undefined;
+}
+
+/** A moment Deepgram gives in seconds of the audio sent, in milliseconds; undefined when it gave none. */
+function momentMeta(seconds: unknown): SttMomentMeta | undefined {
+  return isCount(seconds) ? { atMs: ms(seconds) } : undefined;
 }
 
 class DeepgramSession implements SttSession {
   private readonly logger = new Logger('Deepgram');
   /** Audio that arrived before the socket finished opening. */
   private readonly pending: Buffer[] = [];
+  /** Audio given while the socket was not open and the buffer for that was full, or after the socket had gone. */
+  private droppedBytes = 0;
   private open = false;
   private closed = false;
   private keepAlive: NodeJS.Timeout | null = null;
@@ -94,13 +167,21 @@ class DeepgramSession implements SttSession {
 
     // Fires as soon as voice is detected, before any words exist. This is the
     // signal barge-in depends on.
+    // What Deepgram says beside the text goes with each callback, for whoever
+    // keeps a record of the call: where in the audio, how sure, how settled.
+    // With nothing to pass, a callback is called as it always was. Working it
+    // out must never cost the result itself.
     if (message.type === 'SpeechStarted') {
-      this.options.callbacks.onSpeechStarted?.();
+      const at = momentMeta(message.timestamp);
+      if (at) this.options.callbacks.onSpeechStarted?.(at);
+      else this.options.callbacks.onSpeechStarted?.();
       return;
     }
 
     if (message.type === 'UtteranceEnd') {
-      this.options.callbacks.onUtteranceEnd?.();
+      const at = momentMeta(message.last_word_end);
+      if (at) this.options.callbacks.onUtteranceEnd?.(at);
+      else this.options.callbacks.onUtteranceEnd?.();
       return;
     }
 
@@ -108,15 +189,28 @@ class DeepgramSession implements SttSession {
     const text = alternative?.transcript?.trim();
     if (!text) return;
 
+    let meta: SttResultMeta | undefined;
+    try {
+      meta = deepgramResultMeta(message);
+      if (meta && this.droppedBytes > 0) meta.droppedMs = this.droppedMs();
+    } catch {
+      meta = undefined;
+    }
+
     // A segment that will not change, whether or not the caller has finished.
-    if (message.is_final || message.speech_final) this.options.callbacks.onSettledSegment?.(text);
+    if (message.is_final || message.speech_final) {
+      if (meta) this.options.callbacks.onSettledSegment?.(text, meta);
+      else this.options.callbacks.onSettledSegment?.(text);
+    }
 
     // `speech_final` means Deepgram believes the caller has finished, which is
     // stronger than `is_final` (that only means this segment will not change).
     if (message.speech_final) {
-      this.options.callbacks.onFinalTranscript(text, alternative?.confidence);
+      if (meta) this.options.callbacks.onFinalTranscript(text, alternative?.confidence, meta);
+      else this.options.callbacks.onFinalTranscript(text, alternative?.confidence);
     } else if (!message.is_final) {
-      this.options.callbacks.onInterimTranscript?.(text);
+      if (meta) this.options.callbacks.onInterimTranscript?.(text, meta);
+      else this.options.callbacks.onInterimTranscript?.(text);
     }
   }
 
@@ -125,9 +219,17 @@ class DeepgramSession implements SttSession {
     if (!this.open) {
       // Bounded: a socket that never opens must not grow this without limit.
       if (this.pending.length < 200) this.pending.push(chunk);
+      else this.droppedBytes += chunk.length;
       return;
     }
     if (this.socket.readyState === WebSocket.OPEN) this.socket.send(chunk);
+    else this.droppedBytes += chunk.length;
+  }
+
+  /** Audio given and never sent. Deepgram counts its positions from what it was sent: with any of it missing, they are short of the call's. */
+  droppedMs(): number {
+    // 8 kHz mu-law, the only audio this is opened for: 8 bytes a millisecond.
+    return this.droppedBytes / 8;
   }
 
   async finish(): Promise<void> {

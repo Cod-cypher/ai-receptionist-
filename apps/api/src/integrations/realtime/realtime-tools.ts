@@ -263,6 +263,29 @@ export function toIntakeOperation(name: string, rawArguments: string | null | un
   }
 }
 
+/**
+ * A save or a confirmation the model makes on a turn whose two transcripts
+ * disagree, held to that. The model heard the caller and may well be right;
+ * but nothing else bears it out, so what it saves is kept as not clearly
+ * heard (checked with the caller once, and marked on the lead if it never
+ * is), a yes to the number is not taken, and a yes to the read-back is
+ * asked for again. Details both transcripts have are saved as they are.
+ */
+function heldToTheHearing(op: IntakeOperation, disputed: ((slots: Readonly<Record<string, unknown>>) => { fields: string[]; answer: boolean } | null) | undefined): IntakeOperation {
+  if (!disputed) return op;
+  if (op.kind === 'complete') return op.callerConfirmed && disputed({})?.answer ? { ...op, disputed: true } : op;
+  if (op.kind !== 'update') return op;
+  const found = disputed(op.slots);
+  if (!found) return op;
+  const unsure = [...new Set([...(op.unsure ?? []), ...found.fields.filter((key): key is SlotKey => SLOT_KEYS.includes(key as SlotKey))])];
+  return {
+    ...op,
+    ...(unsure.length > 0 ? { unsure } : {}),
+    // A yes or a no to "is this the best number" that only one transcript has is no answer yet.
+    ...(found.answer && op.callerIdConfirmed !== null && op.callerIdConfirmed !== undefined ? { callerIdConfirmed: null } : {}),
+  };
+}
+
 export type ToolExecutor = (name: string, rawArguments: string | null | undefined) => Promise<IntakeOperationResult>;
 
 /** Binds the tools to one call. The ids come from the session, never the model. */
@@ -274,6 +297,15 @@ export function createToolExecutor(deps: {
   callerTurn?: () => number;
   /** What the caller said on this turn, when known: a save can arrive before the judge has read the line. */
   callerSaid?: () => string | undefined;
+  /** The other transcript of that turn, where two were made and they differ. */
+  callerSaidOther?: () => string | undefined;
+  /**
+   * What two transcripts of the caller's latest turn disagree on, when they
+   * do: which of the details being saved neither bears out for the other
+   * (`fieldsInDispute`), and whether they disagree on a yes or a no
+   * (`answerInDispute`). Null when the turn is not in dispute.
+   */
+  disputed?: (slots: Readonly<Record<string, unknown>>) => { fields: string[]; answer: boolean } | null;
 }): ToolExecutor {
   return async (name, rawArguments) => {
     const op = toIntakeOperation(name, rawArguments);
@@ -286,9 +318,11 @@ export function createToolExecutor(deps: {
       };
     }
     const callerSaid = op.kind === 'update' ? deps.callerSaid?.() : undefined;
-    return deps.callSession.applyIntakeOperation(deps.businessId, deps.callId, op, {
+    const callerSaidOther = op.kind === 'update' ? deps.callerSaidOther?.() : undefined;
+    return deps.callSession.applyIntakeOperation(deps.businessId, deps.callId, heldToTheHearing(op, deps.disputed), {
       callerTurn: deps.callerTurn?.(),
       ...(callerSaid ? { callerSaid } : {}),
+      ...(callerSaidOther ? { callerSaidOther } : {}),
     });
   };
 }

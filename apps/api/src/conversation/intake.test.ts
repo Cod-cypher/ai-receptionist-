@@ -178,7 +178,8 @@ describe('update_call_information', () => {
     expect(run(fresh(), { kind: 'update', slots: {}, unsure: ['vehicleType'] }).last.output.note).toContain('Nothing new was saved');
 
     expect(run(fresh(), { kind: 'update', slots: { customerName: 'Ali' } }).last.output.note).toBeUndefined();
-    expect(run(fresh(), { kind: 'update', slots: {}, callerIdConfirmed: false }).last.output.note).toBeUndefined();
+    // A no to the number before the number has been asked about is no answer to anything: nothing was saved.
+    expect(run(fresh(), { kind: 'update', slots: {}, callerIdConfirmed: false }).last.output.note).toContain('Nothing new was saved');
   });
 
   it('takes "it needs to be towed", to whether it can move or needs a tow, as the help needed when none is saved', () => {
@@ -289,6 +290,76 @@ describe('confirmations need the caller, not the model', () => {
     expect(state(dictated.last).readBack).toContainEqual({ label: 'Callback number', value: '+12145550142' });
     const changed = run(confirmed.context, [{ kind: 'update', slots: { customerPhone: '214 555 0142' } }, 3]);
     expect(state(changed.last).readBack).toContainEqual({ label: 'Callback number', value: '+12145550142' });
+  });
+
+  describe('the number they are calling from (real call 073065aa)', () => {
+    // The model sent "not this number" with a save of the make and model, three questions before the number came
+    // up. The caller was then asked for "the best number to call you back on", said "it's this one" three times,
+    // and was asked again each time until the question ran out of tries.
+    it('is not taken as refused on a no the model sends before the caller has been asked about it', () => {
+      const early = run(fresh(), [{ kind: 'update', slots: { vehicleMake: 'Honda', vehicleModel: 'Civic' }, callerIdConfirmed: false }, 1]);
+      expect(early.context.phoneNeedsCollection).toBe(false);
+      expect(early.context.values).toMatchObject({ vehicleMake: 'Honda', vehicleModel: 'Civic' });
+    });
+
+    it('is still taken as refused when they say no to the question about it', () => {
+      const asked = run(fresh(), [everything, 1]);
+      expect(state(asked.last).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+      const refused = run(asked.context, [{ kind: 'update', slots: {}, callerIdConfirmed: false }, 2]);
+      expect(refused.context.phoneNeedsCollection).toBe(true);
+      expect(state(refused.last).nextAction).toBe('ASK_CALLBACK_NUMBER');
+    });
+
+    it('is settled when, asked which number to call back on, they say "this one"', () => {
+      const asked = run(fresh(), [everything, 1]);
+      const refused = run(asked.context, [{ kind: 'update', slots: {}, callerIdConfirmed: false }, 2]);
+      for (const line of ["Yeah, it's this one, as I said.", "I said it's this one.", "The one I'm calling from.", 'Same number.']) {
+        const said = run(refused.context, [{ kind: 'state' }, 3], [{ kind: 'caller_speech', text: line }, 3]);
+        expect(said.context.phoneConfirmed).toBe(true);
+        expect(said.context.phoneNeedsCollection).toBe(false);
+      }
+      // And when the model says so instead: a yes to this number is an answer to that question too.
+      const byModel = run(refused.context, [{ kind: 'state' }, 3], [{ kind: 'update', slots: {}, callerIdConfirmed: true }, 3]);
+      expect(byModel.context.phoneConfirmed).toBe(true);
+      // "Not this one" settles nothing.
+      const not = run(refused.context, [{ kind: 'state' }, 3], [{ kind: 'caller_speech', text: 'Not this one.' }, 3]);
+      expect(not.context.phoneConfirmed).toBe(false);
+    });
+  });
+
+  describe('a yes to "is this the best number to reach you on?" (real call 7a0baa79)', () => {
+    // Asked four times. "Yeah." (written "here" by one transcriber): the model saved nothing, twice. "Obviously.":
+    // read as a question. "But I did say that this is the right number to call me back": given up on as unanswered.
+    const asked = () => run(fresh(), [everything, 1]);
+
+    it('is read from the caller\'s own words, whatever the model sends', () => {
+      expect(state(asked().last).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+      for (const line of ['Yeah.', 'Yes.', 'Are you dumb or what? Obviously.', 'Of course.', 'But I did say that this is the right number to call me back, then why do you keep asking me?', 'This one.']) {
+        const said = run(asked().context, [{ kind: 'caller_speech', text: line }, 2], [{ kind: 'state' }, 2]);
+        expect(said.context.phoneConfirmed, line).toBe(true);
+        expect(state(said.last).nextAction, line).not.toBe('CONFIRM_CALLBACK_NUMBER');
+      }
+    });
+
+    it('is read from either transcript, and from the words that come with a save that saves nothing', () => {
+      const other = run(asked().context, [{ kind: 'caller_speech', text: 'here', heard: { live: 'Yeah.', liveFinal: true, source: 'openai', disputed: true } }, 2]);
+      expect(other.context.phoneConfirmed).toBe(true);
+      const bySave = applyIntake(asked().context, { kind: 'update', slots: {} }, CONFIG, { defaultRegionPrefix: '+1', emergencyNumber: '911', callerTurn: 2, callerSaid: 'here', callerSaidOther: 'Yeah.' });
+      expect(bySave.context.phoneConfirmed).toBe(true);
+      expect(state(bySave).nextAction).not.toBe('CONFIRM_CALLBACK_NUMBER');
+    });
+
+    it('is not read from a no, another number, a question, or a yes that one transcript has as a no', () => {
+      for (const line of ['No.', 'No, use another one.', 'Not this one.', 'Why do you ask me that?', 'Call me on 214 555 0142.', 'Hold on.']) {
+        const said = run(asked().context, [{ kind: 'caller_speech', text: line }, 2]);
+        expect(said.context.phoneConfirmed, line).toBe(false);
+      }
+      const split = run(asked().context, [{ kind: 'caller_speech', text: 'Yeah.', heard: { live: 'No.', liveFinal: true, source: 'openai', disputed: true } }, 2]);
+      expect(split.context.phoneConfirmed).toBe(false);
+      // And a yes said before the question was put is a yes to something else.
+      const early = run(fresh(), [{ kind: 'caller_speech', text: 'Yeah.' }, 1]);
+      expect(early.context.phoneConfirmed).toBe(false);
+    });
   });
 
   it('does not accept a confirmation of details that changed after the read-back', () => {
@@ -483,6 +554,35 @@ describe('safety and urgency', () => {
     expect(state(second.last).nextAction).toBe('ASK_LOCATION_DETAIL');
     const third = run(second.context, [{ kind: 'state' }, 3]);
     expect(state(third.last).nextAction).toBe('ASK_VEHICLE');
+  });
+
+  describe('a caller who says there is no more of the location to give (real call 7a0baa79)', () => {
+    // "Where on 173rd Street, a house number or a cross street?" "No. That's it." (one transcriber wrote "No
+    // dashes."). The model saved nothing, and the next reply was "What's the nearest cross street on 173rd Street?".
+    const partial: IntakeOperation = { kind: 'update', slots: { serviceType: 'towing', location: 'downtown' } };
+    const asked = () => run(fresh(), [partial, 1]);
+
+    it('is not asked for it again: by their words as the line is written', () => {
+      for (const line of ["No. That's it.", 'No.', "I don't know.", "That's all I know.", "There's no number."]) {
+        const said = run(asked().context, [{ kind: 'caller_speech', text: line }, 2], [{ kind: 'state' }, 2]);
+        expect(state(said.last).nextAction, line).toBe('ASK_VEHICLE');
+      }
+    });
+
+    it('nor when only the second transcript has it, or when the model saves nothing on the turn', () => {
+      const other = run(asked().context, [{ kind: 'caller_speech', text: 'No dashes.', heard: { live: "No. That's it.", liveFinal: true, source: 'openai', disputed: true } }, 2], [{ kind: 'state' }, 2]);
+      expect(state(other.last).nextAction).toBe('ASK_VEHICLE');
+      // The save arrives before the line is written: it carries the words the gateway has for the turn.
+      const bySave = applyIntake(asked().context, { kind: 'update', slots: {} }, CONFIG, { defaultRegionPrefix: '+1', emergencyNumber: '911', callerTurn: 2, callerSaid: 'No dashes.', callerSaidOther: "No. That's it." });
+      expect(state(bySave).nextAction).toBe('ASK_VEHICLE');
+    });
+
+    it('is still asked when they gave something, or said nothing of the kind', () => {
+      for (const line of ['Number 42.', 'Near the bridge.', 'Hold on.']) {
+        const said = run(asked().context, [{ kind: 'caller_speech', text: line }, 2], [{ kind: 'state' }, 2]);
+        expect(state(said.last).nextAction, line).toBe('ASK_LOCATION_DETAIL');
+      }
+    });
   });
 });
 
@@ -964,6 +1064,50 @@ describe('a year is not a model', () => {
   });
 });
 
+describe('a question the caller did not catch', () => {
+  // Real call ca8243f5: two "What?"s were each counted as a try at what help the caller
+  // needed; it was given up on before they said "My car is stuck".
+  const tries = (ctx: ConversationContext) => ctx.asked?.ASK_SERVICE_TYPE?.count ?? 0;
+  const what: IntakeOperation = { kind: 'caller_speech', text: 'What?' };
+
+  it('is not counted as a try, whether the line comes after the turn\'s state or before it', () => {
+    const asked = run(fresh(), [{ kind: 'state' }, 1], [{ kind: 'state' }, 2]).context;
+    expect(tries(asked)).toBe(2);
+    const again = run(asked, [what, 2]).context;
+    expect(again.asked?.ASK_SERVICE_TYPE).toEqual({ count: 1, turn: 2 });
+    // The line in before the turn's state is read.
+    const early = run(fresh(), [{ kind: 'state' }, 1], [what, 2], [{ kind: 'state' }, 2]).context;
+    expect(early.asked?.ASK_SERVICE_TYPE).toEqual({ count: 1, turn: 2 });
+  });
+
+  it.each(['Sorry?', 'Pardon?', 'Huh?', 'Come again?', "Sorry, I didn't catch that.", 'Can you repeat that?'])('takes "%s" the same way', (text) => {
+    const asked = run(fresh(), [{ kind: 'state' }, 1], [{ kind: 'state' }, 2]).context;
+    expect(tries(run(asked, [{ kind: 'caller_speech', text }, 2]).context)).toBe(1);
+  });
+
+  it.each(['A tow.', 'What did I just tell you?', 'Sorry.', 'What do you guys do?'])('counts the try as usual after "%s"', (text) => {
+    const asked = run(fresh(), [{ kind: 'state' }, 1], [{ kind: 'state' }, 2]).context;
+    expect(tries(run(asked, [{ kind: 'caller_speech', text }, 2]).context)).toBe(2);
+  });
+
+  it('leaves the question asked after two "What?"s, and lets no more than two go uncounted', () => {
+    let ctx = run(fresh(), [{ kind: 'state' }, 1]).context;
+    for (const turn of [2, 3]) ctx = run(ctx, [{ kind: 'state' }, turn], [what, turn]).context;
+    const fourth = run(ctx, [{ kind: 'state' }, 4]);
+    expect(tries(fourth.context)).toBe(2);
+    expect(state(fourth.last).nextAction).toBe('ASK_SERVICE_TYPE');
+    // A third is counted.
+    expect(tries(run(fourth.context, [what, 4]).context)).toBe(2);
+  });
+
+  it('takes nothing back for a question two turns old, or with nothing counted before this turn', () => {
+    // Put on turn 1, and nothing since: a "What?" on turn 3 is about something else.
+    expect(tries(run(fresh(), [{ kind: 'state' }, 1], [what, 3]).context)).toBe(1);
+    // Asked first on this very turn: nothing was put to the caller before it.
+    expect(tries(run(fresh(), [{ kind: 'state' }, 1], [what, 1]).context)).toBe(1);
+  });
+});
+
 describe('the year of the vehicle', () => {
   // Real call 42eea36e: "I'm driving a Civic", and the year was never asked for.
   const HERE: IntakeOperation = { kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street' } };
@@ -1039,6 +1183,44 @@ describe('the year of the vehicle', () => {
       // Heard first, then saved by the model: the model's stands.
       const heard = run(beforeTheName().context, [{ kind: 'state' }, 4], [{ kind: 'caller_speech', text: 'Michael.' }, 4]).context;
       expect(ended(run(heard, [SARAH, 4]).context).context.values.customerName).toBe('Sarah');
+    });
+
+    it('keeps a name the caller spelled out as the name, and nothing from "It\'s travel." (579edadd)', () => {
+      const asked = run(beforeTheName().context, [{ kind: 'state' }, 4]).context;
+      expect(run(asked, [{ kind: 'caller_speech', text: 'T-R-E-V-O-R.' }, 4]).context.heardName).toEqual({ name: 'Trevor', said: 'T-R-E-V-O-R.' });
+      // Taken for a bare name, "It's" was the name.
+      expect(run(asked, [{ kind: 'caller_speech', text: "It's travel." }, 4]).context.heardName).toBeUndefined();
+    });
+  });
+
+  describe('the answer to the name question, saved as something else (579edadd)', () => {
+    // "It's Trevor" was transcribed "It's travel.", the model saved the words
+    // as a note, and the note went to the towing team.
+    const asked = () => run(beforeTheName().context, [{ kind: 'state' }, 4]).context;
+    const saves = (ctx: ConversationContext, slots: Record<string, unknown>, callerTurn = 4) =>
+      applyIntake(ctx, { kind: 'update', slots }, CONFIG, { defaultRegionPrefix: '+1', emergencyNumber: '911', callerTurn });
+
+    it('keeps no short note saved from it, and tells the model to save it as the name', () => {
+      const saved = saves(asked(), { additionalNotes: "It's travel." });
+      expect(saved.context.values.additionalNotes).toBeUndefined();
+      expect(saved.output).toEqual(
+        expect.objectContaining({ rejected: [expect.objectContaining({ field: 'additionalNotes', reason: expect.stringContaining('Save it as customerName') })] }),
+      );
+    });
+
+    it('keeps a note on another turn, a longer one, and one saved with the name', () => {
+      // Two turns after the name question.
+      expect(saves(asked(), { additionalNotes: 'Gate code 4411' }, 6).context.values.additionalNotes).toBe('Gate code 4411');
+      expect(saves(asked(), { additionalNotes: 'Please tell the driver to call my wife when he is close' }).context.values.additionalNotes).toBe(
+        'Please tell the driver to call my wife when he is close',
+      );
+      const both = saves(asked(), { customerName: 'Trevor', additionalNotes: 'Gate code 4411' }).context.values;
+      expect(both).toEqual(expect.objectContaining({ customerName: 'Trevor', additionalNotes: 'Gate code 4411' }));
+    });
+
+    it('saves a name the model wrote as spelled as the name it spells', () => {
+      expect(saves(asked(), { customerName: 'T-R-E-V-O-R' }).context.values.customerName).toBe('Trevor');
+      expect(saves(asked(), { customerName: 'Trevor' }).context.values.customerName).toBe('Trevor');
     });
   });
 
@@ -1807,7 +1989,8 @@ describe('real call 42eea36e, as the backend takes it now', () => {
   it('asks for the make and model by name, and for the year once it has the name', () => {
     const call = upToTheVehicle();
     expect(state(call.last).nextAction).toBe('ASK_VEHICLE');
-    expect(state(call.last).ask).toContain('Say it like: "What kind of car is it, make and model if you know it?"');
+    // Its first asking: the location was still being narrowed down on the turn before, and no ask of the vehicle was counted there.
+    expect(state(call.last).ask).toContain(`Say it like: "What's the make and model?"`);
     expect(state(call.last).ask).not.toContain('What are you driving?');
 
     // "I'm driving a Civic.": the model saved Honda Civic, as it did on the call. A make it filled in from a Civic is not asked about.
@@ -1840,5 +2023,384 @@ describe('real call 42eea36e, as the backend takes it now', () => {
     // The lead keeps every detail the read-back leaves out.
     expect(confirmed.context.values).toMatchObject({ customerName: 'Michael', vehicleCondition: 'crashed', vehicleMovable: false });
     expect(buildLeadNotes(confirmed.context)).toContain('Vehicle year: 2019.');
+  });
+});
+
+describe('a caller who does not know what they are driving (real call 4dbce454)', () => {
+  // "What's the make and model?" "I'm not sure." "What kind of car is it, make and model if you
+  // know it?" "No, I don't know." "What sort of vehicle is it?" "It's a SUV." "Do you know the
+  // make and model?": asked for a fourth time, after two answers that they did not know.
+  const base: IntakeOperation = {
+    kind: 'update',
+    slots: { serviceType: 'tow', location: '123 Main Street', vehicleCondition: "it's not starting", vehicleMovable: false },
+  };
+  /** The vehicle question put on turn 1 and again on turn 2, where the caller answers `line`. */
+  const answered = (line: string) => run(fresh(), [base, 1], [{ kind: 'state' }, 2], [{ kind: 'caller_speech', text: line }, 2]).context;
+
+  it('asks only for the kind of vehicle after one "I\'m not sure", and never for the make and model again', () => {
+    expect(state(run(fresh(), [base, 1]).last).nextAction).toBe('ASK_VEHICLE');
+    const ctx = answered("I'm not sure.");
+    expect(ctx.vehicleNotKnown).toBe(1);
+
+    const next = run(ctx, [{ kind: 'state' }, 3]);
+    expect(state(next.last).nextAction).toBe('ASK_VEHICLE');
+    expect(state(next.last).ask).toContain("don't ask for those again");
+    expect(state(next.last).ask).toContain('What kind of vehicle is it: a car, an SUV, a truck?');
+
+    // "It's a SUV.": the kind is saved, and the name is next, not the make and model.
+    const saved = run(next.context, [{ kind: 'update', slots: { vehicleType: 'SUV' } }, 3]);
+    expect(state(saved.last).nextAction).toBe('ASK_CUSTOMER_NAME');
+  });
+
+  it('leaves the vehicle for the towing team after a second "I don\'t know"', () => {
+    const twice = run(answered("I'm not sure."), [{ kind: 'state' }, 3], [{ kind: 'caller_speech', text: "No, I don't know." }, 3]).context;
+    expect(twice.vehicleNotKnown).toBe(2);
+    expect(state(run(twice, [{ kind: 'state' }, 4]).last).nextAction).toBe('ASK_CUSTOMER_NAME');
+  });
+
+  it('counts it only as an answer to the vehicle question, and only when it says nothing else', () => {
+    expect(answered("I don't know, it's a Honda I think.").vehicleNotKnown).toBeUndefined();
+    const elsewhere = run(fresh(), [{ kind: 'state' }, 1], [{ kind: 'caller_speech', text: "I don't know." }, 2]).context;
+    expect(elsewhere.vehicleNotKnown).toBeUndefined();
+  });
+
+  describe('the kind of vehicle, in their own words (real call c2f3acef)', () => {
+    // "It's an SUV. I don't know the make and model.", then "I don't know.", then "An SUV.": said three ways and
+    // never saved, because the reply made each time was not one that quoted it. The team got a callback "to ask
+    // what you're driving".
+    it('is saved from their answer to the vehicle question, whoever makes the reply', () => {
+      expect(answered("It's an SUV.").values.vehicleType).toBe('SUV');
+      expect(answered('A pickup.').values.vehicleType).toBe('pickup');
+      expect(answered("It's an SUV. I don't know the make and model.").values.vehicleType).toBe('SUV');
+      const events = run(fresh(), [base, 1], [{ kind: 'state' }, 2], [{ kind: 'caller_speech', text: "It's an SUV." }, 2]).effects;
+      expect(JSON.stringify(events)).toContain("the caller's answer to the vehicle question");
+    });
+
+    it('is saved after they have said twice that they do not know, and the vehicle is no longer left for the team', () => {
+      const twice = run(answered("I'm not sure."), [{ kind: 'state' }, 3], [{ kind: 'caller_speech', text: "I don't know." }, 3]).context;
+      const then = run(twice, [{ kind: 'state' }, 4], [{ kind: 'caller_speech', text: 'An SUV.' }, 4]).context;
+      expect(then.values.vehicleType).toBe('SUV');
+    });
+
+    it('is not read from anything but a plain naming of it, on the turn that answers the vehicle question', () => {
+      expect(answered("I don't have a car.").values.vehicleType).toBeUndefined();
+      expect(answered("It's not a truck.").values.vehicleType).toBeUndefined();
+      expect(answered('I think so.').values.vehicleType).toBeUndefined();
+      // "My car" in answer to what help they need says nothing of what kind it is.
+      const elsewhere = run(fresh(), [{ kind: 'state' }, 1], [{ kind: 'caller_speech', text: 'My car broke down.' }, 2]).context;
+      expect(elsewhere.values.vehicleType).toBeUndefined();
+      // Nor from a line a second transcript has differently: the model, which heard them, saves it.
+      const disputed = run(fresh(), [base, 1], [{ kind: 'state' }, 2], [{ kind: 'caller_speech', text: "It's an SUV.", disputed: true }, 2]).context;
+      expect(disputed.values.vehicleType).toBeUndefined();
+    });
+
+    it('leaves a vehicle already saved alone', () => {
+      const saved = run(fresh(), [{ ...base, slots: { ...base.slots, vehicleMake: 'Honda' } }, 1], [{ kind: 'state' }, 2], [{ kind: 'caller_speech', text: "It's a car." }, 2]).context;
+      expect(saved.values.vehicleType).toBeUndefined();
+    });
+  });
+});
+
+describe('a street with no number, asked about twice (real calls c2f3acef, 0cf1736c)', () => {
+  // "Where on Michael Avenue, a house number or a cross street?" was asked once. The answer came back garbled; the
+  // plan was made again within the turn, read "asked 2/2", and moved on: "Got it. What's the make and model?".
+  const street: IntakeOperation = { kind: 'update', slots: { serviceType: 'tow', location: 'Michael Avenue' } };
+
+  it('is still asked about on the turn its second request is counted: that request has not been put yet', () => {
+    const first = run(fresh(), [street, 1]);
+    expect(state(first.last).nextAction).toBe('ASK_LOCATION_DETAIL');
+    // Their answer to the first request, which nobody could read: the turn's plan, and the plan made again after their words.
+    const second = run(first.context, [{ kind: 'state' }, 2], [{ kind: 'caller_speech', text: 'Across the survey.' }, 2], [{ kind: 'state' }, 2]);
+    expect(second.context.locationDetailAttempts).toBe(2);
+    expect(state(second.last).nextAction).toBe('ASK_LOCATION_DETAIL');
+    // Once they have had a turn to answer the second, the street alone is taken as the best there is.
+    expect(state(run(second.context, [{ kind: 'state' }, 3]).last).nextAction).not.toBe('ASK_LOCATION_DETAIL');
+  });
+});
+
+describe('a yes to the read-back with a question after it (real call 4dbce454)', () => {
+  // "Did I get all that right?" "Yeah, but how soon will he call me back?": judged a correction
+  // (0.79), so the next "Okay." was refused and the details were read out a second time.
+  const LINE = 'Yeah, but how soon will he call me back?';
+  const readBackIssued = () => run(fresh(), [everything, 1], [{ kind: 'update', slots: {}, callerIdConfirmed: true }, 2]).context;
+  const judged = (ctx: ConversationContext, text: string, judgments: CallJudgments, callerTurn: number) =>
+    applyIntake(ctx, { kind: 'judgment', text, judgments }, CONFIG, { callerTurn, defaultRegionPrefix: '+1', emergencyNumber: '911' });
+  const asked = (topic: 'eta' | 'other'): CallJudgments => ({
+    confirmation: { text: LINE, callerTurn: -1, confirms: 0.12, corrects: 0.79 },
+    move: { text: LINE, callerTurn: -1, move: 'question', confidence: 0.98, topic },
+  });
+
+  it('is not a correction: nothing is marked wrong, and the model\'s report of the next yes stands', () => {
+    const after = judged(readBackIssued(), LINE, asked('eta'), 3);
+    expect(after.ended).toBe(false);
+    expect(after.context.pendingConfirmation?.correctedTurn).toBeUndefined();
+    expect(after.plan.ask).not.toContain("said something isn't right");
+
+    const done = applyIntake(after.context, { kind: 'complete', callerConfirmed: true }, CONFIG, { callerTurn: 4 });
+    expect(done.ended).toBe(true);
+  });
+
+  it('is still one when the judge does not have it as a question about the wait or the price', () => {
+    const after = judged(readBackIssued(), LINE, asked('other'), 3);
+    expect(after.context.pendingConfirmation?.correctedTurn).toBe(3);
+  });
+
+  it('is still one when the line opens with no yes', () => {
+    const line = 'But how soon will he call me back? The address is wrong.';
+    const after = judged(
+      readBackIssued(),
+      line,
+      { confirmation: { text: line, callerTurn: -1, confirms: 0.05, corrects: 0.9 }, move: { text: line, callerTurn: -1, move: 'question', confidence: 0.98, topic: 'eta' } },
+      3,
+    );
+    expect(after.context.pendingConfirmation?.correctedTurn).toBe(3);
+  });
+});
+
+/**
+ * What the backend does with a turn two settled transcripts disagree on. It
+ * has the same text the judge has, and no audio: it cannot say which was
+ * spoken, so nothing that matters is written down as said on its word.
+ */
+describe('a turn two transcripts disagree on', () => {
+  const said = (text: string, confirms: number, corrects: number): CallJudgments => ({ confirmation: { text, callerTurn: -1, confirms, corrects } });
+  const judged = (ctx: ConversationContext, text: string, judgments: CallJudgments, callerTurn: number, disputed?: 'words' | 'answer') =>
+    applyIntake(ctx, { kind: 'judgment', text, judgments, ...(disputed ? { disputed } : {}) }, CONFIG, { callerTurn, defaultRegionPrefix: '+1', emergencyNumber: '911' });
+  const numberAsked = () => run(fresh(), [everything, 1]).context;
+  const readBackIssued = () => run(fresh(), [everything, 1], [{ kind: 'update', slots: {}, callerIdConfirmed: true }, 2]).context;
+
+  it('a detail saved as not clearly heard is checked with the caller once, by name, and confirmed when it is sent again', () => {
+    const saved = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '5532 Big River Drive, Fort Worth' }, callerIdConfirmed: null, unsure: ['location'] }, 1]);
+    expect(saved.context.fieldSources?.location).toBe('unsure');
+    expect(saved.last.plan.action).toBe('CLARIFY_FIELD');
+    expect(saved.last.plan.clarify).toEqual(['location']);
+
+    const again = run(saved.context, [{ kind: 'update', slots: { location: '5532 Big River Drive, Fort Worth' }, callerIdConfirmed: null }, 2]);
+    expect(again.context.fieldSources?.location).toBe('stated');
+    expect(again.last.plan.action).not.toBe('CLARIFY_FIELD');
+  });
+
+  it('a detail saved before the second transcript came is kept as not clearly heard from then on, with both readings on the trail', () => {
+    const saved = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '5532 Big River Drive, Fort Worth' }, callerIdConfirmed: null }, 1]);
+    expect(saved.context.fieldSources?.location).toBe('stated');
+
+    const held = applyIntake(saved.context, { kind: 'heard_two_ways', fields: ['location'], readings: ["I'm at 5530 Big River.", "I'm at 5532 Big Rivera Dry."] }, CONFIG, { callerTurn: 1 });
+    expect(held.context.fieldSources?.location).toBe('unsure');
+    expect(held.context.values.location).toBe(saved.context.values.location);
+    expect(held.plan.action).toBe('CLARIFY_FIELD');
+    expect(payloads(held.effects, CallEventType.FIELD_EXTRACTED)).toEqual([
+      expect.objectContaining({ field: 'location', source: expect.stringContaining('"I\'m at 5530 Big River." / "I\'m at 5532 Big Rivera Dry."') }),
+    ]);
+    // It is not an ask of the caller's, and not a plan delivered to the model.
+    expect(logged(held.effects, CallEventType.TOOL_CALL)).toBe(false);
+  });
+
+  it('leaves alone a detail that was never saved, one already in doubt, and the number they rang from', () => {
+    const saved = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow' }, callerIdConfirmed: null }, 1]).context;
+    const held = applyIntake(saved, { kind: 'heard_two_ways', fields: ['location', 'customerPhone'], readings: ['a', 'b'] }, CONFIG, { callerTurn: 1 });
+    expect(held.context.fieldSources?.location).toBeUndefined();
+    expect(held.context.fieldSources?.customerPhone).not.toBe('unsure');
+    expect(held.effects).toEqual([]);
+  });
+
+  it('does not act on a yes to the number that only one transcript has', () => {
+    // Undisputed, the same judgment confirms the number.
+    expect(judged(numberAsked(), 'Yes.', said('Yes.', 0.96, 0.04), 2).context.phoneConfirmed).toBe(true);
+    const result = judged(numberAsked(), 'Yes.', said('Yes.', 0.96, 0.04), 2, 'answer');
+    expect(result.context.phoneConfirmed).toBe(false);
+    expect(result.plan.action).toBe('CONFIRM_CALLBACK_NUMBER');
+  });
+
+  it('does not complete the request on a yes to the read-back that only one transcript has, from the judge or from the model', () => {
+    const fromJudge = judged(readBackIssued(), 'Yes.', said('Yes.', 0.95, 0.03), 3, 'answer');
+    expect(fromJudge.ended).toBe(false);
+    expect(fromJudge.context.detailsConfirmed).not.toBe(true);
+    expect(fromJudge.effects.some((e) => e.type === 'CREATE_LEAD')).toBe(false);
+
+    const fromModel = applyIntake(readBackIssued(), { kind: 'complete', callerConfirmed: true, disputed: true }, CONFIG, { callerTurn: 3 });
+    expect(fromModel.ended).toBe(false);
+    expect(fromModel.context.detailsConfirmed).not.toBe(true);
+    expect(fromModel.output).toMatchObject({ success: false, needsConfirmation: true });
+    expect(String(fromModel.output.reason)).toMatch(/was that a yes/i);
+    expect(logged(fromModel.effects, CallEventType.CONFIRMATION_REJECTED)).toBe(true);
+
+    // The next yes, heard one way, completes it.
+    const next = applyIntake(fromModel.context, { kind: 'complete', callerConfirmed: true }, CONFIG, { callerTurn: 4 });
+    expect(next.context.detailsConfirmed).toBe(true);
+  });
+
+  it('still acts on a yes both transcripts have, on a turn they dispute elsewhere', () => {
+    const result = judged(readBackIssued(), "Yep, that's it.", said("Yep, that's it.", 0.95, 0.03), 3, 'words');
+    expect(result.context.detailsConfirmed).toBe(true);
+  });
+
+  it('keeps a service the judge read from one of the two transcripts as not clearly heard, and has it checked', () => {
+    const service: CallJudgments = { service: { text: "It's not starting.", callerTurn: -1, service: 'tow', confidence: 0.9, alternatives: [] } as never };
+    const plain = applyIntake(fresh(), { kind: 'judgment', text: "It's not starting.", judgments: service }, CONFIG, { callerTurn: 1 });
+    const disputed = applyIntake(fresh(), { kind: 'judgment', text: "It's not starting.", judgments: service, disputed: 'words' }, CONFIG, { callerTurn: 1 });
+    // Whatever the judge's reading gives undisputed, a disputed one gives the same value, in doubt.
+    expect(disputed.context.values.serviceType).toBe(plain.context.values.serviceType);
+    if (plain.context.values.serviceType) {
+      expect(plain.context.fieldSources?.serviceType).toBe('inferred');
+      expect(disputed.context.fieldSources?.serviceType).toBe('unsure');
+    }
+  });
+
+  it('writes the line with both readings beside it, and takes no detail from its words alone', () => {
+    const heard = { live: 'My name is Caleb.', liveFinal: true, liveConfidence: 0.91, placedBy: 'audio' as const, source: 'openai' as const, disputed: true };
+    const asked = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '5532 Big River Drive, Fort Worth', vehicleMake: 'Ford', vehicleModel: 'Explorer' }, callerIdConfirmed: null }, 1]).context;
+    const plain = applyIntake(asked, { kind: 'caller_speech', text: 'My name is Jacob.' }, CONFIG, { callerTurn: 2 });
+    const disputed = applyIntake(asked, { kind: 'caller_speech', text: 'My name is Jacob.', disputed: true, heard }, CONFIG, { callerTurn: 2 });
+
+    expect(payloads(disputed.effects, CallEventType.CUSTOMER_SPEECH)).toEqual([{ transcript: 'My name is Jacob.', heard }]);
+    expect(payloads(plain.effects, CallEventType.CUSTOMER_SPEECH)).toEqual([{ transcript: 'My name is Jacob.' }]);
+    // The name the rules would keep from the words in case nobody saves it is not kept from a disputed line.
+    expect(disputed.context.values.customerName).toBeUndefined();
+    expect(JSON.stringify(disputed.context)).not.toContain('Jacob');
+  });
+
+  it('a correction on the next turn is saved as said, and takes the doubt with it', () => {
+    const saved = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '5530 Big River Drive, Fort Worth' }, callerIdConfirmed: null, unsure: ['location'] }, 1]);
+    expect(saved.last.plan.action).toBe('CLARIFY_FIELD');
+    // "No, 5532." The model saves what they said, on a turn heard one way.
+    const corrected = run(saved.context, [{ kind: 'update', slots: { location: '5532 Big River Drive, Fort Worth' }, callerIdConfirmed: null }, 2]);
+    expect(corrected.context.values.location).toContain('5532');
+    expect(corrected.context.fieldSources?.location).toBe('stated');
+    expect(corrected.last.plan.action).not.toBe('CLARIFY_FIELD');
+  });
+});
+
+/**
+ * A detail kept as not clearly heard, and then said back to the caller in the
+ * read-back: a plain yes to it is the caller confirming it.
+ */
+describe('a yes to the read-back, for details that were not clearly heard', () => {
+  const said = (text: string, confirms: number, corrects: number): CallJudgments => ({ confirmation: { text, callerTurn: -1, confirms, corrects } });
+  const judged = (ctx: ConversationContext, text: string, judgments: CallJudgments, callerTurn: number) =>
+    applyIntake(ctx, { kind: 'judgment', text, judgments }, CONFIG, { callerTurn, defaultRegionPrefix: '+1', emergencyNumber: '911' });
+  /** Everything saved on turn 1 with `unsure` in doubt, each checked once; the number confirmed; the read-back put. */
+  const readBackWith = (unsure: Array<NonNullable<Extract<IntakeOperation, { kind: 'update' }>['unsure']>[number]>) => {
+    let step = run(fresh(), [{ ...everything, unsure } as IntakeOperation, 1]);
+    let turn = 1;
+    // Each doubt is checked with the caller once (`CLARIFY_FIELD`), and left standing when they say nothing new.
+    while (step.last.plan.action === 'CLARIFY_FIELD' && turn < 8) {
+      turn += 1;
+      step = run(step.context, [{ kind: 'state' }, turn]);
+    }
+    turn += 1;
+    step = run(step.context, [{ kind: 'update', slots: {}, callerIdConfirmed: true }, turn]);
+    expect(['CONFIRM_DETAILS', 'AWAIT_CONFIRMATION']).toContain(step.last.plan.action);
+    return { context: step.context, turn };
+  };
+
+  it('clears the mark on what the read-back said aloud, and leaves it on what it did not', () => {
+    const { context, turn } = readBackWith(['location', 'vehicleMake', 'customerName']);
+    expect(context.fieldSources).toMatchObject({ location: 'unsure', vehicleMake: 'unsure', customerName: 'unsure' });
+
+    const done = judged(context, 'Yes.', said('Yes.', 0.96, 0.03), turn + 1);
+    expect(done.context.detailsConfirmed).toBe(true);
+    // The address and the vehicle were read back, and they said yes to them.
+    expect(done.context.fieldSources).toMatchObject({ location: 'stated', vehicleMake: 'stated' });
+    // Their name is not in the read-back: nobody has confirmed it.
+    expect(done.context.fieldSources?.customerName).toBe('unsure');
+    // The values are as they were.
+    expect(done.context.values).toMatchObject({ location: context.values.location, vehicleMake: context.values.vehicleMake, customerName: context.values.customerName });
+
+    const notes = buildLeadNotes(done.context) ?? '';
+    expect(notes).not.toMatch(/Location .* was not clearly heard/i);
+    expect(notes).toMatch(/was not clearly heard; please confirm/);
+    // On the trail: what was confirmed, by which words, and that it had been in doubt.
+    const cleared = payloads(done.effects, CallEventType.FIELD_EXTRACTED).filter((payload) => String(payload.source).startsWith('confirmed: read back'));
+    expect(cleared.map((payload) => payload.field).sort()).toEqual(['location', 'vehicleMake']);
+    expect(String(cleared[0]!.source)).toContain('"Yes."');
+  });
+
+  it('confirms the request on a yes with a question after it, and clears no mark on it', () => {
+    const { context, turn } = readBackWith(['location']);
+    const line = 'Yep. And how long do you think it will take?';
+    const done = judged(context, line, said(line, 0.9, 0.05), turn + 1);
+    expect(done.context.detailsConfirmed).toBe(true);
+    expect(done.context.fieldSources?.location).toBe('unsure');
+    expect(buildLeadNotes(done.context) ?? '').toMatch(/was not clearly heard; please confirm/);
+  });
+
+  it('clears nothing on a yes whose words are not known: the model saying they said yes is not their words', () => {
+    const { context, turn } = readBackWith(['location']);
+    const done = applyIntake(context, { kind: 'complete', callerConfirmed: true }, CONFIG, { callerTurn: turn + 1 });
+    expect(done.context.detailsConfirmed).toBe(true);
+    expect(done.context.fieldSources?.location).toBe('unsure');
+  });
+
+  it('clears nothing on an answer that is not a yes, and leaves the request unconfirmed', () => {
+    const { context, turn } = readBackWith(['location']);
+    const maybe = judged(context, 'I think so, maybe.', said('I think so, maybe.', 0.5, 0.1), turn + 1);
+    expect(maybe.context.detailsConfirmed).not.toBe(true);
+    expect(maybe.context.fieldSources?.location).toBe('unsure');
+  });
+
+  it('leaves a lead with nothing in doubt as it was', () => {
+    const { context, turn } = readBackWith([]);
+    const done = judged(context, 'Yes.', said('Yes.', 0.96, 0.03), turn + 1);
+    expect(done.context.detailsConfirmed).toBe(true);
+    expect(payloads(done.effects, CallEventType.FIELD_EXTRACTED).filter((payload) => String(payload.source).startsWith('confirmed: read back'))).toEqual([]);
+  });
+});
+
+/**
+ * A call has two checks of something not clearly heard, and no more: a third
+ * "Sorry, what was that?" and the caller has stopped believing they are heard.
+ */
+describe('how many times a call checks a detail that was not clearly heard', () => {
+  const save = (slots: Record<string, unknown>, unsure: string[], turn: number): [IntakeOperation, number] => [
+    { kind: 'update', slots, callerIdConfirmed: null, ...(unsure.length > 0 ? { unsure } : {}) } as IntakeOperation,
+    turn,
+  ];
+
+  it('checks the first two, and leaves the third in doubt on the lead without asking about it', () => {
+    // Three answers in a row heard two ways.
+    const first = run(fresh(), save({ serviceType: 'tow' }, ['serviceType'], 1));
+    expect(first.last.plan).toMatchObject({ action: 'CLARIFY_FIELD', clarify: ['serviceType'] });
+    const second = run(first.context, save({ serviceType: 'tow' }, [], 2), save({ location: '5532 Big River Drive, Fort Worth' }, ['location'], 3));
+    expect(second.last.plan).toMatchObject({ action: 'CLARIFY_FIELD', clarify: ['location'] });
+    expect(second.context.clarifications?.count).toBe(2);
+
+    const third = run(second.context, save({ location: '5532 Big River Drive, Fort Worth' }, [], 4), save({ vehicleMake: 'Ford', vehicleModel: 'Explorer' }, ['vehicleMake', 'vehicleModel'], 5));
+    // No third check: the call goes on to what is still missing.
+    expect(third.last.plan.action).not.toBe('CLARIFY_FIELD');
+    expect(third.context.clarifications?.count).toBe(2);
+    // The doubt is not lost, and nothing has been made of it: saved as heard, marked, and on the lead for the towing team.
+    expect(third.context.fieldSources).toMatchObject({ vehicleMake: 'unsure', vehicleModel: 'unsure', serviceType: 'stated', location: 'stated' });
+    expect(buildLeadNotes(third.context) ?? '').toMatch(/was not clearly heard; please confirm/);
+  });
+
+  it('counts one check for one question, however many details it is about, and once however often the turn is read', () => {
+    const both = run(fresh(), save({ serviceType: 'tow', location: '5532 Big River Drive, Fort Worth' }, ['serviceType', 'location'], 1));
+    expect(both.last.plan.action).toBe('CLARIFY_FIELD');
+    expect(both.context.clarifications).toEqual({ count: 1, turn: 1 });
+    const again = run(both.context, [{ kind: 'state' }, 1], [{ kind: 'state' }, 1]);
+    expect(again.last.plan.action).toBe('CLARIFY_FIELD');
+    expect(again.context.clarifications).toEqual({ count: 1, turn: 1 });
+  });
+
+  it('does not count the ordinary questions of the intake', () => {
+    const plain = run(fresh(), save({ serviceType: 'tow' }, [], 1), save({ location: '5532 Big River Drive, Fort Worth' }, [], 2), save({ vehicleMake: 'Ford', vehicleModel: 'Explorer' }, [], 3));
+    expect(plain.context.clarifications).toBeUndefined();
+    // And a doubt after any number of them is still checked.
+    const doubt = run(plain.context, save({ customerName: 'Jacob' }, ['customerName'], 4));
+    expect(doubt.last.plan).toMatchObject({ action: 'CLARIFY_FIELD', clarify: ['customerName'] });
+  });
+
+  it('gives a check back when the caller never heard it: it is not one of the two, and is put again', () => {
+    const first = run(fresh(), save({ serviceType: 'tow' }, ['serviceType'], 1));
+    expect(first.context.clarifications?.count).toBe(1);
+    const unheard = applyIntake(first.context, { kind: 'ask_unheard', action: 'CLARIFY_FIELD' }, CONFIG, { callerTurn: 1 });
+    expect(unheard.context.clarifications?.count).toBe(0);
+    const put = run(unheard.context, [{ kind: 'state' }, 2]);
+    expect(put.last.plan).toMatchObject({ action: 'CLARIFY_FIELD', clarify: ['serviceType'] });
+    expect(put.context.clarifications).toEqual({ count: 1, turn: 2 });
+  });
+
+  it('starts from none on every call', () => {
+    expect(fresh().clarifications).toBeUndefined();
   });
 });

@@ -117,6 +117,12 @@ export interface ConversationContext {
    */
   pendingConfirmation?: PendingConfirmation | null;
   /**
+   * Questions put to the caller to check a detail that was not clearly heard
+   * (`CLARIFY_FIELD`): how many so far on this call, and the caller turn of
+   * the last. A call has `MAX_CLARIFICATIONS_PER_CALL` of them and no more.
+   */
+  clarifications?: { count: number; turn: number };
+  /**
    * What the judge (TypeSafe Jev) made of the location and the caller's last
    * words. Each is tagged with the text it judged, so a stale one is ignored.
    */
@@ -142,6 +148,10 @@ export interface ConversationContext {
    * one (`finishCall`); while it goes on, the model's save is the one that counts.
    */
   heardName?: { name: string; said: string };
+  /** For each thing asked, how many times the caller asked to hear it again and the try was not counted (`notCaught` in intake.ts). */
+  notCaught?: Record<string, number>;
+  /** How many times the caller has answered the question about their vehicle with "I don't know" (`vehicleNotKnown` in intake.ts). */
+  vehicleNotKnown?: number;
   /** What the caller asked that they were told the towing team would come back to them on. */
   callerAsked?: Array<import('./ready-answers').AskedAbout>;
   /** The caller said yes to the read-back (realtime pipeline). Absent on a lead made when the call ended first. */

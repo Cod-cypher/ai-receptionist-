@@ -21,6 +21,8 @@ import {
   initialFloor,
   isCallerSpeaking,
   isCallerTalking,
+  isSounding,
+  SOUNDING_VOICED_MS,
   isHeld,
   isHolding,
   isOverlap,
@@ -365,8 +367,8 @@ class Call {
     return this.send({ type: 'speech.started', playing: isPlaying(this.playback), responding: this.responding });
   }
 
-  speechStopped(durationMs: number): FloorEffect[] {
-    return this.send({ type: 'speech.stopped', durationMs });
+  speechStopped(durationMs: number, saving = false): FloorEffect[] {
+    return this.send({ type: 'speech.stopped', durationMs, ...(saving ? { saving } : {}) });
   }
 
   /** One frame of the caller's audio, at this level. */
@@ -417,7 +419,7 @@ class Call {
 
   audio(key: string, bytes = 1600): void {
     // forwardAudio: a message that begins while the caller is talking, with no hold judging them.
-    if (isCallerTalking(this.floor) && !isHeld(this.floor)) {
+    if ((isCallerTalking(this.floor) || isSounding(this.floor)) && !isHeld(this.floor)) {
       if (!this.closed && (itemOf(this.playback, key)?.bytesReceived ?? 0) === 0) this.send({ type: 'reply.begins' });
     }
     this.play({
@@ -1233,7 +1235,7 @@ describe("the caller's last sound", () => {
     call.callerAudio(QUIET, 100, 0);
     call.speechStopped(1_200);
     expect(call.callerTurn('c1')).toEqual([
-      { type: 'turn.measured', lastSoundAt: 1_000_000, endpointMs: 700 },
+      expect.objectContaining({ type: 'turn.measured', lastSoundAt: 1_000_000, endpointMs: 700 }),
       { type: 'turn.start', key: 'c1' },
     ]);
     // What askForReply reads for REPLY_REQUESTED, and what the turn's timing is built from.
@@ -1292,7 +1294,7 @@ describe("the caller's last sound", () => {
 
   it('gives no figure for a turn with no sound heard, or one ended too long after it to be its end', () => {
     const silent = greeted();
-    expect(silent.callerTurn('c1')[0]).toEqual({ type: 'turn.measured', lastSoundAt: null, endpointMs: null });
+    expect(silent.callerTurn('c1')[0]).toEqual(expect.objectContaining({ type: 'turn.measured', lastSoundAt: null, endpointMs: null }));
     expect(endpoints(silent.floor)).toEqual([]);
 
     for (const [late, measured] of [
@@ -1303,10 +1305,10 @@ describe("the caller's last sound", () => {
       call.speechStarted();
       call.callerAudio(LOUD, 20, 0);
       call.now += late;
-      expect(call.callerTurn('c1')[0]).toEqual({ type: 'turn.measured', lastSoundAt: measured ? 1_000_000 : null, endpointMs: measured ? late : null });
+      expect(call.callerTurn('c1')[0]).toEqual(expect.objectContaining({ type: 'turn.measured', lastSoundAt: measured ? 1_000_000 : null, endpointMs: measured ? late : null }));
       expect(endpoints(call.floor)).toEqual(measured ? [late] : []);
       // Each turn is measured from its own sound: the next finds none.
-      expect(call.callerTurn('c2')[0]).toEqual({ type: 'turn.measured', lastSoundAt: null, endpointMs: null });
+      expect(call.callerTurn('c2')[0]).toEqual(expect.objectContaining({ type: 'turn.measured', lastSoundAt: null, endpointMs: null }));
       expect(endpointMs(call.floor)).toBeNull();
       expect(endpoints(call.floor)).toEqual(measured ? [late] : []);
     }
@@ -1429,7 +1431,7 @@ describe('the end of the call', () => {
     expect(isHolding(call.floor)).toBe(false);
     expect(call.send({ type: 'overlap.check', waited: true, playing: false, responding: false, toolsRunning: false, wordsKnown: true })).toEqual([]);
     // A turn is still measured, as the gateway measures it before it looks at whether the call is over.
-    expect(call.callerTurn('c2')).toEqual([{ type: 'turn.measured', lastSoundAt: null, endpointMs: null }]);
+    expect(call.callerTurn('c2')).toEqual([expect.objectContaining({ type: 'turn.measured', lastSoundAt: null, endpointMs: null })]);
     expect(call.started).toEqual([]);
     expect(overlapKeys(call.floor)).toEqual(['c1']);
   });
@@ -1561,27 +1563,6 @@ describe('kept as the gateway has it', () => {
     call.audio('a1');
     expect(call.callerAudio(LOUD, BARGE_IN_VOICED_MS + 200)).toEqual([]);
     expect(call.count('cancel')).toBe(0);
-  });
-
-  it('a reply the caller had heard none of is carried on when the longest pause runs out, even while they are still talking', () => {
-    const call = greeted();
-    call.callerTurn('c1');
-    call.begin();
-    call.speechStarted();
-    call.words('a1', 'Where exactly on I-95 are you?');
-    call.audio('a1');
-    const sentBefore = call.count('media');
-    // The sentence of the real call 8b6ae0a9: 500 ms voiced, never 300 ms of quiet, and OpenAI still hears them.
-    call.callerAudio(LOUD, 300);
-    call.callerAudio(QUIET, 200);
-    call.callerAudio(LOUD, 200);
-    call.callerAudio(QUIET, 100);
-    call.advance(HOLD_MAX_MS);
-
-    expect(isCallerSpeaking(call.floor)).toBe(true);
-    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ via: 'timer', voicedMs: 500, nothingHeard: true, resumedMs: 200 })]);
-    // The reply starts on top of them.
-    expect(call.count('media')).toBe(sentBefore + 10);
   });
 
   it('watching after a resume with nothing playing, a reply is never paused again: at 650 ms it is given up, counted from the first sound', () => {
@@ -1738,7 +1719,7 @@ describe('kept as the gateway has it', () => {
     call.advance(200);
 
     const effects = call.callerTurn('c2');
-    expect(effects[0]).toEqual({ type: 'turn.measured', lastSoundAt: last, endpointMs: 200 });
+    expect(effects[0]).toEqual(expect.objectContaining({ type: 'turn.measured', lastSoundAt: last, endpointMs: 200 }));
     expect(of(effects, 'playback.resume')).toEqual([{ type: 'playback.resume', lastSoundAt: last }]);
     // The reply to the turn before: heard now, and no reply to this one.
     expect(call.count('media')).toBeGreaterThan(0);
@@ -1804,16 +1785,85 @@ describe('kept as the gateway has it', () => {
 });
 
 describe('put right since, in step with the gateway', () => {
-  /** The reply to the first turn is being generated, with nothing of it heard, and the caller speaks through it and stops. */
+  /**
+   * The reply to the first turn is being generated, with nothing of it heard,
+   * and the caller speaks through it and stops. It is saving, as in the
+   * gateway's test: a tool call has begun.
+   */
   function spokenOverSilence(): Call {
     const call = greeted();
     call.callerTurn('c1');
     call.begin();
     call.speechStarted();
     call.callerAudio(LOUD, BARGE_IN_VOICED_MS + 200);
-    call.speechStopped(1_300);
+    call.speechStopped(1_300, true);
     return call;
   }
+
+  it('gives up a reply the caller heard none of once they plainly took the floor, and hands their turn on as an ordinary one (40098d72)', () => {
+    // "I am in 70" was answered, and the caller went on "Second Street on
+    // Broadway Avenue" before any of the reply had played. Kept, it asked for
+    // a cross street once they stopped, and their answer waited 6.4 s.
+    const call = greeted();
+    call.callerTurn('c1');
+    call.begin();
+    call.speechStarted();
+    call.words('a1', "Okay. What's the nearest exit, cross street, or a business you can see?");
+    call.audio('a1');
+    const sentBefore = call.count('media');
+    call.callerAudio(LOUD, 1_500);
+    // Held while they talk, and not given up until they stop.
+    expect(call.count('cancel')).toBe(0);
+    call.callerAudio(QUIET, 300);
+    expect(call.count('media')).toBe(sentBefore);
+
+    call.speechStopped(2_300);
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'speech_stopped', heardMs: 0, voicedMs: 1_500 })]);
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([]);
+    expect(call.count('media')).toBe(sentBefore);
+    expect(of(call.callerTurn('c2'), 'turn.start')).toEqual([{ type: 'turn.start', key: 'c2' }]);
+  });
+
+  it('still plays a reply they heard none of after a short sound into the silence ("Hello?")', () => {
+    const call = greeted();
+    call.callerTurn('c1');
+    call.begin();
+    call.speechStarted();
+    call.words('a1', 'Where exactly on I-95 are you?');
+    call.audio('a1');
+    const sentBefore = call.count('media');
+    call.callerAudio(LOUD, 450);
+    call.callerAudio(QUIET, 100);
+    call.speechStopped(1_100);
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([]);
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ nothingHeard: true, via: 'speech_stopped' })]);
+    expect(call.count('media')).toBeGreaterThan(sentBefore);
+  });
+
+  it('holds a reply they heard none of while they are still talking when the longest pause runs out, and plays it once they stop', () => {
+    // The sentence of the real call 8b6ae0a9: 500 ms voiced, never 300 ms of
+    // quiet, and OpenAI still hears them. Carried on here, the reply started on top of them.
+    const call = greeted();
+    call.callerTurn('c1');
+    call.begin();
+    call.speechStarted();
+    call.words('a1', 'Where exactly on I-95 are you?');
+    call.audio('a1');
+    const sentBefore = call.count('media');
+    call.callerAudio(LOUD, 300);
+    call.callerAudio(QUIET, 200);
+    call.callerAudio(LOUD, 200);
+    call.callerAudio(QUIET, 100);
+    call.advance(HOLD_MAX_MS);
+    expect(isCallerSpeaking(call.floor)).toBe(true);
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([]);
+    expect(call.count('media')).toBe(sentBefore);
+
+    // They go quiet: it was brief after all, and the reply goes.
+    call.callerAudio(QUIET, 300);
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ via: 'gauge', voicedMs: 500, nothingHeard: true })]);
+    expect(call.count('media')).toBe(sentBefore + 10);
+  });
 
   it('hands a turn on as an ordinary one when it ended over a reply never heard, with nothing of it there to send', () => {
     // Gateway: 'is answered in the ordinary way: state read, the wait covered, and the reply they never heard given up for its own'.
@@ -1880,11 +1930,14 @@ describe('put right since, in step with the gateway', () => {
     expect(holdPhase(call.floor)).toBe('paused');
     expect(call.floor.hold).toMatchObject({ begunOver: true, nothingHeard: false, timer: true });
 
-    call.callerAudio(LOUD, BARGE_IN_VOICED_MS - 20);
+    // The 200 ms they had said before it began count: 650 ms in all, and they have the floor.
+    call.callerAudio(LOUD, BARGE_IN_VOICED_MS - 200 - 20);
     expect(call.count('cancel')).toBe(0);
     call.callerAudio(LOUD, 20);
     expect(call.count('cancel')).toBe(1);
     expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ heard: '', heardMs: 0, via: 'gauge', begunOver: true })]);
+    // Counted from before the reply began: 200 ms then, and the rest since.
+    expect(Number(call.trail(CallEventType.AI_INTERRUPTED)[0]!.voicedMs)).toBeGreaterThanOrEqual(BARGE_IN_VOICED_MS);
     call.speechStopped(1_600);
     expect(of(call.callerTurn('c2'), 'turn.start')).toEqual([{ type: 'turn.start', key: 'c2' }]);
   });
@@ -1899,24 +1952,131 @@ describe('put right since, in step with the gateway', () => {
     call.callerAudio(LOUD, 200);
     call.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
     expect(call.count('media')).toBe(sent + 10);
-    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, nothingHeard: false, via: 'gauge', voicedMs: 200 })]);
+    // 200 ms before the reply and 200 after: brief, all told.
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, nothingHeard: false, via: 'gauge', voicedMs: 400 })]);
     expect(pauses(call.floor)).toBe(0);
     call.speechStopped(900);
     expect(of(call.callerTurn('c2'), 'turn.start')).toEqual([]);
   });
 
-  it("does not take OpenAI's measure of speech that began before the reply for talking over it, and leaves a turn nothing was said over an ordinary one", () => {
-    // Gateway: 'is not held for speech OpenAI measured before it began: only what they say from its first instant counts'.
+  it('gives up a reply that begins once the caller has said a second of something else, and answers what they said', () => {
+    // Real call ada4611e: the caller had been giving their address for two seconds when the reply to the turn
+    // before came in. Their speech was counted from that moment only (500 ms, "brief"), and the reply began
+    // 270 ms after their last word and ran over the rest of the address. What they had already said counts.
     const call = talkingBeforeTheReply(1_000);
+    const sent = call.count('media');
     call.begin();
-    call.words('a1', 'Where exactly on I-95 are you?');
+    call.words('a1', 'Sorry, where exactly, a street name or a business you can see?');
     call.audio('a1');
-    call.callerAudio(QUIET, 100);
+    call.callerAudio(QUIET, 20);
+    expect(call.count('cancel')).toBe(1);
+    expect(call.count('media')).toBe(sent);
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ heard: '', heardMs: 0, via: 'gauge', begunOver: true, voicedMs: 1_000 })]);
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([]);
+    // They go quiet, and nothing of that reply is played into the quiet.
+    call.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS + 200);
+    expect(call.count('media')).toBe(sent);
     call.speechStopped(1_500);
-    expect(call.count('cancel')).toBe(0);
-    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, via: 'speech_stopped', voicedMs: 0 })]);
     expect(call.trail(CallEventType.TALKED_OVER)).toEqual([]);
     expect(of(call.callerTurn('c2'), 'turn.start')).toEqual([{ type: 'turn.start', key: 'c2' }]);
+  });
+
+  it('hears the caller on the line before OpenAI says they are speaking, and not in a click or once a reply is playing', () => {
+    const call = greeted();
+    call.callerTurn('c1');
+    expect(isSounding(call.floor)).toBe(false);
+    // Two frames of a click.
+    call.callerAudio(LOUD, 40);
+    expect(isSounding(call.floor)).toBe(false);
+    call.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+    // A voice: OpenAI has said nothing yet.
+    call.callerAudio(LOUD, SOUNDING_VOICED_MS);
+    expect(isCallerSpeaking(call.floor)).toBe(false);
+    expect(isSounding(call.floor)).toBe(true);
+    // Still theirs through a breath, and over once they have been quiet as long as ends a burst.
+    call.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS - 20);
+    expect(isSounding(call.floor)).toBe(true);
+    call.callerAudio(QUIET, 20);
+    expect(isSounding(call.floor)).toBe(false);
+    expect(call.floor.burstMs).toBe(0);
+  });
+
+  describe('a sound on the line as a reply begins, which OpenAI has not called speech (c2f3acef)', () => {
+    // A second of sound came from the caller's side as the read-back began. The gateway's own ear took it for the
+    // caller taking the floor and gave the read-back up; OpenAI had heard no speech, so no turn of theirs followed
+    // and nothing asked for another reply. Nine seconds of nothing, until they said "Hello?".
+
+    /** A reply is owed, and the line is loud with something OpenAI says nothing about. Nothing is held yet. */
+    function soundBeforeTheReply(ms: number): Call {
+      const call = greeted();
+      call.callerTurn('c1');
+      call.replyOwed = true;
+      call.callerAudio(LOUD, ms);
+      expect(isCallerSpeaking(call.floor)).toBe(false);
+      expect(isSounding(call.floor)).toBe(true);
+      return call;
+    }
+
+    it('holds the reply back and does not give it up, however long the sound has gone on: it is said once the line is quiet', () => {
+      const call = soundBeforeTheReply(1_000);
+      const sent = call.count('media');
+      call.begin();
+      call.words('a1', "A tow at Big River Drive. We'll call you back on this number. Did I get all that right?");
+      call.audio('a1');
+      expect(call.count('media')).toBe(sent);
+      expect(call.floor.hold).toMatchObject({ begunOver: true, unconfirmed: true, paused: true });
+      // More of it, well past what would be an interruption: still held, and not cancelled.
+      call.callerAudio(LOUD, 400);
+      expect(call.count('cancel')).toBe(0);
+      expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([]);
+      expect(call.count('media')).toBe(sent);
+
+      call.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+      expect(call.count('media')).toBe(sent + 10);
+      expect(call.count('cancel')).toBe(0);
+      expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ begunOver: true, unconfirmed: true, via: 'gauge', resumedMs: 200 })]);
+      expect(pauses(call.floor)).toBe(0);
+      // No turn of theirs came of it: their next one is not words put aside as said over that reply.
+      expect(call.floor.overlapPending).toBe(false);
+    });
+
+    it('says it when the hold has run its time, if the sound goes on and OpenAI still calls none of it speech', () => {
+      const call = soundBeforeTheReply(400);
+      const sent = call.count('media');
+      call.begin();
+      call.audio('a1');
+      call.callerAudio(LOUD, HOLD_MAX_MS - 20);
+      expect(call.count('media')).toBe(sent);
+      expect(call.count('cancel')).toBe(0);
+      call.advance(HOLD_MAX_MS);
+      expect(call.count('media')).toBe(sent + 10);
+      expect(call.count('cancel')).toBe(0);
+      expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ unconfirmed: true, via: 'timer' })]);
+      // And is not stopped for that sound again: a noisy line would have it a third of a second at a time.
+      const cleared = call.count('clear');
+      call.audio('a1');
+      call.callerAudio(LOUD, 1_000);
+      expect(call.count('clear')).toBe(cleared);
+      expect(call.count('cancel')).toBe(0);
+    });
+
+    it('gives it up, as before, once OpenAI says the caller is speaking', () => {
+      // Real call ada4611e, where OpenAI's word came 400 ms after the caller began: what they had said by then counts.
+      const call = soundBeforeTheReply(500);
+      const sent = call.count('media');
+      call.begin();
+      call.words('a1', 'Sorry, where exactly, a street name or a business you can see?');
+      call.audio('a1');
+      call.callerAudio(LOUD, 100);
+      expect(call.count('cancel')).toBe(0);
+      call.speechStarted();
+      expect(call.floor.hold?.unconfirmed).toBeUndefined();
+      call.callerAudio(LOUD, 60);
+      expect(call.count('cancel')).toBe(1);
+      expect(call.count('media')).toBe(sent);
+      expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ heard: '', heardMs: 0, via: 'gauge', begunOver: true })]);
+      expect(call.trail(CallEventType.AI_INTERRUPTED)[0]).not.toHaveProperty('unconfirmed');
+    });
   });
 
   it('sends a reply that came in the quiet after their last sound as soon as that sound is 300 ms old', () => {
@@ -2000,6 +2160,10 @@ interface GatewayHold {
   resumed: boolean;
   nothingHeard: boolean;
   begunOver?: boolean;
+  /** Begun on the line's own sound, with OpenAI not having said the caller is speaking: held back, never given up, until it does. */
+  unconfirmed?: boolean;
+  /** The reply was said after such a hold: not stopped again for that sound until OpenAI calls it speech. */
+  earOnly?: boolean;
 }
 
 /**
@@ -2095,8 +2259,17 @@ class Gateway {
 
   /* handleMessage, the media branch */
 
+  /** Voiced sound in the burst under way, with nothing playing (`FloorState.burstMs`). */
+  burstMs = 0;
+
+  callerSounding(): boolean {
+    return this.burstMs >= 120 && this.ear.trailingSilenceMs < 300;
+  }
+
   media(rms: number, ms: number): void {
-    if (this.ear.feedLevel(rms, ms, this.voice.minVoicedRms) && this.callerSpeaking) this.lastVoicedAt = this.now;
+    const voiced = this.ear.feedLevel(rms, ms, this.voice.minVoicedRms);
+    this.burstMs = this.playing ? 0 : voiced ? this.burstMs + ms : this.ear.trailingSilenceMs >= 300 ? 0 : this.burstMs;
+    if (voiced && this.callerSpeaking) this.lastVoicedAt = this.now;
     if (this.hold) this.judgeHold(rms, ms);
     else if (this.callerSpeaking && !this.playing) this.voice.feedLevel(rms);
   }
@@ -2111,6 +2284,7 @@ class Gateway {
 
   onSpeechStopped(durationMs: number): void {
     this.callerSpeaking = false;
+    this.burstMs = 0;
     this.speechStopped(durationMs);
   }
 
@@ -2125,6 +2299,7 @@ class Gateway {
   /** callerTurn, without what is the transcript's and the reply's. */
   onCallerTurn(itemId: string): void {
     this.speechBeganAt = null;
+    this.burstMs = 0;
     this.callerTurn += 1;
     this.turnEndedAt = this.now;
     this.turnReplies = [];
@@ -2221,7 +2396,7 @@ class Gateway {
 
   forwardAudio(itemId: string, bytes: number): void {
     // The gateway also passes over a message of a response it has dropped (`staleResponses`); none is dropped here.
-    if (this.callerTalking() && !(this.hold && !this.hold.resumed)) {
+    if ((this.callerTalking() || this.callerSounding()) && !(this.hold && !this.hold.resumed)) {
       if (!this.closed && (this.items.get(itemId)?.bytesReceived ?? 0) === 0) this.beginsOverCaller();
     }
     const item = this.item(itemId);
@@ -2323,6 +2498,8 @@ class Gateway {
   private interrupt(): void {
     this.clearNoInputTimer();
     this.out.push('quiet-');
+    // OpenAI hears them too: a hold begun on the line's own sound is judged like any other from here.
+    if (this.hold?.unconfirmed) this.hold.unconfirmed = false;
     if (this.closed || (this.hold && !this.hold.resumed)) return;
     if (!this.playing && !this.responding) return;
 
@@ -2330,9 +2507,13 @@ class Gateway {
     const nothingHeard = !this.playing;
     if (nothingHeard) this.pausePlayback();
     const startedAt = this.now;
+    // What they said before OpenAI's word of it: the line's own burst, or what a hold already watching had counted.
+    const already = nothingHeard ? this.burstMs : this.hold ? Math.min(this.hold.gauge.voicedMs, 400) : 0;
+    const heard = new SpeechGauge(undefined, this.voice.minVoicedRms);
+    heard.heardAlready(already);
     this.hold = {
       startedAt,
-      gauge: new SpeechGauge(undefined, this.voice.minVoicedRms),
+      gauge: heard,
       timer: this.timer('hold', 1_200, () => this.holdExpired()),
       paused: nothingHeard,
       pausedAt: nothingHeard ? startedAt : null,
@@ -2350,6 +2531,7 @@ class Gateway {
     this.pausePlayback();
     const startedAt = this.now;
     const gauge = new SpeechGauge(undefined, this.voice.minVoicedRms);
+    gauge.heardAlready(this.burstMs);
     if (this.ear.trailingSilenceMs > 0) gauge.feedLevel(Math.min(this.ear.floor, gauge.minVoicedRms - 1), this.ear.trailingSilenceMs);
     this.hold = {
       startedAt,
@@ -2360,6 +2542,7 @@ class Gateway {
       resumed: false,
       nothingHeard: false,
       begunOver: true,
+      ...(this.callerSpeaking ? {} : { unconfirmed: true }),
     };
   }
 
@@ -2376,7 +2559,8 @@ class Gateway {
     if (!hold) return;
     hold.timer = null;
     const stillTalking = hold.paused && this.callerSpeaking && hold.gauge.trailingSilenceMs < 300;
-    if (hold.gauge.voicedMs < 650 && !(stillTalking && !hold.nothingHeard)) this.endHold('resume', 'timer');
+    if (hold.unconfirmed) this.endHold('resume', 'timer');
+    else if (hold.gauge.voicedMs < 650 && !stillTalking) this.endHold('resume', 'timer');
     else if (!hold.nothingHeard) this.endHold('interrupt', 'timer');
   }
 
@@ -2385,7 +2569,8 @@ class Gateway {
     if (!hold) return;
     hold.gauge.feedLevel(rms, ms);
 
-    if (hold.gauge.voicedMs >= 650) {
+    const earAlone = Boolean(hold.earOnly) && !this.callerSpeaking;
+    if (hold.gauge.voicedMs >= 650 && !hold.unconfirmed && !earAlone) {
       if (!hold.nothingHeard) this.endHold('interrupt', 'gauge');
     } else if (hold.gauge.trailingSilenceMs >= 300) {
       if (!hold.resumed) this.endHold('resume', 'gauge');
@@ -2394,7 +2579,7 @@ class Gateway {
       hold.paused = true;
       hold.pausedAt = this.now;
       this.pausePlayback();
-    } else if (hold.resumed && hold.gauge.voicedMs >= 300 && this.playing) {
+    } else if (hold.resumed && hold.gauge.voicedMs >= 300 && this.playing && !earAlone) {
       if (hold.timer) this.clearTimeout(hold.timer);
       hold.resumed = false;
       hold.paused = true;
@@ -2410,7 +2595,8 @@ class Gateway {
     const hold = this.hold;
     if (!hold) return;
     if (!hold.resumed) {
-      const interrupt = durationMs >= 650 && !hold.nothingHeard && !hold.begunOver;
+      // A reply they heard none of, by their voiced time: given up once they plainly took the floor (40098d72).
+      const interrupt = hold.nothingHeard ? hold.gauge.voicedMs >= 650 : durationMs >= 650 && !hold.begunOver;
       this.endHold(interrupt ? 'interrupt' : 'resume', 'speech_stopped', durationMs);
     } else if (durationMs >= 1_500 && !hold.begunOver) {
       this.logEvent('TALKED_OVER', {
@@ -2436,6 +2622,7 @@ class Gateway {
       loudestRms: Math.round(hold.gauge.loudestRms),
       minVoicedRms: hold.gauge.minVoicedRms,
       ...(hold.begunOver ? { begunOver: true } : {}),
+      ...(hold.unconfirmed ? { unconfirmed: true } : {}),
     };
 
     if (outcome === 'interrupt') {
@@ -2466,7 +2653,11 @@ class Gateway {
 
     hold.timer = null;
     hold.resumed = true;
-    const spokenOver = !(hold.begunOver && hold.gauge.voicedMs === 0);
+    // A sound OpenAI never took for speech: the reply is said, and no turn of the caller's comes of it.
+    const unconfirmed = Boolean(hold.unconfirmed);
+    hold.unconfirmed = false;
+    if (unconfirmed) hold.earOnly = true;
+    const spokenOver = !(hold.begunOver && hold.gauge.voicedMs === 0) && !unconfirmed;
     hold.gauge = new SpeechGauge(hold.gauge.floor, hold.gauge.minVoicedRms);
     if (spokenOver) this.overlapPending = true;
     if (hold.paused && !hold.nothingHeard && !hold.begunOver) this.pauses += 1;
@@ -3042,11 +3233,53 @@ function madeUpCall(seed: number, length: number) {
   return { seen, kinds };
 }
 
+describe('how much voice a turn held', () => {
+  it('measures the voice heard since the turn before, and starts again from nothing for the next', () => {
+    const call = greeted();
+    // A click before anyone spoke, then half a second of speech OpenAI heard.
+    call.callerAudio(LOUD, 40);
+    call.callerAudio(QUIET, 400);
+    call.speechStarted();
+    call.callerAudio(LOUD, 500);
+    call.callerAudio(QUIET, 500);
+    call.speechStopped(1_300);
+    expect(call.callerTurn('c1')[0]).toEqual(expect.objectContaining({ type: 'turn.measured', voicedMs: 540 }));
+    expect(call.floor.turnVoicedMs).toBe(0);
+    // A turn of two clicks: the turn detector took them for speech.
+    call.speechStarted();
+    call.callerAudio(LOUD, 60);
+    call.callerAudio(QUIET, 500);
+    call.speechStopped(900);
+    expect(call.callerTurn('c2')[0]).toEqual(expect.objectContaining({ type: 'turn.measured', voicedMs: 60 }));
+  });
+
+  it('measures the longest unbroken stretch of it: two clicks a second apart are not one word (116f03e7)', () => {
+    const call = greeted();
+    // Two sounds of 80 ms, 900 ms apart: 160 ms of voice, and no stretch of it longer than 80.
+    call.speechStarted();
+    call.callerAudio(LOUD, 80);
+    call.callerAudio(QUIET, 900);
+    call.callerAudio(LOUD, 80);
+    call.callerAudio(QUIET, 500);
+    call.speechStopped(1_500);
+    expect(call.callerTurn('c1')[0]).toEqual(expect.objectContaining({ type: 'turn.measured', voicedMs: 160, longestMs: 80 }));
+    expect(call.floor.turnLongestMs).toBe(0);
+    // A word with a short gap inside it is one stretch: the gap does not end it.
+    call.speechStarted();
+    call.callerAudio(LOUD, 100);
+    call.callerAudio(QUIET, 60);
+    call.callerAudio(LOUD, 140);
+    call.callerAudio(QUIET, 500);
+    call.speechStopped(800);
+    expect(call.callerTurn('c2')[0]).toEqual(expect.objectContaining({ type: 'turn.measured', voicedMs: 240, longestMs: 240 }));
+  });
+});
+
 describe('long made-up calls', () => {
   it("does at every step what the gateway's own methods do, and answers every question the same", () => {
     const total = { holds: 0, resumes: 0, interruptions: 0, talkedOver: 0, overlaps: 0, turns: 0, steps: 0 };
     const went = new Set<string>();
-    for (let seed = 1; seed <= 10; seed += 1) {
+    for (let seed = 1; seed <= 20; seed += 1) {
       const { seen, kinds } = madeUpCall(seed, 400);
       for (const key of Object.keys(total) as Array<keyof typeof total>) total[key] += seen[key];
       for (const kind of kinds) went.add(kind);
@@ -3058,7 +3291,8 @@ describe('long made-up calls', () => {
     expect(total.holds).toBeGreaterThan(120);
     expect(total.resumes).toBeGreaterThan(90);
     expect(total.interruptions).toBeGreaterThan(25);
-    expect(total.talkedOver).toBeGreaterThan(6);
+    // Fewer since a reply the caller heard none of is held, not carried on, while they talk (40098d72).
+    expect(total.talkedOver).toBeGreaterThan(3);
     expect(total.overlaps).toBeGreaterThan(40);
     expect(total.turns).toBeGreaterThan(200);
     expect([...went].sort()).toEqual(

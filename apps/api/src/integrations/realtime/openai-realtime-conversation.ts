@@ -35,15 +35,60 @@ export interface RealtimeResponseSummary {
   failure?: string;
 }
 
+/**
+ * Where OpenAI's turn detector says a stretch of the caller's speech lies, as
+ * OpenAI reports it. For the record only: nothing in a call is decided by it.
+ *
+ * The times count the audio this session has been sent, in milliseconds from
+ * its first byte. That is OpenAI's own clock. It is not the gateway's, nor
+ * the live transcriber's: audio that reached the gateway before the session
+ * was ready is sent late, and each service starts counting from what it was
+ * sent first. Each field is there only when OpenAI gave it.
+ */
+export interface CallerSpeechTiming {
+  /** `audio_start_ms` of the speech's onset (it includes the padding before the speech). */
+  audioStartMs?: number;
+  /** `audio_end_ms` of its end (it includes the silence that ended it). Only once the speech has stopped. */
+  audioEndMs?: number;
+  /** The audio item the speech will be committed as. */
+  itemId?: string;
+  /**
+   * Caller audio given to the conversation and never sent to the session, in
+   * milliseconds: audio from before the session was ready, beyond what is
+   * kept for that. The session counts its positions from the first audio it
+   * was sent, so they begin this much after the first audio given. Only when
+   * some was lost.
+   */
+  lostMs?: number;
+}
+
+/**
+ * What OpenAI said of one caller transcription beside its words, as it said
+ * it. For the record only.
+ */
+export interface CallerTranscriptMeta {
+  /** `completed`: the transcriber's last word on the item. `failed`: it gave none. */
+  status: 'completed' | 'failed';
+  /** The transcript exactly as OpenAI sent it, when trimming it changed it or left nothing. */
+  raw?: string;
+  /** Which part of the item's content was transcribed. */
+  contentIndex?: number;
+  /** Why it failed, as OpenAI put it: "code: message". */
+  error?: string;
+}
+
+/** Told to the transcriber of the caller's turns, beside `language: 'en'`. */
+export const ENGLISH_ONLY_TRANSCRIPTION = 'The speaker is talking in English. Write only English words.';
+
 export interface RealtimeConversationCallbacks {
-  /** Caller voice activity began: possibly a barge-in. */
-  onSpeechStarted: () => void;
-  /** Caller voice activity ended; `durationMs` is how long it lasted. */
-  onSpeechStopped?: (durationMs: number) => void;
+  /** Caller voice activity began: possibly a barge-in. `heard`: where OpenAI places it, for the record. */
+  onSpeechStarted: (heard?: CallerSpeechTiming) => void;
+  /** Caller voice activity ended; `durationMs` is how long it lasted. `heard`: where OpenAI places it, for the record. */
+  onSpeechStopped?: (durationMs: number, heard?: CallerSpeechTiming) => void;
   /** A caller turn ended and was added to the conversation; its text follows later. */
   onCallerTurn: (itemId: string) => void;
-  /** The transcription of a caller turn, or null if it failed. */
-  onCallerTranscript: (itemId: string, text: string | null) => void;
+  /** The transcription of a caller turn, or null if it failed. `meta`: what else OpenAI said of it, for the record. */
+  onCallerTranscript: (itemId: string, text: string | null, meta?: CallerTranscriptMeta) => void;
   /**
    * A response started. `requested` is false when the model started it on its
    * own. `reason` is the reason given with the request it answers: a reply
@@ -64,8 +109,47 @@ export interface RealtimeConversationCallbacks {
   onToolCallStarted?: (responseId: string, name: string | null) => void;
   /** Token usage reported for one response or one caller transcription. */
   onUsage?: (usage: { kind: 'response' | 'transcription'; usage: unknown }) => void;
+  /**
+   * A predicted reply (`predict`): its μ-law audio as it is made, the
+   * running text of what it says, and its end. None of it is part of the
+   * conversation, and none of it reaches the callbacks above.
+   */
+  onPredictionAudio?: (tag: string, chunk: Buffer) => void;
+  onPredictionText?: (tag: string, textSoFar: string) => void;
+  onPredictionDone?: (tag: string, status: 'completed' | 'cancelled' | 'failed') => void;
   onError: (error: Error) => void;
   onClose?: () => void;
+}
+
+/**
+ * A reply asked for ahead of time, outside the conversation: made from what
+ * it is given here and the session's settings, never from the conversation's
+ * items, and added to nothing. Checked against OpenAI's realtime service on
+ * 26 Nov 2026 (realtime-predict-probe.ts): such a response is made beside
+ * one of the conversation's own, takes text of ours as its input, is
+ * cancelled by its id, and is billed for whatever of it had been made.
+ */
+export interface PredictionRequest {
+  /** The instructions for this one reply, whole: they replace the session's. */
+  instructions: string;
+  /** What it is to reply to, in order: the state of the call as a system message, the caller's words as theirs. */
+  input: ReadonlyArray<{ role: 'system' | 'user'; text: string }>;
+}
+
+/** The `response.create` event for a predicted reply; `metadata.prediction` comes back on the response it creates. */
+export function predictionCreateEvent(tag: string, request: PredictionRequest): Record<string, unknown> {
+  return {
+    type: 'response.create',
+    event_id: tag,
+    response: {
+      conversation: 'none',
+      metadata: { prediction: tag },
+      output_modalities: ['audio'],
+      tool_choice: 'none',
+      instructions: request.instructions,
+      input: request.input.map((item) => ({ type: 'message', role: item.role, content: [{ type: 'input_text', text: item.text }] })),
+    },
+  };
 }
 
 export type TurnDetectionMode = 'server_vad' | 'semantic_vad';
@@ -184,6 +268,14 @@ export interface RealtimeConversation {
    * out of date without losing the one that replaces it.
    */
   cancelResponse(options?: { keepQueued?: boolean }): void;
+  /**
+   * Asks for a reply outside the conversation (`PredictionRequest`), and
+   * gives the tag its audio, text and end come back under. Left out by a
+   * conversation that cannot: nothing is predicted on it.
+   */
+  predict?(request: PredictionRequest): string;
+  /** Gives a predicted reply up: stopped if it is still being made. Nothing more of it is reported. */
+  cancelPrediction?(tag: string): void;
   /** Tells the model how much of an assistant message the caller actually heard. */
   truncate(itemId: string, audioEndMs: number): void;
   close(): void;
@@ -234,6 +326,7 @@ interface ServerEvent {
   usage?: unknown;
   audio_start_ms?: number;
   audio_end_ms?: number;
+  content_index?: number;
   response?: {
     usage?: unknown;
     id?: string;
@@ -244,6 +337,43 @@ interface ServerEvent {
   };
   rate_limits?: RateLimit[];
   error?: { message?: string; code?: string; event_id?: string };
+}
+
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+
+/**
+ * Where OpenAI placed a stretch of the caller's speech, from what its event
+ * carried: each figure only if it is a number, the item only if it is named,
+ * and nothing at all when the event carried none of them. An event of
+ * another shape (a version of the API that names them otherwise) costs the
+ * record and nothing else.
+ */
+export function callerSpeechTiming(audioStartMs: unknown, audioEndMs: unknown, itemId: unknown, lostMs = 0): CallerSpeechTiming | undefined {
+  const heard: CallerSpeechTiming = {
+    ...(isCount(audioStartMs) ? { audioStartMs } : {}),
+    ...(isCount(audioEndMs) ? { audioEndMs } : {}),
+    ...(typeof itemId === 'string' && itemId ? { itemId } : {}),
+  };
+  // Beside a position only: by itself it places nothing.
+  if (lostMs > 0 && Object.keys(heard).length > 0) heard.lostMs = lostMs;
+  return Object.keys(heard).length > 0 ? heard : undefined;
+}
+
+/** What OpenAI said of a caller transcription beside the words the call takes from it (`text`). */
+export function callerTranscriptMeta(
+  status: CallerTranscriptMeta['status'],
+  event: Pick<ServerEvent, 'transcript' | 'content_index' | 'error'>,
+  text: string | null,
+): CallerTranscriptMeta {
+  const raw = typeof event.transcript === 'string' ? event.transcript : undefined;
+  const failure = status === 'failed' ? [event.error?.code, event.error?.message].filter((part) => typeof part === 'string' && part).join(': ') : '';
+  return {
+    status,
+    // The words as sent, where the call's own are not them: trimmed, or taken for none.
+    ...(raw !== undefined && raw !== (text ?? '') ? { raw } : {}),
+    ...(isCount(event.content_index) ? { contentIndex: event.content_index } : {}),
+    ...(failure ? { error: failure } : {}),
+  };
 }
 
 /**
@@ -405,6 +535,12 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
   private sequence = 0;
 
   private activeResponseId: string | null = null;
+  /** Predicted replies under way: the tag of each by its response's id, once OpenAI has given it one. */
+  private readonly predictions = new Map<string, string>();
+  /** Those asked for and not yet given an id, and those given up before they were. */
+  private readonly predictionsAsked = new Set<string>();
+  private readonly predictionsDropped = new Set<string>();
+  private predicted = 0;
   /** A response.create sent and not yet acknowledged. */
   private awaitingRequest: string | null = null;
   private awaitingPayload: ResponseRequest | null = null;
@@ -423,6 +559,8 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
   /** Caller audio received before the session was configured, oldest first. */
   private readonly earlyAudio: Buffer[] = [];
   private earlyAudioBytes = 0;
+  /** Early audio let go because more came than is kept: never sent, so the session's count of the caller audio begins after it. */
+  private earlyAudioLostBytes = 0;
 
   /** For the line logged when the session closes. */
   private readonly tag: string;
@@ -480,7 +618,11 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
                 transcription: {
                   model: options.transcriptionModel,
                   language: 'en',
-                  ...(options.transcriptionPrompt ? { prompt: options.transcriptionPrompt } : {}),
+                  // `language` alone is taken as a hint: on real calls English speech was written in Turkish
+                  // ("Üç sokrola" for a Toyota Corolla), German and Arabic. The prompt says it in words as well.
+                  // It names nothing a caller might say: a prompt with the business's name in it once turned line
+                  // noise into "Hello, this is Liberty Towing".
+                  prompt: options.transcriptionPrompt ?? ENGLISH_ONLY_TRANSCRIPTION,
                 },
                 turn_detection: turnDetectionConfig(options),
               },
@@ -548,16 +690,25 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
         }
         break;
 
-      case 'input_audio_buffer.speech_started':
+      case 'input_audio_buffer.speech_started': {
         this.speechStartMs = typeof event.audio_start_ms === 'number' ? event.audio_start_ms : null;
-        callbacks.onSpeechStarted();
+        // Where OpenAI places the onset goes with the callback, for the call's
+        // journal. With nothing to pass, the callback is called as it always was.
+        const heard = callerSpeechTiming(event.audio_start_ms, undefined, event.item_id, this.earlyAudioLostBytes / 8);
+        if (heard) callbacks.onSpeechStarted(heard);
+        else callbacks.onSpeechStarted();
         break;
+      }
 
       case 'input_audio_buffer.speech_stopped': {
         const start = this.speechStartMs;
         this.speechStartMs = null;
         const end = typeof event.audio_end_ms === 'number' ? event.audio_end_ms : null;
-        callbacks.onSpeechStopped?.(start !== null && end !== null ? Math.max(0, end - start) : 0);
+        const durationMs = start !== null && end !== null ? Math.max(0, end - start) : 0;
+        // Both ends as OpenAI gave them, not only how far apart they are.
+        const heard = callerSpeechTiming(start, event.audio_end_ms, event.item_id, this.earlyAudioLostBytes / 8);
+        if (heard) callbacks.onSpeechStopped?.(durationMs, heard);
+        else callbacks.onSpeechStopped?.(durationMs);
         break;
       }
 
@@ -565,18 +716,28 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
         if (event.item_id) callbacks.onCallerTurn(event.item_id);
         break;
 
-      case 'conversation.item.input_audio_transcription.completed':
-        if (event.item_id) callbacks.onCallerTranscript(event.item_id, event.transcript?.trim() || null);
+      case 'conversation.item.input_audio_transcription.completed': {
+        const text = event.transcript?.trim() || null;
+        if (event.item_id) callbacks.onCallerTranscript(event.item_id, text, callerTranscriptMeta('completed', event, text));
         if (event.usage) callbacks.onUsage?.({ kind: 'transcription', usage: event.usage });
         break;
+      }
 
       case 'conversation.item.input_audio_transcription.failed':
-        if (event.item_id) callbacks.onCallerTranscript(event.item_id, null);
+        if (event.item_id) callbacks.onCallerTranscript(event.item_id, null, callerTranscriptMeta('failed', event, null));
         break;
 
       case 'response.created': {
         const id = event.response?.id;
         if (!id) break;
+        // A predicted reply is no response of the conversation's: it is not the active one, and nothing waits on it.
+        const predicted = event.response?.metadata?.prediction;
+        if (typeof predicted === 'string') {
+          this.predictionsAsked.delete(predicted);
+          if (this.predictionsDropped.delete(predicted)) this.send({ type: 'response.cancel', response_id: id });
+          else this.predictions.set(id, predicted);
+          break;
+        }
         this.activeResponseId = id;
         const requested =
           this.awaitingRequest !== null && event.response?.metadata?.request === this.awaitingRequest;
@@ -606,11 +767,27 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
         }
         break;
 
-      case 'response.output_audio.delta':
+      case 'response.output_audio.delta': {
+        const tag = event.response_id ? this.predictions.get(event.response_id) : undefined;
+        if (tag !== undefined) {
+          if (event.delta) callbacks.onPredictionAudio?.(tag, Buffer.from(event.delta, 'base64'));
+          break;
+        }
+        // Audio of a prediction given up before it had an id, or one never asked about again.
+        if (event.response_id && this.isForgottenPrediction(event.response_id)) break;
         if (event.item_id && event.delta) callbacks.onAudio(event.item_id, Buffer.from(event.delta, 'base64'));
         break;
+      }
 
       case 'response.output_audio_transcript.delta':
+        if (event.response_id && this.predictions.has(event.response_id)) {
+          const tag = this.predictions.get(event.response_id)!;
+          const text = (this.spoken.get(tag) ?? '') + (event.delta ?? '');
+          this.spoken.set(tag, text);
+          callbacks.onPredictionText?.(tag, text);
+          break;
+        }
+        if (event.response_id && this.isForgottenPrediction(event.response_id)) break;
         if (event.item_id && event.delta) {
           const text = (this.spoken.get(event.item_id) ?? '') + event.delta;
           this.spoken.set(event.item_id, text);
@@ -620,6 +797,17 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
 
       case 'response.done': {
         const response = event.response;
+        const predicted = response?.id ? this.predictions.get(response.id) : undefined;
+        if (predicted !== undefined || typeof response?.metadata?.prediction === 'string') {
+          // What it cost is counted whether it was used or not.
+          if (response?.usage) callbacks.onUsage?.({ kind: 'response', usage: response.usage });
+          if (response?.id) this.forgotten.add(response.id);
+          if (predicted !== undefined) {
+            this.predictions.delete(response!.id!);
+            callbacks.onPredictionDone?.(predicted, response?.status === 'completed' ? 'completed' : response?.status === 'cancelled' ? 'cancelled' : 'failed');
+          }
+          break;
+        }
         if (response?.id === this.activeResponseId) this.activeResponseId = null;
         if (response?.status === 'cancelled') this.cancelled += 1;
         if (response?.usage) callbacks.onUsage?.({ kind: 'response', usage: response.usage });
@@ -649,6 +837,12 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
           break;
         }
         if (code === 'response_cancel_not_active') break;
+        // A predicted reply OpenAI would not make: it failed, and nothing else is the worse for it.
+        if (event.error?.event_id && this.predictionsAsked.delete(event.error.event_id)) {
+          this.logger.warn(`${this.tag}: a predicted reply was refused (${event.error?.message ?? 'no reason given'}${code ? `, ${code}` : ''})`);
+          if (!this.predictionsDropped.delete(event.error.event_id)) callbacks.onPredictionDone?.(event.error.event_id, 'failed');
+          break;
+        }
         // A note that was already gone: nothing was lost by failing to remove it.
         if (event.error?.event_id?.startsWith('del-')) break;
         const refused = event.error?.event_id ? this.saidLines.get(event.error.event_id) : undefined;
@@ -744,12 +938,15 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
       if (oldest.length <= excess) {
         this.earlyAudio.shift();
         this.earlyAudioBytes -= oldest.length;
+        this.earlyAudioLostBytes += oldest.length;
       } else {
         this.earlyAudio[0] = oldest.subarray(excess);
         this.earlyAudioBytes -= excess;
+        this.earlyAudioLostBytes += excess;
       }
     }
   }
+
 
   /** Appends the held audio, in the order it came, as one event. */
   private flushEarlyAudio(): void {
@@ -800,6 +997,34 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
     const id = `said-${++this.said}`;
     this.saidLines.set(id, text);
     this.send(assistantMessageEvent(text, id));
+  }
+
+  /** Responses that were predictions and are done with: whatever still comes for them goes nowhere. */
+  private readonly forgotten = new Set<string>();
+
+  private isForgottenPrediction(responseId: string): boolean {
+    return this.forgotten.has(responseId);
+  }
+
+  predict(request: PredictionRequest): string {
+    const tag = `pred-${++this.predicted}`;
+    this.predictionsAsked.add(tag);
+    this.sentByReason.set('prediction', (this.sentByReason.get('prediction') ?? 0) + 1);
+    this.send(predictionCreateEvent(tag, request));
+    return tag;
+  }
+
+  cancelPrediction(tag: string): void {
+    const id = [...this.predictions].find(([, known]) => known === tag)?.[0];
+    if (id !== undefined) {
+      // Stopped, and what it had made is let go of here: its end is not reported.
+      this.predictions.delete(id);
+      this.forgotten.add(id);
+      this.send({ type: 'response.cancel', response_id: id });
+    } else if (this.predictionsAsked.has(tag)) {
+      // Not begun yet: stopped as it begins.
+      this.predictionsDropped.add(tag);
+    }
   }
 
   cancelResponse(options: { keepQueued?: boolean } = {}): void {

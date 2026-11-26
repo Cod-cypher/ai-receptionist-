@@ -254,6 +254,8 @@ export interface PlaybackItem {
   readonly synthetic: boolean;
   /** A recorded ack played for a save the model made in silence. */
   readonly saveAck?: boolean;
+  /** A whole line said word for word from a recording, and what it was said for ('silence-check', 'not-caught'): no filler. */
+  readonly line?: string;
   readonly wait?: Wait;
 }
 
@@ -277,6 +279,14 @@ export interface PlaybackState {
   readonly opened: number;
   /** Playback is held back for the caller's speech: audio that arrives is kept, and sent when the hold ends. */
   readonly paused: boolean;
+  /**
+   * A response whose audio is kept and not sent, because it may no longer be
+   * the one to say: it was asked for before the caller's latest turn, and
+   * that turn has not been answered yet. Released when the turn turns out to
+   * need no reply (`response.released`), dropped when a reply to the turn
+   * is asked for (`response.dropped`). Null for none.
+   */
+  readonly withheld: string | null;
   /** How many items hold audio the caller has not heard yet: sent and unplayed, or held back. */
   readonly unheard: number;
   /** Responses dropped unheard: whatever still arrives for them goes nowhere. */
@@ -321,7 +331,7 @@ export type PlaybackEvent =
    * The gateway played a recording: the greeting, or a filler (`saveAck`: the
    * ack for a save made in silence). All of it goes to Twilio at once.
    */
-  | { type: 'recording.played'; at: number; kind: 'greeting' | 'filler'; text: string; bytes: number; saveAck?: boolean }
+  | { type: 'recording.played'; at: number; kind: 'greeting' | 'filler'; text: string; bytes: number; saveAck?: boolean; line?: string }
   /** Twilio's playback reached a mark, or discarded the audio before it. */
   | { type: 'mark.echoed'; at: number; name: string }
   /** A response has finished generating: no more audio or words will come for its items. */
@@ -332,6 +342,18 @@ export type PlaybackEvent =
    * has said so far is settled as never said; what still comes is dropped.
    */
   | { type: 'response.dropped'; at: number; responseId: string }
+  /**
+   * A response's audio is to be kept and not sent until it is known whether
+   * it is still the one to say (`PlaybackState.withheld`). Asked before its
+   * first audio is taken in.
+   */
+  | { type: 'response.withheld'; at: number; responseId: string }
+  /**
+   * The response whose audio was kept is the one to say after all: what has
+   * come of it is sent now, and the rest as it comes. `turnEndedAt`,
+   * `lastSoundAt`, `replies`: as for `audio.received`.
+   */
+  | { type: 'response.released'; at: number; responseId: string; turnEndedAt: number | null; lastSoundAt: number | null; replies: readonly string[] }
   /**
    * The caller is speaking over the receptionist: stop playback where they
    * have heard it to, and keep the rest. Twilio is told to drop what it holds
@@ -370,6 +392,7 @@ export interface ReplySettledEffect {
   audioMs: number;
   synthetic: boolean;
   saveAck?: boolean;
+  line?: string;
   wait?: Wait;
 }
 
@@ -416,6 +439,7 @@ export function initialPlayback(): PlaybackState {
     fillerCounter: 0,
     opened: 0,
     paused: false,
+    withheld: null,
     unheard: 0,
     stale: {},
     past: {},
@@ -444,6 +468,12 @@ export function step(state: PlaybackState, event: PlaybackEvent): PlaybackStep {
       break;
     case 'response.dropped':
       responseDropped(draft, event.responseId);
+      break;
+    case 'response.withheld':
+      draft.withheld = event.responseId;
+      break;
+    case 'response.released':
+      responseReleased(draft, event);
       break;
     case 'pause':
       pause(draft);
@@ -490,6 +520,7 @@ interface Draft {
   fillerCounter: number;
   opened: number;
   paused: boolean;
+  withheld: string | null;
   unheard: number;
   stale: PlaybackState['stale'];
   past: PlaybackState['past'];
@@ -509,6 +540,7 @@ function begin(state: PlaybackState): Draft {
     fillerCounter: state.fillerCounter,
     opened: state.opened,
     paused: state.paused,
+    withheld: state.withheld,
     unheard: state.unheard,
     stale: state.stale,
     past: state.past,
@@ -528,6 +560,7 @@ function finish(draft: Draft): PlaybackStep {
     draft.fillerCounter === from.fillerCounter &&
     draft.opened === from.opened &&
     draft.paused === from.paused &&
+    draft.withheld === from.withheld &&
     draft.unheard === from.unheard &&
     draft.stale === from.stale &&
     draft.past === from.past &&
@@ -542,6 +575,7 @@ function finish(draft: Draft): PlaybackStep {
       fillerCounter: draft.fillerCounter,
       opened: draft.opened,
       paused: draft.paused,
+      withheld: draft.withheld,
       unheard: draft.unheard,
       stale: draft.stale,
       past: draft.past,
@@ -589,6 +623,8 @@ function audioReceived(draft: Draft, event: Extract<PlaybackEvent, { type: 'audi
   if (!event.open) return;
   // Held back while playback is paused for the caller's speech; sent when the hold ends.
   if (draft.paused) return;
+  // Kept until it is known whether this response is still the one to say.
+  if (item.responseId !== null && item.responseId === draft.withheld) return;
   draft.awaited = awaitedTurn(event.turnEndedAt, event.lastSoundAt, event.replies);
   transmit(draft, item, from, item.bytesReceived, event.at);
 }
@@ -619,6 +655,7 @@ function recordingPlayed(draft: Draft, event: Extract<PlaybackEvent, { type: 're
     settled: false,
     synthetic: true,
     ...(event.saveAck ? { saveAck: true } : {}),
+    ...(event.line ? { line: event.line } : {}),
   });
   draft.effects.push({ type: 'reply.expected', key: id, synthetic: true });
   if (event.bytes > 0) draft.effects.push({ type: 'audio.keep', key: id, from: 0, to: event.bytes });
@@ -651,7 +688,21 @@ function responseDone(draft: Draft, responseId: string): void {
   }
 }
 
+/** The response kept back is the one to say: what has come of it goes out, unless the caller is being listened to. */
+function responseReleased(draft: Draft, event: Extract<PlaybackEvent, { type: 'response.released' }>): void {
+  if (draft.withheld !== event.responseId) return;
+  draft.withheld = null;
+  // While playback is paused for the caller's speech, the end of that hold sends it.
+  if (draft.paused) return;
+  draft.awaited = awaitedTurn(event.turnEndedAt, event.lastSoundAt, event.replies);
+  for (const item of [...itemsOf(draft)]) {
+    if (item.responseId !== event.responseId || item.stopped || item.settled) continue;
+    transmit(draft, item, item.bytesSent, item.bytesReceived, event.at);
+  }
+}
+
 function responseDropped(draft: Draft, responseId: string): void {
+  if (draft.withheld === responseId) draft.withheld = null;
   if (!Object.hasOwn(draft.stale, responseId)) draft.stale = { ...draft.stale, [responseId]: true };
   for (const item of [...itemsOf(draft)]) {
     if (item.responseId !== responseId) continue;
@@ -682,6 +733,8 @@ function resume(draft: Draft, event: Extract<PlaybackEvent, { type: 'resume' }>)
   let bytes = 0;
   for (const item of [...itemsOf(draft)]) {
     if (item.stopped || item.settled) continue;
+    // Kept back for another reason than the caller's speech: the end of a hold does not send it.
+    if (item.responseId !== null && item.responseId === draft.withheld) continue;
     bytes += item.bytesReceived - item.bytesSent;
     transmit(draft, item, item.bytesSent, item.bytesReceived, event.at);
   }
@@ -740,6 +793,7 @@ function teardown(draft: Draft): void {
     settle(draft, put(draft, { ...item, stopped: 'hangup' }));
   }
   draft.paused = false;
+  draft.withheld = null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -845,6 +899,7 @@ function settle(draft: Draft, item: PlaybackItem): PlaybackItem {
     audioMs: bytesToMs(settled.bytesReceived),
     synthetic: settled.synthetic,
     ...(settled.saveAck ? { saveAck: true } : {}),
+    ...(settled.line ? { line: settled.line } : {}),
     ...(settled.wait ? { wait: settled.wait } : {}),
   });
   return settled;
@@ -911,6 +966,18 @@ function unplayedIn(items: readonly PlaybackItem[]): number {
  */
 export function isPlaying(state: PlaybackState): boolean {
   return state.unheard > 0;
+}
+
+/**
+ * Whether anything the caller has not heard yet is something said TO them:
+ * a reply of the model's, the greeting, a whole line said from a recording.
+ * Not a filler or the ack for a save: those are sounds of listening, with
+ * nothing in them to interrupt or to miss. Read by the gateway when the
+ * caller starts to speak: speech over a reply is weighed as an interruption
+ * of it, and speech over an "Mm-hm." is simply the caller talking.
+ */
+export function isSayingSomething(state: PlaybackState): boolean {
+  return state.unheard > 0 && state.items.some((item) => hasUnheard(item) && !(item.responseId === FILLER_RESPONSE && !item.line));
 }
 
 /**
@@ -1022,6 +1089,11 @@ export function stillSpeaking(state: PlaybackState, responseId: string): string[
   return state.items
     .filter((item) => item.responseId === responseId && item.text.trim() && !item.stopped && !item.settled)
     .map((item) => item.id);
+}
+
+/** The response whose audio is kept and not sent until it is known whether it is still the one to say; null for none. */
+export function withheldResponse(state: PlaybackState): string | null {
+  return state.withheld;
 }
 
 /** Whether any audio has come for a reply: the model spoke in it. Read by the gateway's toolCallStarted. */

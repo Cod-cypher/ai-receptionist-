@@ -406,7 +406,9 @@ class Call {
     const key = callerTurns(this.state) > 0 ? `c${callerTurns(this.state)}` : null;
     // The caller's words are read for an ordinary turn, and for no other.
     const ask = isOrdinary(this.state, turn!) ? factsFor(this.w, turn!) : factsFor(this.w, { reason: '', overlap: false });
-    return this.send({ type: 'state.ready', turn: turn!, ended, hasState: this.w.hasState, key, wordsIn: this.w.wordsIn, fillersEmpty: this.w.fillersEmpty, ask });
+    // Words that are in and are none: only for an ordinary turn, as the gateway reads them.
+    const noWords = isOrdinary(this.state, turn!) && this.w.wordsIn && this.w.noWords;
+    return this.send({ type: 'state.ready', turn: turn!, ended, hasState: this.w.hasState, key, wordsIn: this.w.wordsIn, fillersEmpty: this.w.fillersEmpty, ...(noWords ? { noWords } : {}), ask });
   }
 
   /** wordsArrived and liveWordsHeard, as far as the held reply goes. */
@@ -497,6 +499,7 @@ describe('the constants and the reasons', () => {
         'guardrail-recovery',
         'guardrail-recovery-goodbye',
         'judged-yes',
+        'not-caught',
         'read-back',
         'redirect',
         'retry',
@@ -765,6 +768,50 @@ describe('which reply counts', () => {
     expect(types(call.starts('r2', '2', 'judged-yes'))).toEqual(['quiet.clear', 'reply.begun']);
   });
 
+  it('asks once for the reply to a change of plan when two judgments land together', () => {
+    // Real call ada4611e: two caller lines were judged at once, each judgment changed the plan, and the reply was
+    // asked for at 29.13 s and again at 29.14 s. The state is read after both: one reply, under the plan as it then is.
+    const call = asked();
+    const judgment = { type: 'judged', ended: false, changed: true, holding: false, asked: false, canDrop: false } as const;
+    expect(of(call.send({ ...judgment, said: 'I am at seventy-seventh' }), 'state.read')).toHaveLength(1);
+    // The second lands before the state for the first has been read: nothing more is begun.
+    expect(call.send({ ...judgment, said: 'Evening' })).toEqual([]);
+    call.ready();
+    expect(call.requests).toEqual(['caller-turn #1', 'judged-yes #2']);
+
+    // A judgment that changes the plan once that reply has been asked for is a new change, and is still acted on.
+    expect(of(call.send({ ...judgment, said: 'Yes.' }), 'state.read')).toHaveLength(1);
+    call.ready();
+    expect(call.requests).toEqual(['caller-turn #1', 'judged-yes #2', 'judged-yes #3']);
+  });
+
+  it('begins the reply to a change of plan again on the next turn, whatever was left unread on the one before', () => {
+    const call = asked();
+    const judgment = { type: 'judged', ended: false, changed: true, holding: false, asked: false, canDrop: false } as const;
+    call.send({ ...judgment, said: 'Yes.' });
+    // Its state never came (the read failed), and the caller spoke again.
+    call.turn();
+    call.ready();
+    // While that turn's own state is being read, a change of plan needs no reply of its own: the reading has it.
+    expect(of(call.send({ ...judgment, said: 'Yes, that one.' }), 'state.read')).toHaveLength(0);
+    // Once it has been read, one does again.
+    call.ready();
+    expect(of(call.send({ ...judgment, said: 'Yes, that one.' }), 'state.read')).toHaveLength(1);
+  });
+
+  it('asks for no reply to a change of plan while the reply to the caller\'s latest turn is being made ready (c2f3acef)', () => {
+    // "I don't know." and then "It's an SUV." a third of a second apart. The judgment of the first came back while
+    // the state for the second was being read, and a reply to the change of plan took the place of the reply to
+    // "It's an SUV.": nothing of it was in that reply, the vehicle was never saved, and the team was sent to ask.
+    const call = asked();
+    call.turn();
+    const judged = call.send({ type: 'judged', ended: false, changed: true, holding: false, asked: false, said: "I don't know.", canDrop: false });
+    expect(of(judged, 'state.read')).toEqual([]);
+    expect(of(judged, 'plan.adopt')).toEqual([]);
+    // The turn's own reply is the one asked for, once.
+    expect(of(call.ready(), 'request')).toEqual([expect.objectContaining({ kind: 'callerTurn' })]);
+  });
+
   it('gives the reply to a yes up for the reply to a turn that ends before it starts', () => {
     const call = asked();
     call.starts('r1', '1', 'caller-turn');
@@ -828,6 +875,41 @@ describe('which reply counts', () => {
     expect(call.state.unheardTurn).toBe(2);
     expect(types(call.ready())).toEqual(['model.cancel', 'playback.drop', 'quiet.clear', 'timer.clear', 'timer.arm', 'request']);
     expect([call.state.unheardTurn, call.state.supersededBelow, isStale(call.state, 'r1')]).toEqual([0, 2, true]);
+  });
+
+  it('gives up a reply asked for before an ordinary turn ended, unheard, with no hold to say so (be577e89)', () => {
+    // They said more before the reply to their last turn had begun: no hold
+    // was made, and the turn is not marked unheard. The reply is still given up.
+    const call = asked();
+    call.starts('r1', '1', 'caller-turn');
+    call.turn();
+    expect(call.state.unheardTurn).toBe(0);
+    expect(types(call.ready())).toEqual(['model.cancel', 'playback.drop', 'quiet.clear', 'timer.clear', 'timer.arm', 'request']);
+    expect([call.state.supersededBelow, isStale(call.state, 'r1')]).toEqual([2, true]);
+
+    // Asked for and not started: dropped when it starts.
+    const notStarted = asked();
+    notStarted.turn();
+    notStarted.ready();
+    expect(types(notStarted.starts('r1', '1', 'caller-turn'))).toContain('playback.drop');
+
+    // One they are hearing plays on.
+    const heard = asked();
+    heard.starts('r1', '1', 'caller-turn');
+    heard.w.canDrop = false;
+    heard.turn();
+    expect(types(heard.ready())).not.toContain('playback.drop');
+    expect(isStale(heard.state, 'r1')).toBe(false);
+  });
+
+  it('keeps the greeting through the first turn', () => {
+    const call = new Call();
+    call.w.wordsIn = true;
+    call.send({ type: 'ask', kind: 'greeting' });
+    call.starts('r0', '1', 'greeting');
+    call.turn();
+    expect(types(call.ready())).not.toContain('playback.drop');
+    expect(isStale(call.state, 'r0')).toBe(false);
   });
 
   it('does not take a reply asked for before the turn ended for the reply to it', () => {
@@ -1317,6 +1399,9 @@ class Gateway {
   requestSeq = 0;
   supersededBelow = 0;
   judgedYesSeq: number | null = null;
+  judgedStarting = false;
+  /** The caller turn whose state is being read for its reply (`ReplyState.turnReading`). */
+  turnReading: number | null = null;
   replanPending: string | null = null;
   goodbyeRequested = false;
   guardrailTrips = 0;
@@ -1511,6 +1596,7 @@ class Gateway {
     this.guardrailStopsThisTurn = 0;
     this.turnEndedAt = this.now;
     this.turnSeq = this.requestSeq;
+    this.judgedStarting = false;
     this.turnReplies.length = 0;
     if (!this.stallCounts) this.stopStallClock();
     if (!this.closed) this.unheardTurn = 0;
@@ -1544,9 +1630,14 @@ class Gateway {
     if (this.ending) return;
     const callerTurn = this.callerTurn;
     this.owe();
-    if (reason === 'caller-turn') this.armFiller();
+    if (reason === 'caller-turn') {
+      this.armFiller();
+      this.turnReading = callerTurn;
+    }
     this.q.push(`read ${turnLine({ reason, turn: callerTurn, overlap: Boolean(overlap), answered: options.answered, ref: options.ref })}`);
     this.reads.push((ended) => {
+      if (reason === 'judged-yes') this.judgedStarting = false;
+      if (reason === 'caller-turn' && callerTurn === this.turnReading) this.turnReading = null;
       if (this.closed || this.ending) return;
       if (ended) {
         this.beginEnding();
@@ -1556,6 +1647,11 @@ class Gateway {
       const reply: GatewayReply = { reason, options, callerTurn };
       const ordinary = reason === 'caller-turn' && !overlap && this.callerTurn === callerTurn;
       if (ordinary && this.holdForWords(reply)) return;
+      // The words are in and there are none: a noise, as when the wait for them finds none.
+      if (ordinary && this.w.wordsIn && this.w.noWords && !this.toolsRunning && !this.savePending && this.replanPending === null) {
+        this.nothingSaid();
+        return;
+      }
       this.askForReply(reply, ordinary);
     });
   }
@@ -1575,8 +1671,11 @@ class Gateway {
       this.waitForMore(reply);
       return;
     }
-    if (this.unheardTurn === callerTurn) {
-      this.unheardTurn = 0;
+    // An ordinary turn after the first gives up a reply asked for before it ended, too (be577e89).
+    const unheard = this.unheardTurn === callerTurn;
+    if (unheard) this.unheardTurn = 0;
+    const ordinary = reason === 'caller-turn' && !overlap && this.callerTurn === callerTurn;
+    if (unheard || (ordinary && callerTurn > 1)) {
       const current = this.currentResponseId;
       if (current !== null && !this.turnReplies.includes(current)) this.dropUnheardReply();
       this.supersededBelow = Math.max(this.supersededBelow, this.turnSeq + 1);
@@ -2033,17 +2132,23 @@ class Gateway {
     }
     if (!changed) return;
     if (this.toolsRunning || this.w.holding) return;
+    // The reply to a turn whose state is being read now has the fresh plan, and the caller's latest words besides.
+    if (this.turnReading !== null) return;
     if (this.responding) {
       this.s.push('adopt');
       this.replanPending = said;
       return;
     }
+    // One is on its way already, its state not yet read (`ReplyState.judgedStarting`).
+    if (this.judgedStarting) return;
     if (this.replyOwed) {
       this.supersededBelow = this.requestSeq + 1;
     } else if (asked) {
       return;
     }
+    const reads = this.reads.length;
     this.startTurn({ reason: 'judged-yes', answered: said });
+    this.judgedStarting = this.reads.length > reads;
   }
 
   private endOnConfirmation(): void {

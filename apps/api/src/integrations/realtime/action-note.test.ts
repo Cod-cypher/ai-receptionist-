@@ -3,7 +3,18 @@ import { describe, expect, it } from 'vitest';
 import { describeIntake, type IntakeSnapshot } from '../../conversation/intake';
 import { determineNextAction } from '../../conversation/next-action';
 import { initialContext } from '../../conversation/types';
-import { buildActionNote, remarkInstructions, replyInstructions, redirectNote, type ActionNoteOptions } from './action-note';
+import {
+  SPELL_YOUR_NAME,
+  buildActionNote,
+  nameSpeakFirstInstructions,
+  remarkInstructions,
+  replyInstructions,
+  redirectNote,
+  saveNameInstructions,
+  spellNameInstructions,
+  spelledNameInstructions,
+  type ActionNoteOptions,
+} from './action-note';
 import type { CallerWordsKind } from './caller-words';
 import { TOOL } from './realtime-tools';
 import { renderReadBack, renderReadBackRest } from './spoken-lines';
@@ -244,8 +255,12 @@ describe('the note when the caller\'s words are known', () => {
     const finish = (text: string) => lastLine(buildActionNote(state(), { callerJustSaid: { text, kind: 'unfinished' } }));
     expect(finish(SAID.unfinished)).toBe('They were cut off mid-sentence. Ask them to finish, like: "Sorry, try to what?" Say only that: the REQUIRED ACTION question waits for your next reply.');
     expect(finish('My car is on I-95 at the')).toContain('"Sorry, at the what?"');
-    expect(finish('So I,')).toContain('"Sorry, so I what?"');
-    expect(finish('...')).toContain('"Sorry, go on?"');
+    // A word or two is nothing to pick up from: on real calls (116f03e7, 0cf1736c) "I'm" was all a transcriber
+    // caught of a second and a half of speech, and the caller was asked "Sorry, I'm what?". They are given the floor.
+    expect(finish('So I,')).toContain('"Sorry, go ahead."');
+    expect(finish("I'm")).toContain('"Sorry, go ahead."');
+    expect(finish('The')).toContain('"Sorry, go ahead."');
+    expect(finish('...')).toContain('"Sorry, go ahead."');
   });
 
   it('has a detail saved first while the state predates it, and only what is missing saved after', () => {
@@ -545,6 +560,22 @@ describe('the note after a stopped reply', () => {
   });
 });
 
+describe("the instructions for the caller's name (579edadd)", () => {
+  it('ask a caller to spell a name that did not come through, with none of it said back and nothing saved', () => {
+    const text = spellNameInstructions("It's travel.");
+    expect(text).toContain(`Say exactly: "${SPELL_YOUR_NAME}"`);
+    expect(text).toContain("don't say any of it back");
+    expect(text).not.toContain(TOOL.UPDATE);
+  });
+
+  it('thank the caller by their first name, ask the question after it, and save the name itself', () => {
+    expect(nameSpeakFirstInstructions('Trevor Smith', 'What year is the Corolla?')).toContain('Say "Thanks, Trevor." and then ask exactly: "What year is the Corolla?"');
+    expect(nameSpeakFirstInstructions('Big Michael', 'What year is the Corolla?')).toContain('Say "Thanks, Michael."');
+    expect(saveNameInstructions('Trevor')).toContain(`call ${TOOL.UPDATE} with customerName "Trevor" and nothing else`);
+    expect(spelledNameInstructions('Trevor')).toContain(`as customerName "Trevor" first`);
+  });
+});
+
 describe("the instructions sent with a reply to the caller's words", () => {
   it('quote the words, say what to do, and give the next question, for a line that needs a reply', () => {
     // The real call (07fd8ed3): "How's your day going?" four times; the note said to answer first; three replies were the next question.
@@ -553,6 +584,16 @@ describe("the instructions sent with a reply to the caller's words", () => {
     expect(text).toContain("That's small talk");
     expect(text).toContain(`The next thing: ${state().ask}`);
     expect(text.split(/\n/).at(-1)).toContain('Start your reply with your answer');
+  });
+
+  it('put the question again, plainly, to a caller who did not catch it', () => {
+    // Real call ca8243f5: "What?" was met with "It's about your car trouble, what happened?".
+    const text = replyInstructions(state(), { text: 'What?', kind: 'question' })!;
+    expect(text).toContain(`The caller just said: "What?"`);
+    expect(text).toContain("They didn't catch what you said. Say your question again");
+    expect(text).toContain(`The question: ${state().ask}`);
+    expect(text).not.toContain("That's a question");
+    expect(text).not.toContain('Start your reply with your answer');
   });
 
   it('ask only for the rest of a sentence that was cut off', () => {
@@ -586,5 +627,31 @@ describe("the instructions sent with a reply to the caller's words", () => {
     // Kinds with instructions of their own, and lines said word for word.
     expect(remarkInstructions(state(), { text: 'What kind of information have I already given you?', kind: 'question' })).toBeNull();
     expect(remarkInstructions({ ...state(), nextAction: 'CONFIRM_DETAILS' }, { text: 'Okay, so you can only help me with cars.', kind: 'unknown' })).toBeNull();
+  });
+});
+
+describe('a turn the two transcribers read differently (real call 4dbce454)', () => {
+  const said = { text: "He's not signing.", kind: 'unknown' as const, other: "So it's not static." };
+
+  it('quotes both in the note, as transcripts and not as what was said, and leaves the save to what the model heard', () => {
+    const lines = buildActionNote(state(), { beforeSave: true, callerJustSaid: said }).split('\n');
+    expect(lines.at(-2)).toBe('THE CALLER JUST SAID: "He\'s not signing." (a second transcript has: "So it\'s not static.")');
+    expect(lines.at(-1)).toContain('The two transcripts disagree, so trust neither: go by what you heard them say.');
+    expect(lines.at(-1)).toContain(`save it with ${TOOL.UPDATE} first and say nothing until the result`);
+    expect(lines.at(-1)).toContain("If you couldn't make it out, say so");
+  });
+
+  it('says the same with the reply itself, however short the line', () => {
+    const instructions = remarkInstructions(state(), { text: 'Artó?', kind: 'unknown', other: 'At Coke.' });
+    expect(instructions).toContain('Two rough transcripts of what the caller just said: "Artó?" and "At Coke."');
+    expect(instructions).toContain('go by what you heard them say');
+    expect(instructions).toContain(TOOL.UPDATE);
+    expect(instructions).toContain(`Then: ${state().ask}`);
+  });
+
+  it('shows both readings of a detail too', () => {
+    const note = buildActionNote(state(), { beforeSave: true, callerJustSaid: { text: 'My son starting I need a tote.', kind: 'detail', other: "It's not starting. I need a tow." } });
+    expect(note).toContain('(a second transcript has: "It\'s not starting. I need a tow.")');
+    expect(note.split('\n').at(-1)).toContain("That's a rough transcript: save what you heard them say");
   });
 });

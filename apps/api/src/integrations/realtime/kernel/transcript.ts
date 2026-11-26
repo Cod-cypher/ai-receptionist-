@@ -168,9 +168,10 @@ export type HeardTopic = Topic | 'unplaced';
 
 /**
  * Why a caller line has no words in the transcript. `late`: the words came
- * once the line had been given up on, or written, and written past.
+ * once the line had been given up on, or written, and written past. `noise`:
+ * a word written for a blip of sound that held none.
  */
-export type DropReason = 'script' | 'echo' | 'failed' | 'timeout' | 'teardown' | 'late';
+export type DropReason = 'script' | 'echo' | 'noise' | 'failed' | 'timeout' | 'teardown' | 'late';
 
 /** A transcript line held in speaking order until its text is known. */
 export interface PendingLine {
@@ -218,6 +219,8 @@ export interface ReplySettled {
   synthetic: boolean;
   /** A recorded ack played for a save the model made in silence. */
   saveAck?: boolean;
+  /** A whole line said word for word from a recording, and what it was said for: no filler. */
+  line?: string;
   /**
    * Set when this is the greeting. `as-stored`: the stored greeting, or the
    * start of it, which the voice webhook has already written. `reworded`: the
@@ -247,7 +250,7 @@ export type TranscriptEvent =
    * it could not make any out. `echo`: the words kept (see `keptWords`) are
    * the receptionist's own, heard back through the caller's phone.
    */
-  | { type: 'caller.transcribed'; at: number; key: string; text: string | null; echo: boolean }
+  | { type: 'caller.transcribed'; at: number; key: string; text: string | null; echo: boolean; noise?: boolean }
   /**
    * The receptionist has begun a line. `callerTurn`: how many caller turns
    * there have been, for a reply of the model's; left out for a filler, an ack
@@ -311,7 +314,7 @@ export function step(state: TranscriptState, event: TranscriptEvent): Transcript
     case 'caller.turn':
       return callerTurn(state, event.key, event.turn);
     case 'caller.transcribed':
-      return callerTranscribed(state, event.key, event.text, event.echo);
+      return callerTranscribed(state, event.key, event.text, event.echo, event.noise === true);
     case 'reply.expected':
       return replyExpected(state, event.key, event.callerTurn);
     case 'reply.settled':
@@ -341,7 +344,7 @@ function callerTurn(state: TranscriptState, key: string, turn: number): Transcri
   return { state: { ...expected.state, lines, patient: false }, effects };
 }
 
-function callerTranscribed(state: TranscriptState, key: string, text: string | null, echo: boolean): TranscriptStep {
+function callerTranscribed(state: TranscriptState, key: string, text: string | null, echo: boolean, noise = false): TranscriptStep {
   // Words for a line already given up on and written past (the transcriber
   // took longer than TRANSCRIPT_WAIT_MS, or sent them twice). Given a line of
   // their own now, they would be written after everything said since, out of
@@ -353,7 +356,7 @@ function callerTranscribed(state: TranscriptState, key: string, text: string | n
   const expected = expectLine(state, 'customer', key);
   // A line reserved just now has no timer to clear: the gateway arms one and
   // clears it in the same breath, which comes to nothing.
-  const resolved = resolveLine(expected.state, key, text, { echo, announce: true, clearTimer: !expected.added });
+  const resolved = resolveLine(expected.state, key, text, { echo, ...(noise ? { noise } : {}), announce: true, clearTimer: !expected.added });
   if (!resolved) return { state, effects: [] };
   return thenFlush(resolved);
 }
@@ -396,8 +399,9 @@ function replySettled(state: TranscriptState, item: ReplySettled): TranscriptSte
         ...(item.stopped ? { heard } : {}),
         heardMs: item.heardMs,
         audioMs: item.audioMs,
-        inReplyTo: isGreeting ? 'greeting' : item.synthetic ? 'filler' : item.requestedFor,
-        ...(item.synthetic && !isGreeting ? { filler: true } : {}),
+        inReplyTo: isGreeting ? 'greeting' : item.line ? item.line : item.synthetic ? 'filler' : item.requestedFor,
+        ...(item.synthetic && !isGreeting && !item.line ? { filler: true } : {}),
+        ...(item.line ? { recorded: true } : {}),
         ...(item.saveAck ? { ack: true } : {}),
         ...(isGreeting ? { greeting: true } : {}),
         ...(item.wait ?? {}),
@@ -470,6 +474,8 @@ interface Resolution {
   drop?: 'timeout' | 'teardown';
   /** The words kept are the receptionist's own, heard back. */
   echo?: boolean;
+  /** The words were written for a blip of sound that held none (the gateway's `isBlip`). */
+  noise?: boolean;
   /** Tell the rest of the call the caller's words are known. */
   announce?: boolean;
   /** The line's timer is running and must be stopped. Not when it is the timer that fired, or none was armed. */
@@ -509,6 +515,10 @@ function resolveLine(state: TranscriptState, key: string, given: string | null, 
     text = latin;
     if (text && how.echo) {
       effects.push(dropped({ reason: 'echo', text, ...turn }));
+      text = null;
+    } else if (text && how.noise) {
+      // A word written for a sound too short to be one, which the other transcriber heard nothing in.
+      effects.push(dropped({ reason: 'noise', text, ...turn }));
       text = null;
     } else if (!text && !otherScript) {
       effects.push(dropped({ reason: how.drop ?? 'failed', ...noWords, ...turn }));

@@ -10,11 +10,12 @@
 
 import 'reflect-metadata';
 import { EventEmitter } from 'node:events';
-import type { BusinessFacts } from '@towai/shared';
+import { ConversationState, type BusinessFacts } from '@towai/shared';
 
 import { applyIntake, type IntakeOperation } from '../../../conversation/intake';
 import { judgeForTraced } from '../../../conversation/judge-for';
-import { DEFAULT_FLOW_LIMITS, initialContext, type ConversationContext, type FlowConfig } from '../../../conversation/types';
+import { reduce } from '../../../conversation/state-machine';
+import { DEFAULT_FLOW_LIMITS, initialContext, type ConversationContext, type Effect, type FlowConfig, type TurnInput } from '../../../conversation/types';
 import type { CallJudge } from '../../judgment/judgment.interface';
 import { NoopJudge } from '../../judgment/noop.judge';
 import { ANSWERED_FLOOR, MOVE_CONFIDENCE_FLOOR } from '../../judgment/typesafe-questions';
@@ -133,12 +134,16 @@ export class InMemoryCallSession {
       ...options,
     });
     this.context = result.context;
-    for (const effect of result.effects) {
+    this.record(result.effects);
+    if (result.ended) this.ended = true;
+    return result;
+  }
+
+  private record(effects: readonly Effect[]): void {
+    for (const effect of effects) {
       if (effect.type === 'LOG_EVENT') this.events.push({ type: effect.event, payload: effect.payload, turn: this.turn() });
       if (effect.type === 'CREATE_LEAD' && this.leadCreatedAtTurn === null) this.leadCreatedAtTurn = this.turn();
     }
-    if (result.ended) this.ended = true;
-    return result;
   }
 
   /** As CallSessionService does: a caller line is judged beside the call and folded in when ready. */
@@ -171,8 +176,20 @@ export class InMemoryCallSession {
     this.events.push({ type, payload, turn: this.turn() });
   }
 
-  async handleEvent() {
-    if (!this.ended) await this.apply({ kind: 'end' });
+  /**
+   * As CallSessionService does: a hang-up, an error or a time limit goes
+   * through the state machine's `reduce`, not through the intake. This went
+   * through the intake's own ending (`{ kind: 'end' }`) once, and a net that
+   * only that ending had (a name heard and saved by nobody) made leads on
+   * simulated calls and none on real ones (be577e89).
+   */
+  async handleEvent(_businessId: string, _callId: string, input: Exclude<TurnInput, { kind: 'UTTERANCE' }>) {
+    if (!this.ended) {
+      const decision = reduce(this.context, input, this.config);
+      this.context = decision.context;
+      this.record(decision.effects);
+      if (decision.context.state === ConversationState.ENDED) this.ended = true;
+    }
     return { callId: 'eval', reply: '', ended: true, state: 'ENDED', outcome: null };
   }
 }

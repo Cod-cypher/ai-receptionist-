@@ -60,6 +60,17 @@ export class FakeConversation implements RealtimeConversation {
   readonly truncate = vi.fn();
   readonly close = vi.fn();
   private responses = 0;
+  private predictions = 0;
+  /** A reply asked for ahead of time, outside the conversation: named, and nothing more until `predicted` says what came of it. */
+  readonly predict = vi.fn<(request: { instructions: string; input: ReadonlyArray<{ role: 'system' | 'user'; text: string }> }) => string>(() => `pred-${++this.predictions}`);
+  readonly cancelPrediction = vi.fn<(tag: string) => void>();
+
+  /** The predicted reply `tag` says `text` as `chunks` × 0.2 s of audio, and optionally comes to its end. */
+  predicted(tag: string, text: string, options: { chunks?: number; finish?: boolean } = {}): void {
+    this.callbacks.onPredictionText?.(tag, text);
+    for (let i = 0; i < (options.chunks ?? 1); i += 1) this.callbacks.onPredictionAudio?.(tag, Buffer.alloc(1600, 0xff));
+    if (options.finish !== false) this.callbacks.onPredictionDone?.(tag, 'completed');
+  }
 
   constructor(
     readonly instructions: string,

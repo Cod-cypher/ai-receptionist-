@@ -40,7 +40,7 @@ import {
   SERVICE_CONFIDENCE_FLOOR,
   SERVICE_LABEL,
 } from '../integrations/judgment/typesafe-questions';
-import { nameIn } from '../integrations/realtime/caller-words';
+import { asksToHearAgain, nameIn, readYesNo, saysDoesNotKnow, spelledName } from '../integrations/realtime/caller-words';
 import { resolveFaq } from './faq-resolver';
 import { saysNoVehicle, writesNoVehicle } from './no-vehicle';
 import { refineLocation, type LocationStatus } from './location';
@@ -50,11 +50,11 @@ import {
   confirmationOverdue,
   determineNextAction,
   locationSettled,
+  readBack,
   type NextAction,
   type NextActionOptions,
   type NextActionPlan,
-  type Topic,
-} from './next-action';
+  type Topic, MAX_LOCATION_DETAIL_ATTEMPTS } from './next-action';
 import { ETA_ANSWER, PRICE_ANSWER, askedAbout, type AskedAbout } from './ready-answers';
 import { assessRisk, hazardEvidence } from './risk';
 import { mergeSlots } from './slot-merge';
@@ -110,17 +110,36 @@ export type IntakeOperation =
     }
   | { kind: 'state' }
   | { kind: 'business_info'; topic: FaqTopic | null; question: string }
-  | { kind: 'complete'; callerConfirmed: boolean }
+  /**
+   * `disputed`: two settled transcripts of the caller's answer disagree on
+   * whether it was a yes. The read-back is not taken as confirmed on such a
+   * turn, whoever reports the yes: they are asked once more.
+   */
+  | { kind: 'complete'; callerConfirmed: boolean; disputed?: true }
   | { kind: 'callback'; reason: string }
   | { kind: 'end'; reason?: string }
   | { kind: 'silence' }
-  | { kind: 'caller_speech'; text: string }
+  /**
+   * `disputed`: another settled transcript of the same turn reads it
+   * differently. `text` is still the line the call keeps, and what it says
+   * of the caller's safety is still read from it; but no detail is taken
+   * from its words alone (whether the vehicle moves, its year, a name).
+   */
+  | { kind: 'caller_speech'; text: string; disputed?: true; heard?: TurnHeard }
   /**
    * What the judge made of a caller line, arriving after the line itself.
    * The line is applied at once, by the rules, so the call never waits for
    * the judge; this folds the judgment in when it is ready.
    */
-  | { kind: 'judgment'; text: string; judgments: CallJudgments; asked?: JudgmentAsked[] }
+  /**
+   * `disputed`: the line has two settled transcripts that differ, and the
+   * judge read text, never the audio: it cannot say which was spoken.
+   * `words`: a service the judge read from one of them is kept as not
+   * clearly heard, and checked with the caller. `answer`: they also
+   * disagree on whether the caller said yes or no, and a yes the judge
+   * found is not acted on.
+   */
+  | { kind: 'judgment'; text: string; judgments: CallJudgments; asked?: JudgmentAsked[]; disputed?: 'words' | 'answer' }
   /**
    * The caller spoke over the read-back and it was stopped. `heard` is the
    * part that had played. Only the gateway knows this: it is what tracks
@@ -131,7 +150,42 @@ export type IntakeOperation =
    * A reply under `action` was stopped before the caller heard its question.
    * It was counted as asked when the plan was delivered; it was not asked.
    */
-  | { kind: 'ask_unheard'; action: string };
+  | { kind: 'ask_unheard'; action: string }
+  /**
+   * Details saved on the caller's latest turn turned out to rest on a turn
+   * two settled transcripts disagree on (the second came after the save).
+   * They are kept as not clearly heard from here: checked with the caller
+   * once, and marked on the lead if never confirmed. `readings`: the two
+   * transcripts, for the trail.
+   */
+  | { kind: 'heard_two_ways'; fields: SlotKey[]; readings: [string, string] };
+
+/**
+ * What a second transcriber made of a caller turn, beside the line the call
+ * keeps (`caller_speech.text`, the session's own transcript): kept with the
+ * line so that both readings can be looked at afterwards. A record, and
+ * nothing decides from it here.
+ */
+export interface TurnHeard {
+  /**
+   * The session's own transcript of the turn, where the line kept is the
+   * live transcriber's (AI_REALTIME_TRANSCRIPT=deepgram): the reading that
+   * would otherwise be nowhere. Left out where the line kept is this one.
+   */
+  openai?: string;
+  /** The live transcriber's words for the turn. */
+  live: string;
+  /** Settled, or still a running text when the line was written. */
+  liveFinal: boolean;
+  /** How sure it said it was, 0 to 1, on its own scale. */
+  liveConfidence?: number;
+  /** How its words were put to the turn: by where in the audio they lie, or by when they arrived. */
+  placedBy?: 'audio' | 'arrival';
+  /** Whose words the call went by for the turn. */
+  source: 'openai' | 'live';
+  /** Both readings settled, and different in substance. */
+  disputed: boolean;
+}
 
 export interface IntakeOptions {
   defaultRegionPrefix?: string;
@@ -145,6 +199,8 @@ export interface IntakeOptions {
    * live transcriber a save can arrive before the judge has read the line.
    */
   callerSaid?: string;
+  /** The other transcript of that turn, where two were made and they differ. */
+  callerSaidOther?: string;
   emergencyNumber?: string;
   knownAreas?: readonly string[];
   /**
@@ -271,6 +327,10 @@ function issue(original: ConversationContext, plan: NextActionPlan, turn: number
     lastPut: { action: plan.action, turn },
     ...(put && put.turn < turn ? { answering: put } : {}),
   };
+  // A check of something not clearly heard is one of the call's few (`MAX_CLARIFICATIONS_PER_CALL`): counted once per caller turn.
+  if (plan.action === 'CLARIFY_FIELD' && before.clarifications?.turn !== turn) {
+    before.clarifications = { count: (before.clarifications?.count ?? 0) + 1, turn };
+  }
   // Every ask is counted, once per caller turn, so that none can go on for ever.
   const asked = { ...(before.asked ?? {}) };
   for (const key of askKeys(plan, before.values)) {
@@ -372,14 +432,13 @@ function ended(ctx: ConversationContext, effects: Effect[], extra: Record<string
 }
 
 /** Finishes the call through the state machine's own terminal transition. */
-function finishCall(original: ConversationContext, reason?: string): Step {
-  const named = withHeardName(original);
-  const ctx = named.context;
+function finishCall(ctx: ConversationContext, reason?: string): Step {
+  // A name heard and saved by nobody is used by `finish` itself, as on every other way a call ends.
   const decision = finish(ctx, { spoken: true, reason });
   const leadCreated = decision.effects.some((e) => e.type === 'CREATE_LEAD');
   const context = { ...decision.context, leadCreated: ctx.leadCreated || leadCreated, pendingConfirmation: null };
   const outcome = decision.effects.find((e) => e.type === 'END_CALL');
-  return ended(context, [...named.effects, ...decision.effects], {
+  return ended(context, decision.effects, {
     outcome: outcome?.type === 'END_CALL' ? outcome.outcome : null,
     leadCreated: context.leadCreated,
     callbackCreated: decision.effects.some((e) => e.type === 'CREATE_CALLBACK'),
@@ -409,7 +468,12 @@ export function applyIntake(
   // the per-turn state note. Transcripts, silence ticks and what the gateway
   // reports about playback are not sent to it.
   const delivered =
-    op.kind !== 'caller_speech' && op.kind !== 'silence' && op.kind !== 'judgment' && op.kind !== 'read_back_cut' && op.kind !== 'ask_unheard';
+    op.kind !== 'caller_speech' &&
+    op.kind !== 'silence' &&
+    op.kind !== 'judgment' &&
+    op.kind !== 'read_back_cut' &&
+    op.kind !== 'ask_unheard' &&
+    op.kind !== 'heard_two_ways';
   const state = describeIntake(step.context, plan, options.callerTurn);
   let context = delivered ? issue(step.context, plan, turn) : step.context;
   // Noted on the turn it is first delivered; the snapshot above, built before
@@ -561,7 +625,7 @@ const ONLY_AN_ANSWER = new RegExp(
   '^(?:' +
     [
       // A yes, a no, an acknowledgement, thanks.
-      "ok(?:ay)?|yes|yeah|yep|yup|yea|no|nope|nah|right|sure|alright|all right|fine|good|great|cool|perfect|correct|exactly|of course",
+      "ok(?:ay)?|yes|yeah|yep|yup|yea|ya|yah|yeh|no|nope|nah|right|sure|alright|all right|fine|good|great|cool|perfect|correct|exactly|of course",
       "got it|i see|thanks|thank you|please|sorry|uh-?huh|mm+-?hm+|m+hm+|no problem|no worries|sounds good|will do",
       // Everyone is all right: the answer to the safety question, which the lead's safety note already covers.
       "(?:we|they|you|i|he|she|everyone|everybody|all of us|all of them|both of us)(?:'re|'s|'m| are| is| am)?(?: all| both)? (?:safe|okay|ok|fine|alright|all right|good|unhurt|not hurt|not injured|out of the (?:car|vehicle|truck|road|way)|off the road)(?: now)?",
@@ -614,9 +678,53 @@ function refuse(accepted: SlotValues): Array<{ field: string; reason: string }> 
   return refused;
 }
 
+/** A note this short, saved from the answer to the name question, is that answer. A longer one may be a message for the driver as well. */
+const NAME_NOTE_MAX_WORDS = 6;
+
+/**
+ * A note saved from the caller's answer to the name question, with no name
+ * saved beside it: the model did not take what it heard for a name, and kept
+ * the words. On a real call (579edadd) "It's Trevor" was transcribed "It's
+ * travel.", and "It's travel." went to the towing team as the caller's note.
+ * Taken out of `accepted`, with the reason for the model.
+ */
+function nameNote(accepted: SlotValues, ctx: ConversationContext, turn: number): Array<{ field: string; reason: string }> {
+  const note = accepted.additionalNotes;
+  if (!note || accepted.customerName || note.trim().split(/\s+/).length > NAME_NOTE_MAX_WORDS) return [];
+  if (questionAnswered(ctx, turn)?.action !== 'ASK_CUSTOMER_NAME') return [];
+  delete accepted.additionalNotes;
+  return [
+    {
+      field: 'additionalNotes',
+      reason: "That was their answer to your question about their name, not a message for the driver: it was not kept as a note. Save it as customerName, as you heard it.",
+    },
+  ];
+}
+
 /** Keeps a judgment on the context. A judgment about other text is harmless: nothing reads it. */
-function withJudgments(ctx: ConversationContext, judgments: CallJudgments | undefined): ConversationContext {
-  if (!judgments || Object.values(judgments).every((judgment) => judgment === undefined)) return ctx;
+/**
+ * A yes to the read-back with a question after it is not a correction. On a
+ * real call (4dbce454) the caller answered "Did I get all that right?" with
+ * "Yeah, but how soon will he call me back?"; the judge read the "but" as a
+ * correction (0.79), the note said they had found something wrong, their
+ * next "Okay." was refused, and the details were read out a second time
+ * before a third yes was taken. The judge itself had the line as a question
+ * about the wait (0.98). Where the line opens with a yes and the judge is
+ * sure it asks how long or how much, nothing in the details is being put
+ * right: the question is answered, and the next yes stands.
+ */
+function withoutFalseCorrection(judgments: CallJudgments): CallJudgments {
+  const { confirmation, move } = judgments;
+  if (!confirmation || !move || confirmation.corrects < CORRECTION_FLOOR) return judgments;
+  const asksAboutTheJob = move.text === confirmation.text && move.move === 'question' && move.confidence >= MOVE_CONFIDENCE_FLOOR && (move.topic === 'eta' || move.topic === 'price');
+  const answer = readYesNo(confirmation.text);
+  if (!asksAboutTheJob || (answer !== 'yes' && answer !== 'yes_but')) return judgments;
+  return { ...judgments, confirmation: { ...confirmation, corrects: 0 } };
+}
+
+function withJudgments(ctx: ConversationContext, given: CallJudgments | undefined): ConversationContext {
+  if (!given || Object.values(given).every((judgment) => judgment === undefined)) return ctx;
+  const judgments = withoutFalseCorrection(given);
   const { reply, move: said, ...others } = judgments;
   // A line that wants no answer does not replace one still owed an answer
   // and not yet put to the model. On a real call "I.", said over the
@@ -953,7 +1061,7 @@ function run(
     case 'business_info':
       return businessInfo(ctx, op.topic, op.question, config);
     case 'complete':
-      return complete(ctx, op.callerConfirmed, turn, planOptions);
+      return complete(ctx, op.callerConfirmed, turn, planOptions, op.disputed === true);
     case 'callback':
       return callback(ctx, op.reason);
     case 'end':
@@ -962,9 +1070,9 @@ function run(
       return silence(ctx, config);
     case 'caller_speech':
       // Without the gateway's count, the line being applied opens the next turn.
-      return callerSpeech(ctx, op.text, config, turn, options.judgments, options.callerTurn ?? ctx.turnCount + 1);
+      return callerSpeech(ctx, op.text, config, turn, options.judgments, options.callerTurn ?? ctx.turnCount + 1, op.disputed === true, op.heard);
     case 'judgment':
-      return foldJudgment(ctx, op.text, stamped(op.judgments, turn), turn, planOptions);
+      return foldJudgment(ctx, op.text, stamped(op.judgments, turn), turn, planOptions, op.disputed);
     case 'read_back_cut': {
       const pending = ctx.pendingConfirmation;
       const current = pending?.kind === 'details' && pending.fieldVersion === (ctx.fieldVersion ?? 0);
@@ -973,6 +1081,20 @@ function run(
     }
     case 'ask_unheard':
       return { context: unask(ctx, op.action, turn), effects: [], output: {}, ended: false };
+    case 'heard_two_ways': {
+      // Only what was saved as heard: a value already in doubt stays so, and the number they rang from was never heard at all.
+      const fields = op.fields.filter((key) => ctx.values[key] !== undefined && (ctx.fieldSources?.[key] === 'stated' || ctx.fieldSources?.[key] === 'inferred'));
+      if (fields.length === 0) return { context: ctx, effects: [], output: {}, ended: false };
+      const fieldSources = { ...(ctx.fieldSources ?? {}) };
+      for (const key of fields) fieldSources[key] = 'unsure';
+      const source = `not clearly heard: two transcripts of the turn disagree ("${op.readings[0]}" / "${op.readings[1]}")`;
+      return {
+        context: { ...ctx, fieldSources },
+        effects: fields.map((key) => log(CallEventType.FIELD_EXTRACTED, { field: key, value: ctx.values[key], source })),
+        output: {},
+        ended: false,
+      };
+    }
   }
 }
 
@@ -991,6 +1113,23 @@ function unask(ctx: ConversationContext, action: string, turn: number): Conversa
   if (action === 'HANDLE_SAFETY') {
     const tries = ctx.asked?.HANDLE_SAFETY?.count ?? 0;
     return ctx.safety && ctx.safety.issuedAtTurn === turn && tries < SAFETY_ADVICE_TRIES ? { ...ctx, safety: { ...ctx.safety, issuedAtTurn: null } } : ctx;
+  }
+  // A check the caller never heard was not one of the call's few, nor the one check its detail gets: both
+  // counts are given back. Its asks are kept by detail and value (`askKeys`), not under the action's name.
+  if (action === 'CLARIFY_FIELD') {
+    const kept: NonNullable<ConversationContext['asked']> = {};
+    let any = false;
+    for (const [key, counted] of Object.entries(ctx.asked ?? {})) {
+      if (!key.startsWith('CLARIFY_FIELD:') || counted.turn !== turn) kept[key] = counted;
+      else {
+        any = true;
+        if (counted.count > 1) kept[key] = { count: counted.count - 1, turn };
+      }
+    }
+    const checks = ctx.clarifications;
+    const back = checks && checks.turn === turn && checks.count > 0;
+    if (!any && !back) return ctx;
+    return { ...ctx, asked: kept, ...(back ? { clarifications: { count: checks.count - 1, turn: turn - 1 } } : {}) };
   }
   const asked = ctx.asked?.[action];
   if (!asked || asked.turn !== turn) return ctx;
@@ -1020,12 +1159,30 @@ function foldJudgment(
   judgments: CallJudgments | undefined,
   turn: number,
   planOptions: NextActionOptions,
+  disputed?: 'words' | 'answer',
 ): Step {
   let next = withJudgments(ctx, judgments);
   next = { ...next, ...assessRisk(next, text) };
-  const service = serviceFromSpeech(next);
+  const service = notClearlyHeard(next, serviceFromSpeech(next), disputed !== undefined);
   const step: Step = { context: service.context, effects: service.effects, output: {}, ended: false };
+  // A yes found in one of two transcripts that disagree on it is nobody's to act on: the caller is asked.
+  if (disputed === 'answer') return step;
   return confirmedByJudge(step, turn, planOptions) ?? step;
+}
+
+/**
+ * A service the judge has just read from a line whose two transcripts
+ * disagree is kept as not clearly heard: checked with the caller once
+ * (`CLARIFY_FIELD`), and marked so on the lead if it is never confirmed.
+ * The judge read one of two readings of a sound it never had.
+ */
+function notClearlyHeard(
+  before: ConversationContext,
+  read: { context: ConversationContext; effects: Effect[] },
+  disputed: boolean,
+): { context: ConversationContext; effects: Effect[] } {
+  if (!disputed || before.values.serviceType || !read.context.values.serviceType) return read;
+  return { ...read, context: { ...read.context, fieldSources: { ...(read.context.fieldSources ?? {}), serviceType: 'unsure' } } };
 }
 
 /**
@@ -1063,8 +1220,48 @@ function confirmedByJudge(step: Step, turn: number, planOptions: NextActionOptio
   if (!current || !heardInFull || (plan !== 'CONFIRM_DETAILS' && plan !== 'AWAIT_CONFIRMATION')) return null;
   const again = confirmedAfterCorrection(ctx, judged.text);
   if (again) return { ...step, context: again.context, effects: [...step.effects, again.effect] };
-  const done = finishCall({ ...ctx, detailsConfirmed: true });
-  return { ...done, effects: [...step.effects, log(CallEventType.CONFIRMATION_JUDGED, evidence), ...done.effects] };
+  const heard = heardInTheReadBack(ctx, judged.text);
+  const done = finishCall({ ...heard.context, detailsConfirmed: true });
+  return { ...done, effects: [...step.effects, log(CallEventType.CONFIRMATION_JUDGED, evidence), ...heard.effects, ...done.effects] };
+}
+
+/** The saved details each line of the read-back says aloud (`readBack`, `buildSummary`). */
+const SAID_IN_THE_READ_BACK: ReadonlyArray<readonly [label: string, keys: readonly SlotKey[]]> = [
+  ['Service', ['serviceType']],
+  ['Location', ['location']],
+  ['Destination', ['destination']],
+  ['Vehicle', ['vehicleMake', 'vehicleModel', 'vehicleType']],
+  // Read digit by digit when they dictated it; "this number" for the one they rang from, which is never in doubt.
+  ['Callback number', ['customerPhone']],
+];
+
+/**
+ * A detail kept as not clearly heard, said back to the caller in the
+ * read-back, and answered with a plain yes: they have heard it and said it is
+ * right, so it is no longer in doubt, and the lead does not ask the towing
+ * team to confirm it. Only what the read-back said aloud: their name and
+ * whether the vehicle moves are not in it, and stay marked. Only on a yes
+ * that is nothing but a yes: one with a question after it ("Yep. And how long
+ * will it take?") confirms the request and is left at that, and where the
+ * words of the yes are not known nothing is cleared. The value is not
+ * touched; that it was once in doubt, and why, is on the trail where it was
+ * recorded, and this is recorded after it.
+ */
+function heardInTheReadBack(ctx: ConversationContext, said: string | undefined): { context: ConversationContext; effects: Effect[] } {
+  if (!said || said.includes('?') || readYesNo(said) !== 'yes') return { context: ctx, effects: [] };
+  const read = new Set(readBack(ctx).map((line) => line.label));
+  const keys = SAID_IN_THE_READ_BACK.filter(([label]) => read.has(label))
+    .flatMap(([, fields]) => fields)
+    .filter((key) => ctx.fieldSources?.[key] === 'unsure' && ctx.values[key] !== undefined);
+  if (keys.length === 0) return { context: ctx, effects: [] };
+  const fieldSources = { ...(ctx.fieldSources ?? {}) };
+  for (const key of keys) fieldSources[key] = 'stated';
+  return {
+    context: { ...ctx, fieldSources },
+    effects: keys.map((key) =>
+      log(CallEventType.FIELD_EXTRACTED, { field: key, value: ctx.values[key], source: `confirmed: read back to the caller, who said "${said}"; it had been kept as not clearly heard` }),
+    ),
+  };
 }
 
 /** The number the caller is ringing from is the one to call back on. */
@@ -1090,12 +1287,30 @@ function confirmCallerId(ctx: ConversationContext, source: string): { context: C
  */
 const PLACEHOLDER = /^(?:unsure|not sure|unknown|unclear|unspecified|not specified|not given|not provided|n\/?a|none|null|undefined|tbd|\?+|-+)$/i;
 
+/**
+ * A yes, a no or an "okay" is an answer to a yes-or-no question, and no
+ * place, name or vehicle. On a real call (ada4611e) the caller muttered
+ * something as they drew breath, it was transcribed "No.", and the model
+ * saved the location as "No": the location question was then taken as
+ * answered in part, its two follow-ups were used up while the caller gave
+ * the address, and the call went on to the vehicle with "No" for where they
+ * were.
+ */
+const A_YES_OR_A_NO = /^(?:yes|yeah|yep|yup|no|nope|nah|ok|okay|sure|right|alright|all right|mm-?hm+|uh-?huh)[.!,]*$/i;
+const NEVER_ONLY_AN_ANSWER: readonly SlotKey[] = ['location', 'customerName', 'vehicleMake', 'vehicleModel', 'vehicleType'];
+
 function dropPlaceholders(accepted: Partial<SlotValues>): Array<{ field: string; reason: string }> {
   const dropped: Array<{ field: string; reason: string }> = [];
   for (const [key, value] of Object.entries(accepted)) {
-    if (typeof value !== 'string' || !PLACEHOLDER.test(value.trim())) continue;
-    delete (accepted as Record<string, unknown>)[key];
-    dropped.push({ field: key, reason: `"${value}" is not something the caller said. Leave a field out when you did not hear it, and ask the caller again.` });
+    if (typeof value !== 'string') continue;
+    const said = value.trim();
+    if (PLACEHOLDER.test(said)) {
+      delete (accepted as Record<string, unknown>)[key];
+      dropped.push({ field: key, reason: `"${value}" is not something the caller said. Leave a field out when you did not hear it, and ask the caller again.` });
+    } else if (NEVER_ONLY_AN_ANSWER.includes(key as SlotKey) && A_YES_OR_A_NO.test(said)) {
+      delete (accepted as Record<string, unknown>)[key];
+      dropped.push({ field: key, reason: `"${value}" is a yes or a no, not an answer to this question. Save nothing for it, and ask the question again.` });
+    }
   }
   return dropped;
 }
@@ -1112,13 +1327,16 @@ function update(
   // for it again, and there is nothing here to ask for. The trail says why.
   const answerAsNote = accepted.additionalNotes && onlyAnAnswer(accepted.additionalNotes) ? accepted.additionalNotes : undefined;
   if (answerAsNote) delete accepted.additionalNotes;
+  const nameAsNote = nameNote(accepted, ctx, turn);
+  // A name saved as it was spelled ("T-R-E-V-O-R") is the name it spells.
+  if (accepted.customerName) accepted.customerName = spelledName(accepted.customerName) ?? accepted.customerName;
   const vehicleYear = yearOfVehicle(accepted, ctx, op.vehicleYear);
   if (accepted.location) accepted.location = previewLocation(ctx, op, options.defaultRegionPrefix);
   // Before the help is looked at: a remark saved as the condition would stand behind a guessed kind of help.
   const remarks = remarkAsCondition(accepted);
   const guessed = [...remarks, ...unfoundedService(accepted, ctx, op, turn, options.callerSaid)];
   const service = problemAsService(accepted, ctx, options.judgments?.service);
-  const refused = [...placeholders, ...vehicleYear.refused, ...refuse(accepted), ...guessed, ...service.refused];
+  const refused = [...placeholders, ...nameAsNote, ...vehicleYear.refused, ...refuse(accepted), ...guessed, ...service.refused];
   const movable = movableFromCondition(accepted, ctx);
   const towed = !movable && !op.unsure?.includes('vehicleMovable') && towFromMovability(accepted, ctx, turn);
   const inferred: SlotKey[] = [
@@ -1176,6 +1394,13 @@ function update(
       const confirmed = confirmCallerId({ ...next, fieldSources: sources }, 'caller_id_confirmed');
       next = confirmed.context;
       effects.push(...confirmed.effects);
+    } else if (next.phoneNeedsCollection && next.values.customerPhone && questionAnswered(next, turn)?.action === 'ASK_CALLBACK_NUMBER') {
+      // Asked which number to call back on, they said the one they are calling from: that is an answer, and it is
+      // this number. On a real call (073065aa) "it's this one", said three times, was refused each time as a number
+      // "not asked about yet", and the question went round until it ran out of tries.
+      const confirmed = confirmCallerId({ ...next, fieldSources: sources }, 'caller_id_confirmed: asked for a number, the caller said the one they are calling from');
+      next = confirmed.context;
+      effects.push(...confirmed.effects);
     } else {
       const reason =
         pending?.kind === 'callback_number'
@@ -1185,8 +1410,27 @@ function update(
       rejectedOut.push({ field: 'callerIdConfirmed', reason });
     }
   } else if (op.callerIdConfirmed === false && !merged.changed.includes('customerPhone')) {
-    next = { ...next, phoneConfirmed: false, phoneNeedsCollection: true, pendingConfirmation: null };
+    // "Not this number" is an answer to the question about the number, and to nothing else. On a real call
+    // (073065aa) the model sent it with a save of the make and model, three questions before the number had been
+    // mentioned: the caller was then asked for "the best number to call you back on" as if they had refused this
+    // one. Sent before the question has been put and answered, it is left out, as a yes to it is.
+    const pending = next.pendingConfirmation;
+    if (pending?.kind === 'callback_number' && turn > pending.callerTurn) {
+      next = { ...next, phoneConfirmed: false, phoneNeedsCollection: true, pendingConfirmation: null };
+    } else {
+      effects.push(log(CallEventType.CONFIRMATION_REJECTED, { kind: 'callback_number', reason: 'A no to the number, sent before the caller had been asked about it: left out.' }));
+    }
   }
+
+  // What the caller's own words on this turn settle, whatever the model sent with them (`callerIdFromWords`,
+  // `locationDetailDeclined`): read here as well as from the line itself, which is often written after the reply.
+  const said = [options.callerSaid, options.callerSaidOther].filter((reading): reading is string => Boolean(reading?.trim()));
+  if (said.length > 0 && op.callerIdConfirmed !== false && !merged.changed.includes('customerPhone')) {
+    const number = callerIdFromWords(next, said, turn);
+    next = number.context;
+    effects.push(...number.effects);
+  }
+  if (said.length > 0 && !merged.changed.includes('location')) next = locationDetailDeclined(next, said, turn);
 
   next = { ...next, ...assessRisk(next) };
 
@@ -1255,6 +1499,110 @@ function yearFromSpeech(ctx: ConversationContext, text: string, saidOn: number):
   return withVehicleYear(ctx, numbers[0]!, true, `the caller's answer to the year question: "${text}"`);
 }
 
+/** "This one", "this number", "the one I'm calling from", "same number": the number they are ringing from, said as people say it. */
+const THIS_NUMBER =
+  /\b(?:this (?:one|number|phone)|the (?:one|number) (?:i'?m|i am|we'?re) calling (?:from|on)|(?:the )?same (?:one|number)|it'?s this\b|this is (?:it|fine|good|the (?:one|(?:right|best|correct|same) (?:one|number))))/i;
+/** A yes to "is this the best number?" that the yes-and-no reader does not take for one: "Obviously.", "Of course.", "That's right." */
+const NUMBER_YES = /\b(?:obviously|of course|definitely|absolutely|for sure|that'?s (?:right|correct|fine|the one)|(?:right|correct|best|good) (?:one|number))\b/i;
+/** Anything in a line that makes it not a plain yes to this number: a no, another number. */
+const NOT_THIS_NUMBER = /\b(?:not|different|another|other)\b/i;
+
+/**
+ * Asked which number to call back on, they said "this one". The model is
+ * meant to save that, and has no number to save: on a real call (073065aa)
+ * "Is this one?", "Yeah, it's this one, as I said." and "I said it's this
+ * one." all went by, the last with a save of "the number they're calling
+ * from", refused as no phone number. The number they are ringing from is
+ * known, and saying so settles it. Only as an answer to that question, and
+ * not from a line two transcripts read differently.
+ */
+function callerIdFromSpeech(ctx: ConversationContext, text: string, saidOn: number): { context: ConversationContext; effects: Effect[] } {
+  return callerIdFromWords(ctx, [text], saidOn);
+}
+
+/**
+ * The same, from every reading there is of the turn, and for the yes-or-no
+ * form of the question too ("Is this the best number to reach you on?").
+ *
+ * Whether the number is settled was left to the model: it is told to send
+ * `callerIdConfirmed` when they say yes. On a real call (7a0baa79) it did
+ * not, four turns running. They said "Yeah." (one transcriber wrote "here"):
+ * the model saved nothing, twice, and asked again. They said "Obviously.":
+ * read as a question, answered, asked again. "Why do you ask me that?":
+ * asked again. "But I did say that this is the right number to call me
+ * back": given up on as "asked 3 times without a clear answer". A yes to
+ * that question is the caller's to give and this side's to read. Read from
+ * either transcript, where neither has a no or another number in it: the
+ * number is read back to them before the request is sent, so a yes misheard
+ * is one they can still correct.
+ */
+function callerIdFromWords(ctx: ConversationContext, readings: readonly string[], saidOn: number): { context: ConversationContext; effects: Effect[] } {
+  const nothing = { context: ctx, effects: [] as Effect[] };
+  if (ctx.phoneConfirmed || !ctx.values.customerPhone || readings.length === 0) return nothing;
+  const asked = questionAnswered(ctx, saidOn)?.action;
+  const pending = ctx.pendingConfirmation;
+  const confirming = asked === 'CONFIRM_CALLBACK_NUMBER' || (pending?.kind === 'callback_number' && saidOn > pending.callerTurn);
+  if (!confirming && asked !== 'ASK_CALLBACK_NUMBER') return nothing;
+  if (readings.some((said) => readYesNo(said) === 'no' || NOT_THIS_NUMBER.test(said) || said.replace(/\D/g, '').length >= 4)) return nothing;
+  const yes = readings.find((said) => THIS_NUMBER.test(said) || (confirming && (readYesNo(said) === 'yes' || NUMBER_YES.test(said))));
+  if (yes === undefined) return nothing;
+  return confirmCallerId(ctx, `caller_id_confirmed: asked about the number, the caller said "${yes}"`);
+}
+
+/** "No.", "No, that's it.", "That's all I know.", "There's no number.": nothing more of where they are is coming. */
+const NO_MORE_OF_IT =
+  /^(?:no|nope|nah)\b[\s,.!]*(?:that'?s (?:it|all)\b.*|nothing(?: else)?|not really|i don'?t(?: know)?)?[\s.!]*$|\bthat'?s (?:it|all)\b|\b(?:no|don'?t (?:see|have|know)|can'?t see) (?:a |an |any |the )?(?:house |street |cross )?(?:number|street|sign|address)/i;
+
+/**
+ * Asked for more of where they are (a house number, a cross street), they
+ * said they have none: "No. That's it.", "I don't know." That is an answer,
+ * and the question is not put again. On a real call (7a0baa79) "No. That's
+ * it." (one transcriber wrote "No dashes.") was followed by "What's the
+ * nearest cross street on 173rd Street?", and the caller swore: a request
+ * for more was counted as unanswered until it had been made twice, whatever
+ * they said to the first. Read from either transcript; not from a turn that
+ * has a figure in it, which may be the house number.
+ */
+function locationDetailDeclined(ctx: ConversationContext, readings: readonly string[], saidOn: number): ConversationContext {
+  if (questionAnswered(ctx, saidOn)?.action !== 'ASK_LOCATION_DETAIL') return ctx;
+  if ((ctx.locationDetailAttempts ?? 0) >= MAX_LOCATION_DETAIL_ATTEMPTS) return ctx;
+  if (readings.some((said) => /\d/.test(said))) return ctx;
+  if (!readings.some((said) => saysDoesNotKnow(said) || NO_MORE_OF_IT.test(said.trim()))) return ctx;
+  return { ...ctx, locationDetailAttempts: MAX_LOCATION_DETAIL_ATTEMPTS, locationDetailLastTurn: undefined };
+}
+
+/** A kind of vehicle, named in so many words. */
+const VEHICLE_KIND = /\b(suv|sedan|coupe|hatchback|minivan|van|pickup truck|pickup|truck|motorcycle|motorbike|rv|motorhome|crossover|convertible|station wagon|car)\b/i;
+/** Words just in front of it that make it not theirs: "it's not a truck", "I don't have a car". */
+const NOT_THAT_KIND = /\b(?:not|isn'?t|ain'?t|no|without|don'?t have|do not have)\s+(?:an?\s+|the\s+|my\s+)?$/i;
+/** As it is saved, where that is not as it is said. */
+const KIND_AS_SAVED: Readonly<Record<string, string>> = { suv: 'SUV', rv: 'RV' };
+
+/**
+ * The kind of vehicle, from the caller's own answer to the vehicle question,
+ * when nothing of the vehicle is saved: "It's an SUV.", "A pickup truck.".
+ * The model saves it, when it is asked for a reply that quotes those words.
+ * On a real call (c2f3acef) the caller said "An SUV." and the reply made of
+ * it was not the one that quoted it; twice before, "It's an SUV. I don't know
+ * the make and model." had been written by one transcriber as "I can
+ * actually bearded on the make and model.". The vehicle was never saved, and
+ * the towing team was sent a callback "to ask what you're driving". Only on
+ * the turn after the vehicle was asked about, so "my car" in answer to
+ * anything else says nothing of what kind it is; and not from a line two
+ * transcripts read differently (`callerSpeech`).
+ */
+function vehicleKindFromSpeech(ctx: ConversationContext, text: string, saidOn: number): { context: ConversationContext; effects: Effect[] } {
+  const nothing = { context: ctx, effects: [] as Effect[] };
+  if (ctx.values.vehicleType || ctx.values.vehicleMake || ctx.values.vehicleModel) return nothing;
+  const heard = questionAnswered(ctx, saidOn);
+  if (heard?.action !== 'ASK_VEHICLE' && heard?.action !== 'ASK_VEHICLE_DETAIL') return nothing;
+  const named = VEHICLE_KIND.exec(text);
+  if (!named || NOT_THAT_KIND.test(text.slice(0, named.index))) return nothing;
+  const said = named[1]!.toLowerCase();
+  const merged = mergeSlots(ctx, { vehicleType: KIND_AS_SAVED[said] ?? said }, []);
+  return { context: merged.context, effects: withSources(merged.effects, { vehicleType: `the caller's answer to the vehicle question: "${text}"` }) };
+}
+
 /**
  * The name, from the caller's own answer to "who am I speaking with?", when
  * nobody has saved it. The model saves it, usually before the line's words
@@ -1273,21 +1621,81 @@ function yearFromSpeech(ctx: ConversationContext, text: string, saidOn: number):
  */
 function nameFromSpeech(ctx: ConversationContext, text: string, saidOn: number): ConversationContext {
   if (ctx.values.customerName) return ctx;
-  const put = ctx.lastPut;
-  const heard = put && put.turn < saidOn ? put : put?.turn === saidOn ? ctx.answering : undefined;
-  if (heard?.action !== 'ASK_CUSTOMER_NAME' || heard.turn !== saidOn - 1) return ctx;
+  if (questionAnswered(ctx, saidOn)?.action !== 'ASK_CUSTOMER_NAME') return ctx;
   const name = nameIn(text);
   return name ? { ...ctx, heardName: { name, said: text } } : ctx;
 }
 
-/** At the end of a call with no name saved: the one the caller was heard to give, if any. */
-function withHeardName(ctx: ConversationContext): { context: ConversationContext; effects: Effect[] } {
-  if (ctx.values.customerName || !ctx.heardName) return { context: ctx, effects: [] };
-  const { name, said } = ctx.heardName;
-  return {
-    context: { ...ctx, values: { ...ctx.values, customerName: name }, fieldSources: { ...(ctx.fieldSources ?? {}), customerName: 'stated' } },
-    effects: [log(CallEventType.FIELD_EXTRACTED, { field: 'customerName', value: name, source: `the caller's answer to the name question, saved by nobody before the call ended: "${said}"` })],
+/**
+ * The question a caller's line on turn `saidOn` answers: the one put to them
+ * on the turn before. The plan for a turn is put as the turn begins, so this
+ * turn's may already be the next one; the one before it is then kept as
+ * `answering`. Undefined when nothing was put on the turn before.
+ */
+function questionAnswered(ctx: ConversationContext, saidOn: number): { action: string; turn: number } | undefined {
+  const put = ctx.lastPut;
+  const heard = put && put.turn < saidOn ? put : put?.turn === saidOn ? ctx.answering : undefined;
+  return heard?.turn === saidOn - 1 ? heard : undefined;
+}
+
+/** Times one question may go uncounted because the caller asked to hear it again: a line too bad to hear on does not go round for ever. */
+export const NOT_CAUGHT_LIMIT = 2;
+
+/**
+ * "What?", "Sorry?": the caller did not catch the question put to them on
+ * the turn before (`asksToHearAgain`), so it does not count as a try. The
+ * reply puts it again, plainly, and a question is given up on only after
+ * the tries the caller heard. On a real call (ca8243f5) two "What?"s were
+ * counted as tries at finding out what help the caller needed; it was given
+ * up on before they said "My car is stuck", and the call became a callback
+ * without it.
+ *
+ * The line usually comes after this turn's state was read, which has
+ * already counted the question once more for this turn: that count stands,
+ * and the one before it goes. For safety advice it is due again (`unask`).
+ */
+function notCaught(ctx: ConversationContext, text: string, saidOn: number): ConversationContext {
+  if (!asksToHearAgain(text)) return ctx;
+  const heard = questionAnswered(ctx, saidOn);
+  if (!heard) return ctx;
+  const { action } = heard;
+  const taken = ctx.notCaught?.[action] ?? 0;
+  if (taken >= NOT_CAUGHT_LIMIT) return ctx;
+  const notCaughtNow = { ...(ctx.notCaught ?? {}), [action]: taken + 1 };
+  if (action === 'HANDLE_SAFETY') {
+    const due = unask(ctx, action, heard.turn);
+    return due === ctx ? ctx : { ...due, notCaught: notCaughtNow };
+  }
+  const asked = ctx.asked?.[action];
+  // Tries counted before this turn: put again on it already, this turn's own count stays.
+  const before = asked ? (asked.turn === saidOn ? asked.count - 1 : asked.count) : 0;
+  if (!asked || before < 1) return ctx;
+  const { [action]: _counted, ...rest } = ctx.asked!;
+  const next: ConversationContext = {
+    ...ctx,
+    asked: asked.count > 1 ? { ...rest, [action]: { count: asked.count - 1, turn: asked.turn } } : rest,
+    notCaught: notCaughtNow,
   };
+  // A vague location is accepted after two requests for more: one not caught is not one of them.
+  const attempts = ctx.locationDetailAttempts ?? 0;
+  if (action === 'ASK_LOCATION_DETAIL' && attempts > (asked.turn === saidOn ? 1 : 0)) return { ...next, locationDetailAttempts: attempts - 1 };
+  return next;
+}
+
+/**
+ * "I'm not sure.", "No, I don't know." in answer to what they are driving:
+ * an answer, counted (`ConversationContext.vehicleNotKnown`). On a real call
+ * (4dbce454) the caller said it twice, then "It's a SUV", and was asked for
+ * the make and model a fourth time: a caller's "I don't know" was no
+ * different from saying nothing, so each question ran out its tries. After
+ * one, only the kind of vehicle is asked for and the make and model never
+ * again; after two, the vehicle is left for the towing team (next-action.ts).
+ */
+function vehicleNotKnown(ctx: ConversationContext, text: string, saidOn: number): ConversationContext {
+  if (!saysDoesNotKnow(text)) return ctx;
+  const heard = questionAnswered(ctx, saidOn);
+  if (heard?.action !== 'ASK_VEHICLE' && heard?.action !== 'ASK_VEHICLE_DETAIL') return ctx;
+  return { ...ctx, vehicleNotKnown: (ctx.vehicleNotKnown ?? 0) + 1 };
 }
 
 /**
@@ -1339,11 +1747,20 @@ function businessInfo(ctx: ConversationContext, topic: FaqTopic | null, question
   };
 }
 
-function complete(ctx: ConversationContext, callerConfirmed: boolean, turn: number, planOptions: NextActionOptions): Step {
+function complete(ctx: ConversationContext, callerConfirmed: boolean, turn: number, planOptions: NextActionOptions, disputed = false): Step {
   const plan = determineNextAction(ctx, planOptions);
   if (plan.action !== 'CONFIRM_DETAILS' && plan.action !== 'AWAIT_CONFIRMATION') {
     const reason = plan.action === 'HANDLE_SAFETY' ? 'Give the safety advice first: it is the required action.' : 'Not everything needed is saved yet.';
     return { context: ctx, effects: [], output: { success: false, reason }, ended: false };
+  }
+  if (callerConfirmed && disputed) {
+    const reason = 'Two transcripts of what the caller just said disagree on whether it was a yes. Ask once more, in a few words: "Sorry, was that a yes?"';
+    return {
+      context: ctx,
+      effects: [log(CallEventType.CONFIRMATION_REJECTED, { kind: 'details', reason })],
+      output: { success: false, needsConfirmation: true, reason },
+      ended: false,
+    };
   }
 
   const pending = ctx.pendingConfirmation;
@@ -1352,7 +1769,10 @@ function complete(ctx: ConversationContext, callerConfirmed: boolean, turn: numb
   if (callerConfirmed && current && turn > pending!.callerTurn && (!judged || isConfirmation(judged))) {
     const again = confirmedAfterCorrection(ctx);
     if (again) return { context: again.context, effects: [again.effect], output: { success: false, needsConfirmation: true, reason: again.reason }, ended: false };
-    return finishCall({ ...ctx, detailsConfirmed: true });
+    // The words of their yes, where the judge has read the line: the model's word that they said yes is not their words.
+    const heard = heardInTheReadBack(ctx, judged?.text);
+    const done = finishCall({ ...heard.context, detailsConfirmed: true });
+    return { ...done, effects: [...heard.effects, ...done.effects] };
   }
 
   if (callerConfirmed) {
@@ -1406,15 +1826,35 @@ function silence(ctx: ConversationContext, config: FlowConfig): Step {
   };
 }
 
-function callerSpeech(ctx: ConversationContext, text: string, config: FlowConfig, turn: number, judgments?: CallJudgments, saidOn: number = turn): Step {
+function callerSpeech(
+  ctx: ConversationContext,
+  text: string,
+  config: FlowConfig,
+  turn: number,
+  judgments?: CallJudgments,
+  saidOn: number = turn,
+  disputed = false,
+  heard?: TurnHeard,
+): Step {
   let next: ConversationContext = withJudgments({ ...ctx, silenceStreak: 0, turnCount: ctx.turnCount + 1 }, stamped(judgments, turn));
   next = withAsked(next, askedAbout(text));
   next = { ...next, ...assessRisk(next, text) };
-  const service = serviceFromSpeech(next);
-  const movable = movableFromSpeech(service.context, text);
-  const year = yearFromSpeech(movable.context, text, saidOn);
-  next = nameFromSpeech(year.context, text, saidOn);
-  const effects = [log(CallEventType.CUSTOMER_SPEECH, { transcript: text }), ...service.effects, ...movable.effects, ...year.effects];
+  const service = notClearlyHeard(next, serviceFromSpeech(next), disputed);
+  // Details read from the words of the line alone are not read from a line
+  // another transcript has differently: the model, which heard the caller,
+  // saves them, and what it saves on such a turn is checked with them.
+  const nothing = { context: service.context, effects: [] as Effect[] };
+  const movable = disputed ? nothing : movableFromSpeech(service.context, text);
+  const year = disputed ? nothing : yearFromSpeech(movable.context, text, saidOn);
+  const kind = disputed ? { context: year.context, effects: [] as Effect[] } : vehicleKindFromSpeech(year.context, text, saidOn);
+  // Every reading of the turn: a yes to the number, and a no to more of the location, are read from either.
+  const readings = [text, heard?.openai, heard?.live].filter((reading): reading is string => Boolean(reading?.trim()));
+  const number = callerIdFromWords(kind.context, readings, saidOn);
+  next = disputed ? number.context : nameFromSpeech(number.context, text, saidOn);
+  next = locationDetailDeclined(next, readings, saidOn);
+  next = notCaught(next, text, saidOn);
+  next = disputed ? next : vehicleNotKnown(next, text, saidOn);
+  const effects = [log(CallEventType.CUSTOMER_SPEECH, { transcript: text, ...(heard ? { heard } : {}) }), ...service.effects, ...movable.effects, ...year.effects, ...kind.effects, ...number.effects];
 
   if (next.turnCount >= config.maxTurns) {
     const result = finishCall(next, 'Call ran long without completing intake.');

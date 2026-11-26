@@ -15,10 +15,12 @@ import {
   MORE_SCENARIOS,
   NOISE_AND_A_DROPPED_YES,
   NO_ANSWER,
+  SPELLS_THEIR_NAME,
   TALKS_OVER_GREETING,
   UH_HUH_OVER_REPLIES,
   WANTS_A_CALLBACK,
 } from './more-scenarios';
+import { SPELL_YOUR_NAME } from '../../../realtime/realtime-instructions';
 import { Seeded, mulberry32 } from './seeded';
 import {
   CORRECTION_OVER_READ_BACK,
@@ -212,15 +214,19 @@ describe('a simulated call', () => {
   describe.each(SCENARIOS.map((scenario) => [scenario.name, scenario] as const))('%s', (_name, scenario: Scenario) => {
     const seeds = [1, 2, 3, 4, 5, 6];
 
-    it('reaches teardown with an obedient model', async () => {
+    // Six whole calls each, and three for the last: about two and a half seconds alone, and past the default five
+    // when every other file is running beside it. Given what they take, with room; no other test's limit is changed.
+    const WHOLE_CALLS_MS = 30_000;
+
+    it('reaches teardown with an obedient model', { timeout: WHOLE_CALLS_MS }, async () => {
       for (const seed of seeds) expectCompleted(await runSimulatedCall(scenario, { seed, limitMs: LIMIT_MS }));
     });
 
-    it('reaches teardown with a model that misbehaves', async () => {
+    it('reaches teardown with a model that misbehaves', { timeout: WHOLE_CALLS_MS }, async () => {
       for (const seed of seeds) expectCompleted(await runSimulatedCall(scenario, { seed, misbehaviour: UNRULY, limitMs: LIMIT_MS }));
     });
 
-    it('reaches teardown with every delay as wide as it can be, and without fillers', async () => {
+    it('reaches teardown with every delay as wide as it can be, and without fillers', { timeout: WHOLE_CALLS_MS }, async () => {
       for (const seed of seeds.slice(0, 3)) {
         expectCompleted(await runSimulatedCall(scenario, { seed, misbehaviour: UNRULY, timings: WIDE_TIMINGS, fillers: false, limitMs: LIMIT_MS }));
       }
@@ -487,6 +493,62 @@ describe('what a simulated call can be asked for', () => {
     const first = call.journal!.entries.find((entry) => entry.dir === 'out' && entry.source === 'model' && entry.name === 'requestResponse' && (entry.data as { request?: { reason?: string } }).request?.reason === 'speak-first');
     expect(String((first!.data as { request: { instructions?: string } }).request.instructions)).toContain('ask exactly: "And who am I speaking with?"');
     expect(call.lead).not.toBeNull();
+  });
+
+  it('asks a caller whose name did not come through to spell it, says none of it back, and keeps the spelled name (579edadd)', async () => {
+    for (const speakFirst of [true, false]) {
+      const call = await runSimulatedCall(SPELLS_THEIR_NAME, { seed: 1, speakFirst, spellNames: true, limitMs: LIMIT_MS });
+      expectCompleted(call);
+      const said = call.spoken.map((reply) => reply.text);
+      expect(said).toContain(SPELL_YOUR_NAME);
+      expect(said.join(' ')).not.toMatch(/travel/i);
+      expect(call.lead).not.toBeNull();
+      expect(call.finalContext.values.customerName).toBe('Trevor');
+      expect(call.finalContext.values.additionalNotes).toBeUndefined();
+      if (speakFirst) expect(said).toContainEqual(expect.stringContaining('Thanks, Trevor.'));
+    }
+  });
+
+  it('with no spelling asked for, saves the name the model heard, and says none of what the transcriber wrote back', async () => {
+    // The model hears the audio: "It's Trevor", written "It's travel.".
+    const HEARD_RIGHT: Scenario = {
+      name: 'name-heard-right',
+      steps: [
+        ...SPELLS_THEIR_NAME.steps.slice(0, 3),
+        say("It's Trevor.", { transcript: "It's travel.", liveTranscript: "It's travel.", calls: save({ customerName: 'Trevor' }) }),
+        ...SPELLS_THEIR_NAME.steps.slice(5),
+      ],
+    };
+    for (const speakFirst of [true, false]) {
+      const call = await runSimulatedCall(HEARD_RIGHT, { seed: 1, speakFirst, limitMs: LIMIT_MS });
+      expectCompleted(call);
+      const said = call.spoken.map((reply) => reply.text);
+      expect(said).not.toContain(SPELL_YOUR_NAME);
+      expect(said.join(' ')).not.toMatch(/travel/i);
+      expect(call.finalContext.values.customerName).toBe('Trevor');
+      expect(call.lead).not.toBeNull();
+    }
+  });
+
+  it('gives a caller who pauses in an answer time to go on, and answers the whole of it once (40098d72)', async () => {
+    // "I am in 70", a pause longer than the turn detector's silence (450 to 570 ms here; about 1 s on a real
+    // call, where the pause was 1.3 s), then the rest.
+    const PAUSES: Scenario = {
+      name: 'pauses-in-the-address',
+      steps: [
+        say("Hi, I need a tow. My car won't start.", { calls: save({ serviceType: 'tow', vehicleCondition: "won't start" }) }),
+        say('I am in 70', { transcript: 'I am in 70' }),
+        say('Second Street on Broadway Avenue.', { when: { at: 'after-pause', pauseMs: { min: 900, max: 900 } }, calls: save({ location: '70 Second Street on Broadway Avenue' }) }),
+        { kind: 'hangup' },
+      ],
+    };
+    const patient = await runSimulatedCall(PAUSES, { seed: 1, patienceMs: 600, limitMs: LIMIT_MS });
+    expectCompleted(patient);
+    const asked = (call: SimulatedCall) => requested(call).filter((reason) => reason === 'caller-turn').length;
+    const hasty = await runSimulatedCall(PAUSES, { seed: 1, limitMs: LIMIT_MS });
+    expectCompleted(hasty);
+    // Without the wait, the pause gets a reply of its own.
+    expect(asked(patient)).toBeLessThan(asked(hasty));
   });
 
   it('asks a caller who gives only a kind of vehicle for its make and model, and not the question named to follow a make and model', async () => {
@@ -780,7 +842,7 @@ describe('ScriptedModel', () => {
       scripted.hear(true);
       vi.advanceTimersByTime(20);
     }
-    scripted.lineEnded({ kind: 'say', text: "It's a Honda Civic.", calls: [{ tool: 'update_call_information', args: { vehicleMake: 'Honda', vehicleModel: 'Civic' } }] });
+    scripted.partEnded({ step: 0, part: 0, last: true, text: "It's a Honda Civic.", calls: [{ tool: 'update_call_information', args: { vehicleMake: 'Honda', vehicleModel: 'Civic' } }], beganAt: 0, endedAt: 800 });
     for (let i = 0; i < 60; i += 1) {
       scripted.hear(false);
       vi.advanceTimersByTime(20);

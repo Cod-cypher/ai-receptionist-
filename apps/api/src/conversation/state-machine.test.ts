@@ -606,6 +606,28 @@ describe('silence and hang-ups', () => {
     });
   });
 
+  it('makes a lead with the name the caller was heard to give when they hang up (be577e89)', () => {
+    // Everything but the name saved; the name heard, and saved by nobody.
+    const values = {
+      serviceType: 'tow',
+      location: '91st and Michael Avenue',
+      vehicleType: 'Civic',
+      vehicleCondition: 'not moving',
+      vehicleMovable: false,
+      customerPhone: '+18174098408',
+    };
+    const ctx: ConversationContext = { ...freshContext(), values, heardName: { name: 'Trevor', said: 'Trevor.' } };
+
+    const turn = reduce(ctx, { kind: 'HANGUP' }, CONFIG);
+
+    expect(turn.context.values.customerName).toBe('Trevor');
+    expect(hasEffect(turn.effects, 'CREATE_LEAD')).toBe(true);
+    expect(hasEffect(turn.effects, 'CREATE_CALLBACK')).toBe(false);
+    // A name saved is never replaced by one heard.
+    const saved = reduce({ ...ctx, values: { ...values, customerName: 'Sarah' } }, { kind: 'HANGUP' }, CONFIG);
+    expect(saved.context.values.customerName).toBe('Sarah');
+  });
+
   it('records nothing when a caller hangs up having said nothing at all', () => {
     const turn = reduce(freshContext(), { kind: 'HANGUP' }, CONFIG);
 
