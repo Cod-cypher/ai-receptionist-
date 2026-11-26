@@ -74,7 +74,7 @@ describe('IGNORED_CALLER', () => {
   it.each([
     ['cut-off-mid-sentence', { 2: 'Sorry, try to what?' }],
     ['cut-off-mid-sentence', { 2: "Sorry, I didn't catch the end of that. Go on?" }],
-    ['complaint-asked-something-else', { 2: "I'm not sure about cards, the team can tell you. Where are you right now?", 3: "Sorry about that, I'm listening. What did you want to know?" }],
+    ['complaint-asked-something-else', { 2: "I'm not sure about cards, the team can tell you. Where are you right now?", 3: "You're right, I'm listening. What did you want to know?" }],
     ['meta-what-do-you-have', { 2: "So far just that you need a tow, and the number you're calling from. Where are you right now?" }],
     ['capable-of-helping', { 1: "Yes, I can. What's going on with the car?" }],
     ['small-talk-then-detail', { 1: "Good, thanks! What's going on with the car?" }],
@@ -88,6 +88,18 @@ describe('IGNORED_CALLER', () => {
   ])('passes %s answered the way a person would', (name, replies) => {
     const failures = scoreRun(named(name), playScenario(named(name), replies));
     expect(only(failures, 'IGNORED_CALLER')).toEqual([]);
+  });
+
+  it('wants a complaint about the call owned, and fails an apology for it', () => {
+    const scenario = named('complaint-asked-something-else');
+    const cards = "I'm not sure about cards, the team can tell you. Where are you right now?";
+    for (const owned of ["You're right. Go ahead, I'm listening.", 'Fair enough. What did you ask?', 'I hear you. Go ahead.']) {
+      expect(scoreRun(scenario, playScenario(scenario, { 2: cards, 3: owned })).filter((f) => /turn 3/.test(f.detail)), owned).toEqual([]);
+    }
+    // An apology and nothing else is no reply to it; an apology beside the right words is still one too many.
+    expect(only(scoreRun(scenario, playScenario(scenario, { 2: cards, 3: 'Sorry about that. Where are you right now?' })), 'IGNORED_CALLER')).not.toHaveLength(0);
+    const both = scoreRun(scenario, playScenario(scenario, { 2: cards, 3: "Sorry, you're right. Go ahead, I'm listening." }));
+    expect(only(both, 'CONVERSATION_FAILURE').map((f) => f.detail)).toEqual([expect.stringContaining('should not have said this')]);
   });
 
   const asked = { caller: 'What kind of information have I already given you?', replies: [] as string[] };

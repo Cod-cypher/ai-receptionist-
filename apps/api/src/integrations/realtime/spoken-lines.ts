@@ -32,7 +32,7 @@ export const SILENCE_CHECK_LINE = 'Still there?';
  * line, always the same: nothing in it is taken from what they may have
  * said, because nothing is known of it.
  */
-export const NOT_CAUGHT_LINE = "Sorry, I didn't catch that. Could you repeat that?";
+export const NOT_CAUGHT_LINE = "I didn't catch that. Could you say it again?";
 /**
  * The lines said word for word from a recording where one is ready (the
  * recorded-lines cache), and by the model, told to say exactly this, where

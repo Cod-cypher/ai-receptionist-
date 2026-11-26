@@ -756,9 +756,11 @@ describe('everything heard of one caller turn', () => {
       expect(hearing.disputed).toBe(false);
       expect(answerInDispute(hearing)).toBe(false);
     }
-    // A yes against a no is still a dispute, and so is a yes against something that is neither.
+    // A yes against a no is still a dispute. A yes against something that is neither is a yes one of them missed.
     expect(answerInDispute(hearingOf({ openai: 'Ya.', live: 'Nah.', liveFinal: true }))).toBe(true);
-    expect(answerInDispute(hearingOf({ openai: 'Ya.', live: 'Yard.', liveFinal: true }))).toBe(true);
+    const missed = hearingOf({ openai: 'Ya.', live: 'Yard.', liveFinal: true });
+    expect(missed.disputed).toBe(true);
+    expect(answerInDispute(missed)).toBe(false);
     // And "ya" at the start of something else is no yes.
     expect(readYesNo('Ya know what, hold on.')).toBe(null);
   });
@@ -829,8 +831,10 @@ describe('everything heard of one caller turn', () => {
     expect(answerInDispute(hearing)).toBe(true);
     // Two ways of saying yes are one answer.
     expect(answerInDispute(hearingOf({ openai: 'Yes.', live: "Yeah, that's right.", liveFinal: true }))).toBe(false);
-    // One has a yes the other dropped: on a real call (61fb40a9) that was "Yep. Yep. And how long..." against only the question.
-    expect(answerInDispute(hearingOf({ openai: 'How long will it take for them to come?', live: 'Yep. Yep. And how long do you think it will take?', liveFinal: true }))).toBe(true);
+    // One has a yes the other dropped: on a real call (61fb40a9) that was "Yep. Yep. And how long..." against only the
+    // question. Only a yes against a no is a dispute: a yes one of them missed is a yes (7a0baa79, asked four times).
+    expect(answerInDispute(hearingOf({ openai: 'How long will it take for them to come?', live: 'Yep. Yep. And how long do you think it will take?', liveFinal: true }))).toBe(false);
+    expect(answerInDispute(hearingOf({ openai: 'Yeah.', live: 'here', liveFinal: true }))).toBe(false);
   });
 
   it('a disputed word on whether the vehicle moves: it is not taken as heard', () => {

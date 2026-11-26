@@ -109,6 +109,7 @@ import {
   NEEDS_REPLY,
   answersQuestion,
   classifyCallerWords,
+  likelierReading,
   answerInDispute,
   completeAnswer,
   fieldsInDispute,
@@ -1183,6 +1184,12 @@ class RealtimeCallSession {
    * stop between letters and the turn detector ends the turn there.
    */
   spellAsked = false;
+  /**
+   * The receptionist has said sorry on this call. It is said once a call at
+   * most, and only for a complaint about the service (`complaintRule`): the
+   * note says so from here on.
+   */
+  saidSorry = false;
 
   /** The recorded ack played for a reply that saves in silence, and which reply, so its results' note says it was said. */
   savedAck: { responseId: string; text: string } | null = null;
@@ -2243,7 +2250,7 @@ export class RealtimeVoiceGateway {
         this.note(session, 'state', buildActionNote(pinned.state, options), { pinned: true, action: pinned.state.nextAction });
         session.pinned = { ...pinned, options };
         this.logger.log(`Call ${session.callId}: the caller said "${text}" (${said}); asking for the reply again with their words`);
-        const oneOff = replyInstructions(pinned.state, { text, kind: said });
+        const oneOff = replyInstructions(pinned.state, { text, kind: said }, session.saidSorry);
         // Without tools for a line that only needs a reply; with them for one that may hold a detail after all.
         const asked: ResponseRequest = needsReply ? { reason, toolChoice: 'none' } : { reason };
         const detail = { said: text, kind: said, ...(effect.superseded ? { superseded: effect.superseded } : {}) };
@@ -2330,7 +2337,6 @@ export class RealtimeVoiceGateway {
     // What they heard of a reply said early and stopped: the turn it was said in is in the conversation now, and this comes after it.
     for (const heard of session.heardEarly.splice(0)) session.conversation?.addAssistantMessage?.(heard);
     this.endpointTurnEnded(session);
-    this.takeBackDisputedAsk(session);
     // The turn before this one, if no reply has been asked for since it ended: its reply was held for its words,
     // or for the rest of a sentence, and this turn's reply takes its place (`startTurn` in the reply machine).
     // Its words are this turn's to answer too. Not words said over the receptionist, which are answered or let
@@ -2893,24 +2899,6 @@ export class RealtimeVoiceGateway {
 
   /** Takes back the ask counted for `action` on `turn`, once. */
   /**
-   * A turn whose two transcripts disagreed, and on which nothing was saved,
-   * was no answer anyone could take: the question put again after it is not
-   * counted against the caller. Three counted asks and a question is given
-   * up; on a real call (4dbce454) the asks for what they needed were used up
-   * by three turns that were each transcribed two ways, both wrong. Called
-   * as the next turn begins, for the turn just ended.
-   */
-  private takeBackDisputedAsk(session: RealtimeCallSession): void {
-    const key = session.turnKey;
-    const turn = session.callerTurn;
-    const plan = session.activePlan;
-    if (key === null || turn < 1 || isEnding(session.reply) || !plan || !COUNTED_ASK.test(plan.action)) return;
-    if (session.savedOn.has(turn) || !this.hearingOfTurn(session, key).disputed) return;
-    this.logger.log(`Call ${session.callId}: two transcripts of turn ${turn} disagree and nothing was saved on it; the question asked again is not counted`);
-    this.takeBack(session, plan.action, turn);
-  }
-
-  /**
    * What the two transcripts of the caller's latest turn disagree on, for a
    * save or a confirmation the model is making on it: the details among
    * `slots` that they do not both bear out, and whether they disagree on a
@@ -3185,11 +3173,14 @@ export class RealtimeVoiceGateway {
     const spell = name === 'unclear' && this.answers.spellNames && !session.spellAsked;
     if (state) {
       // Not quoted when they are to spell it: the note would say to save what is in the transcript.
-      const noteOptions: ActionNoteOptions = answered
-        ? { answered, overlap }
-        : quoted && !spell
-          ? { beforeSave: true, callerJustSaid: quoted }
-          : { beforeSave: true, overlap, ...(overlap && session.overlapSecond?.said === overlap ? { overlapOther: session.overlapSecond.other } : {}) };
+      const noteOptions: ActionNoteOptions = {
+        ...(answered
+          ? { answered, overlap }
+          : quoted && !spell
+            ? { beforeSave: true, callerJustSaid: quoted }
+            : { beforeSave: true, overlap, ...(overlap && session.overlapSecond?.said === overlap ? { overlapOther: session.overlapSecond.other } : {}) }),
+        ...(session.saidSorry ? { apologised: true } : {}),
+      };
       this.note(session, 'state', buildActionNote(state, noteOptions), { pinned: true, action: state.nextAction });
       session.pinned = { state, options: noteOptions, turn: callerTurn };
     }
@@ -3239,7 +3230,7 @@ export class RealtimeVoiceGateway {
     }
     // What to do about the caller's words also goes with the reply itself
     // (see replyInstructions): the note alone was not followed.
-    const oneOff = state && quoted && !answered ? replyInstructions(state, quoted) : null;
+    const oneOff = state && quoted && !answered ? replyInstructions(state, quoted, session.saidSorry) : null;
     // A line the word lists could not place, long enough to be someone
     // talking: answered like a person too, with tools still allowed.
     const remark = !oneOff && state && quoted && !answered ? remarkInstructions(state, quoted) : null;
@@ -3341,10 +3332,13 @@ export class RealtimeVoiceGateway {
     const before = session.carried?.key === key ? session.carried.text : this.unansweredWords(session, key);
     // Only once it is settled that the turn has none: while its own words are still on their way, it has no words yet.
     if (!own) return before && transcribed(session.transcript, key) ? readTurn(before) : undefined;
-    const live = hearing.live;
+    const second = hearing.live && hearing.live !== own ? hearing.live : undefined;
     const whole = (words: string) => (before ? `${before} ${words}` : words);
-    // Both transcribers have the turn: where they read it differently, the reply is told so (`readTurn`).
-    const reading = readTurn(whole(own), live && live !== own ? whole(live) : undefined);
+    // Both transcribers have the turn. Where two settled readings differ, the likelier one is the one gone by
+    // (`likelierReading`), and the reply is told of the other (`readTurn`): nothing is asked again for the difference.
+    const first = second && hearing.disputed ? likelierReading(session.activePlan?.action, own, second) : own;
+    const other = first === own ? second : own;
+    const reading = readTurn(whole(first), other ? whole(other) : undefined);
     return { ...reading, ...(hearing.final ? {} : { interim: true as const }), ...(hearing.disputed ? { disputed: true as const } : {}) };
   }
 
@@ -4775,6 +4769,7 @@ export class RealtimeVoiceGateway {
 
   /** The model's words, checked as they are produced. */
   private monitorSpeech(session: RealtimeCallSession, itemId: string, text: string): void {
+    if (!session.saidSorry && /\b(?:sorry|apologi[sz]e|apologies)\b/i.test(text)) session.saidSorry = true;
     // Taken unless the message has been stopped or dropped, and then checked
     // against the guardrails and the required action (`words.check`).
     this.toPlayback(session, { type: 'words.received', key: itemId, responseId: predictionResponse(itemId) ?? currentResponse(session.reply), text });

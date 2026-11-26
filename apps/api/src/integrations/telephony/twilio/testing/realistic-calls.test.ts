@@ -744,7 +744,7 @@ describe('patience, live words and two transcripts, as on a real call', () => {
     expect(lines).toBeGreaterThan(0);
   });
 
-  it('never has a disputed address in the lead as heard: it is checked with the caller, or marked not clearly heard', { timeout: TIMEOUT * 2 }, async () => {
+  it('never has a disputed address in the lead as heard: it is marked not clearly heard, and not asked about mid-call', { timeout: TIMEOUT * 2 }, async () => {
     let disputed = 0;
     for (const { scenario, call } of await everyCall()) {
       if (scenario !== TRANSCRIBERS_DISAGREE) continue;
@@ -753,11 +753,12 @@ describe('patience, live words and two transcripts, as on a real call', () => {
       if (!known) continue;
       disputed += 1;
       // The two settled readings disagreed, and the model had saved the address on that turn: it was kept as not
-      // clearly heard, and checked with the caller. It stays so marked on the lead unless they then said a plain yes
+      // clearly heard, and the caller was not asked about it mid-call. It stays so marked on the lead unless they then said a plain yes
       // to a read-back that had the address in it, which is them confirming it; that is on the trail, in their words.
       const kept = trail(call, 'FIELD_EXTRACTED').filter((saved) => saved.field === 'location').map((saved) => String(saved.source));
       expect(kept.some((source) => source.startsWith('not clearly heard'))).toBe(true);
-      expect(call.receptionist.some((said) => /where was that/i.test(said.heard))).toBe(true);
+      expect(call.receptionist.some((said) => /where was that/i.test(said.heard))).toBe(false);
+      expect(JSON.stringify(trail(call, 'TOOL_CALL'))).not.toContain('CLARIFY_FIELD');
       if (call.finalContext.fieldSources?.location !== 'unsure') {
         expect(call.finalContext.detailsConfirmed).toBe(true);
         expect(kept.some((source) => source.startsWith('confirmed: read back to the caller'))).toBe(true);
@@ -765,7 +766,7 @@ describe('patience, live words and two transcripts, as on a real call', () => {
       expect(call.finalContext.values.location).toBe('5532 Big River Drive');
     }
     // eslint-disable-next-line no-console
-    console.log(`Two transcripts of the address disagreed, both settled, on ${disputed} of ${SIX.length} calls: each time it was kept as not clearly heard and checked.`);
+    console.log(`Two transcripts of the address disagreed, both settled, on ${disputed} of ${SIX.length} calls: each time it was kept as not clearly heard, and not asked about mid-call.`);
     expect(disputed).toBeGreaterThan(0);
   });
 

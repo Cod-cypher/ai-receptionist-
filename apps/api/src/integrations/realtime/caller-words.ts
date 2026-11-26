@@ -432,6 +432,31 @@ const COMPLAINT = new RegExp(
 );
 
 /**
+ * A complaint about the service the company gave them, not about this call:
+ * nobody came, nobody called back, they have been waiting. The one thing the
+ * receptionist says sorry for, and once a call.
+ */
+const SERVICE_COMPLAINT = new RegExp(
+  [
+    "\\b(?:no ?one|nobody|no truck|no driver)\\b.{0,25}\\b(?:came|come|showed|shown|turned up|called|arrived|here)\\b",
+    "\\b(?:never|didn'?t|did not|hasn'?t|has not|haven'?t) (?:came|come|show(?:ed)?(?: up)?|turn(?:ed)? up|arrived?|call(?:ed)?(?: me)? back|got a call)\\b",
+    '\\b(?:been|still|was) waiting\\b',
+    '\\bwaited (?:for )?(?:an?|one|two|three|four|five|\\d+|over|almost|half|so) ',
+    '\\b(?:an?|one|two|three|four|five|\\d+) hours? (?:ago|now|already)\\b',
+    '\\b(?:called|rang|phoned) (?:you|you guys|earlier|before|twice|three times|\\w+ times|already|this morning|an hour ago|yesterday)\\b',
+    "\\byour (?:driver|truck|guy|company|service)\\b.{0,30}\\b(?:late|never|didn'?t|damaged|scratched|rude|overcharged|wrong)\\b",
+    '\\b(?:overcharged|charged me (?:twice|too much|double))\\b',
+    '\\b(?:damaged|scratched|dented) my\\b',
+    '\\bwhere is (?:the|your|my) (?:truck|driver|tow)\\b',
+  ].join('|'),
+  'i',
+);
+
+export function isServiceComplaint(text: string): boolean {
+  return SERVICE_COMPLAINT.test(normalise(text));
+}
+
+/**
  * Small talk, answered like a person ("How's the weather today?" on the 12
  * Oct call). "Are you a real person?" is here too: the honesty rules for the
  * answer live in the prompt; this only says it wants a person's answer.
@@ -997,20 +1022,59 @@ export function readYesNo(text: string): YesNo | null {
   return null;
 }
 
-/** The words of a line, without case or punctuation. */
+/** Words two transcribers write two ways, by the one form they are compared in. */
+const ONE_SPELLING: Readonly<Record<string, string>> = {
+  // "St" is Saint or Street, and which is not a difference anyone can hear: all three are one word here.
+  ...{ saint: 'st', street: 'st', avenue: 'ave', av: 'ave', road: 'rd', boulevard: 'blvd', drive: 'dr', lane: 'ln', court: 'ct', place: 'pl' },
+  ...{ highway: 'hwy', interstate: 'i', route: 'rt', rte: 'rt', north: 'n', south: 's', east: 'e', west: 'w', mount: 'mt', and: '&' },
+  ...{ okay: 'ok', yeah: 'yes', yep: 'yes', yup: 'yes', ya: 'yes', nope: 'no', nah: 'no', gonna: 'going', wanna: 'want', cannot: "can't" },
+  ...{ zero: '0', one: '1', two: '2', three: '3', four: '4', five: '5', six: '6', seven: '7', eight: '8', nine: '9', ten: '10' },
+  ...{ eleven: '11', twelve: '12', thirteen: '13', fourteen: '14', fifteen: '15', sixteen: '16', seventeen: '17', eighteen: '18', nineteen: '19' },
+  ...{ twenty: '20', thirty: '30', forty: '40', fifty: '50', sixty: '60', seventy: '70', eighty: '80', ninety: '90' },
+  ...{ first: '1', second: '2', third: '3', fourth: '4', fifth: '5', sixth: '6', seventh: '7', eighth: '8', ninth: '9', tenth: '10' },
+  ...{ eleventh: '11', twelfth: '12', thirteenth: '13', fourteenth: '14', fifteenth: '15', sixteenth: '16', seventeenth: '17', eighteenth: '18' },
+  ...{ nineteenth: '19', twentieth: '20', thirtieth: '30', fortieth: '40', fiftieth: '50' },
+};
+
+/**
+ * A line as it is compared with another reading of the same sound: no case,
+ * no punctuation, and one spelling for each thing transcribers write two
+ * ways. "St" against "Saint" against "Street", "73rd" against
+ * "seventy-third", "I-95" against "I 95", "Okay" against "OK", "5th" against
+ * "Fifth". On real calls each of those made two readings of one answer, and
+ * the caller was asked "Sorry, where was that?" for an address both
+ * transcribers had right (7a0baa79: "173rd" and "1 73rd"; d16a64b4: "St" and
+ * "Saint").
+ */
+export function comparable(text: string): string[] {
+  const words = normalise(text)
+    .toLowerCase()
+    .replace(/\b(i|you|we|they)'m\b/g, '$1 am')
+    // An ordinal is its number: "173rd" is 173.
+    .replace(/(\d)(?:st|nd|rd|th)\b/g, '$1')
+    .replace(/[^\p{L}\p{N}'& ]+/gu, ' ')
+    .split(' ')
+    .filter(Boolean);
+  // Numbers said or written in pieces are one number, in two cases only. Two groups of figures side by side
+  // ("1 73" is 173), as a transcriber splits one number. And a tens word with a unit word after it ("twenty
+  // three", "seventy-third" are 23 and 73). Nothing else is joined: "20 3rd Street" is not 23rd Street, and
+  // "the second one" is not 21.
+  const joined: Array<{ text: string; from: 'figures' | 'tens' | 'unit' | 'word' }> = [];
+  for (const word of words) {
+    const spelled = ONE_SPELLING[word];
+    const text = spelled ?? word;
+    const from = /^\d+$/.test(word) ? 'figures' : spelled && /^[2-9]0$/.test(spelled) ? 'tens' : spelled && /^[1-9]$/.test(spelled) ? 'unit' : 'word';
+    const last = joined[joined.length - 1];
+    if (last && last.from === 'figures' && from === 'figures') last.text += text;
+    else if (last && last.from === 'tens' && from === 'unit') joined[joined.length - 1] = { text: String(Number(last.text) + Number(text)), from: 'word' };
+    else joined.push({ text, from });
+  }
+  return joined.map((piece) => piece.text);
+}
+
+/** The words of a line, as they are compared with another reading of it (`comparable`). */
 function wordSet(text: string): Set<string> {
-  return new Set(
-    normalise(text)
-      .toLowerCase()
-      // One number written in two pieces is that number ("1 73rd Street" is 173rd Street), and "I'm" is "I am":
-      // on a real call (7a0baa79) those two made "I am at 173rd Street." and "I'm at 1 73rd Street." two readings,
-      // and the caller was asked "Sorry, where was that?" for an address both transcribers had right.
-      .replace(/(\d) (?=\d)/g, '$1')
-      .replace(/\b(i|you|we|they)'m\b/g, '$1 am')
-      .replace(/[^\p{L}\p{N}' ]+/gu, ' ')
-      .split(' ')
-      .filter(Boolean),
-  );
+  return new Set(comparable(text));
 }
 
 /** The share of their words two readings of a turn must have in common to count as one reading. */
@@ -1154,8 +1218,9 @@ export function replyStillAnswers(basis: string, finished: string, heard = false
  * compared, and a transcript with no figures at all says nothing here.
  */
 export function numbersDiffer(a: string, b: string): boolean {
-  const first = a.replace(/\D/g, '');
-  const second = b.replace(/\D/g, '');
+  // After the same normalising as the words: "Fifth Street" and "5th Street" hold the same figure.
+  const first = comparable(a).join(' ').replace(/\D/g, '');
+  const second = comparable(b).join(' ').replace(/\D/g, '');
   return first.length > 0 && second.length > 0 && first !== second;
 }
 
@@ -1253,13 +1318,9 @@ export function hearingOf(heard: {
   };
 }
 
-/** The words and numbers of a text, as they are compared between a saved value and a transcript. */
+/** The words and numbers of a text, as they are compared between a saved value and a transcript (`comparable`: "Saint" is borne out by "St"). */
 function tokensOf(text: string): string[] {
-  return text
-    .toLowerCase()
-    .replace(/['’]/g, '')
-    .split(/[^a-z0-9]+/)
-    .filter((token) => token.length > 1 || /\d/.test(token));
+  return comparable(text.replace(/['’]/g, '')).filter((token) => token.length > 1 || /\d/.test(token));
 }
 
 /** Whether a transcript has everything a saved value says: each of its words, or, for a number, its digits in a row. */
@@ -1306,7 +1367,42 @@ export function fieldsInDispute(slots: Readonly<Record<string, unknown>>, hearin
  */
 export function answerInDispute(hearing: Pick<TurnHearing, 'openai' | 'live' | 'disputed'>): boolean {
   if (!hearing.disputed || !hearing.openai || !hearing.live) return false;
-  return readYesNo(hearing.openai) !== readYesNo(hearing.live);
+  // One has a yes and the other a no. A yes one of them missed ("Yeah." written "here") is a yes: on a real
+  // call (7a0baa79) that was asked about four times.
+  const first = readYesNo(hearing.openai);
+  const second = readYesNo(hearing.live);
+  return first !== null && second !== null && (first === 'no') !== (second === 'no');
+}
+
+/**
+ * Of two readings of one caller turn that differ, the likelier one, given
+ * the question the caller was answering: the first when nothing tells them
+ * apart. Nothing here knows what was said. It is a choice of which text to
+ * go on with, so that the call goes on: what is saved from it is marked as
+ * not clearly heard and said to the caller in the read-back.
+ *
+ *   - text in English letters, over text that is not;
+ *   - a whole answer to the question asked (`completeAnswer`), over a line that is not one;
+ *   - a line that names something the towing team needs (a road, a vehicle, a number), over one that names nothing;
+ *   - the longer, where one holds the other.
+ */
+export function likelierReading(action: string | undefined, first: string, second: string): string {
+  const score = (text: string): number => {
+    let points = 0;
+    if (!hasOtherScript(text)) points += 8;
+    if (action && completeAnswer(action, text)) points += 4;
+    if (carriesDetail(text) || readYesNo(text) !== null) points += 2;
+    if (TERMINAL.test(text.trim()) && classifyCallerWords(text) !== 'unfinished') points += 1;
+    return points;
+  };
+  const a = score(first);
+  const b = score(second);
+  if (a !== b) return a > b ? first : second;
+  const one = wordSet(first);
+  const other = wordSet(second);
+  // The same words and more: the fuller reading.
+  if (other.size > one.size && [...one].every((word) => other.has(word))) return second;
+  return first;
 }
 
 /**

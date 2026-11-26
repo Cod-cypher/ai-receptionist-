@@ -166,7 +166,9 @@ describe('the action note', () => {
     // The real call: "Why do you keep cutting me off?" - "What kind of help do you need right now?"
     const note = buildActionNote({ ...state(), callerSaid: { kind: 'complaint', text: 'Why do you keep cutting me off?' } });
     expect(note).toContain('YOU DID NOT ANSWER THIS. The caller complained: "Why do you keep cutting me off?"');
-    expect(note).toContain('a short apology');
+    // Owned, not apologised for: every complaint used to be met with "Sorry about that".
+    expect(note).toContain('start by owning it in a few words, with no apology');
+    expect(note).not.toMatch(/\bsorry\b/i);
     const lines = note.split('\n');
     expect(lineOf(note, 'YOU DID NOT ANSWER THIS')).toBe(lines.length - 2);
     expect(lineOf(note, 'YOU DID NOT ANSWER THIS')).toBeGreaterThan(lineOf(note, 'DO NOT ASK ABOUT:'));
@@ -241,7 +243,7 @@ describe('the note when the caller\'s words are known', () => {
 
   it.each<[CallerWordsKind, string]>([
     ['question', "That's a question. Answer it in one sentence, then ask the next thing."],
-    ['complaint', "That's a complaint. Say sorry in a few words and that you're listening, then ask the next thing. Don't explain."],
+    ['complaint', `That's a complaint. Own it in a few words ("You're right.", "Fair enough.", "I hear you."), then ask the next thing. Don't say sorry. Don't explain.`],
     ['line_check', "They're checking the line. Say you can hear them, then ask the next thing."],
     ['small_talk', "That's small talk. Answer it like a person, in a few words, then ask the next thing."],
     ['asking_for_time', "They asked for a moment. Say that's fine and wait; ask nothing."],
@@ -253,14 +255,30 @@ describe('the note when the caller\'s words are known', () => {
   it('has a cut-off line finished before anything is asked, in the caller\'s own last words', () => {
     // The real call: "Okay, so what happens if we try to" - "Where is the vehicle right now?"
     const finish = (text: string) => lastLine(buildActionNote(state(), { callerJustSaid: { text, kind: 'unfinished' } }));
-    expect(finish(SAID.unfinished)).toBe('They were cut off mid-sentence. Ask them to finish, like: "Sorry, try to what?" Say only that: the REQUIRED ACTION question waits for your next reply.');
-    expect(finish('My car is on I-95 at the')).toContain('"Sorry, at the what?"');
+    // No "Sorry," in front: nothing has gone wrong. The line opens with their own word, capitalised.
+    expect(finish(SAID.unfinished)).toBe('They were cut off mid-sentence. Ask them to finish, like: "Try to what?" Say only that: the REQUIRED ACTION question waits for your next reply.');
+    expect(finish('My car is on I-95 at the')).toContain('"At the what?"');
     // A word or two is nothing to pick up from: on real calls (116f03e7, 0cf1736c) "I'm" was all a transcriber
     // caught of a second and a half of speech, and the caller was asked "Sorry, I'm what?". They are given the floor.
-    expect(finish('So I,')).toContain('"Sorry, go ahead."');
-    expect(finish("I'm")).toContain('"Sorry, go ahead."');
-    expect(finish('The')).toContain('"Sorry, go ahead."');
-    expect(finish('...')).toContain('"Sorry, go ahead."');
+    expect(finish('So I,')).toContain('"Go ahead."');
+    expect(finish("I'm")).toContain('"Go ahead."');
+    expect(finish('The')).toContain('"Go ahead."');
+    expect(finish('...')).toContain('"Go ahead."');
+    for (const text of [SAID.unfinished, 'My car is on I-95 at the', 'So I,', "I'm", '...']) expect(finish(text), text).not.toMatch(/\bsorry\b/i);
+  });
+
+  it('owns a complaint about the call with no apology, and says sorry once a call for one about the service', () => {
+    const rule = (text: string, apologised?: boolean) =>
+      lastLine(buildActionNote(state(), { callerJustSaid: { text, kind: 'complaint' }, ...(apologised ? { apologised } : {}) }));
+    // About this call: owned. The caller of d16a64b4 asked "why do you keep apologizing?".
+    expect(rule('Why do you keep asking me that?')).toContain('Own it in a few words');
+    expect(rule('Why do you keep asking me that?')).toContain("Don't say sorry.");
+    // About the service the company gave: sorry, once.
+    expect(rule('I called an hour ago and nobody came.')).toContain('Say sorry once, in a few words');
+    // Said already on this call: not again, whatever the complaint.
+    expect(rule('I called an hour ago and nobody came.', true)).toContain("You've said sorry on this call already: don't say it again.");
+    expect(rule('I called an hour ago and nobody came.', true)).not.toContain('Say sorry once');
+    expect(rule('Why do you keep asking me that?', true)).toContain("don't say it again");
   });
 
   it('has a detail saved first while the state predates it, and only what is missing saved after', () => {
@@ -598,7 +616,8 @@ describe("the instructions sent with a reply to the caller's words", () => {
 
   it('ask only for the rest of a sentence that was cut off', () => {
     const text = replyInstructions(state(), { text: 'Okay, so what happens if we try to', kind: 'unfinished' })!;
-    expect(text).toContain('Sorry, try to what?');
+    expect(text).toContain('"Try to what?"');
+    expect(text).not.toMatch(/\bsorry\b/i);
     expect(text).not.toContain('The next thing');
   });
 
@@ -638,7 +657,8 @@ describe('a turn the two transcribers read differently (real call 4dbce454)', ()
     expect(lines.at(-2)).toBe('THE CALLER JUST SAID: "He\'s not signing." (a second transcript has: "So it\'s not static.")');
     expect(lines.at(-1)).toContain('The two transcripts disagree, so trust neither: go by what you heard them say.');
     expect(lines.at(-1)).toContain(`save it with ${TOOL.UPDATE} first and say nothing until the result`);
-    expect(lines.at(-1)).toContain("If you couldn't make it out, say so");
+    // Not made out: no apology for it, the question is put again in plain words.
+    expect(lines.at(-1)).toContain("If you couldn't make it out, don't apologise: ask the next thing in a few plain words.");
   });
 
   it('says the same with the reply itself, however short the line', () => {

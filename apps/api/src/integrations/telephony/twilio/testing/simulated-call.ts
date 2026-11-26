@@ -819,7 +819,7 @@ const RIGHT_NOW = '\n\nRIGHT NOW\n';
 /** The kinds of caller line that are answered first, by how the rule for them opens, and an answer that breaks no rule. */
 const ANSWERS: ReadonlyArray<readonly [string, string]> = [
   ["That's a question.", 'The team will go over that with you when they call.'],
-  ["That's a complaint.", "Sorry about that, I'm listening."],
+  ["That's a complaint.", "You're right, I'm listening."],
   ["They're checking the line.", 'Yes, I can hear you.'],
   ["That's small talk.", 'Doing well, thanks.'],
 ];
@@ -1012,7 +1012,7 @@ class Brain {
     if (oneOff?.startsWith('Do not call a tool in this reply: speak.')) {
       const close = oneOff.lastIndexOf('"');
       const open = close > 0 ? oneOff.lastIndexOf('"', close - 1) : -1;
-      return { text: open >= 0 ? oneOff.slice(open + 1, close) : 'Sorry, is that all correct?', scripted: false };
+      return { text: open >= 0 ? oneOff.slice(open + 1, close) : 'Is that all correct?', scripted: false };
     }
     if (oneOff !== null && told === null && oneOff !== NO_SECOND_ACK_INSTRUCTIONS && !saving) {
       this.unread(`instructions the scripted model does not know: "${oneOff.slice(0, 80)}"`);
@@ -1040,7 +1040,7 @@ class Brain {
     if (action === 'ASK_SERVICE_TYPE' && note.includes("They haven't said they need help")) {
       return 'No problem. I can take the details whenever you need a tow or roadside help.';
     }
-    if (action === 'AWAIT_CONFIRMATION') return 'Sorry about that. Which part should I fix?';
+    if (action === 'AWAIT_CONFIRMATION') return 'Okay. Which part should I fix?';
     // Asked to speak before any note has said what to do (a failed greeting asked for again, a reply nobody asked for): it offers its help.
     if (action === null) return 'Hello, how can I help?';
     this.unread(`no line to say ${action} with`);

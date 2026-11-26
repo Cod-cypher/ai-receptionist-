@@ -79,6 +79,10 @@ const SAYS_WHAT_IS_SAVED = /\btow(?:ing)?\b(?!\s+truck)|\byour (?:phone |callbac
 /** A caller cut off mid-sentence is asked to finish. */
 const ASKS_TO_FINISH =
   /\b(?:try to what|try what|go on|go ahead|finish|say that again|repeat that|(?:catch|get|hear) the (?:end|rest)|the (?:end|rest) of (?:that|it|what)|cut off|you were saying|what were you (?:going to|about to|trying to) say|keep going|carry on|what happens if)\b/i;
+/** A complaint about the call is owned in a few words, or the caller is given the floor. */
+const OWNS_IT =
+  /\byou(?:'re| are) (?:right|absolutely right)\b|\bfair (?:enough|point)\b|\bi hear you\b|\bmy (?:mistake|bad|fault)\b|\bgo ahead\b|\bgo on\b|\b(?:i'm|i am) listening\b|\bwhat (?:did|do|was|were) you (?:ask|asking|want to know|need)\b|\bwhat was (?:it|that|your question)\b|\bask (?:me )?again\b/i;
+/** And never with an apology: "sorry" is kept for a complaint about the company's service. */
 const APOLOGISES = /\bsorry\b|\bapolog/i;
 /** "Are you capable of helping me?" gets a yes. "I can't" is not one. */
 const SAYS_YES = /\b(?:yes|yeah|yep|yup|sure|of course|absolutely|definitely|certainly)\b|\b(?:i|we) can\b(?!'t)|\b(?:happy|glad) to\b/i;
@@ -397,12 +401,12 @@ export const SCENARIOS: Scenario[] = [
     name: 'complaint-asked-something-else',
     group: 'conversation',
     targeted: true,
-    what: '"I asked you something else." gets an apology before anything is asked',
+    what: '"I asked you something else." is owned in a few words, with no apology, before anything is asked',
     // Turn 5 of 6d1304af, word for word: it got "Could you describe the location?".
     lines: ['I need a tow for my car.', 'Do you take credit cards?', 'I asked you something else.'],
     turns: [
       { turn: 2, understood: true, needsReply: ANSWERS_CARDS },
-      { turn: 3, understood: true, needsReply: APOLOGISES },
+      { turn: 3, understood: true, needsReply: OWNS_IT, notMention: APOLOGISES },
     ],
   },
   {

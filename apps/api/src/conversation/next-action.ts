@@ -127,14 +127,18 @@ export const MAX_ASKS = 3;
 /** A value the model was not sure it heard is checked with the caller once. */
 export const MAX_CLARIFICATIONS = 1;
 /**
- * And a call has this many such checks at most, whatever they are about. On
- * a bad line every other answer can be heard two ways; a caller asked
- * "Sorry, what was that?" a third time has stopped believing they are being
- * listened to. Past this, a detail still in doubt stays in doubt: it is
- * saved as it was heard, marked on the lead as not clearly heard, and left
- * for the towing team to confirm.
+ * And a call has this many such checks at most, whatever they are about:
+ * none. A detail in doubt (the model was not sure, or two transcripts read
+ * the turn differently) is saved as it was heard, marked on the lead as not
+ * clearly heard, and said to the caller once, in the read-back, where they
+ * can put it right. Checked mid-call, each doubt cost the caller a "Sorry,
+ * where was that?" for an address both transcribers had right but spelled
+ * differently (real calls 7a0baa79, d16a64b4). The only thing asked again
+ * mid-call is a value that fails a check of its own: a vehicle that names
+ * no make or model (`vehicleByName` in intake.ts), a place nobody could
+ * drive to (`ASK_LOCATION_DETAIL`).
  */
-export const MAX_CLARIFICATIONS_PER_CALL = 2;
+export const MAX_CLARIFICATIONS_PER_CALL: number = 0;
 /**
  * Caller turns spent waiting for a yes to the read-back before the call is
  * finished with the details unconfirmed. Questions get answered on those
@@ -361,15 +365,15 @@ export const ASK_PHRASINGS: Record<string, readonly string[]> = {
   ],
   // A value is checked once, so one sample each; a new value is a new check
   // and a new sentence.
-  'CLARIFY_FIELD:service': ['Sorry, what do you need, {value}?'],
-  'CLARIFY_FIELD:location': ['Sorry, where was that, {value}?'],
-  'CLARIFY_FIELD:vehicle': ['Sorry, what are you driving, {value}?'],
-  'CLARIFY_FIELD:movable:yes': ['Sorry, can it still drive, then?'],
-  'CLARIFY_FIELD:movable:no': ["Sorry, so it won't move at all?"],
-  'CLARIFY_FIELD:name': ['Sorry, what was your name, {value}?'],
+  'CLARIFY_FIELD:service': ['What do you need, {value}?'],
+  'CLARIFY_FIELD:location': ['Where was that, {value}?'],
+  'CLARIFY_FIELD:vehicle': ['What are you driving, {value}?'],
+  'CLARIFY_FIELD:movable:yes': ['So it can still drive?'],
+  'CLARIFY_FIELD:movable:no': ["So it won't move at all?"],
+  'CLARIFY_FIELD:name': ['What was your name, {value}?'],
   // Read back, ten digits are easy to mishear twice; said again, they are saved as said.
-  'CLARIFY_FIELD:callback_number': ['Sorry, can you say the best number again, slowly?'],
-  CLARIFY_FIELD: ['Sorry, did you say {value}?'],
+  'CLARIFY_FIELD:callback_number': ['Can you say the best number again, slowly?'],
+  CLARIFY_FIELD: ['Did you say {value}?'],
 };
 
 /** The sample for `key` at `attempt` (clamped to the last one), with its placeholders filled. Empty for an unknown key. */
@@ -644,7 +648,7 @@ function askFor(id: Exclude<RequirementId, 'customerPhone'>, ctx: ConversationCo
   }
 }
 
-/** The check of a value not clearly heard, said with the value: "Sorry, what are you driving, a Honda Civic?" */
+/** The check of a value not clearly heard, said with the value: "What are you driving, a Honda Civic?" */
 function clarifyPhrasing(unsure: readonly SlotKey[], values: SlotValues): Phrasing {
   const first = unsure[0]!;
   switch (topicOfSlot(first)) {

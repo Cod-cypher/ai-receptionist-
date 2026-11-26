@@ -23,6 +23,7 @@
     "call:fuzz": "tsx src/integrations/telephony/twilio/testing/call-fuzz.cli.ts",
     "call:audio": "tsx src/integrations/realtime/journal/call-audio.cli.ts",
     "call:timing": "tsx src/integrations/telephony/twilio/testing/call-timing.cli.ts",
+    "call:regress": "tsx src/integrations/realtime/call-regress.ts",
     "call:endpoint": "tsx src/integrations/telephony/twilio/testing/call-endpoint.cli.ts",
     "typesafe:check": "tsx src/integrations/judgment/typesafe-check.ts"
   },

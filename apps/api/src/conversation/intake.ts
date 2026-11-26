@@ -60,6 +60,7 @@ import { assessRisk, hazardEvidence } from './risk';
 import { mergeSlots } from './slot-merge';
 import { finish } from './state-machine';
 import type { ConversationContext, Effect, FieldSource, FlowConfig, SummaryLine } from './types';
+import { readVehicle } from './vehicle-names';
 
 export type IntakeStatus = 'collecting' | 'awaiting_confirmation' | 'submitted' | 'ended';
 
@@ -1315,6 +1316,45 @@ function dropPlaceholders(accepted: Partial<SlotValues>): Array<{ field: string;
   return dropped;
 }
 
+/**
+ * The make and model as they name a vehicle (`readVehicle`): a model said
+ * alone is given its make, a make that is no make is replaced by the model's,
+ * and words that name no vehicle are not saved at all. On a real call
+ * (d16a64b4) "Pizza Corolla" was saved, read back and sent to the towing
+ * team. Refused, the vehicle stays missing, and is asked for once more in
+ * other words.
+ */
+function vehicleByName(accepted: Partial<SlotValues>, ctx: ConversationContext): { refused: Array<{ field: string; reason: string }>; makeFilledIn: boolean } {
+  const nothing = { refused: [], makeFilledIn: false };
+  if (accepted.vehicleMake === undefined && accepted.vehicleModel === undefined) return nothing;
+  // A make sent alone is read alone: it may be the caller putting the make right, and the model saved before
+  // must not turn it back. A model sent alone is read with the make that is saved.
+  const read = readVehicle(accepted.vehicleMake ?? ctx.values.vehicleMake, accepted.vehicleModel ?? (accepted.vehicleMake === undefined ? ctx.values.vehicleModel : undefined));
+  if (read.known) {
+    const droppedModel = accepted.vehicleModel !== undefined && read.model === undefined ? accepted.vehicleModel : undefined;
+    accepted.vehicleMake = read.make;
+    if (read.model !== undefined) accepted.vehicleModel = read.model;
+    else delete accepted.vehicleModel;
+    return {
+      refused: droppedModel ? [{ field: 'vehicleModel', reason: `"${droppedModel}" is not a model we know. Never say it to the caller.` }] : [],
+      makeFilledIn: !read.makeGiven,
+    };
+  }
+  const said = [accepted.vehicleMake, accepted.vehicleModel].filter(Boolean).join(' ');
+  delete accepted.vehicleMake;
+  delete accepted.vehicleModel;
+  // A kind of vehicle sent as its make or model is the kind.
+  const kind = VEHICLE_KIND.exec(said);
+  if (kind && !accepted.vehicleType && !ctx.values.vehicleType) {
+    accepted.vehicleType = KIND_AS_SAVED[kind[1]!.toLowerCase()] ?? kind[1]!.toLowerCase();
+    return nothing;
+  }
+  return {
+    refused: [{ field: 'vehicle', reason: `"${said}" is not a make or model we know, so it was not saved. Never say it to the caller.` }],
+    makeFilledIn: false,
+  };
+}
+
 function update(
   ctx: ConversationContext,
   op: Extract<IntakeOperation, { kind: 'update' }>,
@@ -1331,16 +1371,18 @@ function update(
   // A name saved as it was spelled ("T-R-E-V-O-R") is the name it spells.
   if (accepted.customerName) accepted.customerName = spelledName(accepted.customerName) ?? accepted.customerName;
   const vehicleYear = yearOfVehicle(accepted, ctx, op.vehicleYear);
+  const named = vehicleByName(accepted, ctx);
   if (accepted.location) accepted.location = previewLocation(ctx, op, options.defaultRegionPrefix);
   // Before the help is looked at: a remark saved as the condition would stand behind a guessed kind of help.
   const remarks = remarkAsCondition(accepted);
   const guessed = [...remarks, ...unfoundedService(accepted, ctx, op, turn, options.callerSaid)];
   const service = problemAsService(accepted, ctx, options.judgments?.service);
-  const refused = [...placeholders, ...nameAsNote, ...vehicleYear.refused, ...refuse(accepted), ...guessed, ...service.refused];
+  const refused = [...placeholders, ...nameAsNote, ...vehicleYear.refused, ...named.refused, ...refuse(accepted), ...guessed, ...service.refused];
   const movable = movableFromCondition(accepted, ctx);
   const towed = !movable && !op.unsure?.includes('vehicleMovable') && towFromMovability(accepted, ctx, turn);
   const inferred: SlotKey[] = [
     ...(op.inferred ?? []),
+    ...(named.makeFilledIn ? (['vehicleMake'] as const) : []),
     ...(service.inferred || towed ? (['serviceType'] as const) : []),
     ...(movable ? (['vehicleMovable'] as const) : []),
   ];
@@ -1349,6 +1391,7 @@ function update(
   // Where a value did not come from the caller's own words, the trail says so.
   const sourceOf: Partial<Record<SlotKey, string>> = {};
   for (const key of op.inferred ?? []) sourceOf[key] = 'inferred by the model';
+  if (named.makeFilledIn) sourceOf.vehicleMake = `inferred: the make of the ${accepted.vehicleModel ?? 'model'}`;
   if (service.inferred) sourceOf.serviceType = 'inferred: the problem described was saved as the help needed';
   if (movable) sourceOf.vehicleMovable = `inferred from the condition "${accepted.vehicleCondition ?? ctx.values.vehicleCondition}"`;
   if (towed) sourceOf.serviceType = 'inferred: asked whether it can move or needs to be towed, the caller said it cannot move';
@@ -1754,7 +1797,7 @@ function complete(ctx: ConversationContext, callerConfirmed: boolean, turn: numb
     return { context: ctx, effects: [], output: { success: false, reason }, ended: false };
   }
   if (callerConfirmed && disputed) {
-    const reason = 'Two transcripts of what the caller just said disagree on whether it was a yes. Ask once more, in a few words: "Sorry, was that a yes?"';
+    const reason = 'One transcript of what the caller just said has a yes and the other a no. Ask once more, in a few words: "Was that a yes?"';
     return {
       context: ctx,
       effects: [log(CallEventType.CONFIRMATION_REJECTED, { kind: 'details', reason })],
@@ -1840,20 +1883,31 @@ function callerSpeech(
   next = withAsked(next, askedAbout(text));
   next = { ...next, ...assessRisk(next, text) };
   const service = notClearlyHeard(next, serviceFromSpeech(next), disputed);
-  // Details read from the words of the line alone are not read from a line
-  // another transcript has differently: the model, which heard the caller,
-  // saves them, and what it saves on such a turn is checked with them.
-  const nothing = { context: service.context, effects: [] as Effect[] };
-  const movable = disputed ? nothing : movableFromSpeech(service.context, text);
-  const year = disputed ? nothing : yearFromSpeech(movable.context, text, saidOn);
-  const kind = disputed ? { context: year.context, effects: [] as Effect[] } : vehicleKindFromSpeech(year.context, text, saidOn);
-  // Every reading of the turn: a yes to the number, and a no to more of the location, are read from either.
-  const readings = [text, heard?.openai, heard?.live].filter((reading): reading is string => Boolean(reading?.trim()));
+  // Every reading of the turn, the line the call keeps first. Two transcripts
+  // that differ are no longer a reason to read nothing: each detail is read
+  // from the first reading that has it. Held back on such turns, "I don't
+  // know" and "an SUV" went unread and the question was asked again (real
+  // calls c2f3acef, d16a64b4). What is read this way is in the read-back,
+  // where the caller can put it right.
+  const readings = [...new Set([text, heard?.openai, heard?.live].filter((reading): reading is string => Boolean(reading?.trim())))];
+  const firstTo = (read: (ctx: ConversationContext, said: string) => { context: ConversationContext; effects: Effect[] }, from: ConversationContext) => {
+    for (const said of readings) {
+      const made = read(from, said);
+      if (made.context !== from) return made;
+    }
+    return { context: from, effects: [] as Effect[] };
+  };
+  // Not where the readings give different answers ("No, it won't move." against "Yeah, it moves."): then nobody
+  // knows from the words, and the model, which heard them, saves it.
+  const moves = new Set(readings.map((said) => movableFromSpeech(service.context, said).context.values.vehicleMovable).filter((value) => value !== undefined));
+  const movable = moves.size > 1 ? { context: service.context, effects: [] as Effect[] } : firstTo((c, said) => movableFromSpeech(c, said), service.context);
+  const year = firstTo((c, said) => yearFromSpeech(c, said, saidOn), movable.context);
+  const kind = firstTo((c, said) => vehicleKindFromSpeech(c, said, saidOn), year.context);
   const number = callerIdFromWords(kind.context, readings, saidOn);
-  next = disputed ? number.context : nameFromSpeech(number.context, text, saidOn);
+  next = firstTo((c, said) => ({ context: nameFromSpeech(c, said, saidOn), effects: [] }), number.context).context;
   next = locationDetailDeclined(next, readings, saidOn);
   next = notCaught(next, text, saidOn);
-  next = disputed ? next : vehicleNotKnown(next, text, saidOn);
+  next = firstTo((c, said) => ({ context: vehicleNotKnown(c, said, saidOn), effects: [] }), next).context;
   const effects = [log(CallEventType.CUSTOMER_SPEECH, { transcript: text, ...(heard ? { heard } : {}) }), ...service.effects, ...movable.effects, ...year.effects, ...kind.effects, ...number.effects];
 
   if (next.turnCount >= config.maxTurns) {

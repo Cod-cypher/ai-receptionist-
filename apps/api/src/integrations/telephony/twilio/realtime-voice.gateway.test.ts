@@ -5578,7 +5578,7 @@ The caller just said: "${said}"`);
       await settle();
       expect(asked('caller-turn')).toHaveLength(1);
       expect(asked('caller-turn')[0]).toEqual(expect.objectContaining({ toolChoice: 'none' }));
-      expect(asked('caller-turn')[0]!.instructions).toContain('"Sorry, try to what?"');
+      expect(asked('caller-turn')[0]!.instructions).toContain('like: "Try to what?"');
     });
 
     it('is answered once, and whole, when they go on: the turn that finishes the sentence quotes its start', async () => {
@@ -5622,7 +5622,7 @@ The caller just said: "${said}"`);
       await settle();
 
       expect(asked('caller-turn')).toHaveLength(1);
-      expect(asked('caller-turn')[0]!.instructions).toContain('"Sorry, try to what?"');
+      expect(asked('caller-turn')[0]!.instructions).toContain('like: "Try to what?"');
     });
 
     it('only quotes the start of a sentence on the turn that finishes it', async () => {
@@ -6298,7 +6298,7 @@ describe('the caller\'s words from a live transcriber', () => {
 
       // The fixed line, word for word, and no reply asked of the model.
       expect(fillers.line).toHaveBeenCalledWith(NOT_CAUGHT_LINE);
-      expect(NOT_CAUGHT_LINE).toBe("Sorry, I didn't catch that. Could you repeat that?");
+      expect(NOT_CAUGHT_LINE).toBe("I didn't catch that. Could you say it again?");
       expect(socket.count('media')).toBe(sent + 10);
       expect(reasons()).toEqual([]);
       expect(fillers.next).not.toHaveBeenCalled();

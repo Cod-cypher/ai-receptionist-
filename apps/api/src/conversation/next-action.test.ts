@@ -175,35 +175,36 @@ describe('determineNextAction', () => {
     expect(handled.action).toBe('ASK_LOCATION_DETAIL');
   });
 
-  it('checks a detail the model was unsure of before moving on', () => {
+  it('does not check a detail the model was unsure of mid-call: it moves on', () => {
+    // No check is planned (MAX_CLARIFICATIONS_PER_CALL is 0): the doubt is put right in the read-back.
     const plan = determineNextAction(ctx({ ...EVERYTHING }, { fieldSources: { vehicleMovable: 'unsure' } }));
-    expect(plan.action).toBe('CLARIFY_FIELD');
-    expect(plan.clarify).toEqual(['vehicleMovable']);
+    expect(plan.action).toBe('CONFIRM_CALLBACK_NUMBER');
+    expect(plan.clarify).toBeUndefined();
   });
 
   describe('never asks the same thing for ever', () => {
     const asked = (key: string, count: number, turn: number) => ({ asked: { [key]: { count, turn } } });
 
-    it('checks a value it was unsure of once, then lets it stand', () => {
+    it('never asks about a value it was unsure of: the value stands, on every turn', () => {
       // The real call: "Is it on the highway, next to Ocean?" four times
       // running, to a caller who had said "yep" and then "yes".
       const unsure = { fieldSources: { location: 'unsure' as const } };
       const values = { ...EVERYTHING, location: 'on a highway, next to Ocean' };
       const key = 'CLARIFY_FIELD:location=on a highway, next to Ocean';
 
-      expect(determineNextAction(ctx(values, unsure), { callerTurn: 5 }).action).toBe('CLARIFY_FIELD');
-      // More may go to the model on the turn it is asked.
-      expect(determineNextAction(ctx(values, { ...unsure, ...asked(key, 1, 5) }), { callerTurn: 5 }).action).toBe('CLARIFY_FIELD');
-      // On the next turn it has been asked, whatever the model did with the answer.
+      expect(determineNextAction(ctx(values, unsure), { callerTurn: 5 }).action).toBe('CONFIRM_CALLBACK_NUMBER');
+      expect(determineNextAction(ctx(values, { ...unsure, ...asked(key, 1, 5) }), { callerTurn: 5 }).action).not.toBe('CLARIFY_FIELD');
       expect(determineNextAction(ctx(values, { ...unsure, ...asked(key, 1, 5) }), { callerTurn: 6 }).action).not.toBe('CLARIFY_FIELD');
     });
 
-    it('checks again when the value is a new one', () => {
+    it('does not check a new value either: only a check of its own asks again', () => {
       const plan = determineNextAction(
         ctx({ ...EVERYTHING, location: 'Ocean Drive' }, { fieldSources: { location: 'unsure' }, ...asked('CLARIFY_FIELD:location=on a highway, next to Ocean', 1, 5) }),
         { callerTurn: 6 },
       );
-      expect(plan.action).toBe('CLARIFY_FIELD');
+      // "Ocean Drive" is asked about because nobody could drive to it, not because it was doubted.
+      expect(plan.action).toBe('ASK_LOCATION_DETAIL');
+      expect(plan.clarify).toBeUndefined();
     });
 
     it('asks a second time in different words, saying it did not get it only when it did not', () => {
@@ -422,7 +423,6 @@ describe('the question named for once this one is answered', () => {
     ['ASK_LOCATION', ctx({ serviceType: 'tow' })],
     ['ASK_LOCATION_DETAIL', ctx({ serviceType: 'tow', location: 'I-95' })],
     ['HANDLE_SAFETY', ctx(HERE, { safety: { hazard: 'an accident', issuedAtTurn: null } })],
-    ['CLARIFY_FIELD', ctx(HERE, { fieldSources: { location: 'unsure' } })],
     ['CONFIRM_CALLBACK_NUMBER', ctx(EVERYTHING)],
     ['ASK_CALLBACK_NUMBER', ctx(EVERYTHING, { phoneNeedsCollection: true })],
     ['CONFIRM_DETAILS', ctx(EVERYTHING, { phoneConfirmed: true })],
@@ -528,7 +528,8 @@ describe('why the next action was chosen', () => {
     ['a detail asked before', ctx({ serviceType: 'tow' }, { asked: { ASK_LOCATION: { count: 2, turn: 3 } } }), 'location missing, asked 2/3 already'],
     ['a location too vague to drive to', ctx(MIKE), 'location "I-95" not precise enough to drive to'],
     ['safety advice not given yet', ctx(EVERYTHING, { safety: { hazard: 'an accident', issuedAtTurn: null } }), 'an accident: safety advice not given yet'],
-    ['a detail not clearly heard', ctx({ serviceType: 'tow' }, { fieldSources: { serviceType: 'unsure' } }), 'not sure it heard serviceType "tow" right'],
+    // A detail not clearly heard is no reason of its own: the next missing detail is.
+    ['the next missing detail, past one not clearly heard', ctx({ serviceType: 'tow' }, { fieldSources: { serviceType: 'unsure' } }), 'location missing'],
     ['only the caller ID number', ctx(EVERYTHING), 'only the caller ID number, not confirmed'],
     ['the caller said not this number', ctx(EVERYTHING, { phoneNeedsCollection: true }), 'the caller said not this number'],
     ['everything settled', ctx(EVERYTHING, { phoneConfirmed: true }), 'everything required is saved'],
@@ -573,7 +574,6 @@ describe('how each ask is said', () => {
     ['ASK_CUSTOMER_NAME', ctx({ serviceType: 'towing', location: 'exit 42 on I-95', vehicleType: 'box truck', vehicleCondition: 'overheated', vehicleMovable: true })],
     ['CONFIRM_CALLBACK_NUMBER', ctx(EVERYTHING)],
     ['ASK_CALLBACK_NUMBER', ctx(EVERYTHING, { phoneNeedsCollection: true })],
-    ['CLARIFY_FIELD', ctx(EVERYTHING, { fieldSources: { vehicleMovable: 'unsure' } })],
     ['HANDLE_SAFETY', ctx(EVERYTHING, { safety: { hazard: 'an accident', issuedAtTurn: null } })],
     ['AWAIT_CONFIRMATION', { ...ready, pendingConfirmation: { kind: 'details', fieldVersion: 4, callerTurn: 7 } }],
   ])('%s ends with a line to say, every placeholder filled', (action, c) => {
@@ -679,17 +679,27 @@ describe('how each ask is said', () => {
   });
 
   it.each<[string, SlotValues, Array<keyof SlotValues>, string]>([
-    ['a make and model', { ...EVERYTHING, vehicleMake: 'Honda', vehicleModel: 'Civic' }, ['vehicleModel'], 'Sorry, what are you driving, a Honda Civic?'],
-    ['a type said letter by letter', { ...EVERYTHING, vehicleType: 'SUV' }, ['vehicleType'], 'Sorry, what are you driving, an SUV?'],
-    ['a name', EVERYTHING, ['customerName'], 'Sorry, what was your name, Mike?'],
-    ['a place', EVERYTHING, ['location'], 'Sorry, where was that, I-95 near exit 42?'],
-    ['a kind of help', { ...EVERYTHING, serviceType: 'tow' }, ['serviceType'], 'Sorry, what do you need, a tow?'],
-    ['a vehicle that cannot move', EVERYTHING, ['vehicleMovable'], "Sorry, so it won't move at all?"],
-  ])('checks %s with the value in it', (_name, values, unsure, line) => {
+    ['a make and model', { ...EVERYTHING, vehicleMake: 'Honda', vehicleModel: 'Civic' }, ['vehicleModel'], 'Honda Civic'],
+    ['a type said letter by letter', { ...EVERYTHING, vehicleType: 'SUV' }, ['vehicleType'], 'SUV'],
+    ['a name', EVERYTHING, ['customerName'], 'Mike'],
+    ['a place', EVERYTHING, ['location'], 'I-95 near exit 42'],
+    ['a kind of help', { ...EVERYTHING, serviceType: 'tow' }, ['serviceType'], 'tow'],
+    ['a vehicle that cannot move', EVERYTHING, ['vehicleMovable'], "won't move"],
+  ])('does not check %s mid-call, with or without the value in it', (_name, values, unsure, value) => {
     const fieldSources = Object.fromEntries(unsure.map((key) => [key, 'unsure' as const]));
     const plan = determineNextAction(ctx(values, { fieldSources }));
-    expect(plan.action).toBe('CLARIFY_FIELD');
-    expect(sample(plan.ask)).toBe(line);
+    // The doubted value is not asked about: the call goes on to the next thing, and the read-back says it.
+    expect(plan.action).toBe('CONFIRM_CALLBACK_NUMBER');
+    expect(plan.clarify).toBeUndefined();
+    expect(sample(plan.ask)).not.toContain(value);
+    expect(plan.ask).not.toMatch(/sorry/i);
+  });
+
+  it('keeps no "Sorry" in the lines for a check, nor in any other ask', () => {
+    expect(askPhrasing('CLARIFY_FIELD:vehicle', 0, { value: 'a Honda Civic' })).toBe('What are you driving, a Honda Civic?');
+    expect(askPhrasing('CLARIFY_FIELD:location', 0, { value: 'I-95 near exit 42' })).toBe('Where was that, I-95 near exit 42?');
+    expect(askPhrasing('CLARIFY_FIELD:movable:no', 0)).toBe("So it won't move at all?");
+    for (const [key, line] of everySample) expect(line, key).not.toMatch(/\bsorry\b|apolog/i);
   });
 
   it('gives the line to ask the number again only for when they did not answer', () => {

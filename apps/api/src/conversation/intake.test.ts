@@ -118,10 +118,33 @@ describe('update_call_information', () => {
     const result = applyIntake(fresh(), { kind: 'update', slots: { vehicleType: 'unsure', vehicleModel: 'Rula', customerName: 'N/A' } }, CONFIG);
     expect(result.context.values.vehicleType).toBeUndefined();
     expect(result.context.values.customerName).toBeUndefined();
-    expect(result.context.values.vehicleModel).toBe('Rula');
+    // "Rula" is no model anyone knows: it is not saved either, so it is never read back.
+    expect(result.context.values.vehicleModel).toBeUndefined();
     const rejected = (result.output.rejected as Array<{ field: string; reason: string }>).map((r) => r.field);
-    expect(rejected).toEqual(expect.arrayContaining(['vehicleType', 'customerName']));
-    // A model with no make or type does not settle the vehicle: it is asked again.
+    expect(rejected).toEqual(expect.arrayContaining(['vehicleType', 'customerName', 'vehicle']));
+    // Nothing of the vehicle is saved: it is asked again.
+    expect((result.output.state as { missing: string[] }).missing).toContain('vehicle');
+  });
+
+  it('saves a known model under its own make when the make sent is no make (real call d16a64b4)', () => {
+    // "Pizza Corolla" was saved, read back to the caller and sent to the towing team.
+    const result = applyIntake(fresh(), { kind: 'update', slots: { vehicleMake: 'Pizza', vehicleModel: 'Corolla' } }, CONFIG);
+    expect(result.context.values.vehicleMake).toBe('Toyota');
+    expect(result.context.values.vehicleModel).toBe('Corolla');
+    expect(result.output.saved).toEqual({ vehicleMake: 'Toyota', vehicleModel: 'Corolla' });
+    expect(result.output.rejected).toEqual([]);
+    // The make was not said: it is marked as filled in.
+    expect(result.context.fieldSources).toMatchObject({ vehicleMake: 'inferred', vehicleModel: 'stated' });
+    expect(JSON.stringify(result.context.values)).not.toContain('Pizza');
+  });
+
+  it('saves no vehicle from a make and model that name none, and says so in a rejection', () => {
+    const result = applyIntake(fresh(), { kind: 'update', slots: { vehicleMake: 'Pizza', vehicleModel: 'Zebra' } }, CONFIG);
+    expect(result.context.values.vehicleMake).toBeUndefined();
+    expect(result.context.values.vehicleModel).toBeUndefined();
+    expect(result.output.saved).toEqual({});
+    expect(result.output.rejected).toEqual([{ field: 'vehicle', reason: expect.stringContaining('"Pizza Zebra" is not a make or model we know') }]);
+    // The vehicle is still to ask for.
     expect((result.output.state as { missing: string[] }).missing).toContain('vehicle');
   });
 
@@ -967,22 +990,26 @@ describe('the same question, turn after turn', () => {
     expect(applyIntake(asked, { kind: 'ask_unheard', action: 'ASK_LOCATION_DETAIL' }, CONFIG, { callerTurn: 4 }).context.locationDetailAttempts).toBe(2);
   });
 
-  it('ends: a location the model was unsure of is checked once, and the call goes on', () => {
+  it('ends: a location the model was unsure of is not asked about mid-call, and the call goes on', () => {
     // The real call, turn by turn: saved as unsure, then "Yep", "Yes", and
     // nothing saved again by the model.
-    let ctx = applyIntake(
+    const saved = applyIntake(
       fresh(),
       { kind: 'update', slots: { serviceType: 'tow', location: '12 Ocean Drive', ...A_PICKUP, vehicleCondition: 'broke down' }, vehicleYear: ITS_YEAR, unsure: ['location'] },
       CONFIG,
       { callerTurn: 1 },
-    ).context;
+    );
+    // No check of the location: the next question is put on the turn it was saved.
+    expect(state(saved).nextAction).toBe('ASK_VEHICLE_MOVABLE');
+    let ctx = saved.context;
     const actions: string[] = [];
     for (let turn = 2; turn <= 5; turn += 1) {
       const next = stateAt(ctx, turn);
       actions.push(state(next).nextAction);
       ctx = next.context;
     }
-    expect(actions).toEqual(['ASK_VEHICLE_MOVABLE', 'ASK_VEHICLE_MOVABLE', 'ASK_VEHICLE_MOVABLE', 'ASK_CUSTOMER_NAME']);
+    expect(actions).not.toContain('CLARIFY_FIELD');
+    expect(actions).toEqual(['ASK_VEHICLE_MOVABLE', 'ASK_VEHICLE_MOVABLE', 'ASK_CUSTOMER_NAME', 'ASK_CUSTOMER_NAME']);
     // The lead still says it was not clearly heard.
     expect(ctx.fieldSources?.location).toBe('unsure');
   });
@@ -2089,9 +2116,15 @@ describe('a caller who does not know what they are driving (real call 4dbce454)'
       // "My car" in answer to what help they need says nothing of what kind it is.
       const elsewhere = run(fresh(), [{ kind: 'state' }, 1], [{ kind: 'caller_speech', text: 'My car broke down.' }, 2]).context;
       expect(elsewhere.values.vehicleType).toBeUndefined();
-      // Nor from a line a second transcript has differently: the model, which heard them, saves it.
+    });
+
+    it('is read from a line a second transcript has differently too, from whichever reading names it', () => {
+      // Held back on such turns, "an SUV" went unread and the question was asked again.
       const disputed = run(fresh(), [base, 1], [{ kind: 'state' }, 2], [{ kind: 'caller_speech', text: "It's an SUV.", disputed: true }, 2]).context;
-      expect(disputed.values.vehicleType).toBeUndefined();
+      expect(disputed.values.vehicleType).toBe('SUV');
+      const heard = { openai: "It's in a UV.", live: "It's an SUV.", liveFinal: true, disputed: true };
+      const second = run(fresh(), [base, 1], [{ kind: 'state' }, 2], [{ kind: 'caller_speech', text: "It's in a UV.", disputed: true, heard } as IntakeOperation, 2]).context;
+      expect(second.values.vehicleType).toBe('SUV');
     });
 
     it('leaves a vehicle already saved alone', () => {
@@ -2169,11 +2202,13 @@ describe('a turn two transcripts disagree on', () => {
   const numberAsked = () => run(fresh(), [everything, 1]).context;
   const readBackIssued = () => run(fresh(), [everything, 1], [{ kind: 'update', slots: {}, callerIdConfirmed: true }, 2]).context;
 
-  it('a detail saved as not clearly heard is checked with the caller once, by name, and confirmed when it is sent again', () => {
+  it('a detail saved as not clearly heard is not asked about mid-call, stays marked, and is confirmed when it is sent again', () => {
     const saved = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '5532 Big River Drive, Fort Worth' }, callerIdConfirmed: null, unsure: ['location'] }, 1]);
     expect(saved.context.fieldSources?.location).toBe('unsure');
-    expect(saved.last.plan.action).toBe('CLARIFY_FIELD');
-    expect(saved.last.plan.clarify).toEqual(['location']);
+    // The call goes on to the next thing; the doubt is for the read-back.
+    expect(saved.last.plan.action).toBe('ASK_VEHICLE');
+    expect(saved.last.plan.clarify).toBeUndefined();
+    expect(buildLeadNotes(saved.context) ?? '').toMatch(/was not clearly heard; please confirm/);
 
     const again = run(saved.context, [{ kind: 'update', slots: { location: '5532 Big River Drive, Fort Worth' }, callerIdConfirmed: null }, 2]);
     expect(again.context.fieldSources?.location).toBe('stated');
@@ -2187,7 +2222,8 @@ describe('a turn two transcripts disagree on', () => {
     const held = applyIntake(saved.context, { kind: 'heard_two_ways', fields: ['location'], readings: ["I'm at 5530 Big River.", "I'm at 5532 Big Rivera Dry."] }, CONFIG, { callerTurn: 1 });
     expect(held.context.fieldSources?.location).toBe('unsure');
     expect(held.context.values.location).toBe(saved.context.values.location);
-    expect(held.plan.action).toBe('CLARIFY_FIELD');
+    // Marked, and not asked about: the plan is the next question, as it was.
+    expect(held.plan.action).toBe('ASK_VEHICLE');
     expect(payloads(held.effects, CallEventType.FIELD_EXTRACTED)).toEqual([
       expect.objectContaining({ field: 'location', source: expect.stringContaining('"I\'m at 5530 Big River." / "I\'m at 5532 Big Rivera Dry."') }),
     ]);
@@ -2261,7 +2297,8 @@ describe('a turn two transcripts disagree on', () => {
 
   it('a correction on the next turn is saved as said, and takes the doubt with it', () => {
     const saved = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '5530 Big River Drive, Fort Worth' }, callerIdConfirmed: null, unsure: ['location'] }, 1]);
-    expect(saved.last.plan.action).toBe('CLARIFY_FIELD');
+    expect(saved.context.fieldSources?.location).toBe('unsure');
+    expect(saved.last.plan.action).not.toBe('CLARIFY_FIELD');
     // "No, 5532." The model saves what they said, on a turn heard one way.
     const corrected = run(saved.context, [{ kind: 'update', slots: { location: '5532 Big River Drive, Fort Worth' }, callerIdConfirmed: null }, 2]);
     expect(corrected.context.values.location).toContain('5532');
@@ -2347,8 +2384,9 @@ describe('a yes to the read-back, for details that were not clearly heard', () =
 });
 
 /**
- * A call has two checks of something not clearly heard, and no more: a third
- * "Sorry, what was that?" and the caller has stopped believing they are heard.
+ * A call has no checks of something not clearly heard: each one cost the
+ * caller a "Sorry, what was that?" for a detail that was mostly right. The
+ * doubt stays on the lead and is said once, in the read-back.
  */
 describe('how many times a call checks a detail that was not clearly heard', () => {
   const save = (slots: Record<string, unknown>, unsure: string[], turn: number): [IntakeOperation, number] => [
@@ -2356,48 +2394,55 @@ describe('how many times a call checks a detail that was not clearly heard', () 
     turn,
   ];
 
-  it('checks the first two, and leaves the third in doubt on the lead without asking about it', () => {
+  it('checks none: each is left in doubt on the lead without asking about it', () => {
     // Three answers in a row heard two ways.
     const first = run(fresh(), save({ serviceType: 'tow' }, ['serviceType'], 1));
-    expect(first.last.plan).toMatchObject({ action: 'CLARIFY_FIELD', clarify: ['serviceType'] });
-    const second = run(first.context, save({ serviceType: 'tow' }, [], 2), save({ location: '5532 Big River Drive, Fort Worth' }, ['location'], 3));
-    expect(second.last.plan).toMatchObject({ action: 'CLARIFY_FIELD', clarify: ['location'] });
-    expect(second.context.clarifications?.count).toBe(2);
+    expect(first.last.plan.action).toBe('ASK_LOCATION');
+    expect(first.last.plan.clarify).toBeUndefined();
+    const second = run(first.context, save({ location: '5532 Big River Drive, Fort Worth' }, ['location'], 2));
+    expect(second.last.plan.action).toBe('ASK_VEHICLE');
+    expect(second.last.plan.clarify).toBeUndefined();
 
-    const third = run(second.context, save({ location: '5532 Big River Drive, Fort Worth' }, [], 4), save({ vehicleMake: 'Ford', vehicleModel: 'Explorer' }, ['vehicleMake', 'vehicleModel'], 5));
-    // No third check: the call goes on to what is still missing.
+    const third = run(second.context, save({ vehicleMake: 'Ford', vehicleModel: 'Explorer' }, ['vehicleMake', 'vehicleModel'], 3));
+    // The call goes on to what is still missing.
     expect(third.last.plan.action).not.toBe('CLARIFY_FIELD');
-    expect(third.context.clarifications?.count).toBe(2);
+    expect(third.context.clarifications).toBeUndefined();
     // The doubt is not lost, and nothing has been made of it: saved as heard, marked, and on the lead for the towing team.
-    expect(third.context.fieldSources).toMatchObject({ vehicleMake: 'unsure', vehicleModel: 'unsure', serviceType: 'stated', location: 'stated' });
+    expect(third.context.fieldSources).toMatchObject({ vehicleMake: 'unsure', vehicleModel: 'unsure', serviceType: 'unsure', location: 'unsure' });
     expect(buildLeadNotes(third.context) ?? '').toMatch(/was not clearly heard; please confirm/);
   });
 
-  it('counts one check for one question, however many details it is about, and once however often the turn is read', () => {
+  it('counts no check, however many details are in doubt and however often the turn is read', () => {
     const both = run(fresh(), save({ serviceType: 'tow', location: '5532 Big River Drive, Fort Worth' }, ['serviceType', 'location'], 1));
-    expect(both.last.plan.action).toBe('CLARIFY_FIELD');
-    expect(both.context.clarifications).toEqual({ count: 1, turn: 1 });
+    expect(both.last.plan.action).toBe('ASK_VEHICLE');
+    expect(both.context.clarifications).toBeUndefined();
     const again = run(both.context, [{ kind: 'state' }, 1], [{ kind: 'state' }, 1]);
-    expect(again.last.plan.action).toBe('CLARIFY_FIELD');
-    expect(again.context.clarifications).toEqual({ count: 1, turn: 1 });
+    expect(again.last.plan.action).toBe('ASK_VEHICLE');
+    expect(again.context.clarifications).toBeUndefined();
+    expect(again.context.fieldSources).toMatchObject({ serviceType: 'unsure', location: 'unsure' });
   });
 
   it('does not count the ordinary questions of the intake', () => {
     const plain = run(fresh(), save({ serviceType: 'tow' }, [], 1), save({ location: '5532 Big River Drive, Fort Worth' }, [], 2), save({ vehicleMake: 'Ford', vehicleModel: 'Explorer' }, [], 3));
     expect(plain.context.clarifications).toBeUndefined();
-    // And a doubt after any number of them is still checked.
+    // And a doubt after any number of them is not checked either: it is marked, and the call goes on.
     const doubt = run(plain.context, save({ customerName: 'Jacob' }, ['customerName'], 4));
-    expect(doubt.last.plan).toMatchObject({ action: 'CLARIFY_FIELD', clarify: ['customerName'] });
+    expect(doubt.last.plan.action).not.toBe('CLARIFY_FIELD');
+    expect(doubt.last.plan.clarify).toBeUndefined();
+    expect(doubt.context.fieldSources?.customerName).toBe('unsure');
   });
 
-  it('gives a check back when the caller never heard it: it is not one of the two, and is put again', () => {
+  it('gives a check back when the caller never heard it, and still does not put one', () => {
+    // No check is counted by a call any more; the count is given back where a context holds one.
     const first = run(fresh(), save({ serviceType: 'tow' }, ['serviceType'], 1));
-    expect(first.context.clarifications?.count).toBe(1);
-    const unheard = applyIntake(first.context, { kind: 'ask_unheard', action: 'CLARIFY_FIELD' }, CONFIG, { callerTurn: 1 });
+    expect(first.context.clarifications).toBeUndefined();
+    const counted: ConversationContext = { ...first.context, clarifications: { count: 1, turn: 1 }, asked: { ...first.context.asked, 'CLARIFY_FIELD:serviceType=tow': { count: 1, turn: 1 } } };
+    const unheard = applyIntake(counted, { kind: 'ask_unheard', action: 'CLARIFY_FIELD' }, CONFIG, { callerTurn: 1 });
     expect(unheard.context.clarifications?.count).toBe(0);
+    expect(unheard.context.asked?.['CLARIFY_FIELD:serviceType=tow']).toBeUndefined();
     const put = run(unheard.context, [{ kind: 'state' }, 2]);
-    expect(put.last.plan).toMatchObject({ action: 'CLARIFY_FIELD', clarify: ['serviceType'] });
-    expect(put.context.clarifications).toEqual({ count: 1, turn: 2 });
+    expect(put.last.plan.action).not.toBe('CLARIFY_FIELD');
+    expect(put.context.clarifications?.count).toBe(0);
   });
 
   it('starts from none on every call', () => {

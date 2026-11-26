@@ -16,7 +16,7 @@
 
 import type { IntakeSnapshot } from '../../conversation/intake';
 import type { NextActionPlan, Topic } from '../../conversation/next-action';
-import { NEEDS_REPLY, asksToHearAgain, isFirstName, type CallerWordsKind } from './caller-words';
+import { NEEDS_REPLY, asksToHearAgain, isFirstName, isServiceComplaint, type CallerWordsKind } from './caller-words';
 import { TOOL } from './realtime-tools';
 import { renderReadBack, renderReadBackRest } from './spoken-lines';
 
@@ -95,6 +95,8 @@ export interface ActionNoteOptions {
    * conditional before-save rules with one directive about these words.
    */
   callerJustSaid?: CallerJustSaid;
+  /** The receptionist has said sorry on this call already. It is said once a call at most (`complaintRule`). */
+  apologised?: boolean;
 }
 
 /** The note's line after a recorded ack was played for a silent save. No ack is quoted: the model says what it finds in quotes. */
@@ -189,7 +191,7 @@ function nextQuestion(state: IntakeSnapshot): NextQuestion | undefined {
  */
 const CALLER_SAID: Record<NonNullable<IntakeSnapshot['callerSaid']>['kind'], (text: string) => string> = {
   complaint: (text) =>
-    `YOU DID NOT ANSWER THIS. The caller complained: "${text}". Unless they've moved on, start with a short apology and that you're listening; don't explain.`,
+    `YOU DID NOT ANSWER THIS. The caller complained: "${text}". Unless they've moved on, start by owning it in a few words, with no apology; don't explain.`,
   question: (text) =>
     `YOU DID NOT ANSWER THIS. The caller asked: "${text}". Unless they've moved on, start by answering it in one sentence. ${NEVER_MAKE_UP}`,
   line_check: (text) => `YOU DID NOT ANSWER THIS. The caller checked the line: "${text}". Start by saying you can hear them.`,
@@ -209,7 +211,7 @@ function nextThing(state: IntakeSnapshot): string {
 }
 
 /**
- * "Sorry, try to what?": the caller's own last words, so they can pick up
+ * "Try to what?": the caller's own last words, so they can pick up
  * where they were cut off. The model says the samples it is given word for
  * word, and a fixed "try to what?" after "my car is at the" is nonsense.
  */
@@ -221,13 +223,29 @@ function finishQuestion(text: string): string {
   // A word or two is nothing to pick up from, and as often as not is all a transcriber caught of a whole
   // sentence: on real calls (116f03e7, 0cf1736c) a second and a half of speech came back as "I'm", and the
   // caller was asked "Sorry, I'm what?", "Sorry, the what?", "Sorry, the I what?". They are given the floor.
-  if (words.length <= 2) return 'Sorry, go ahead.';
+  if (words.length <= 2) return 'Go ahead.';
   const tail = words.slice(-2);
   const first = tail[0];
-  if (first === undefined) return 'Sorry, go ahead.';
-  // The first word of the line loses its capital, unless it is "I"; later words keep theirs ("on I-95").
-  if (words.length <= 2 && !/^I\b/.test(first)) tail[0] = first.charAt(0).toLowerCase() + first.slice(1);
-  return `Sorry, ${tail.join(' ')} what?`;
+  if (first === undefined) return 'Go ahead.';
+  // No "Sorry," in front: nothing has gone wrong, they stopped mid-sentence. The line opens with their own word.
+  tail[0] = first.charAt(0).toUpperCase() + first.slice(1);
+  return `${tail.join(' ')} what?`;
+}
+
+/**
+ * A complaint. About this call ("you keep asking", "I just told you"): owned
+ * in a few words, with no apology. On real calls every one was met with
+ * "Sorry about that", the caller of d16a64b4 asked "why do you keep
+ * apologizing?", and was told sorry for that too. About the service the
+ * company gave (`isServiceComplaint`): sorry, once in the call
+ * (`apologised`: it has been said already).
+ */
+function complaintRule(text: string, then: string, apologised: boolean): string {
+  if (isServiceComplaint(text) && !apologised) {
+    return `They're unhappy with the service they got. Say sorry once, in a few words, and that you'll pass it on to the team; then ${then}. Don't explain, and don't promise anything.`;
+  }
+  const noSorry = apologised ? "You've said sorry on this call already: don't say it again." : "Don't say sorry.";
+  return `That's a complaint. Own it in a few words ("You're right.", "Fair enough.", "I hear you."), then ${then}. ${noSorry} Don't explain.`;
 }
 
 /**
@@ -239,13 +257,13 @@ function finishQuestion(text: string): string {
  * answered, from a state without the answer. With `followUp`, the line to
  * ask once that question is answered, those kinds end with `saveAndAsk`.
  */
-function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: boolean, followUp?: NextQuestion): string {
+function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: boolean, followUp?: NextQuestion, apologised = false): string {
   switch (said.kind) {
     case 'question':
       if (asksToHearAgain(said.text)) return SAY_IT_AGAIN;
       return `That's a question. Answer it in one sentence, then ${then}. ${NEVER_MAKE_UP}`;
     case 'complaint':
-      return `That's a complaint. Say sorry in a few words and that you're listening, then ${then}. Don't explain.`;
+      return complaintRule(said.text, then, apologised);
     case 'line_check':
       return `They're checking the line. Say you can hear them, then ${then}.`;
     case 'small_talk':
@@ -271,7 +289,7 @@ function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: bool
       return beforeSave ? `If it answers your last question, ${SAVE_FIRST}. If it's only an acknowledgement, ${then}.` : `Just an acknowledgement: ${then}.`;
     case 'unknown':
       if (said.other && beforeSave) {
-        const heard = `${TRANSCRIPTS_DISAGREE} If it answers your question or gives a detail, ${SAVE_FIRST}. If they asked or said something else, answer that in one sentence; then ${followUp ? ASK_REQUIRED : then}. If you couldn't make it out, say so in a few words and ask again.`;
+        const heard = `${TRANSCRIPTS_DISAGREE} If it answers your question or gives a detail, ${SAVE_FIRST}. If they asked or said something else, answer that in one sentence; then ${followUp ? ASK_REQUIRED : then}. If you couldn't make it out, don't apologise: ${followUp ? ASK_REQUIRED : then} in a few plain words.`;
         return followUp ? `${heard} ${saveAndAsk(followUp, { but: true })}` : heard;
       }
       if (beforeSave && followUp) {
@@ -295,12 +313,12 @@ function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: bool
  * when what follows is a line said word for word (read-back, safety advice,
  * goodbye), which the note carries.
  */
-export function replyInstructions(state: IntakeSnapshot, said: CallerJustSaid): string | null {
+export function replyInstructions(state: IntakeSnapshot, said: CallerJustSaid, apologised = false): string | null {
   if (!NEEDS_REPLY.includes(said.kind)) return null;
   const then = nextThing(state);
   if (then !== 'ask the next thing') return null;
   if (asksToHearAgain(said.text)) return [`The caller just said: "${said.text}"`, `${SAY_IT_AGAIN} The question: ${state.ask}`].join('\n');
-  const lines = [`The caller just said: "${said.text}"`, callerJustSaidRule(said, then, false)];
+  const lines = [`The caller just said: "${said.text}"`, callerJustSaidRule(said, then, false, undefined, apologised)];
   if (said.kind !== 'unfinished') {
     lines.push(`The next thing: ${state.ask}`, 'Start your reply with your answer to what they said. Two short sentences at most.');
   }
@@ -339,7 +357,7 @@ export function saveAfterInstructions(said: string): string {
  * "Okay, Tavern" to a caller called Trevor, and asking "what's your name?"
  * again only got the same sounds back.
  */
-export const SPELL_YOUR_NAME = "Sorry, I didn't quite catch that. Could you spell your name for me?";
+export const SPELL_YOUR_NAME = "I didn't quite catch that. Could you spell your name for me?";
 
 /** Instructions for that reply: those words, and no tool. */
 export function spellNameInstructions(said: string): string {
@@ -424,7 +442,7 @@ export function remarkInstructions(state: IntakeSnapshot, said: CallerJustSaid):
     return [
       `Two rough transcripts of what the caller just said: "${said.text}" and "${said.other}". ${TRANSCRIPTS_DISAGREE}`,
       `If what you heard answers your question or gives a detail of the job, save it with ${TOOL.UPDATE} and say nothing until the result. Never save a remark about the caller or the call.`,
-      "If they asked or said something else, reply to that in one short sentence. If you couldn't make it out, say so in a few words; don't guess.",
+      "If they asked or said something else, reply to that in one short sentence. If you couldn't make it out, don't guess and don't apologise: just carry on.",
       `Then: ${state.ask}`,
     ].join('\n');
   }
@@ -453,7 +471,7 @@ function liveRule(options: ActionNoteOptions, then: string, followUp?: NextQuest
     // the conditional rules the model had to apply to audio it heard.
     return [
       `THE CALLER JUST SAID: ${quoteOf(options.callerJustSaid)}`,
-      callerJustSaidRule(options.callerJustSaid, then, Boolean(options.beforeSave), followUp),
+      callerJustSaidRule(options.callerJustSaid, then, Boolean(options.beforeSave), followUp, Boolean(options.apologised)),
     ];
   }
   if (options.beforeSave && followUp) {
