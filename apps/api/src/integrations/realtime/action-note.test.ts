@@ -271,14 +271,33 @@ describe('the note when the caller\'s words are known', () => {
     const rule = (text: string, apologised?: boolean) =>
       lastLine(buildActionNote(state(), { callerJustSaid: { text, kind: 'complaint' }, ...(apologised ? { apologised } : {}) }));
     // About this call: owned. The caller of d16a64b4 asked "why do you keep apologizing?".
-    expect(rule('Why do you keep asking me that?')).toContain('Own it in a few words');
-    expect(rule('Why do you keep asking me that?')).toContain("Don't say sorry.");
+    expect(rule('You keep cutting me off.')).toContain('Own it in a few words');
+    expect(rule('You keep cutting me off.')).toContain("Don't say sorry.");
     // About the service the company gave: sorry, once.
     expect(rule('I called an hour ago and nobody came.')).toContain('Say sorry once, in a few words');
     // Said already on this call: not again, whatever the complaint.
     expect(rule('I called an hour ago and nobody came.', true)).toContain("You've said sorry on this call already: don't say it again.");
     expect(rule('I called an hour ago and nobody came.', true)).not.toContain('Say sorry once');
-    expect(rule('Why do you keep asking me that?', true)).toContain("don't say it again");
+    expect(rule('You keep cutting me off.', true)).toContain("don't say it again");
+  });
+
+  it('tells a caller who says they have answered already what is saved, and goes on: no explanation, no sorry, and not the question again', () => {
+    // Real call d16a64b4: "What did I just say?" and "Why are you asking again?" each got an explanation and then a question again.
+    // The backend has closed the question they mean (`saidAlready` in intake.ts), so the required action is already the next thing.
+    const SAID_ALREADY =
+      'They\'ve answered that already, as far as they\'re concerned. Don\'t ask it again, don\'t explain and don\'t say sorry. Say in one short sentence what you have so far, from CALL STATE ("Okay, I\'ve got ..."), then ask the next thing.';
+    const rule = (text: string, kind: 'complaint' | 'question', extra: { apologised?: boolean; beforeSave?: boolean } = {}) =>
+      lastLine(buildActionNote(state(), { callerJustSaid: { text, kind }, ...extra }));
+    for (const text of ['Why do you keep asking me that?', 'I already told you.', 'How many times do I have to say it?']) expect(rule(text, 'complaint'), text).toBe(SAID_ALREADY);
+    for (const text of ['What did I just say?', 'Why are you asking me that again?']) expect(rule(text, 'question'), text).toBe(SAID_ALREADY);
+    // Whether or not a sorry was said before, and before a save as after one.
+    expect(rule('I already told you.', 'complaint', { apologised: true })).toBe(SAID_ALREADY);
+    expect(rule('What did I just say?', 'question', { beforeSave: true })).toBe(SAID_ALREADY);
+    // Not "What?": that is the question put again, plainly. And not any other question.
+    expect(rule('What did you say?', 'question')).not.toBe(SAID_ALREADY);
+    expect(rule(SAID.question, 'question')).not.toBe(SAID_ALREADY);
+    // Only for a question or a complaint: a line with a detail in it is saved as one.
+    expect(lastLine(buildActionNote(state(), { callerJustSaid: { text: "I already told you, it's a Honda Civic.", kind: 'detail' } }))).not.toBe(SAID_ALREADY);
   });
 
   it('has a detail saved first while the state predates it, and only what is missing saved after', () => {

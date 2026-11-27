@@ -24,7 +24,9 @@ import {
   readYesNo,
   sameInformation,
   sameWords,
+  saysAskedAlready,
   saysDoesNotKnow,
+  saysUnsure,
   spelledName,
 } from './caller-words';
 
@@ -96,6 +98,95 @@ describe('saysDoesNotKnow', () => {
     'does not hear %j as that alone',
     (text) => expect(saysDoesNotKnow(text)).toBe(false),
   );
+});
+
+describe('saysUnsure', () => {
+  // Real call d16a64b4: "I don't know what is going on with the car" was no answer to anything but the vehicle
+  // question, and the question it answered was asked again.
+  it.each([
+    "I don't know.",
+    "I'm not sure.",
+    'Not sure.',
+    'No idea.',
+    'Dunno.',
+    'Beats me.',
+    "Yeah, I don't know.",
+    "No, I don't know.",
+    'Um, not really sure',
+    "I really don't know",
+    "I don't even know",
+    "I don't know what's going on with the car.",
+    "I don't know what is going on with the car",
+    "I'm not sure what's wrong with it.",
+    "I don't know where I am",
+    "I'm not sure if it rolls",
+    "I can't remember the year",
+    "Um, I don't know the make or model.",
+  ])('hears %j as an answer: they do not know', (text) => expect(saysUnsure(text)).toBe(true));
+
+  it.each([
+    "I don't know, it's not starting",
+    "I don't know. It's not starting.",
+    "Not sure, but it's a Honda",
+    "Not sure. It's a Honda.",
+    "I'm not sure, maybe a Honda",
+    "I don't know the make but it's a Honda",
+    "I don't know exactly, somewhere on I-95",
+    "I don't know, a tow I guess",
+    "I don't know, what do you think?",
+    "I don't know why you keep asking",
+    "I just told you I don't know",
+    "I know it's a Honda",
+    "I'm sure.",
+    'No.',
+    "It's a SUV.",
+    'What?',
+  ])('does not hear %j as that alone', (text) => expect(saysUnsure(text)).toBe(false));
+
+  it('hears everything saysDoesNotKnow does', () => {
+    for (const text of ["I'm not sure.", 'Not sure.', "No, I don't know.", "I don't know", 'No idea.', 'I have no idea', "Um, I don't know the make or model.", "I can't remember.", 'Honestly, I dunno.']) {
+      expect(saysUnsure(text), text).toBe(true);
+    }
+  });
+});
+
+describe('saysAskedAlready', () => {
+  // Real call d16a64b4: "What did I just say?", "Why are you asking again?": each was met with a sentence and then the same question.
+  it.each([
+    'What did I just say?',
+    'What did I tell you?',
+    'I already told you.',
+    'I just told you.',
+    'I just said that.',
+    "I've already told you.",
+    'I have already said it.',
+    'I literally just answered that.',
+    'Why are you asking me that again?',
+    'Why do you keep asking me that?',
+    'Why did you ask me that again?',
+    'You already asked that.',
+    'You just asked me that.',
+    'Same question again?',
+    'How many times do I have to say it?',
+    'Stop asking me.',
+    'Like I said.',
+    'As I said, this one.',
+  ])('hears %j as: I have answered that', (text) => expect(saysAskedAlready(text)).toBe(true));
+
+  it.each([
+    'What did you say?',
+    'What?',
+    'What should I say?',
+    'Can you say that again?',
+    "I don't know.",
+    "It's a Honda Civic.",
+    'Yes.',
+    'I told my wife.',
+    'I need a tow again.',
+    'Why is it taking so long?',
+    'You asked about the car.',
+    'Did I say Main Street?',
+  ])('does not hear %j as that', (text) => expect(saysAskedAlready(text)).toBe(false));
 });
 
 describe('asksToHearAgain', () => {

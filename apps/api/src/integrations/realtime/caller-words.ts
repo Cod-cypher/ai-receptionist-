@@ -701,6 +701,51 @@ export function asksToHearAgain(text: string): boolean {
 const DOES_NOT_KNOW =
   /^(?:(?:no|nope|nah|um+|uh+|oh|well|honestly|sorry)[,.!\s]+)*(?:i(?:'m| am)? not (?:sure|certain)|not (?:sure|certain)|i (?:do not|don'?t|wouldn'?t) know|i dunno|dunno|don'?t know|(?:i(?:'ve| have)? )?(?:got )?no (?:idea|clue)|i can'?t (?:remember|recall|tell))(?:\s+(?:that|it|what it is|what kind|the (?:make|model|year)(?: (?:or|and) (?:the )?(?:make|model|year))?|off ?hand|exactly|honestly|really|sorry|actually|to be honest))*[\s,.!]*$/i;
 
+/** The start of a line that says the caller does not know. */
+const UNSURE_HEAD =
+  /^(?:(?:no|nope|nah|yeah|um+|uh+|oh|hmm+|well|honestly|sorry|man|look)[,.!\s]+)*(?:i(?:'m| am)? (?:really |honestly )?not (?:too |so |really |quite )?(?:sure|certain)|not (?:too |so |really |quite )?(?:sure|certain)|i (?:really |honestly |just )?(?:do not|don'?t|wouldn'?t) (?:really |even |actually )?know|i dunno|dunno|don'?t know|(?:i(?:'ve| have)? )?(?:got )?no (?:idea|clue)|i can'?t (?:remember|recall|tell|say)|who knows|beats me|couldn'?t (?:tell|say))\b/i;
+/** What may follow it and still say only that: what they do not know, in so many words. */
+const UNSURE_OF = /^(?:[\s,]+(?:what|where|which|who|how|if|whether|about|the|my|that|exactly|really|honestly|off ?hand|to be honest|right now|for sure|sorry|man)\b[^,.;!?]*)?[\s.!?,]*$/i;
+/**
+ * What makes it something else: not knowing what the receptionist means or
+ * what it will cost is a question, and a place named after it is an answer
+ * ("I don't know the address, near the Walmart").
+ */
+const NOT_ABOUT_THE_ANSWER = /\b(?:you|your|you're|cost|costs|price|much|long|soon|near|next to|across|behind|outside)\b/i;
+
+/**
+ * "I'm not sure.", "I don't know what's going on with the car.", "No idea,
+ * honestly.": the caller has answered the question on the table, and the
+ * answer is that they do not know. Wider than `saysDoesNotKnow`, which knows
+ * the vehicle question's own words: here anything they name as not known
+ * counts ("I don't know where I am"). Not a line that goes on to say
+ * something ("I don't know, it's not starting", "not sure, but it's a Honda").
+ */
+export function saysUnsure(text: string): boolean {
+  const line = normalise(text);
+  const head = UNSURE_HEAD.exec(line);
+  if (!head) return saysDoesNotKnow(text);
+  const rest = line.slice(head[0].length);
+  return UNSURE_OF.test(rest) && !/\bbut\b/i.test(rest) && !NOT_ABOUT_THE_ANSWER.test(rest);
+}
+
+/**
+ * "What did I just say?", "Why are you asking me that again?", "I already
+ * told you.": the caller has answered the question on the table, as far as
+ * they are concerned, and is being asked it again. On a real call (d16a64b4)
+ * each of those was met with a sentence and then the same question. The
+ * question is not put again: what is saved is said back, and the call moves
+ * on to the next thing missing (`saidAlready` in intake.ts).
+ */
+const ASKED_ALREADY =
+  /\bwhat did i (?:(?:just|literally) )*(?:say|tell you)\b(?! wrong)|\bwhy (?:are|do|did|would) you (?:keep )?ask(?:ing|ed)?\b.{0,20}\bagain\b|\bwhy (?:do|did) you (?:keep asking|ask(?: me)? (?:that|this|it)\b)|\bi (?:just|already|literally)(?: just)? (?:told you|said (?:that|it|so)\b|said[\s.!?]*$|answered(?: that| you| it)?[\s.!?]*$)|\bi(?:'ve| have) (?:just |already )(?:told you|said (?:that|it|so)|answered(?: that| you| it)?[\s.!?]*$)|\byou (?:just|already) asked\b|\b(?:the )?same question\b|\bhow many times (?:do|have|must|am|are|did)\b|\bstop asking\b|\bas i said\b|\blike i said\b/i;
+
+export function saysAskedAlready(text: string): boolean {
+  const line = normalise(text);
+  // Not a line that says it again ("I already told you, it's a Civic"): that one is an answer, and is saved.
+  return ASKED_ALREADY.test(line) && !carriesDetail(line);
+}
+
 /**
  * "I'm not sure.", "No, I don't know.": the caller has answered the question,
  * and the answer is that they do not know. Only a line that says nothing

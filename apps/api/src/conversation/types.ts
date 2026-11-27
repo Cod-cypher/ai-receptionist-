@@ -152,6 +152,35 @@ export interface ConversationContext {
   notCaught?: Record<string, number>;
   /** How many times the caller has answered the question about their vehicle with "I don't know" (`vehicleNotKnown` in intake.ts). */
   vehicleNotKnown?: number;
+  /**
+   * The caller turn whose words have been read for what they settle
+   * (`readWords` in intake.ts). A turn's words reach the intake twice: with
+   * the read of the turn's state, before its reply is chosen, and again when
+   * the line is written to the transcript. The readers that count something
+   * count it once.
+   */
+  wordsReadOn?: number;
+  /**
+   * Details the caller said they do not know, or are not sure of, when asked
+   * for them (`callerUnsure` in intake.ts): not asked for again, and on the
+   * lead as "caller unsure".
+   */
+  callerUnsure?: RequirementId[];
+  /**
+   * For each question, the caller turns on which it was put again after the
+   * caller had asked or said something else, and so not counted as an ask
+   * (`UNCOUNTED_LIMIT` in intake.ts). It moves the wording on all the same:
+   * a question is never put twice in the same words.
+   */
+  talkedOver?: Record<string, number>;
+  /** The caller turn `talkedOver` was last counted on: once a turn, however often its state is read. */
+  talkedOverTurn?: number;
+  /**
+   * An ask counted on a read of a turn's state that had no caller words with
+   * it yet. When the words come and the state is read again with them, that
+   * count is taken back and the ask is counted afresh, by what they said.
+   */
+  askedBlind?: { key: string; turn: number };
   /** What the caller asked that they were told the towing team would come back to them on. */
   callerAsked?: Array<import('./ready-answers').AskedAbout>;
   /** The caller said yes to the read-back (realtime pipeline). Absent on a lead made when the call ended first. */

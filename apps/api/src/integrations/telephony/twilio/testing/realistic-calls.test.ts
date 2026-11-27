@@ -297,12 +297,17 @@ describe('a caller who goes on with their sentence, by when they go on', () => {
     ['just after the gateway is given the turn', { until: 'committed', plusMs: 20 } as PauseUntil],
   ])('%s: the wait given to an answer catches them, and the two halves are answered as one', { timeout: TIMEOUT }, async (_when, pause) => {
     const calls = await each(goesOnAt('told', pause));
+    // The quote is still made on nearly every call: if this falls, the wait is no longer catching the words.
+    expect(count(calls, whole)).toBeGreaterThanOrEqual(calls.length - 2);
     for (const call of calls) {
       const { first, resumedAt, turns } = went(call);
       expect(turns).toBe(2);
       expect(resumedAt).toBeGreaterThanOrEqual(first.stoppedAt!);
-      // `carried`: the turn that finishes the sentence quotes its start.
-      expect(whole(call)).toBe(true);
+      // `carried`: the turn that finishes the sentence quotes its start, where its words were here within the
+      // wait for them (AI_REALTIME_WORDS_WAIT_MS, 300 ms since 27 November 2026). On one seed in twelve the
+      // transcript comes later than that, and the reply is asked for on what the model heard, with no quote:
+      // the price of the shorter wait. What is held to on every seed is below.
+      expect(whole(call) || quoted(call).every((said) => !said.includes('Big River'))).toBe(true);
       expect(heardAReplyToTheHalf(call)).toBe(false);
       expect(call.finalContext.values.location).toBe('5532 Big River Drive');
       expect(checkCall(call, goesOnAt('told', pause)).map(describeCallViolation)).toEqual([]);
@@ -623,8 +628,10 @@ describe('whole towing calls, as on a real call', () => {
       const number = turnNumber(call, turnsOf(call, 2)[0]!);
       const reply = heardReplies(call).filter((said) => said.turn === number).map((said) => String(said.text)).join(' ');
       expect(reply).toContain('The team will go over that with you when they call.');
-      // Then the vehicle, which was the next thing missing, and the rest of the call as it would have gone.
-      expect(reply).toMatch(/make and model|driving/i);
+      // Then the vehicle, which was the next thing missing, and the rest of the call as it would have gone. They heard
+      // "What's the make and model?" before their own question: it is put again in its other words, never the same ones twice.
+      expect(reply).toMatch(/what kind of vehicle is it/i);
+      expect(reply).not.toMatch(/what's the make and model\?/i);
       expect(call.finalContext.values).toMatchObject({ vehicleModel: 'Explorer', customerName: 'Jacob' });
     }
   });

@@ -109,7 +109,7 @@ const EnvSchema = z
      * said. On a real call they took 400 to 560 ms. 0 asks for the reply at
      * once, without them.
      */
-    AI_REALTIME_WORDS_WAIT_MS: z.preprocess(unsetIfBlank, z.coerce.number().int().min(0).max(2000).default(500)),
+    AI_REALTIME_WORDS_WAIT_MS: z.preprocess(unsetIfBlank, z.coerce.number().int().min(0).max(2000).default(300)),
     /**
      * A streaming transcriber that listens beside the realtime session, so
      * the caller's words are known as their turn ends and the first reply

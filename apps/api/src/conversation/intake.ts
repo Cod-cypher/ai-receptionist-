@@ -40,7 +40,16 @@ import {
   SERVICE_CONFIDENCE_FLOOR,
   SERVICE_LABEL,
 } from '../integrations/judgment/typesafe-questions';
-import { asksToHearAgain, nameIn, readYesNo, saysDoesNotKnow, spelledName } from '../integrations/realtime/caller-words';
+import {
+  asksToHearAgain,
+  classifyCallerWords,
+  nameIn,
+  readYesNo,
+  saysAskedAlready,
+  saysDoesNotKnow,
+  saysUnsure,
+  spelledName,
+} from '../integrations/realtime/caller-words';
 import { resolveFaq } from './faq-resolver';
 import { saysNoVehicle, writesNoVehicle } from './no-vehicle';
 import { refineLocation, type LocationStatus } from './location';
@@ -54,7 +63,10 @@ import {
   type NextAction,
   type NextActionOptions,
   type NextActionPlan,
-  type Topic, MAX_LOCATION_DETAIL_ATTEMPTS } from './next-action';
+  type Topic,
+  MAX_ASKS,
+  MAX_LOCATION_DETAIL_ATTEMPTS,
+} from './next-action';
 import { ETA_ANSWER, PRICE_ANSWER, askedAbout, type AskedAbout } from './ready-answers';
 import { assessRisk, hazardEvidence } from './risk';
 import { mergeSlots } from './slot-merge';
@@ -79,6 +91,16 @@ export interface IntakeSnapshot {
   callbackRaised: boolean;
   /** The one thing to do next, decided here rather than by the model. */
   nextAction: NextAction;
+  /** What it is about, when it is a question about one thing. */
+  topic?: Topic;
+  /** Caller turns before this one on which the caller heard this question put, counted or not. */
+  putBefore?: number;
+  /**
+   * The caller's words on this turn settled something by themselves, read
+   * here before the reply was chosen (`readWords`): what, in a few words.
+   * The required action already follows from it.
+   */
+  tookFromWords?: string[];
   ask: string;
   doNotAsk: Topic[];
   /** The question to ask in the same reply as the save, if the caller answers this ask (`NextActionPlan.ifAnswered`). */
@@ -264,6 +286,15 @@ function callerSaid(ctx: ConversationContext, turn: number | undefined): IntakeS
   return { kind: judged.move, text: judged.text };
 }
 
+/** Caller turns before `turn` on which the plan's question was put: the asks counted, and the times it was put again uncounted (`talkedOver`). */
+function putBefore(ctx: ConversationContext, plan: NextActionPlan, turn: number | undefined): number {
+  const [key] = askKeys(plan, ctx.values);
+  const asked = key ? ctx.asked?.[key] : undefined;
+  if (!asked) return 0;
+  const counted = turn !== undefined && asked.turn === turn ? asked.count - 1 : asked.count;
+  return Math.max(0, counted) + (ctx.talkedOver?.[plan.action] ?? 0);
+}
+
 /** What the caller has asked that the towing team must come back to them on. */
 function withAsked(ctx: ConversationContext, asked: readonly AskedAbout[]): ConversationContext {
   const fresh = asked.filter((topic) => !ctx.callerAsked?.includes(topic));
@@ -293,6 +324,8 @@ export function describeIntake(
     acknowledgeUrgency: ctx.urgency?.level === 'high' && (ctx.urgencyNotedTurn === undefined || ctx.urgencyNotedTurn === turn),
     callbackRaised: ctx.callbackRaised,
     nextAction: plan.action,
+    ...(plan.topic ? { topic: plan.topic } : {}),
+    ...(putBefore(ctx, plan, turn) > 0 ? { putBefore: putBefore(ctx, plan, turn) } : {}),
     ask: plan.ask,
     doNotAsk: plan.doNotAsk,
     ...(plan.ifAnswered ? { ifAnswered: { topic: plan.ifAnswered.topic, sample: plan.ifAnswered.sample } } : {}),
@@ -319,7 +352,7 @@ const ASKS_FOR: Readonly<Record<string, RequirementId>> = {
  * Records that the model has been told to do `plan`: the question it is about
  * to ask, so the answer can be checked against it later.
  */
-function issue(original: ConversationContext, plan: NextActionPlan, turn: number): ConversationContext {
+function issue(original: ConversationContext, plan: NextActionPlan, turn: number, uncounted = false, blind = false): ConversationContext {
   // What was put, and on the first plan of a new turn what the caller is
   // answering on it: the last plan put before it (`nameFromSpeech`).
   const put = original.lastPut;
@@ -336,7 +369,18 @@ function issue(original: ConversationContext, plan: NextActionPlan, turn: number
   const asked = { ...(before.asked ?? {}) };
   for (const key of askKeys(plan, before.values)) {
     const earlier = asked[key];
-    if (earlier?.turn !== turn) asked[key] = { count: (earlier?.count ?? 0) + 1, turn };
+    if (earlier?.turn === turn) continue;
+    // Put again on this turn, but not as one more ask: the turn it was last put on moves, the count does not.
+    if (uncounted && earlier) asked[key] = { count: earlier.count, turn };
+    else {
+      asked[key] = { count: (earlier?.count ?? 0) + 1, turn };
+      // Counted without the caller's words: taken back if they come and the state is read again with them.
+      if (blind) before.askedBlind = { key, turn };
+    }
+  }
+  if (uncounted && before.talkedOverTurn !== turn) {
+    before.talkedOver = { ...(before.talkedOver ?? {}), [plan.action]: (before.talkedOver?.[plan.action] ?? 0) + 1 };
+    before.talkedOverTurn = turn;
   }
   // A question asked once comes of what the caller has just said: a kind of
   // vehicle is followed by its make and model, and a make and model given
@@ -367,7 +411,7 @@ function issue(original: ConversationContext, plan: NextActionPlan, turn: number
     case 'HANDLE_SAFETY':
       return ctx.safety && ctx.safety.issuedAtTurn === null ? { ...ctx, safety: { ...ctx.safety, issuedAtTurn: turn } } : ctx;
     case 'ASK_LOCATION_DETAIL':
-      return ctx.locationDetailLastTurn === turn
+      return ctx.locationDetailLastTurn === turn || uncounted
         ? ctx
         : { ...ctx, locationDetailAttempts: (ctx.locationDetailAttempts ?? 0) + 1, locationDetailLastTurn: turn };
     case 'CONFIRM_CALLBACK_NUMBER':
@@ -475,8 +519,11 @@ export function applyIntake(
     op.kind !== 'read_back_cut' &&
     op.kind !== 'ask_unheard' &&
     op.kind !== 'heard_two_ways';
-  const state = describeIntake(step.context, plan, options.callerTurn);
-  let context = delivered ? issue(step.context, plan, turn) : step.context;
+  const described = describeIntake(step.context, plan, options.callerTurn);
+  const took = op.kind === 'state' ? (step.output.tookFromWords as string[] | undefined) : undefined;
+  const state: IntakeSnapshot = took && took.length > 0 ? { ...described, tookFromWords: took } : described;
+  const blind = op.kind === 'state' && !options.callerSaid?.trim();
+  let context = delivered ? issue(step.context, plan, turn, op.kind === 'state' && talkedOfSomethingElse(step.context, plan, options.callerSaid, turn), blind) : step.context;
   // Noted on the turn it is first delivered; the snapshot above, built before
   // this, still asks for the acknowledgement on that turn.
   if (delivered && context.urgency?.level === 'high' && context.urgencyNotedTurn === undefined) {
@@ -494,7 +541,7 @@ export function applyIntake(
     ...judged.map((asked) => log(CallEventType.JUDGMENT, { ...asked })),
     ...(delivered && TOOL_KINDS.has(op.kind) ? [log(CallEventType.TOOL_CALL, { kind: op.kind, args: argsOf(op), output: step.output })] : []),
   ];
-  const risk = riskFound(ctx, step.context, spokenIn(op));
+  const risk = riskFound(ctx, step.context, spokenIn(op) ?? (op.kind === 'state' ? options.callerSaid : undefined));
   const effects = delivered
     ? [
         ...trail,
@@ -511,6 +558,29 @@ export function applyIntake(
     : [...trail, ...step.effects, ...risk];
 
   return { context, effects, output: { ...step.output, state }, ended: step.ended, plan };
+}
+
+/** Times one question may be put again without being counted, because the caller asked or said something else instead of answering it. */
+export const UNCOUNTED_LIMIT = 2;
+
+/**
+ * Whether the question about to be put is put again only because the caller
+ * talked of something else: a question of their own, a complaint, small
+ * talk, a check of the line. That is not a try at getting an answer, and is
+ * not counted as one. On real calls (ae4aa49a, 116f03e7) a caller who chatted
+ * used up the asks for what they needed, and the question was given up
+ * before they had been asked it in earnest. Not for ever (`UNCOUNTED_LIMIT`),
+ * and not "What?", which has its own count (`notCaught`).
+ */
+function talkedOfSomethingElse(ctx: ConversationContext, plan: NextActionPlan, said: string | undefined, turn: number): boolean {
+  if (!said?.trim() || !/^(?:ASK_|CONFIRM_CALLBACK_NUMBER$)/.test(plan.action) || asksToHearAgain(said)) return false;
+  const kind = classifyCallerWords(said);
+  if (kind !== 'question' && kind !== 'complaint' && kind !== 'small_talk' && kind !== 'line_check') return false;
+  // Only a question they have already heard: the first time it is put is an ask.
+  const [key] = askKeys(plan, ctx.values);
+  const earlier = key ? ctx.asked?.[key] : undefined;
+  if (!earlier || earlier.turn === turn) return false;
+  return (ctx.talkedOver?.[plan.action] ?? 0) < UNCOUNTED_LIMIT;
 }
 
 /** The words a caller spoke in this operation, which the risk rules read. */
@@ -1050,13 +1120,25 @@ function run(
   planOptions: NextActionOptions,
 ): Step {
   switch (op.kind) {
-    case 'state':
+    case 'state': {
       // The read-back has been asked about on turn after turn without a yes.
       // A fifth "were those details right?" is not going to get one: the
       // details go to the towing team as unconfirmed, and the call ends.
-      return confirmationOverdue(ctx, turn)
-        ? finishCall(ctx, 'The caller did not confirm the details after they were read back.')
-        : { context: ctx, effects: [], output: {}, ended: false };
+      if (confirmationOverdue(ctx, turn)) return finishCall(ctx, 'The caller did not confirm the details after they were read back.');
+      // The caller's words on this turn, where the gateway has them: read
+      // before the plan is made, so that the reply is chosen from a state
+      // that has their answer in it. Read after it, "I don't know" was
+      // followed by the same question (real call d16a64b4).
+      const readings = [options.callerSaid, options.callerSaidOther].filter((reading): reading is string => Boolean(reading?.trim()));
+      if (readings.length === 0) return { context: ctx, effects: [], output: {}, ended: false };
+      const from = withoutBlindAsk(ctx, turn);
+      const read = readWords({ ...from, ...assessRisk(from, readings[0]) }, readings[0]!, readings, turn);
+      // "Taken" only where it changed what comes next: the note then says the answer is saved. A detail read
+      // in passing (that it will not move, from "my car won't start") leaves the question on the table as it was.
+      const moved = determineNextAction(read.context, planOptions).action !== determineNextAction(from, planOptions).action;
+      const took = moved ? whatWasTaken(from, read.context) : [];
+      return { context: read.context, effects: read.effects, output: took.length > 0 ? { tookFromWords: took } : {}, ended: false };
+    }
     case 'update':
       return update(ctx, op, turn, options);
     case 'business_info':
@@ -1735,7 +1817,7 @@ function notCaught(ctx: ConversationContext, text: string, saidOn: number): Conv
  * again; after two, the vehicle is left for the towing team (next-action.ts).
  */
 function vehicleNotKnown(ctx: ConversationContext, text: string, saidOn: number): ConversationContext {
-  if (!saysDoesNotKnow(text)) return ctx;
+  if (!saysDoesNotKnow(text) && !saysUnsure(text)) return ctx;
   const heard = questionAnswered(ctx, saidOn);
   if (heard?.action !== 'ASK_VEHICLE' && heard?.action !== 'ASK_VEHICLE_DETAIL') return ctx;
   return { ...ctx, vehicleNotKnown: (ctx.vehicleNotKnown ?? 0) + 1 };
@@ -1869,6 +1951,138 @@ function silence(ctx: ConversationContext, config: FlowConfig): Step {
   };
 }
 
+/**
+ * Everything the caller's own words on a turn settle, read here and not left
+ * to the model: whether the vehicle moves, its year, its kind, a yes to the
+ * number they are ringing from, their name (kept aside), that there is no
+ * more of the location to give, that they did not catch the question, that
+ * they do not know, and that they have answered already.
+ *
+ * `readings`: every reading there is of the turn, the one the call goes by
+ * first. Two transcripts that differ are not a reason to read nothing: each
+ * detail is read from the first reading that has it. Held back on such
+ * turns, "I don't know" and "an SUV" went unread and the question was asked
+ * again (real calls c2f3acef, d16a64b4). What is read this way is said in
+ * the read-back, where the caller can put it right.
+ *
+ * Called twice for a turn: with the read of its state, before the reply is
+ * chosen, and when its line is written (`callerSpeech`), often after the
+ * reply and from a later transcript. What is saved is saved once, by its
+ * nature; what is counted is counted once (`wordsReadOn`).
+ */
+function readWords(ctx: ConversationContext, text: string, given: readonly string[], saidOn: number): { context: ConversationContext; effects: Effect[] } {
+  const readings = [...new Set(given)];
+  const firstTo = (read: (ctx: ConversationContext, said: string) => { context: ConversationContext; effects: Effect[] }, from: ConversationContext) => {
+    for (const said of readings) {
+      const made = read(from, said);
+      if (made.context !== from) return made;
+    }
+    return { context: from, effects: [] as Effect[] };
+  };
+  // Not where the readings give different answers ("No, it won't move." against "Yeah, it moves."): then nobody
+  // knows from the words, and the model, which heard them, saves it.
+  const moves = new Set(readings.map((said) => movableFromSpeech(ctx, said).context.values.vehicleMovable).filter((value) => value !== undefined));
+  const movable = moves.size > 1 ? { context: ctx, effects: [] as Effect[] } : firstTo((c, said) => movableFromSpeech(c, said), ctx);
+  const year = firstTo((c, said) => yearFromSpeech(c, said, saidOn), movable.context);
+  const kind = firstTo((c, said) => vehicleKindFromSpeech(c, said, saidOn), year.context);
+  const number = callerIdFromWords(kind.context, readings, saidOn);
+  let next = firstTo((c, said) => ({ context: nameFromSpeech(c, said, saidOn), effects: [] }), number.context).context;
+  next = locationDetailDeclined(next, readings, saidOn);
+  // The two that count are run once a turn, and the turn is marked only when one of them counted: a running
+  // text read first ("I don't") must not keep the whole line ("I don't know.") from being read when it comes.
+  if (ctx.wordsReadOn !== saidOn) {
+    const before = next;
+    next = notCaught(next, text, saidOn);
+    next = firstTo((c, said) => ({ context: vehicleNotKnown(c, said, saidOn), effects: [] }), next).context;
+    if (next !== before) next = { ...next, wordsReadOn: saidOn };
+  }
+  // These two close a question, and closing it twice changes nothing.
+  next = callerUnsure(next, readings, saidOn);
+  next = saidAlready(next, readings, saidOn);
+  return { context: next, effects: [...movable.effects, ...year.effects, ...kind.effects, ...number.effects] };
+}
+
+/** The questions a plain "I don't know" closes, by the detail each asks for. The vehicle's and the location's follow-ups have rules of their own. */
+const UNSURE_CLOSES: Readonly<Record<string, RequirementId>> = {
+  ASK_SERVICE_TYPE: 'serviceType',
+  ASK_LOCATION: 'location',
+  ASK_VEHICLE_CONDITION: 'vehicleCondition',
+  ASK_VEHICLE_MOVABLE: 'vehicleMovable',
+  ASK_CUSTOMER_NAME: 'customerName',
+};
+
+/**
+ * "I don't know.", "I'm not sure what's wrong with it.": an answer to the
+ * question on the table, whichever it is. The detail is closed as "caller
+ * unsure": not asked for again, and left for the towing team with that
+ * said. Before this only the vehicle question knew what "I don't know"
+ * meant; to every other it was no answer, and the question ran out its
+ * tries (real call d16a64b4: "I don't know what is going on with the car",
+ * then "Do you need a tow, or something else?", then "What did I just say?").
+ */
+function callerUnsure(ctx: ConversationContext, readings: readonly string[], saidOn: number): ConversationContext {
+  if (!readings.some((said) => saysUnsure(said))) return ctx;
+  const heard = questionAnswered(ctx, saidOn);
+  const id = heard ? UNSURE_CLOSES[heard.action] : undefined;
+  if (!id || ctx.callerUnsure?.includes(id) || REQUIREMENTS_BY_ID[id].isSatisfied(ctx.values)) return ctx;
+  return { ...ctx, callerUnsure: [...(ctx.callerUnsure ?? []), id] };
+}
+
+/**
+ * "What did I just say?", "Why are you asking again?", "I already told
+ * you." (`saysAskedAlready`): the question on the table is not put again.
+ * Its asks are counted as used up, so the plan moves to the next thing
+ * missing; what they said to it is the model's to save from what it heard
+ * (the save that follows the reply is told so), and if nobody has it the
+ * towing team asks.
+ */
+function saidAlready(ctx: ConversationContext, readings: readonly string[], saidOn: number): ConversationContext {
+  if (!readings.some((said) => saysAskedAlready(said))) return ctx;
+  const heard = questionAnswered(ctx, saidOn);
+  if (!heard || !/^(?:ASK_|CONFIRM_CALLBACK_NUMBER$)/.test(heard.action)) return ctx;
+  const { action } = heard;
+  if (action === 'ASK_LOCATION_DETAIL') {
+    return (ctx.locationDetailAttempts ?? 0) >= MAX_LOCATION_DETAIL_ATTEMPTS ? ctx : { ...ctx, locationDetailAttempts: MAX_LOCATION_DETAIL_ATTEMPTS, locationDetailLastTurn: undefined };
+  }
+  const asked = ctx.asked?.[action];
+  if (asked && asked.count >= MAX_ASKS) return ctx;
+  return { ...ctx, asked: { ...(ctx.asked ?? {}), [action]: { count: MAX_ASKS, turn: asked?.turn ?? heard.turn } } };
+}
+
+/**
+ * The context without the ask counted on this turn before the caller's
+ * words were here (`askedBlind`). The words have come: the ask is counted
+ * again by what they said. Left counted, a caller's question was a wasted
+ * try at the receptionist's, and "I already told you" could not close a
+ * question whose count had just gone up.
+ */
+function withoutBlindAsk(ctx: ConversationContext, turn: number): ConversationContext {
+  const blind = ctx.askedBlind;
+  if (!blind || blind.turn !== turn) return ctx;
+  const counted = ctx.asked?.[blind.key];
+  const { askedBlind: _taken, ...rest } = ctx;
+  if (!counted || counted.turn !== turn) return rest;
+  const { [blind.key]: _counted, ...others } = ctx.asked!;
+  let next: ConversationContext = { ...rest, asked: counted.count > 1 ? { ...others, [blind.key]: { count: counted.count - 1, turn: turn - 1 } } : others };
+  if (blind.key === 'ASK_LOCATION_DETAIL' && ctx.locationDetailLastTurn === turn && (ctx.locationDetailAttempts ?? 0) > 0) {
+    next = { ...next, locationDetailAttempts: ctx.locationDetailAttempts! - 1, locationDetailLastTurn: undefined };
+  }
+  return next;
+}
+
+/** What a read of the caller's words changed, in a few words each, for the note and the trail. Empty when it changed nothing a reply depends on. */
+function whatWasTaken(before: ConversationContext, after: ConversationContext): string[] {
+  const took: string[] = [];
+  for (const key of Object.keys(after.values) as SlotKey[]) if (after.values[key] !== before.values[key]) took.push(`${key} saved`);
+  if (after.vehicleYear !== before.vehicleYear) took.push('the year saved');
+  if (after.phoneConfirmed && !before.phoneConfirmed) took.push('the callback number confirmed');
+  if ((after.callerUnsure?.length ?? 0) > (before.callerUnsure?.length ?? 0)) took.push(`the caller is not sure of ${after.callerUnsure!.at(-1)}: not asked again`);
+  if ((after.vehicleNotKnown ?? 0) > (before.vehicleNotKnown ?? 0)) took.push('the caller does not know the make and model');
+  if ((after.locationDetailAttempts ?? 0) > (before.locationDetailAttempts ?? 0)) took.push('no more of the location to give');
+  if (after.asked !== before.asked) took.push('the caller says they answered already: not asked again');
+  return took;
+}
+
 function callerSpeech(
   ctx: ConversationContext,
   text: string,
@@ -1883,32 +2097,10 @@ function callerSpeech(
   next = withAsked(next, askedAbout(text));
   next = { ...next, ...assessRisk(next, text) };
   const service = notClearlyHeard(next, serviceFromSpeech(next), disputed);
-  // Every reading of the turn, the line the call keeps first. Two transcripts
-  // that differ are no longer a reason to read nothing: each detail is read
-  // from the first reading that has it. Held back on such turns, "I don't
-  // know" and "an SUV" went unread and the question was asked again (real
-  // calls c2f3acef, d16a64b4). What is read this way is in the read-back,
-  // where the caller can put it right.
-  const readings = [...new Set([text, heard?.openai, heard?.live].filter((reading): reading is string => Boolean(reading?.trim())))];
-  const firstTo = (read: (ctx: ConversationContext, said: string) => { context: ConversationContext; effects: Effect[] }, from: ConversationContext) => {
-    for (const said of readings) {
-      const made = read(from, said);
-      if (made.context !== from) return made;
-    }
-    return { context: from, effects: [] as Effect[] };
-  };
-  // Not where the readings give different answers ("No, it won't move." against "Yeah, it moves."): then nobody
-  // knows from the words, and the model, which heard them, saves it.
-  const moves = new Set(readings.map((said) => movableFromSpeech(service.context, said).context.values.vehicleMovable).filter((value) => value !== undefined));
-  const movable = moves.size > 1 ? { context: service.context, effects: [] as Effect[] } : firstTo((c, said) => movableFromSpeech(c, said), service.context);
-  const year = firstTo((c, said) => yearFromSpeech(c, said, saidOn), movable.context);
-  const kind = firstTo((c, said) => vehicleKindFromSpeech(c, said, saidOn), year.context);
-  const number = callerIdFromWords(kind.context, readings, saidOn);
-  next = firstTo((c, said) => ({ context: nameFromSpeech(c, said, saidOn), effects: [] }), number.context).context;
-  next = locationDetailDeclined(next, readings, saidOn);
-  next = notCaught(next, text, saidOn);
-  next = firstTo((c, said) => ({ context: vehicleNotKnown(c, said, saidOn), effects: [] }), next).context;
-  const effects = [log(CallEventType.CUSTOMER_SPEECH, { transcript: text, ...(heard ? { heard } : {}) }), ...service.effects, ...movable.effects, ...year.effects, ...kind.effects, ...number.effects];
+  const readings = [text, heard?.openai, heard?.live].filter((reading): reading is string => Boolean(reading?.trim()));
+  const read = readWords(service.context, text, readings, saidOn);
+  next = read.context;
+  const effects = [log(CallEventType.CUSTOMER_SPEECH, { transcript: text, ...(heard ? { heard } : {}) }), ...service.effects, ...read.effects];
 
   if (next.turnCount >= config.maxTurns) {
     const result = finishCall(next, 'Call ran long without completing intake.');

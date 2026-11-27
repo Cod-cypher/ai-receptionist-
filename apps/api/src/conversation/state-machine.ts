@@ -116,7 +116,7 @@ function hasSalvageableInformation(values: SlotValues): boolean {
  * in it, and the callback said the call ended before the details were collected.
  */
 function missingReason(ctx: ConversationContext): string {
-  const missing = outstandingRequirements(ctx.values).map((id) => STILL_NEEDED[id]);
+  const missing = outstandingRequirements(ctx.values).map((id) => (ctx.callerUnsure?.includes(id) ? `${STILL_NEEDED[id]} (asked: caller unsure)` : STILL_NEEDED[id]));
   if (missing.length === 0) return 'Call ended before all details were collected.';
   return ctx.detailsConfirmed
     ? `The caller confirmed the details read back; never given: ${missing.join(', ')}.`

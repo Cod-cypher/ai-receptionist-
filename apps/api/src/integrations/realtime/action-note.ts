@@ -16,7 +16,7 @@
 
 import type { IntakeSnapshot } from '../../conversation/intake';
 import type { NextActionPlan, Topic } from '../../conversation/next-action';
-import { NEEDS_REPLY, asksToHearAgain, isFirstName, isServiceComplaint, type CallerWordsKind } from './caller-words';
+import { NEEDS_REPLY, asksToHearAgain, isFirstName, isServiceComplaint, saysAskedAlready, type CallerWordsKind } from './caller-words';
 import { TOOL } from './realtime-tools';
 import { renderReadBack, renderReadBackRest } from './spoken-lines';
 
@@ -233,6 +233,17 @@ function finishQuestion(text: string): string {
 }
 
 /**
+ * "What did I just say?", "Why are you asking again?" (`saysAskedAlready`).
+ * The backend has closed the question they mean, so the required action is
+ * already the next thing missing: the reply says what is saved, in a
+ * sentence, and goes on to that. On a real call (d16a64b4) each of those
+ * lines got an explanation and then a question again.
+ */
+function saidAlreadyRule(then: string): string {
+  return `They've answered that already, as far as they're concerned. Don't ask it again, don't explain and don't say sorry. Say in one short sentence what you have so far, from CALL STATE ("Okay, I've got ..."), then ${then}.`;
+}
+
+/**
  * A complaint. About this call ("you keep asking", "I just told you"): owned
  * in a few words, with no apology. On real calls every one was met with
  * "Sorry about that", the caller of d16a64b4 asked "why do you keep
@@ -258,6 +269,8 @@ function complaintRule(text: string, then: string, apologised: boolean): string 
  * ask once that question is answered, those kinds end with `saveAndAsk`.
  */
 function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: boolean, followUp?: NextQuestion, apologised = false): string {
+  // Before anything else the line may be: asked again for something they have answered, they are told what is saved.
+  if ((said.kind === 'question' || said.kind === 'complaint') && saysAskedAlready(said.text)) return saidAlreadyRule(then);
   switch (said.kind) {
     case 'question':
       if (asksToHearAgain(said.text)) return SAY_IT_AGAIN;

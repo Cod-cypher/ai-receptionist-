@@ -6,11 +6,21 @@
  * "Notes: None", indistinguishable from a driveway jump start.
  */
 
-import { SLOT_DEFS, type SlotKey } from '@towai/shared';
+import { REQUIREMENTS_BY_ID, SLOT_DEFS, type SlotKey } from '@towai/shared';
 
 import { assessLocation } from './location';
 import { ASKED_NOTE } from './ready-answers';
 import type { ConversationContext } from './types';
+
+/** Each detail a caller can say they do not know, as the towing team reads it. */
+const UNSURE_OF: Readonly<Record<string, string>> = {
+  serviceType: 'what help they need',
+  location: 'where they are',
+  vehicle: 'what they are driving',
+  vehicleCondition: 'what is wrong with the vehicle',
+  vehicleMovable: 'whether it can move',
+  customerName: 'their name',
+};
 
 const show = (value: unknown) => (typeof value === 'boolean' ? (value ? 'yes' : 'no') : String(value));
 
@@ -39,6 +49,10 @@ export function buildLeadNotes(ctx: ConversationContext): string | null {
       `Safety: caller may be at risk (${ctx.safety.hazard}); emergency advice ${ctx.safety.issuedAtTurn !== null ? 'was given' : 'was NOT given'}.`,
     );
   }
+
+  // Asked, and the caller did not know: nothing was missed, and asking again when you call may get the same answer.
+  const unsure = (ctx.callerUnsure ?? []).filter((id) => !REQUIREMENTS_BY_ID[id].isSatisfied(ctx.values));
+  if (unsure.length > 0) notes.push(`Caller unsure: ${unsure.map((id) => UNSURE_OF[id] ?? id).join(', ')}.`);
 
   // What the receptionist told the caller the team would do.
   for (const asked of ctx.callerAsked ?? []) notes.push(ASKED_NOTE[asked]);

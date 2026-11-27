@@ -1043,10 +1043,26 @@ class Brain {
     if (action === 'AWAIT_CONFIRMATION') return 'Okay. Which part should I fix?';
     // Asked to speak before any note has said what to do (a failed greeting asked for again, a reply nobody asked for): it offers its help.
     if (action === null) return 'Hello, how can I help?';
+    // Every sample for the question has been said to this caller: the model is told to word it itself (`OWN_WORDS` in next-action.ts).
+    const own = action ? OWN_WORDS_LINE[action] : undefined;
+    if (own && note.includes('new, shorter words of your own')) return own;
     this.unread(`no line to say ${action} with`);
     return 'Go ahead.';
   }
 }
+
+/** What the scripted model says for a question it is told to put in words of its own, by the action. Each is a question about that action's topic (`questionsIn`). */
+const OWN_WORDS_LINE: Readonly<Record<string, string>> = {
+  ASK_SERVICE_TYPE: 'So is it a tow you need?',
+  ASK_LOCATION: 'And where are you now?',
+  ASK_LOCATION_DETAIL: 'Whereabouts exactly, any landmark?',
+  ASK_VEHICLE: "And the vehicle, what's the make?",
+  ASK_VEHICLE_CONDITION: "And what's wrong with it?",
+  ASK_VEHICLE_MOVABLE: 'Can it move at all?',
+  ASK_CUSTOMER_NAME: 'And your name?',
+  CONFIRM_CALLBACK_NUMBER: 'Is this number okay to call you on?',
+  ASK_CALLBACK_NUMBER: "What's the best number to call?",
+};
 
 /**
  * OpenAI's side of a call, scripted: it hears the caller, ends their turns,

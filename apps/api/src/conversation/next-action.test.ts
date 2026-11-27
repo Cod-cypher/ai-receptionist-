@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ConversationState, type SlotValues } from '@towai/shared';
 
 import { checkReply } from './guardrails';
-import { ASK_PHRASINGS, MAX_ASKS, MAX_LOCATION_DETAIL_ATTEMPTS, askPhrasing, determineNextAction, readBack } from './next-action';
+import { ASK_PHRASINGS, MAX_ASKS, MAX_LOCATION_DETAIL_ATTEMPTS, askPhrasing, determineNextAction, locationDetailLimit, locationSettled, readBack } from './next-action';
 import { initialContext, type ConversationContext } from './types';
 
 const CALLER = '+18174098408';
@@ -223,72 +223,108 @@ describe('determineNextAction', () => {
       expect(second.ask).not.toContain(ASK_PHRASINGS.ASK_SERVICE_TYPE![0]!);
     });
 
-    it('moves on after three turns without an answer, and does not come back to it', () => {
+    it('moves on after two turns without an answer, and does not come back to it', () => {
       // The real call of 29 September: "what kind of help do you need?" on five turns.
-      const plan = determineNextAction(ctx({ vehicleType: 'Car' }, asked('ASK_SERVICE_TYPE', 3, 3)), { callerTurn: 4 });
+      expect(MAX_ASKS).toBe(2);
+      // Asked once: asked again. Asked twice: left.
+      expect(determineNextAction(ctx({ vehicleType: 'Car' }, asked('ASK_SERVICE_TYPE', 1, 1)), { callerTurn: 2 }).action).toBe('ASK_SERVICE_TYPE');
+      const plan = determineNextAction(ctx({ vehicleType: 'Car' }, asked('ASK_SERVICE_TYPE', MAX_ASKS, 2)), { callerTurn: 3 });
       expect(plan.action).toBe('ASK_LOCATION');
       expect(plan.doNotAsk).toContain('service');
+      expect(plan.because).toContain('serviceType asked 2 times without an answer: left for the towing team');
+      for (const turn of [4, 9, 20]) expect(determineNextAction(ctx({ vehicleType: 'Car' }, asked('ASK_SERVICE_TYPE', MAX_ASKS, 2)), { callerTurn: turn }).action).toBe('ASK_LOCATION');
     });
 
     it('stops asking, and asks nothing else, when the caller has said nothing about a job at all', () => {
       // The real call 8b6ae0a9: "I want to talk about life", then "Where are you right now?".
-      for (const times of [3, 4, 7]) {
+      for (const times of [2, 3, 7]) {
         const plan = determineNextAction(ctx({}, asked('ASK_SERVICE_TYPE', times, times)), { callerTurn: times + 1 });
         expect(plan.action).toBe('ASK_SERVICE_TYPE');
+        expect(plan.ask).toContain("you've asked twice");
         expect(plan.ask).toContain("Don't ask what they need again");
         expect(plan.ask).not.toContain('Say it like');
         expect(plan.doNotAsk).toContain('location');
         expect(plan.ifAnswered).toBeUndefined();
       }
       // One detail of a job, and the intake carries on as before.
-      expect(determineNextAction(ctx({ location: '3114 Holloway Street' }, asked('ASK_SERVICE_TYPE', 3, 3)), { callerTurn: 4 }).action).not.toBe('ASK_SERVICE_TYPE');
+      expect(determineNextAction(ctx({ location: '3114 Holloway Street' }, asked('ASK_SERVICE_TYPE', 2, 2)), { callerTurn: 3 }).action).not.toBe('ASK_SERVICE_TYPE');
     });
 
     describe('a detail given up on', () => {
-      // The real call of 8 October: service and location were each asked three
-      // times while the caller asked about the weather. The caller then answered
-      // every question, and the read-back had neither.
+      // The real call of 8 October: service and location were each asked while
+      // the caller asked about the weather, and given up on. The caller then
+      // answered every question. Each was asked once more "before the
+      // read-back": a fourth asking of the same thing, and callers said so
+      // (real calls 7a0baa79, 116f03e7). There is no such ask now.
       const ALI: SlotValues = { vehicleType: 'Car', vehicleCondition: 'flat tire', vehicleMovable: false, customerName: 'Ali' };
       const ASKED = {
-        ASK_SERVICE_TYPE: { count: 3, turn: 5 },
-        ASK_LOCATION: { count: 3, turn: 8 },
-        ASK_VEHICLE: { count: 3, turn: 12 },
+        ASK_SERVICE_TYPE: { count: 2, turn: 5 },
+        ASK_LOCATION: { count: 2, turn: 8 },
+        ASK_VEHICLE: { count: 2, turn: 12 },
         ASK_VEHICLE_MOVABLE: { count: 2, turn: 14 },
         ASK_CUSTOMER_NAME: { count: 1, turn: 15 },
       };
 
-      it('is asked once more before the read-back, once the caller has answered something asked after it', () => {
+      it('is not asked once more before the read-back, though the caller has answered something asked after it', () => {
         const plan = determineNextAction(ctx(ALI, { asked: ASKED }), { callerTurn: 16 });
-        expect(plan.action).toBe('ASK_SERVICE_TYPE');
-        expect(plan.ask).toContain('one last time');
-        expect(plan.doNotAsk).not.toContain('service');
-        expect(plan.because[0]).toContain('one last try before the read-back');
+        expect(plan.action).toBe('CONFIRM_CALLBACK_NUMBER');
+        expect(plan.ask).not.toMatch(/one last|last try/i);
+        expect(plan.doNotAsk).toEqual(expect.arrayContaining(['service', 'location']));
+        expect(plan.because).toEqual(
+          expect.arrayContaining([
+            'serviceType asked 2 times without an answer: left for the towing team',
+            'location asked 2 times without an answer: left for the towing team',
+          ]),
+        );
+        expect(plan.because.join(' ')).not.toMatch(/one last|asked once more/);
+        // Nor on any later turn, nor once the number is settled: the read-back is what comes.
+        for (const turn of [17, 18, 25]) expect(determineNextAction(ctx(ALI, { asked: ASKED }), { callerTurn: turn }).action).toBe('CONFIRM_CALLBACK_NUMBER');
+        expect(determineNextAction(ctx(ALI, { asked: ASKED, phoneConfirmed: true }), { callerTurn: 17 }).action).toBe('CONFIRM_DETAILS');
       });
 
-      it('stays the last try for the rest of the turn it is put on, then is left for good', () => {
-        const put = { ...ASKED, ASK_SERVICE_TYPE: { count: 4, turn: 16 } };
-        expect(determineNextAction(ctx(ALI, { asked: put }), { callerTurn: 16 }).action).toBe('ASK_SERVICE_TYPE');
+      it('stays the second ask for the rest of the turn it is put on, then is left for good', () => {
+        const put = { ...ASKED, ASK_LOCATION: { count: 1, turn: 8 }, ASK_SERVICE_TYPE: { count: 2, turn: 16 } };
+        const second = determineNextAction(ctx(ALI, { asked: put }), { callerTurn: 16 });
+        expect(second.action).toBe('ASK_SERVICE_TYPE');
+        expect(second.ask).not.toMatch(/one last/i);
 
         const next = determineNextAction(ctx(ALI, { asked: put }), { callerTurn: 17 });
         expect(next.action).toBe('ASK_LOCATION');
-        expect(next.ask).toContain('one last time');
-        expect(next.because).toContain('serviceType asked 3 times without an answer: left for the towing team');
+        expect(next.ask).not.toMatch(/one last/i);
+        expect(next.because).toContain('serviceType asked 2 times without an answer: left for the towing team');
 
-        const done = { ...put, ASK_LOCATION: { count: 4, turn: 17 } };
+        const done = { ...put, ASK_LOCATION: { count: 2, turn: 17 } };
         expect(determineNextAction(ctx(ALI, { asked: done }), { callerTurn: 18 }).action).toBe('CONFIRM_CALLBACK_NUMBER');
       });
 
-      it('is not asked again while the caller has answered nothing since', () => {
-        const plan = determineNextAction(ctx({ vehicleType: 'Car' }, { asked: { ASK_SERVICE_TYPE: { count: 3, turn: 3 }, ASK_LOCATION: { count: 1, turn: 4 } } }), { callerTurn: 5 });
+      it('is not asked again while the caller has answered nothing since, either', () => {
+        const plan = determineNextAction(ctx({ vehicleType: 'Car' }, { asked: { ASK_SERVICE_TYPE: { count: 2, turn: 3 }, ASK_LOCATION: { count: 1, turn: 4 } } }), { callerTurn: 5 });
         expect(plan.action).toBe('ASK_LOCATION');
         expect(plan.ask).not.toContain('one last time');
         expect(plan.doNotAsk).toContain('service');
       });
     });
 
-    it('lets the number they called from stand, unconfirmed, after three turns without an answer', () => {
-      const plan = determineNextAction(ctx(EVERYTHING, asked('CONFIRM_CALLBACK_NUMBER', 3, 6)), { callerTurn: 7 });
+    it('does not ask again for a detail the caller said they do not know, and says why', () => {
+      // "I don't know" is an answer (`callerUnsure` in intake.ts): closed after one ask, not after two.
+      const KNOWN: SlotValues = { serviceType: 'tow', location: 'exit 42 on I-95', vehicleMake: 'Honda', vehicleModel: 'Civic' };
+      const unsure = ctx(KNOWN, { callerUnsure: ['vehicleCondition'], ...asked('ASK_VEHICLE_CONDITION', 1, 4) });
+      const plan = determineNextAction(unsure, { callerTurn: 5 });
+      expect(plan.action).toBe('ASK_VEHICLE_MOVABLE');
+      expect(plan.doNotAsk).toContain('condition');
+      expect(plan.settled).toContain('condition');
+      expect(plan.because).toContain('vehicleCondition: the caller said they are not sure: not asked again, left for the towing team');
+      // Without it, the same call asks a second time.
+      expect(determineNextAction(ctx(KNOWN, asked('ASK_VEHICLE_CONDITION', 1, 4)), { callerTurn: 5 }).action).toBe('ASK_VEHICLE_CONDITION');
+      // Nothing about a job said, and "I don't know" to what they need: the intake goes on, as it does for any detail closed so.
+      expect(determineNextAction(ctx({}, { callerUnsure: ['serviceType'], ...asked('ASK_SERVICE_TYPE', 1, 1) }), { callerTurn: 2 }).action).toBe('ASK_LOCATION');
+    });
+
+    it('lets the number they called from stand, unconfirmed, after two turns without an answer', () => {
+      expect(determineNextAction(ctx(EVERYTHING, asked('CONFIRM_CALLBACK_NUMBER', 1, 6)), { callerTurn: 7 }).action).toBe('CONFIRM_CALLBACK_NUMBER');
+      const plan = determineNextAction(ctx(EVERYTHING, asked('CONFIRM_CALLBACK_NUMBER', 2, 6)), { callerTurn: 7 });
       expect(plan.action).toBe('CONFIRM_DETAILS');
+      expect(plan.because).toContain('callback number asked 2 times without a clear answer: the caller ID stands, unconfirmed');
     });
 
     it('tells the model what a yes or no to the number question means, once it has been asked', () => {
@@ -333,25 +369,28 @@ describe('determineNextAction', () => {
       }
     });
 
-    it('is asked in new words each time, then left for the towing team after three turns', () => {
+    it('is asked twice, the second time in other words, then left for the towing team', () => {
       const at = (count: number) =>
         determineNextAction(ctx(KNOWN, count > 0 ? asked('ASK_VEHICLE_CONDITION', count, count + 4) : {}), { callerTurn: count + 5 });
-      expect([0, 1, 2].map((count) => sample(at(count).ask))).toEqual(ASK_PHRASINGS.ASK_VEHICLE_CONDITION!.slice(0, 3));
+      expect(ASK_PHRASINGS.ASK_VEHICLE_CONDITION).toHaveLength(2);
+      expect([0, 1].map((count) => sample(at(count).ask))).toEqual(["What's wrong with it?", "What happened to it: a flat, won't start, an accident? A rough idea is fine."]);
+      expect(at(1).because[0]).toBe('vehicleCondition missing, asked 1/2 already');
 
       const givenUp = at(MAX_ASKS);
       expect(givenUp.action).toBe('ASK_VEHICLE_MOVABLE');
       expect(givenUp.doNotAsk).toContain('condition');
-      expect(givenUp.because).toContain('vehicleCondition asked 3 times without an answer: left for the towing team');
+      expect(givenUp.because).toContain('vehicleCondition asked 2 times without an answer: left for the towing team');
     });
 
-    it('is asked one last time before the read-back once the caller has answered since', () => {
+    it('is not asked a last time before the read-back, though the caller has answered since', () => {
       const answeredSince = {
-        asked: { ASK_VEHICLE_CONDITION: { count: 3, turn: 7 }, ASK_VEHICLE_MOVABLE: { count: 1, turn: 8 }, ASK_CUSTOMER_NAME: { count: 1, turn: 9 } },
+        asked: { ASK_VEHICLE_CONDITION: { count: 2, turn: 7 }, ASK_VEHICLE_MOVABLE: { count: 1, turn: 8 }, ASK_CUSTOMER_NAME: { count: 1, turn: 9 } },
       };
       const plan = determineNextAction(ctx({ ...KNOWN, vehicleMovable: false, customerName: 'Ali' }, answeredSince), { callerTurn: 10 });
-      expect(plan.action).toBe('ASK_VEHICLE_CONDITION');
-      expect(plan.ask).toContain('one last time');
-      expect(sample(plan.ask)).toBe("One more thing: what's wrong with the car?");
+      expect(plan.action).toBe('CONFIRM_CALLBACK_NUMBER');
+      expect(plan.ask).not.toMatch(/one last|one more thing/i);
+      expect(plan.doNotAsk).toContain('condition');
+      expect(Object.values(ASK_PHRASINGS).flat().join(' ')).not.toMatch(/one more thing|before I pass this on|last thing/i);
     });
   });
 
@@ -440,9 +479,9 @@ describe('the question named for once this one is answered', () => {
     expect(determineNextAction(lastDetail).action).toBe('ASK_CUSTOMER_NAME');
     expect(followUp(lastDetail)).toBeUndefined();
 
-    // The location was given up on; the name is the first answer since, so the location gets its one last ask.
+    // The location was given up on, and gets no last ask: what follows the name is the number, which is never named beforehand.
     const { location: _left, ...noLocation } = { ...TRUCK, vehicleMovable: true };
-    const givenUp = ctx(noLocation, { asked: { ASK_LOCATION: { count: 3, turn: 4 } } });
+    const givenUp = ctx(noLocation, { asked: { ASK_LOCATION: { count: 2, turn: 4 } } });
     expect(determineNextAction(givenUp, { callerTurn: 6 }).action).toBe('ASK_CUSTOMER_NAME');
     expect(followUp(givenUp, 6)).toBeUndefined();
   });
@@ -452,10 +491,10 @@ describe('the question named for once this one is answered', () => {
     const askedOnce = ctx(HERE, { asked: { ASK_VEHICLE_CONDITION: { count: 1, turn: 3 } } });
     expect(followUp(askedOnce, 5)?.sample).toBe(askPhrasing('ASK_VEHICLE_CONDITION', 1));
 
-    // Given up on, and due its one last ask once this question is answered: counted as asked on this turn, as it will be by then.
-    const lastChance = ctx({ ...HERE, vehicleType: 'box truck', customerName: 'Ali' }, { asked: { ASK_VEHICLE_CONDITION: { count: 3, turn: 7 } } });
-    expect(determineNextAction(lastChance, { callerTurn: 8 }).action).toBe('ASK_VEHICLE_MOVABLE');
-    expect(followUp(lastChance, 8)).toEqual({ action: 'ASK_VEHICLE_CONDITION', topic: 'condition', sample: askPhrasing('ASK_VEHICLE_CONDITION', MAX_ASKS) });
+    // Given up on: it is passed over, with no last ask of it, and what follows is the next thing missing, in its first words.
+    const givenUp = ctx({ ...HERE, vehicleType: 'box truck' }, { asked: { ASK_VEHICLE_CONDITION: { count: MAX_ASKS, turn: 7 } } });
+    expect(determineNextAction(givenUp, { callerTurn: 8 }).action).toBe('ASK_VEHICLE_MOVABLE');
+    expect(followUp(givenUp, 8)).toEqual({ action: 'ASK_CUSTOMER_NAME', topic: 'name', sample: askPhrasing('ASK_CUSTOMER_NAME', 0) });
   });
 
   it.each<[string, ConversationContext, SlotValues]>([
@@ -465,7 +504,7 @@ describe('the question named for once this one is answered', () => {
     ['the name, the number still to get', ctx({ ...TRUCK, vehicleMovable: true }, { phoneNeedsCollection: true }), { customerName: 'Ali' }],
     [
       'whether it moves, with a detail given up on',
-      ctx({ ...HERE, vehicleType: 'box truck', customerName: 'Ali' }, { asked: { ASK_VEHICLE_CONDITION: { count: 3, turn: 7 } } }),
+      ctx({ ...HERE, vehicleType: 'box truck' }, { asked: { ASK_VEHICLE_CONDITION: { count: 2, turn: 7 } } }),
       { vehicleMovable: true },
     ],
   ])('is the question the plan after the save asks: %s', (_name, before, answer) => {
@@ -514,7 +553,7 @@ describe('the callback number in the read-back', () => {
   it('keeps a number they dictated, or one never confirmed, as a number to read out', () => {
     const dictated = ctx({ ...EVERYTHING, customerPhone: '+12145550142' }, { phoneConfirmed: true, fieldSources: { customerPhone: 'stated' } });
     expect(readBack(dictated)).toContainEqual({ label: 'Callback number', value: '+12145550142' });
-    // Asked three times with no answer: the caller ID stands, unconfirmed.
+    // Asked twice with no answer: the caller ID stands, unconfirmed.
     expect(readBack(ctx(EVERYTHING))).toContainEqual({ label: 'Callback number', value: CALLER });
     expect(readBack(ctx(EVERYTHING, { phoneConfirmed: true }))).toContainEqual({ label: 'Callback number', value: CALLER });
   });
@@ -525,7 +564,7 @@ describe('why the next action was chosen', () => {
 
   it.each<[string, ConversationContext, string]>([
     ['the first missing detail', ctx({}), 'serviceType missing'],
-    ['a detail asked before', ctx({ serviceType: 'tow' }, { asked: { ASK_LOCATION: { count: 2, turn: 3 } } }), 'location missing, asked 2/3 already'],
+    ['a detail asked before', ctx({ serviceType: 'tow' }, { asked: { ASK_LOCATION: { count: 1, turn: 3 } } }), 'location missing, asked 1/2 already'],
     ['a location too vague to drive to', ctx(MIKE), 'location "I-95" not precise enough to drive to'],
     ['safety advice not given yet', ctx(EVERYTHING, { safety: { hazard: 'an accident', issuedAtTurn: null } }), 'an accident: safety advice not given yet'],
     // A detail not clearly heard is no reason of its own: the next missing detail is.
@@ -544,11 +583,11 @@ describe('why the next action was chosen', () => {
   });
 
   it('says what was given up on, and what stood when it decided', () => {
-    const plan = determineNextAction(ctx({ serviceType: 'tow', location: '123 Main Street' }, { asked: { ASK_VEHICLE: { count: 3, turn: 4 } } }), { callerTurn: 7 });
+    const plan = determineNextAction(ctx({ serviceType: 'tow', location: '123 Main Street' }, { asked: { ASK_VEHICLE: { count: 2, turn: 4 } } }), { callerTurn: 7 });
     expect(plan.action).toBe('ASK_VEHICLE_CONDITION');
     expect(plan.because).toEqual(
       expect.arrayContaining([
-        'vehicle asked 3 times without an answer: left for the towing team',
+        'vehicle asked 2 times without an answer: left for the towing team',
         expect.stringContaining('saved: customerPhone=+18174098408, serviceType=tow'),
         expect.stringContaining('location "123 Main Street": complete'),
       ]),
@@ -589,31 +628,70 @@ describe('how each ask is said', () => {
     const at = (count: number) =>
       sample(determineNextAction(ctx({ serviceType: 'towing' }, count > 0 ? asked('ASK_LOCATION', count, count) : {}), { callerTurn: count + 1 }).ask);
 
-    expect([at(0), at(1), at(2)]).toEqual([
-      'Where are you right now?',
-      "What's the nearest exit, cross street, or a business you can see?",
-      'Which road or street are you on?',
-    ]);
+    // The second is in other words, and offers an easier way to answer.
+    expect([at(0), at(1)]).toEqual(['Where are you right now?', "What's a street name or a business you can see? Anything nearby helps."]);
     // Asked again on the same turn, it is the same ask, and the same words.
     expect(sample(determineNextAction(ctx({ serviceType: 'towing' }, asked('ASK_LOCATION', 1, 1)), { callerTurn: 1 }).ask)).toBe(at(0));
+    // There is no third: asked twice, it is left, and the next thing is asked.
+    expect(determineNextAction(ctx({ serviceType: 'towing' }, asked('ASK_LOCATION', 2, 2)), { callerTurn: 3 }).action).toBe('ASK_VEHICLE');
   });
 
-  it('says the one last chance before the read-back in words not used before', () => {
-    // The call of 8 October, as in the tests above: service and location given up on, then everything else answered.
-    const ALI: SlotValues = { vehicleType: 'Car', vehicleCondition: 'flat tire', vehicleMovable: false, customerName: 'Ali' };
-    const ASKED = {
-      ASK_SERVICE_TYPE: { count: 3, turn: 5 },
-      ASK_LOCATION: { count: 3, turn: 8 },
-      ASK_VEHICLE: { count: 3, turn: 12 },
-      ASK_VEHICLE_MOVABLE: { count: 2, turn: 14 },
-      ASK_CUSTOMER_NAME: { count: 1, turn: 15 },
-    };
-    const service = determineNextAction(ctx(ALI, { asked: ASKED }), { callerTurn: 16 });
-    expect(service.ask).toContain('one last time');
-    expect(sample(service.ask)).toBe(ASK_PHRASINGS.ASK_SERVICE_TYPE![MAX_ASKS]);
+  it('never puts a question twice in the same words: put again uncounted, it moves to the next sample, and past the last the model words it itself', () => {
+    // Asked once, and put again after a question of the caller's own (`talkedOver`): not one more ask, but they have heard the
+    // first words. The plan as it is made again on the turn of each such put: the count is still one, and that turn's.
+    const heard = (times: number) =>
+      determineNextAction(ctx({ serviceType: 'towing' }, { ...asked('ASK_LOCATION', 1, 5), talkedOver: { ASK_LOCATION: times } }), { callerTurn: 5 });
+    expect(sample(heard(1).ask)).toBe("What's a street name or a business you can see? Anything nearby helps.");
+    expect(heard(1).ask).toContain("You've asked this before");
 
-    const location = determineNextAction(ctx(ALI, { asked: { ...ASKED, ASK_SERVICE_TYPE: { count: 4, turn: 16 } } }), { callerTurn: 17 });
-    expect(sample(location.ask)).toBe('Last thing before I pass this on: any landmark near you?');
+    // Both samples said: no line to say it with, and the ask ends by telling the model to find new words.
+    const own = heard(2);
+    expect(own.action).toBe('ASK_LOCATION');
+    expect(own.ask).not.toContain('Say it like:');
+    expect(sample(own.ask)).toBeUndefined();
+    expect(own.ask).toBe(
+      "You've asked this before: answer anything else they said first, say briefly why if their answer wasn't usable, and never say you didn't hear them when you did. Ask where they are. Put it in new, shorter words of your own: never the words you've already used for it on this call.",
+    );
+    // On the turn after one such put, the next ask is counted, and is the third time they hear it: no sample either.
+    const third = determineNextAction(ctx({ serviceType: 'towing' }, { ...asked('ASK_LOCATION', 1, 5), talkedOver: { ASK_LOCATION: 1 } }), { callerTurn: 6 });
+    expect(third.action).toBe('ASK_LOCATION');
+    expect(third.ask).not.toContain('Say it like:');
+    expect(third.because[0]).toBe('location missing, asked 1/2 already');
+    // The same for the number, and for more of a location.
+    const number = determineNextAction(ctx(EVERYTHING, { ...asked('CONFIRM_CALLBACK_NUMBER', 1, 6), talkedOver: { CONFIRM_CALLBACK_NUMBER: 1 } }), { callerTurn: 7 });
+    expect(number.action).toBe('CONFIRM_CALLBACK_NUMBER');
+    expect(number.ask).not.toContain('Say it like:');
+    expect(number.ask).toMatch(/new, shorter words of your own/);
+    const detail = determineNextAction(ctx({ serviceType: 'towing', location: 'downtown' }, { ...asked('ASK_LOCATION_DETAIL', 1, 3), locationDetailAttempts: 1, locationDetailLastTurn: 3, talkedOver: { ASK_LOCATION_DETAIL: 1 } }), { callerTurn: 3 });
+    expect(detail.action).toBe('ASK_LOCATION_DETAIL');
+    expect(sample(detail.ask)).toBe("Any landmark near you, a gas station or a store? If not, that's okay.");
+    // A question with no sample left is not named to follow another either.
+    const before = ctx({ serviceType: 'tow', location: 'exit 42 on I-95', vehicleType: 'box truck', vehicleCondition: 'overheated' }, { ...asked('ASK_CUSTOMER_NAME', 1, 4), talkedOver: { ASK_CUSTOMER_NAME: 1 } });
+    expect(determineNextAction(before, { callerTurn: 7 }).action).toBe('ASK_VEHICLE_MOVABLE');
+    expect(determineNextAction(before, { callerTurn: 7 })).not.toHaveProperty('ifAnswered');
+  });
+
+  it('has two samples for each question that may be asked twice, one for a street\'s detail, and no line for a last chance', () => {
+    for (const key of [
+      'ASK_SERVICE_TYPE',
+      'ASK_SERVICE_TYPE:problem',
+      'ASK_SERVICE_TYPE:offer',
+      'ASK_LOCATION',
+      'ASK_LOCATION_DETAIL',
+      'ASK_LOCATION_DETAIL:highway',
+      'ASK_VEHICLE',
+      'ASK_VEHICLE_CONDITION',
+      'ASK_VEHICLE_MOVABLE',
+      'ASK_VEHICLE_MOVABLE:tow',
+      'ASK_CUSTOMER_NAME',
+      'CONFIRM_CALLBACK_NUMBER',
+      'ASK_CALLBACK_NUMBER',
+    ]) {
+      expect(ASK_PHRASINGS[key], key).toHaveLength(MAX_ASKS);
+    }
+    // Asked once (`locationDetailLimit`).
+    expect(ASK_PHRASINGS['ASK_LOCATION_DETAIL:street']).toHaveLength(1);
+    expect(everySample.map(([, line]) => line).join(' ')).not.toMatch(/before I pass this on|one more thing|last thing/i);
   });
 
   it('never repeats a sample within an ask, and never sounds like a form', () => {
@@ -651,10 +729,39 @@ describe('how each ask is said', () => {
     const highway = determineNextAction(ctx({ serviceType: 'towing', location: 'I-95' }), { callerTurn: 3 });
     expect(sample(highway.ask)).toBe('Where on I-95, an exit number, mile marker, or something you can see?');
     const again = determineNextAction(ctx({ serviceType: 'towing', location: 'I-95' }, asked('ASK_LOCATION_DETAIL', 1, 3)), { callerTurn: 4 });
-    expect(sample(again.ask)).toBe("What's the nearest exit or mile marker on I-95?");
+    expect(sample(again.ask)).toBe("Is there an exit sign or a landmark you can see from there? If not, that's okay.");
 
     const street = determineNextAction(ctx({ serviceType: 'towing', location: 'Main Street' }), { callerTurn: 3 });
     expect(sample(street.ask)).toBe('Where on Main Street, a house number or a cross street?');
+  });
+
+  it('asks for more of a street once, and of a highway or a place with no road twice', () => {
+    const assessed = (location: string) => determineNextAction(ctx({ serviceType: 'towing', location })).location;
+    expect(locationDetailLimit(assessed('Main Street'))).toBe(1);
+    expect(locationDetailLimit(assessed('Michael Avenue'))).toBe(1);
+    expect(locationDetailLimit(assessed('I-95'))).toBe(2);
+    expect(locationDetailLimit(assessed('the highway'))).toBe(2);
+    expect(locationDetailLimit(assessed('downtown'))).toBe(MAX_LOCATION_DETAIL_ATTEMPTS);
+    expect(assessed('downtown').road).toBeFalsy();
+
+    // A street, asked about on turn 3: still the question for the rest of that turn, and settled once they have had a turn to answer.
+    const once = { locationDetailAttempts: 1, locationDetailLastTurn: 3, ...asked('ASK_LOCATION_DETAIL', 1, 3) };
+    const street = ctx({ serviceType: 'towing', location: 'Main Street' }, once);
+    expect(locationSettled(street, assessed('Main Street'), 3)).toBe(false);
+    expect(locationSettled(street, assessed('Main Street'), 4)).toBe(true);
+    expect(determineNextAction(street, { callerTurn: 3 }).action).toBe('ASK_LOCATION_DETAIL');
+    const moved = determineNextAction(street, { callerTurn: 4 });
+    expect(moved.action).toBe('ASK_VEHICLE');
+    expect(moved.because.join(' ')).toContain('location "Main Street": partial');
+    expect(moved.because.join(' ')).toContain('detail asked 1/1');
+
+    // A highway and a place with no road after one request: asked again, and the reason counts out of two.
+    for (const location of ['I-95', 'downtown']) {
+      const second = determineNextAction(ctx({ serviceType: 'towing', location }, once), { callerTurn: 4 });
+      expect(locationSettled(ctx({ serviceType: 'towing', location }, once), assessed(location), 4), location).toBe(false);
+      expect(second.action, location).toBe('ASK_LOCATION_DETAIL');
+      expect(second.because[0], location).toContain('detail asked 1/2');
+    }
   });
 
   it('asks a tow caller whether it rolls, and anyone else whether it drives', () => {
@@ -707,7 +814,7 @@ describe('how each ask is said', () => {
     const again = determineNextAction(ctx(EVERYTHING, asked('CONFIRM_CALLBACK_NUMBER', 1, 5)), { callerTurn: 6 });
     expect(again.ask.indexOf('If they said yes')).toBeLessThan(again.ask.indexOf('Only if they did not answer'));
     expect(again.ask.indexOf('Only if they did not answer')).toBeLessThan(again.ask.indexOf('Say it like'));
-    expect(sample(again.ask)).toBe('Should we call you back on this number?');
+    expect(sample(again.ask)).toBe('Should the team call you back on this number, or a different one?');
   });
 
   it('asks about the read-back in other words than the read-back\'s own question', () => {
@@ -834,8 +941,8 @@ describe('the make and model, and the year: each asked for by name, the last two
     // Only a kind, its make and model asked for and not known: no year of a vehicle with no name.
     const { vehicleMake: _make, vehicleModel: _model, ...unnamed } = SETTLED;
     expect(next(fresh({ ...unnamed, vehicleType: 'pickup' }, { asked: { ASK_VEHICLE_DETAIL: { count: 1, turn: 2 } } }), 5).action).toBe('CONFIRM_CALLBACK_NUMBER');
-    // The vehicle itself given up on after three asks: nothing to ask the year of.
-    expect(next(fresh(unnamed, { asked: { ASK_VEHICLE: { count: 3, turn: 4 } } }), 6).action).toBe('CONFIRM_CALLBACK_NUMBER');
+    // The vehicle itself given up on after two asks: nothing to ask the year of.
+    expect(next(fresh(unnamed, { asked: { ASK_VEHICLE: { count: 2, turn: 4 } } }), 6).action).toBe('CONFIRM_CALLBACK_NUMBER');
   });
 
   it('is asked again when the caller never heard it: the ask taken back leaves it due', () => {
@@ -843,13 +950,13 @@ describe('the make and model, and the year: each asked for by name, the last two
     expect(next(fresh(SETTLED), 6).action).toBe('ASK_VEHICLE_YEAR');
   });
 
-  it('comes before the read-back also when the number is already settled, and after a detail given one last try', () => {
+  it('comes before the read-back also when the number is already settled, and is not kept waiting by a detail given up on', () => {
     expect(next(fresh(SETTLED, { phoneConfirmed: true }), 5).action).toBe('ASK_VEHICLE_YEAR');
     expect(next(fresh(SETTLED, { phoneConfirmed: true, vehicleYear: '2016' }), 5).action).toBe('CONFIRM_DETAILS');
-    // What is wrong was given up on, and the caller has answered since: that last try comes first.
+    // What is wrong was given up on, and the caller has answered since: there is no last try of it, and the year is next.
     const { vehicleCondition: _wrong, ...rest } = SETTLED;
-    const lastTry = fresh(rest, { asked: { ASK_VEHICLE_CONDITION: { count: 3, turn: 4 }, ASK_CUSTOMER_NAME: { count: 1, turn: 5 } } });
-    expect(next(lastTry, 6).action).toBe('ASK_VEHICLE_CONDITION');
+    const givenUp = fresh(rest, { asked: { ASK_VEHICLE_CONDITION: { count: 2, turn: 4 }, ASK_CUSTOMER_NAME: { count: 1, turn: 5 } } });
+    expect(next(givenUp, 6).action).toBe('ASK_VEHICLE_YEAR');
   });
 
   it('names the question to follow the vehicle, for an answer with a make and model in it', () => {
@@ -939,7 +1046,7 @@ describe('what is read back', () => {
       { label: 'Vehicle year', value: '2016' },
       { label: 'Vehicle', value: 'Hyundai Sonata' },
     ]);
-    // No vehicle saved (asked three times, never given): no year on its own.
+    // No vehicle saved (asked twice, never given): no year on its own.
     const { vehicleMake: _make, vehicleModel: _model, ...noVehicle } = ALL;
     expect(readBack(ctx(noVehicle, { vehicleYear: '2016' })).some((line) => line.label === 'Vehicle year')).toBe(false);
   });

@@ -304,10 +304,15 @@ export const PATIENT_NO_INPUT_MS = 25_000;
  * turn, so every reply was planned without them. AI_REALTIME_WORDS_WAIT_MS;
  * 0 asks at once, as before.
  */
-// 500, not 300: the words arrive 400 to 560 ms after the turn ends. At 300
-// (real call 07fd8ed3) the wait gave up just before they landed on every
-// turn, so each reply paid for the wait and for being asked for twice.
-export const WORDS_WAIT_MS = 500;
+// 300 since 27 November 2026, at the owner's instruction (it was 500). The
+// session's own transcript arrives 400 to 560 ms after the turn ends, so this
+// is short enough only because a live transcriber usually has the words as
+// the turn ends. Where it is behind, the reply is asked for without them: on
+// simulated calls with measured timings that was 22 turns in 317 (none at
+// 500). Those turns are answered on what the model heard, and the caller's
+// words are read when they come. Raise AI_REALTIME_WORDS_WAIT_MS if real
+// calls show replies that ignore what was said.
+export const WORDS_WAIT_MS = 300;
 /** Far longer than any transcript has taken, and well inside the stall limit. */
 const WORDS_WAIT_MAX_MS = 2_000;
 /** Whether the next question is asked before the answer is saved, when a module provides it; without one, AI_REALTIME_SPEAK_FIRST is read. */
@@ -1118,6 +1123,14 @@ class RealtimeCallSession {
   readonly heldBack = new Set<string>();
   /** The turn whose reply is waiting for settled words, its only words being a running text that reads as a whole answer, and since when. */
   settling: { key: string; since: number } | null = null;
+  /**
+   * Caller turns whose words the backend has been given with a read of the
+   * turn's state (`readState`, `readHeldWords`), by their audio item: the
+   * reply to a turn is asked for from a state that has what they said in it.
+   */
+  readonly wordsRead = new Set<string>();
+  /** The turn whose state is being read again with its words, which came after the first read. */
+  wordsReading: string | null = null;
   /** Live words found behind the caller as their turn ended, and the turn's audio item: not taken while they come again unchanged. */
   behindWords: { key: string; text: string } | null = null;
   /** The audio item of the caller's latest turn: the line whose words the reply to it may still be waiting on. */
@@ -2994,8 +3007,14 @@ export class RealtimeVoiceGateway {
       ...(turn.answered !== undefined ? { answered: turn.answered } : {}),
       ...(turn.reason === 'redirect' && stopped ? { redirect: { asked: stopped.asked, heard: stopped.heard } } : {}),
     };
+    // The caller's words on the turn, where they are here already (the live transcriber's, as the turn ends):
+    // given to the backend with the read, which reads them for what they settle BEFORE it chooses what to do
+    // next. Read after the reply was chosen, "I don't know" was followed by the same question (d16a64b4).
+    const said = isOrdinary(session.reply, turn) ? this.turnWords(session) : undefined;
+    if (said && session.turnKey !== null) session.wordsRead.add(session.turnKey);
+    const heard = said ? { callerSaid: said.text, ...(said.other ? { callerSaidOther: said.other } : {}) } : {};
     this.enqueue(session, () =>
-      session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'state' }, { callerTurn }),
+      session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'state' }, { callerTurn, ...heard }),
     )
       .then((result) => {
         // The backend's share of the wait, the queue ahead of it included.
@@ -3005,7 +3024,8 @@ export class RealtimeVoiceGateway {
         if (session.closed || isEnding(session.reply)) return;
         const ended = Boolean(result?.ended);
         if (!ended && result?.plan) this.adoptPlan(session, result.plan, callerTurn);
-        const reply: TurnReply = { reason, options, callerTurn, state: result?.output.state as IntakeSnapshot | undefined, plan: result?.plan ?? null };
+        const state = result?.output.state as IntakeSnapshot | undefined;
+        const reply: TurnReply = { reason, options: this.withAnswerTaken(options, state, said), callerTurn, state, plan: result?.plan ?? null };
         // The caller's own words on their latest turn. Words said over the
         // receptionist are the overlap's to quote.
         const words = isOrdinary(session.reply, turn) ? this.turnWords(session) : undefined;
@@ -3032,6 +3052,50 @@ export class RealtimeVoiceGateway {
         });
       })
       .catch((error: unknown) => this.abandon(session, 'the caller turn', error));
+  }
+
+  /**
+   * A turn's options, once the backend has read the caller's words with the
+   * turn's state. Where the words settled something by themselves (a yes to
+   * the number, "I don't know", the kind of vehicle), the reply is told the
+   * answer is taken (`answered`), as it is for a yes the judge found: the
+   * model then does not save it again or ask it again. Not for a line that
+   * wants a reply of its own (a question, a complaint): that still gets one.
+   */
+  private withAnswerTaken(options: TurnOptions, state: IntakeSnapshot | undefined, said: CallerJustSaid | undefined): TurnOptions {
+    if (!said || options.answered || options.overlap || !state?.tookFromWords?.length || NEEDS_REPLY.includes(said.kind)) return options;
+    return { ...options, answered: said.text };
+  }
+
+  /**
+   * The words of a turn came after its state was read, while its reply was
+   * held for them: the state is read again, with the words, before the
+   * reply is asked for. True when that read is under way; the held reply is
+   * decided when it is back (`wordsWaitOver` again).
+   */
+  private readHeldWords(session: RealtimeCallSession, key: string, reply: TurnReply, words: CallerJustSaid, fromTimer: boolean): boolean {
+    if (!session.businessId || !session.callId || session.closed || isEnding(session.reply)) return false;
+    session.wordsRead.add(key);
+    session.wordsReading = key;
+    const { businessId, callId } = session;
+    const heard = { callerSaid: words.text, ...(words.other ? { callerSaidOther: words.other } : {}) };
+    this.enqueue(session, () => session.services.callSession.applyIntakeOperation(businessId, callId, { kind: 'state' }, { callerTurn: reply.callerTurn, ...heard }))
+      .then((result) => {
+        if (session.wordsReading === key) session.wordsReading = null;
+        if (session.closed || isEnding(session.reply)) return;
+        const still = heldForWords(session.reply);
+        if (still?.key === key && session.held === reply && result && !result.ended) {
+          const state = (result.output.state as IntakeSnapshot | undefined) ?? reply.state;
+          if (result.plan) this.adoptPlan(session, result.plan, reply.callerTurn);
+          session.held = { ...reply, state, plan: result.plan ?? reply.plan, options: this.withAnswerTaken(reply.options, state, words) };
+        }
+        this.wordsWaitOver(session, fromTimer);
+      })
+      .catch((error: unknown) => {
+        if (session.wordsReading === key) session.wordsReading = null;
+        this.abandon(session, 'the caller turn', error);
+      });
+    return true;
   }
 
   /**
@@ -3219,6 +3283,9 @@ export class RealtimeVoiceGateway {
       // Nothing of it is said back, and nothing saved: on a real call (579edadd) "Travel, got it" and "Okay, Tavern" were said to a Trevor.
       const instructions = spellNameInstructions(quoted.text);
       session.spellAsked = true;
+      // Asking them to spell it is not one more ask of their name: counted, it used up the second and last,
+      // and the name was given up on the turn they spelled it.
+      this.takeBack(session, 'ASK_CUSTOMER_NAME', callerTurn);
       this.logger.log(`Call ${session.callId}: "${quoted.text}" did not come through as a name; the caller is asked to spell it`);
       this.send(session, tag, this.rightNow(session, { reason, toolChoice: 'none', instructions }), instructions, detail);
       return;
@@ -3272,6 +3339,12 @@ export class RealtimeVoiceGateway {
     // Live words held back as behind the caller are better than none, now the wait is over and the session's transcript has none.
     if (held && !this.wordsOf(session, held.key)) this.takeLiveWords(session, held.key, true);
     const words = held ? this.wordsOf(session, held.key) : undefined;
+    // A read of the turn's state with these words is under way: the reply is decided when it is back.
+    if (held && session.wordsReading === held.key) return;
+    // Words the backend has not read yet: it reads them, and chooses what comes next, before the reply is asked for.
+    if (held && reply && words && !session.wordsRead.has(held.key) && reply.reason === 'caller-turn' && !reply.options.overlap && !reply.options.answered) {
+      if (this.readHeldWords(session, held.key, reply, words, fromTimer)) return;
+    }
     const none = this.wordless(session, held?.key ?? null, reply, words);
     const facts = {
       // The line loud with them, before OpenAI has said so, holds a reply that has no words to go on. One whose
@@ -3285,7 +3358,10 @@ export class RealtimeVoiceGateway {
       // The wait is up and the session's transcriber has not answered for the turn at all, nor the live one given a
       // word: the transcript is only late. Waited for a little longer, where asking now and then asking again for
       // what the words turn out to be costs far more (`WORDS_LATE_MS`).
-      pending: Boolean(fromTimer && held && reply && !words && !transcribed(session.transcript, held.key) && reply.reason === 'caller-turn' && !reply.options.overlap),
+      // Only on a call with no live transcriber: there the session's transcript is the one source of the words,
+      // and it does not come within the wait. With one listening, the wait for words ends when the wait ends
+      // (AI_REALTIME_WORDS_WAIT_MS, 300 ms): the reply is asked for on what the model heard.
+      pending: Boolean(fromTimer && held && reply && !words && !session.liveWords?.listening && !transcribed(session.transcript, held.key) && reply.reason === 'caller-turn' && !reply.options.overlap),
       ask: this.askFacts(session, reply, words),
     };
     this.toReplyAbout(session, reply, words, fromTimer ? { type: 'timer.fired', name: 'wordsWait', ...facts } : { type: 'words.in', ...facts });

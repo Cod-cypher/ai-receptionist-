@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { CallEventType, EMPTY_EXTRACTION, type BusinessFacts } from '@towai/shared';
 
 import type { CallJudgments } from '../integrations/judgment/judgment.interface';
-import { applyIntake, describeIntake, onlyAnAnswer, previewLocation, problemIn, type IntakeOperation } from './intake';
+import { UNCOUNTED_LIMIT, applyIntake, describeIntake, onlyAnAnswer, previewLocation, problemIn, type IntakeOperation } from './intake';
 import { buildLeadNotes } from './lead-notes';
+import { MAX_ASKS } from './next-action';
 import { ETA_ANSWER, PRICE_ANSWER } from './ready-answers';
 import { reduce } from './state-machine';
 import { renderReadBack } from '../integrations/realtime/spoken-lines';
@@ -1009,7 +1010,8 @@ describe('the same question, turn after turn', () => {
       ctx = next.context;
     }
     expect(actions).not.toContain('CLARIFY_FIELD');
-    expect(actions).toEqual(['ASK_VEHICLE_MOVABLE', 'ASK_VEHICLE_MOVABLE', 'ASK_CUSTOMER_NAME', 'ASK_CUSTOMER_NAME']);
+    // Each question is put twice (on turn 1 and turn 2, then turns 3 and 4) and left; the number is next.
+    expect(actions).toEqual(['ASK_VEHICLE_MOVABLE', 'ASK_CUSTOMER_NAME', 'ASK_CUSTOMER_NAME', 'CONFIRM_CALLBACK_NUMBER']);
     // The lead still says it was not clearly heard.
     expect(ctx.fieldSources?.location).toBe('unsure');
   });
@@ -1281,7 +1283,9 @@ describe('the year of the vehicle', () => {
       actions.push(state(opened.last).nextAction);
       context = opened.context;
     }
-    expect(actions).toEqual(['CONFIRM_CALLBACK_NUMBER', 'CONFIRM_CALLBACK_NUMBER', 'CONFIRM_CALLBACK_NUMBER']);
+    // The number is asked about twice, and then stands unconfirmed: the read-back is next. The year never comes back.
+    expect(actions).toEqual(['CONFIRM_CALLBACK_NUMBER', 'CONFIRM_CALLBACK_NUMBER', 'CONFIRM_DETAILS']);
+    expect(actions).not.toContain('ASK_VEHICLE_YEAR');
     expect(context.asked?.ASK_VEHICLE_YEAR).toEqual({ count: 1, turn: 4 });
     expect(context.vehicleYear).toBeUndefined();
   });
@@ -1986,25 +1990,26 @@ describe('real call 42eea36e, as the backend takes it now', () => {
     turn,
   ];
 
-  const upToTheVehicle = () =>
-    run(
-      fresh(),
-      opened(1),
-      speech("Hi, how's it going?", 1),
-      opened(2),
-      saved({ serviceType: 'tow', vehicleCondition: 'crashed' }, 2),
-      speech('Yeah, so it crashed.', 2),
-      opened(3),
-      saved({ additionalNotes: "Yeah. Okay. And they're safe." }, 3),
-      speech('Yeah, okay.', 3),
-      opened(4),
-      saved({ location: 'West Avenue 29th Street' }, 4),
-      speech('I am in West Avenue 29th Street.', 4),
-      opened(5),
-      saved({}, 5, { unsure: ['location'] }),
-      speech("No, that's it.", 5),
-      opened(6),
-    );
+  const STEPS: Array<[IntakeOperation, number]> = [
+    opened(1),
+    speech("Hi, how's it going?", 1),
+    opened(2),
+    saved({ serviceType: 'tow', vehicleCondition: 'crashed' }, 2),
+    speech('Yeah, so it crashed.', 2),
+    opened(3),
+    saved({ additionalNotes: "Yeah. Okay. And they're safe." }, 3),
+    speech('Yeah, okay.', 3),
+    opened(4),
+    saved({ location: 'West Avenue 29th Street' }, 4),
+    speech('I am in West Avenue 29th Street.', 4),
+    opened(5),
+    saved({}, 5, { unsure: ['location'] }),
+    speech("No, that's it.", 5),
+    opened(6),
+  ];
+  const upToTheVehicle = () => run(fresh(), ...STEPS);
+  /** As far as the turn after the street was saved: the plan put as turn 5 opens. */
+  const afterTheStreet = () => run(fresh(), ...STEPS.slice(0, STEPS.findIndex(([, turn]) => turn === 5) + 1));
 
   it('does not send the answer to the safety check out as a note', () => {
     const call = upToTheVehicle();
@@ -2014,10 +2019,15 @@ describe('real call 42eea36e, as the backend takes it now', () => {
   });
 
   it('asks for the make and model by name, and for the year once it has the name', () => {
+    // More of a street is asked for once (`locationDetailLimit`): the vehicle is asked about on the turn after, by name.
+    const first = afterTheStreet();
+    expect(state(first.last).nextAction).toBe('ASK_VEHICLE');
+    expect(state(first.last).ask).toContain(`Say it like: "What's the make and model?"`);
+    expect(state(first.last).ask).not.toContain('What are you driving?');
+    // Still the question on the turn after that, in its other words: never "What are you driving?".
     const call = upToTheVehicle();
     expect(state(call.last).nextAction).toBe('ASK_VEHICLE');
-    // Its first asking: the location was still being narrowed down on the turn before, and no ask of the vehicle was counted there.
-    expect(state(call.last).ask).toContain(`Say it like: "What's the make and model?"`);
+    expect(state(call.last).ask).toContain('Say it like: "What kind of vehicle is it? Just car, SUV or truck is fine."');
     expect(state(call.last).ask).not.toContain('What are you driving?');
 
     // "I'm driving a Civic.": the model saved Honda Civic, as it did on the call. A make it filled in from a Civic is not asked about.
@@ -2066,13 +2076,16 @@ describe('a caller who does not know what they are driving (real call 4dbce454)'
 
   it('asks only for the kind of vehicle after one "I\'m not sure", and never for the make and model again', () => {
     expect(state(run(fresh(), [base, 1]).last).nextAction).toBe('ASK_VEHICLE');
-    const ctx = answered("I'm not sure.");
-    expect(ctx.vehicleNotKnown).toBe(1);
+    expect(answered("I'm not sure.").vehicleNotKnown).toBe(1);
 
-    const next = run(ctx, [{ kind: 'state' }, 3]);
-    expect(state(next.last).nextAction).toBe('ASK_VEHICLE');
-    expect(state(next.last).ask).toContain("don't ask for those again");
-    expect(state(next.last).ask).toContain('What kind of vehicle is it: a car, an SUV, a truck?');
+    // Their words are read with the state of the turn they are said on: the second and last ask of the vehicle
+    // is for its kind, in that question's own first words.
+    const asked = run(fresh(), [base, 1]);
+    const next = applyIntake(asked.context, { kind: 'state' }, CONFIG, { defaultRegionPrefix: '+1', emergencyNumber: '911', callerTurn: 2, callerSaid: "I'm not sure." });
+    expect(next.context.vehicleNotKnown).toBe(1);
+    expect(state(next).nextAction).toBe('ASK_VEHICLE');
+    expect(state(next).ask).toContain("don't ask for those again");
+    expect(state(next).ask).toContain('What kind of vehicle is it: a car, an SUV, a truck?');
 
     // "It's a SUV.": the kind is saved, and the name is next, not the make and model.
     const saved = run(next.context, [{ kind: 'update', slots: { vehicleType: 'SUV' } }, 3]);
@@ -2103,10 +2116,12 @@ describe('a caller who does not know what they are driving (real call 4dbce454)'
       expect(JSON.stringify(events)).toContain("the caller's answer to the vehicle question");
     });
 
-    it('is saved after they have said twice that they do not know, and the vehicle is no longer left for the team', () => {
-      const twice = run(answered("I'm not sure."), [{ kind: 'state' }, 3], [{ kind: 'caller_speech', text: "I don't know." }, 3]).context;
-      const then = run(twice, [{ kind: 'state' }, 4], [{ kind: 'caller_speech', text: 'An SUV.' }, 4]).context;
-      expect(then.values.vehicleType).toBe('SUV');
+    it('is saved from their answer to the second ask, after they have said that they do not know, and the vehicle is no longer left for the team', () => {
+      // Asked twice, and no third time: the plan of turn 3 has moved on by the time their answer to the second ask is read.
+      const then = run(answered("I'm not sure."), [{ kind: 'state' }, 3], [{ kind: 'caller_speech', text: 'An SUV.' }, 3]);
+      expect(then.context.values.vehicleType).toBe('SUV');
+      expect(state(then.last).nextAction).toBe('ASK_CUSTOMER_NAME');
+      expect(state(then.last).missing).not.toContain('vehicle');
     });
 
     it('is not read from anything but a plain naming of it, on the turn that answers the vehicle question', () => {
@@ -2134,19 +2149,35 @@ describe('a caller who does not know what they are driving (real call 4dbce454)'
   });
 });
 
-describe('a street with no number, asked about twice (real calls c2f3acef, 0cf1736c)', () => {
+describe('more of a location: a street asked about once, a place with no road twice (real calls c2f3acef, 0cf1736c, 7a0baa79)', () => {
   // "Where on Michael Avenue, a house number or a cross street?" was asked once. The answer came back garbled; the
   // plan was made again within the turn, read "asked 2/2", and moved on: "Got it. What's the make and model?".
   const street: IntakeOperation = { kind: 'update', slots: { serviceType: 'tow', location: 'Michael Avenue' } };
+  const noRoad: IntakeOperation = { kind: 'update', slots: { serviceType: 'tow', location: 'downtown' } };
 
-  it('is still asked about on the turn its second request is counted: that request has not been put yet', () => {
+  it('asks about a street once: still on the turn that request is counted, and not after the caller has had a turn to answer it', () => {
     const first = run(fresh(), [street, 1]);
+    expect(state(first.last).nextAction).toBe('ASK_LOCATION_DETAIL');
+    expect(first.context.locationDetailAttempts).toBe(1);
+    // Counted, and not put yet: the plan made again within the turn is the same request.
+    expect(state(run(first.context, [{ kind: 'state' }, 1]).last).nextAction).toBe('ASK_LOCATION_DETAIL');
+    // Their answer, which nobody could read: the street alone is taken as the best there is, and the cross street is not asked for again.
+    const second = run(first.context, [{ kind: 'state' }, 2], [{ kind: 'caller_speech', text: 'Across the survey.' }, 2], [{ kind: 'state' }, 2]);
+    expect(second.context.locationDetailAttempts).toBe(1);
+    expect(state(second.last).nextAction).toBe('ASK_VEHICLE');
+    expect(second.last.plan.because.join(' ')).toContain('detail asked 1/1');
+  });
+
+  it('still asks about a place with no road on the turn its second request is counted: that request has not been put yet', () => {
+    const first = run(fresh(), [noRoad, 1]);
     expect(state(first.last).nextAction).toBe('ASK_LOCATION_DETAIL');
     // Their answer to the first request, which nobody could read: the turn's plan, and the plan made again after their words.
     const second = run(first.context, [{ kind: 'state' }, 2], [{ kind: 'caller_speech', text: 'Across the survey.' }, 2], [{ kind: 'state' }, 2]);
     expect(second.context.locationDetailAttempts).toBe(2);
     expect(state(second.last).nextAction).toBe('ASK_LOCATION_DETAIL');
-    // Once they have had a turn to answer the second, the street alone is taken as the best there is.
+    // The second request is in other words, with a way out in them.
+    expect(state(second.last).ask).toContain(`Say it like: "Any landmark near you, a gas station or a store? If not, that's okay."`);
+    // Once they have had a turn to answer the second, what is saved is taken as the best there is.
     expect(state(run(second.context, [{ kind: 'state' }, 3]).last).nextAction).not.toBe('ASK_LOCATION_DETAIL');
   });
 });
@@ -2447,5 +2478,234 @@ describe('how many times a call checks a detail that was not clearly heard', () 
 
   it('starts from none on every call', () => {
     expect(fresh().clarifications).toBeUndefined();
+  });
+});
+
+describe("the caller's words, read with the turn's state (real call d16a64b4)", () => {
+  // "What's wrong with it?" "I don't know what is going on with the car." "Do you need a tow, or something else?"
+  // "What did I just say?": the words were read after the reply to them had been chosen, so "I don't know" was
+  // followed by a question again. Read with the state of the turn, the plan in the same result has their answer in it.
+  const OPTIONS = { defaultRegionPrefix: '+1', emergencyNumber: '911' };
+  /** The state of `turn`, read with what the caller said on it. */
+  const heard = (ctx: ConversationContext, turn: number, callerSaid: string, callerSaidOther?: string) =>
+    applyIntake(ctx, { kind: 'state' }, CONFIG, { ...OPTIONS, callerTurn: turn, callerSaid, ...(callerSaidOther ? { callerSaidOther } : {}) });
+  const line = (ctx: ConversationContext, turn: number, text: string) => applyIntake(ctx, { kind: 'caller_speech', text }, CONFIG, { ...OPTIONS, callerTurn: turn });
+  /** A tow at an address with the vehicle named: what is wrong with it is asked on turn 1. */
+  const CIVIC: IntakeOperation = { kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street', vehicleMake: 'Honda', vehicleModel: 'Civic' } };
+  const askedWhatIsWrong = () => run(fresh(), [CIVIC, 1]);
+
+  it('closes what is wrong with the vehicle on "I don\'t know", and the same result asks the next detail', () => {
+    const asked = askedWhatIsWrong();
+    expect(state(asked.last).nextAction).toBe('ASK_VEHICLE_CONDITION');
+    expect(state(asked.last).topic).toBe('condition');
+
+    const unsure = heard(asked.context, 2, "I don't know.");
+    expect(unsure.context.callerUnsure).toEqual(['vehicleCondition']);
+    expect(state(unsure).nextAction).toBe('ASK_VEHICLE_MOVABLE');
+    expect(state(unsure).topic).toBe('movable');
+    expect(state(unsure).ask).toContain('Say it like: "Does it roll and steer, or is it stuck where it is?"');
+    expect(state(unsure).doNotAsk).toContain('condition');
+    expect(state(unsure).tookFromWords).toEqual(['the caller is not sure of vehicleCondition: not asked again']);
+    expect(unsure.output.tookFromWords).toEqual(state(unsure).tookFromWords);
+    expect(unsure.plan.because).toContain('vehicleCondition: the caller said they are not sure: not asked again, left for the towing team');
+    // The question they answered was put once, and is not counted again; the next is put for the first time.
+    expect(unsure.context.asked).toEqual({ ASK_VEHICLE_CONDITION: { count: 1, turn: 1 }, ASK_VEHICLE_MOVABLE: { count: 1, turn: 2 } });
+    expect(state(unsure)).not.toHaveProperty('putBefore');
+    // Still missing, as far as the lead goes, and never asked for again.
+    expect(state(unsure).missing).toContain('vehicleCondition');
+    for (const turn of [3, 4, 5, 6]) expect(state(run(unsure.context, [{ kind: 'state' }, turn]).last).nextAction).not.toBe('ASK_VEHICLE_CONDITION');
+  });
+
+  it('takes it from whichever reading of the turn says it, and from a line that names what they do not know', () => {
+    const second = heard(askedWhatIsWrong().context, 2, 'Adult now.', "I don't know.");
+    expect(second.context.callerUnsure).toEqual(['vehicleCondition']);
+    const named = heard(askedWhatIsWrong().context, 2, "I'm not sure what's wrong with it.");
+    expect(named.context.callerUnsure).toEqual(['vehicleCondition']);
+    expect(state(named).nextAction).toBe('ASK_VEHICLE_MOVABLE');
+  });
+
+  it('counts nothing twice when the same line arrives again as the caller\'s speech on that turn', () => {
+    const unsure = heard(askedWhatIsWrong().context, 2, "I don't know.");
+    // Closing a question counts nothing: the turn is marked as read only by the two readers that count.
+    expect(unsure.context.wordsReadOn).toBeUndefined();
+    const again = line(unsure.context, 2, "I don't know.");
+    expect(again.context.callerUnsure).toEqual(['vehicleCondition']);
+    expect(again.context.asked).toEqual(unsure.context.asked);
+    expect(state(again)).not.toHaveProperty('tookFromWords');
+
+    // The vehicle question keeps its own count of "I don't know": one for one turn, however often the turn is read.
+    const vehicle = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: '123 Main Street' } }, 1]);
+    const notKnown = heard(vehicle.context, 2, "I'm not sure.");
+    expect(notKnown.context.vehicleNotKnown).toBe(1);
+    expect(heard(notKnown.context, 2, "I'm not sure.").context.vehicleNotKnown).toBe(1);
+    expect(line(notKnown.context, 2, "I'm not sure.").context.vehicleNotKnown).toBe(1);
+    // A turn later it is another answer.
+    expect(line(run(notKnown.context, [{ kind: 'state' }, 3]).context, 3, "No, I don't know.").context.vehicleNotKnown).toBe(2);
+  });
+
+  it('reads the line when it comes as speech first, and then not again with the state', () => {
+    const asked = askedWhatIsWrong();
+    const spoken = line(asked.context, 2, "I don't know.");
+    expect(spoken.context.callerUnsure).toEqual(['vehicleCondition']);
+    const read = heard(spoken.context, 2, "I don't know.");
+    expect(read.context.callerUnsure).toEqual(['vehicleCondition']);
+    expect(state(read).nextAction).toBe('ASK_VEHICLE_MOVABLE');
+  });
+
+  it('closes only the question on the table, and only a line that says nothing else', () => {
+    // A detail in it: the model saves that, and nothing is closed.
+    for (const said of ["I don't know, it's not starting.", "Not sure, but it's making a noise."]) {
+      const went = heard(askedWhatIsWrong().context, 2, said);
+      expect(went.context.callerUnsure, said).toBeUndefined();
+      expect(state(went).nextAction, said).toBe('ASK_VEHICLE_CONDITION');
+    }
+    // Two turns after the question, it answers something else.
+    const later = heard(run(askedWhatIsWrong().context, [{ kind: 'state' }, 2]).context, 4, "I don't know.");
+    expect(later.context.callerUnsure).toBeUndefined();
+    // The year has its own rule (asked once), and so has the number: neither is one of these.
+    const everythingBut = run(fresh(), [{ ...everything, vehicleYear: undefined } as IntakeOperation, 1]);
+    expect(state(everythingBut.last).nextAction).toBe('ASK_VEHICLE_YEAR');
+    expect(heard(everythingBut.context, 2, "I don't know.").context.callerUnsure).toBeUndefined();
+  });
+
+  it.each<[string, IntakeOperation | null, string, string, string]>([
+    ['what help they need', null, 'ASK_SERVICE_TYPE', 'serviceType', "I don't know what's going on with the car."],
+    ['where they are', { kind: 'update', slots: { serviceType: 'tow' } }, 'ASK_LOCATION', 'location', "I don't know where I am."],
+    [
+      'whether it can move',
+      { kind: 'update', slots: { serviceType: 'jump start', location: '123 Main Street', vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: 'making a noise' } },
+      'ASK_VEHICLE_MOVABLE',
+      'vehicleMovable',
+      "I'm not sure.",
+    ],
+  ])('closes %s the same way', (_what, saved, action, id, said) => {
+    const asked = saved ? run(fresh(), [saved, 1]) : run(fresh(), [{ kind: 'state' }, 1]);
+    expect(state(asked.last).nextAction).toBe(action);
+    const unsure = heard(asked.context, 2, said);
+    expect(unsure.context.callerUnsure).toEqual([id]);
+    expect(state(unsure).nextAction).not.toBe(action);
+  });
+
+  it('says on the lead, and in the reason for a callback, that the caller was asked and did not know', () => {
+    const unsure = heard(askedWhatIsWrong().context, 2, "I don't know.");
+    expect(buildLeadNotes(unsure.context)).toContain('Caller unsure: what is wrong with the vehicle.');
+    // Not said of a call where nobody said so.
+    expect(buildLeadNotes(askedWhatIsWrong().context) ?? '').not.toContain('Caller unsure');
+
+    // The call ends with no reason of its own given: the callback says what is still needed, and that this was asked.
+    const over = run(unsure.context, { kind: 'end' });
+    const reasons = over.effects.flatMap((effect) => (effect.type === 'CREATE_CALLBACK' ? [effect.reason] : []));
+    expect(reasons).toHaveLength(1);
+    expect(reasons[0]).toContain('what is wrong with the vehicle (asked: caller unsure)');
+  });
+
+  describe('"What did I just say?", "I already told you."', () => {
+    it('uses up the asks of the question on the table, so the plan in the same result is the next thing missing', () => {
+      for (const said of ['What did I just say?', 'I already told you.', 'Why are you asking me that again?']) {
+        const asked = askedWhatIsWrong();
+        const told = heard(asked.context, 2, said);
+        expect(told.context.asked?.ASK_VEHICLE_CONDITION, said).toEqual({ count: MAX_ASKS, turn: 1 });
+        expect(state(told).nextAction, said).toBe('ASK_VEHICLE_MOVABLE');
+        expect(state(told).tookFromWords, said).toEqual(['the caller says they answered already: not asked again']);
+        expect(told.plan.because, said).toContain(`vehicleCondition asked ${MAX_ASKS} times without an answer: left for the towing team`);
+        // Not "caller unsure": they did not say that.
+        expect(told.context.callerUnsure, said).toBeUndefined();
+        for (const turn of [3, 4, 5]) expect(state(run(told.context, [{ kind: 'state' }, turn]).last).nextAction, said).not.toBe('ASK_VEHICLE_CONDITION');
+      }
+    });
+
+    it('takes more of a location as declined', () => {
+      const street = run(fresh(), [{ kind: 'update', slots: { serviceType: 'tow', location: 'downtown' } }, 1]);
+      expect(state(street.last).nextAction).toBe('ASK_LOCATION_DETAIL');
+      const told = heard(street.context, 2, 'I already told you.');
+      expect(told.context.locationDetailAttempts).toBe(2);
+      expect(state(told).nextAction).toBe('ASK_VEHICLE');
+    });
+
+    it('closes nothing when no question was put on the turn before', () => {
+      const told = heard(fresh(), 1, 'I already told you.');
+      expect(told.context.asked).toEqual({ ASK_SERVICE_TYPE: { count: 1, turn: 1 } });
+      expect(state(told)).not.toHaveProperty('tookFromWords');
+    });
+  });
+
+  describe('a question put again because the caller asked something of their own (real calls ae4aa49a, 116f03e7)', () => {
+    const THEIRS = 'How much is this going to cost?';
+
+    it('is not counted as an ask, and is put in the next words: the second sample, then words of the model\'s own', () => {
+      const asked = askedWhatIsWrong();
+      expect(state(asked.last).ask).toContain(`Say it like: "What's wrong with it?"`);
+
+      const once = heard(asked.context, 2, THEIRS);
+      expect(state(once).nextAction).toBe('ASK_VEHICLE_CONDITION');
+      // The count stays, the turn it was last put on moves, and the caller has now heard it once before.
+      expect(once.context.asked?.ASK_VEHICLE_CONDITION).toEqual({ count: 1, turn: 2 });
+      expect(once.context.talkedOver).toEqual({ ASK_VEHICLE_CONDITION: 1 });
+      expect(state(once).putBefore).toBe(1);
+      expect(state(once).ask).toContain(`Say it like: "What happened to it: a flat, won't start, an accident? A rough idea is fine."`);
+      expect(once.plan.because[0]).toBe('vehicleCondition missing, asked 1/2 already');
+
+      const twice = heard(once.context, 3, THEIRS);
+      expect(twice.context.asked?.ASK_VEHICLE_CONDITION).toEqual({ count: 1, turn: 3 });
+      expect(twice.context.talkedOver).toEqual({ ASK_VEHICLE_CONDITION: 2 });
+      expect(state(twice).putBefore).toBe(2);
+      // Both samples have been said to them: no line to say, and told to word it afresh.
+      expect(state(twice).ask).not.toContain('Say it like:');
+      expect(state(twice).ask).toMatch(/Put it in new, shorter words of your own: never the words you've already used for it on this call\.$/);
+      expect(twice.plan).not.toHaveProperty('ifAnswered');
+    });
+
+    it('is counted again past the limit, and then given up like any other', () => {
+      let ctx = askedWhatIsWrong().context;
+      for (let turn = 2; turn < 2 + UNCOUNTED_LIMIT; turn += 1) ctx = heard(ctx, turn, THEIRS).context;
+      expect(ctx.asked?.ASK_VEHICLE_CONDITION?.count).toBe(1);
+
+      const counted = heard(ctx, 2 + UNCOUNTED_LIMIT, THEIRS);
+      expect(counted.context.asked?.ASK_VEHICLE_CONDITION).toEqual({ count: 2, turn: 2 + UNCOUNTED_LIMIT });
+      expect(counted.context.talkedOver).toEqual({ ASK_VEHICLE_CONDITION: UNCOUNTED_LIMIT });
+      expect(state(counted).ask).not.toContain('Say it like:');
+      expect(state(heard(counted.context, 3 + UNCOUNTED_LIMIT, THEIRS)).nextAction).toBe('ASK_VEHICLE_MOVABLE');
+    });
+
+    it('counts once a turn, however often the turn\'s state is read', () => {
+      const once = heard(askedWhatIsWrong().context, 2, THEIRS);
+      const again = heard(once.context, 2, THEIRS);
+      expect(again.context.talkedOver).toEqual({ ASK_VEHICLE_CONDITION: 1 });
+      expect(again.context.asked?.ASK_VEHICLE_CONDITION).toEqual({ count: 1, turn: 2 });
+      expect(state(again).ask).toBe(state(once).ask);
+    });
+
+    it('is counted for an answer that was no use, for "What?", and for a question they are hearing for the first time', () => {
+      // No answer in it, and nothing of their own asked: an ask like any other.
+      const noUse = heard(askedWhatIsWrong().context, 2, 'Yeah, okay.');
+      expect(noUse.context.asked?.ASK_VEHICLE_CONDITION).toEqual({ count: 2, turn: 2 });
+      expect(noUse.context.talkedOver).toBeUndefined();
+      // "What?" has its own rule and its own count (`notCaught`).
+      const what = heard(askedWhatIsWrong().context, 2, 'What?');
+      expect(what.context.talkedOver).toBeUndefined();
+      expect(what.context.notCaught).toEqual({ ASK_VEHICLE_CONDITION: 1 });
+      expect(what.context.asked?.ASK_VEHICLE_CONDITION).toEqual({ count: 1, turn: 2 });
+      // The first time a question is put is an ask, whatever they said before it.
+      const first = heard(fresh(), 1, THEIRS);
+      expect(first.context.asked?.ASK_SERVICE_TYPE).toEqual({ count: 1, turn: 1 });
+      expect(first.context.talkedOver).toBeUndefined();
+    });
+  });
+
+  it('asks a detail twice and gives it up, with no last ask of it before the read-back', () => {
+    // What is wrong is asked on turns 1 and 2 and never answered; everything after it is.
+    let call = run(askedWhatIsWrong().context, [{ kind: 'state' }, 2]);
+    expect(state(call.last).ask).toContain(`Say it like: "What happened to it: a flat, won't start, an accident? A rough idea is fine."`);
+    call = run(call.context, [{ kind: 'state' }, 3]);
+    expect(state(call.last).nextAction).toBe('ASK_VEHICLE_MOVABLE');
+    call = run(call.context, [{ kind: 'update', slots: { vehicleMovable: false } }, 3]);
+    expect(state(call.last).nextAction).toBe('ASK_CUSTOMER_NAME');
+    call = run(call.context, [{ kind: 'state' }, 4], [{ kind: 'update', slots: { customerName: 'Sarah' }, vehicleYear: '2016' }, 4]);
+    // The caller has answered two questions since: the next thing is the number, not what is wrong once more.
+    expect(state(call.last).nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+    call = run(call.context, [{ kind: 'state' }, 5], [{ kind: 'update', slots: {}, callerIdConfirmed: true }, 5]);
+    expect(state(call.last).nextAction).toBe('CONFIRM_DETAILS');
+    expect(call.context.asked?.ASK_VEHICLE_CONDITION).toEqual({ count: MAX_ASKS, turn: 2 });
+    expect(call.effects.concat(run(askedWhatIsWrong().context, [{ kind: 'state' }, 2]).effects).some((effect) => JSON.stringify(effect).includes('one last'))).toBe(false);
   });
 });

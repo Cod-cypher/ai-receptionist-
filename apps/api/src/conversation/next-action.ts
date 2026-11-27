@@ -113,17 +113,18 @@ export interface NextActionOptions {
   callerTurn?: number;
 }
 
-/** Detail requests before a vague location is accepted as the best available. */
+/** Detail requests before a vague location is accepted as the best available. Fewer where what is asked for is optional (`locationDetailLimit`). */
 export const MAX_LOCATION_DETAIL_ATTEMPTS = 2;
 
 /**
  * Caller turns on which the same thing may be asked before the receptionist
- * moves on without it. What is missing is then for the towing team to get
- * when they call: a caller asked the same thing a fourth time hangs up. Only
- * a caller who has since answered other questions is asked once more, as the
- * last thing before the read-back (`lastChanceDue`).
+ * moves on without it: twice. The second time it is put in other words, with
+ * an easier way to answer in them ("just car, SUV or truck is fine"). What is
+ * still missing after that is for the towing team to get when they call. At
+ * three, with one more "before the read-back", callers were asked the same
+ * thing four times and said so (real calls 7a0baa79, 116f03e7).
  */
-export const MAX_ASKS = 3;
+export const MAX_ASKS = 2;
 /** A value the model was not sure it heard is checked with the caller once. */
 export const MAX_CLARIFICATIONS = 1;
 /**
@@ -180,24 +181,26 @@ function askedBefore(ctx: ConversationContext, key: string, turn: number | undef
 const ASK_AGAIN =
   "You've asked this before: answer anything else they said first, say briefly why if their answer wasn't usable, and never say you didn't hear them when you did. ";
 
-const LAST_TRY = "One last try before the read-back: ask it one last time, and if they still can't say, leave it for the towing team. ";
+/**
+ * For a question with no line left to say it with: every sample has been
+ * said to this caller once. The model words it itself, and is told not to
+ * reuse what it said.
+ */
+const OWN_WORDS = " Put it in new, shorter words of your own: never the words you've already used for it on this call.";
 
 /**
- * For a caller who has been asked what they need three times and has said
+ * For a caller who has been asked what they need twice and has said
  * nothing about a vehicle. No sample line: one would be said word for word
  * on every turn from here on.
  */
 const OPEN_DOOR_ASK =
-  "They haven't said they need help, and you've asked three times. Don't ask what they need again, and ask nothing else. Reply to what they say, like a person. If you haven't said so yet, tell them you can take the details whenever they need a tow or roadside help.";
+  "They haven't said they need help, and you've asked twice. Don't ask what they need again, and ask nothing else. Reply to what they say, like a person. If you haven't said so yet, tell them you can take the details whenever they need a tow or roadside help.";
 
 /** No detail of a job is saved: not where, not what vehicle, not what is wrong with it. */
 function nothingAboutAJob(values: SlotValues): boolean {
   const { location, vehicleMake, vehicleModel, vehicleType, vehicleCondition, vehicleMovable, destination } = values;
   return [location, vehicleMake, vehicleModel, vehicleType, vehicleCondition, destination].every((value) => !value) && vehicleMovable === undefined;
 }
-
-/** The attempt whose sample is the one last chance before the read-back: asked `MAX_ASKS` times already. */
-const LAST_CHANCE_ATTEMPT = MAX_ASKS;
 
 // The read-back is said word for word from the line the note gives after the
 // ask. Given a list to phrase, the model read the number as "+18174098408".
@@ -217,12 +220,14 @@ const CLOSE_ASK =
  * "Could you tell me", no "please provide", and none opening with a one-word
  * ack, which the model or a filler has often just said.
  *
- * The index is the attempt: the caller turns it was asked on before this one.
- * 0 is the first ask, 1 asked again, 2 the last try before moving on, and 3
- * the one last chance before the read-back (asked `MAX_ASKS` times already).
- * Every attempt has its own words: the eval fails a sentence said twice on a
- * call (REPEATED_REPLY), and a caller asked in the same words again hears a
- * machine. `askPhrasing` clamps the attempt to the last sample.
+ * The index is how often the caller has heard the question before: 0 the
+ * first ask, 1 the second and last (`MAX_ASKS`). The second is in other
+ * words and offers an easier way to answer: a rough answer, one of a few
+ * choices, or "not sure". A question the caller has heard more often than
+ * there are samples (put again, uncounted, after they asked something of
+ * their own) has no sample: the model words it afresh (`OWN_WORDS`), so a
+ * caller never hears one question twice in the same words. `askPhrasing`
+ * itself clamps the attempt to the last sample; `wordingFor` does not.
  *
  * Placeholders, filled by `askPhrasing`: {offer} the help offered ("a jump
  * start, or a tow"), {road} ("I-95"), {number} the emergency number ("911"),
@@ -245,61 +250,28 @@ const CLOSE_ASK =
  * - none of its own: CLARIFY_FIELD, for any other field; only {value} says what it is about
  */
 export const ASK_PHRASINGS: Record<string, readonly string[]> = {
-  ASK_SERVICE_TYPE: [
-    "What's going on with the car?",
-    'What happened?',
-    'So what do you need, a tow or something else?',
-    'Before I pass this on, what do you need help with?',
-  ],
+  ASK_SERVICE_TYPE: ["What's going on with the car?", "Is it a tow you need, or something else? Not sure is fine too."],
   // They have said what is wrong ("it won't start"). Asked "what's going on
   // with the car?", they would hear a receptionist who was not listening.
-  'ASK_SERVICE_TYPE:problem': [
-    'So what do you need, a tow or something else?',
-    'Do you need a tow, or something else?',
-    'Should I put you down for a tow, or is it something else?',
-    'Before I pass this on, what do you need help with?',
-  ],
+  'ASK_SERVICE_TYPE:problem': ['So what do you need, a tow or something else?', "Should I put you down for a tow? If you're not sure, the team can sort that out."],
   // The judge's likeliest kinds of help, offered by name.
-  'ASK_SERVICE_TYPE:offer': [
-    'Do you need {offer}?',
-    'So is it {offer} you need?',
-    'Should I put you down for {offer}?',
-    'Before I pass this on, do you need {offer}?',
-  ],
-  ASK_LOCATION: [
-    'Where are you right now?',
-    "What's the nearest exit, cross street, or a business you can see?",
-    // Not "or which town?": on a real call (b870cc31) that got "St. John's", a town.
-    'Which road or street are you on?',
-    'Last thing before I pass this on: any landmark near you?',
-  ],
+  'ASK_SERVICE_TYPE:offer': ['Do you need {offer}?', 'Should I put you down for {offer}, or leave that for the team to work out?'],
+  // Not "or which town?": on a real call (b870cc31) that got "St. John's", a town.
+  ASK_LOCATION: ['Where are you right now?', "What's a street name or a business you can see? Anything nearby helps."],
   // A numbered road or a highway: "I-95", "the highway".
   'ASK_LOCATION_DETAIL:highway': [
     'Where on {road}, an exit number, mile marker, or something you can see?',
-    "What's the nearest exit or mile marker on {road}?",
-    'Is there an exit sign or a landmark you can see from there?',
+    "Is there an exit sign or a landmark you can see from there? If not, that's okay.",
   ],
   // A street with no number on it: "Main Street".
-  'ASK_LOCATION_DETAIL:street': [
-    'Where on {road}, a house number or a cross street?',
-    "What's the nearest cross street on {road}?",
-    'Is there a landmark near you, a store or a gas station?',
-  ],
+  // Asked once (`locationDetailLimit`): with the street saved, the rest is a help and not a need.
+  'ASK_LOCATION_DETAIL:street': ['Where on {road}, a house number or a cross street?'],
   // No road at all: "downtown", "on the shoulder", a word nobody knows.
-  ASK_LOCATION_DETAIL: [
-    'Where exactly, a street name or a business you can see?',
-    'Can you give me the nearest exit or a cross street?',
-    'Any landmark near you, a gas station or a store?',
-  ],
+  ASK_LOCATION_DETAIL: ['Where exactly, a street name or a business you can see?', "Any landmark near you, a gas station or a store? If not, that's okay."],
   // The make and model are asked for by name. On a real call (42eea36e) the
   // question was "What are you driving?", the caller said "a Civic", and
   // neither the make nor the year was ever asked for.
-  ASK_VEHICLE: [
-    "What's the make and model?",
-    'What kind of car is it, make and model if you know it?',
-    'What sort of vehicle is it, just roughly?',
-    'And one more thing: what are you driving, roughly?',
-  ],
+  ASK_VEHICLE: ["What's the make and model?", 'What kind of vehicle is it? Just car, SUV or truck is fine.'],
   // They gave only the kind of vehicle. Asked once (`ASKED_ONCE`), so one
   // sample each: in passing, before the vehicle was ever asked about ("my
   // truck broke down"), or as their answer to the question above, which
@@ -316,41 +288,13 @@ export const ASK_PHRASINGS: Record<string, readonly string[]> = {
   // On two real calls (ba50602f and fe228d39, 13 November) the caller said
   // "You also didn't ask me what was wrong with the car". The second sample
   // names the usual answers, for a caller who did not know what was meant.
-  ASK_VEHICLE_CONDITION: [
-    "What's wrong with it?",
-    "What happened to it, a flat, won't start, an accident?",
-    "What's the problem with the car, roughly?",
-    "One more thing: what's wrong with the car?",
-  ],
+  ASK_VEHICLE_CONDITION: ["What's wrong with it?", "What happened to it: a flat, won't start, an accident? A rough idea is fine."],
   // The service is a tow: what the driver needs to know is whether it rolls.
-  'ASK_VEHICLE_MOVABLE:tow': [
-    'Does it roll and steer, or is it stuck where it is?',
-    "Will it roll if it's in neutral?",
-    'Can it roll at all, or is it stuck?',
-    'One more thing: does it roll, or is it stuck?',
-  ],
-  ASK_VEHICLE_MOVABLE: [
-    'Does it still start and drive, or is it dead?',
-    'Can you still drive it?',
-    'Is it drivable at all?',
-    'One more thing: can it still be driven?',
-  ],
-  ASK_CUSTOMER_NAME: [
-    'And who am I speaking with?',
-    "What's your name?",
-    'Can I get your first name, for the team?',
-    'And your name, before I pass this on?',
-  ],
-  CONFIRM_CALLBACK_NUMBER: [
-    'Is this the best number to reach you on?',
-    'Should we call you back on this number?',
-    "Is the number you're calling from the right one for the team?",
-  ],
-  ASK_CALLBACK_NUMBER: [
-    "What's the best number to call you back on?",
-    "What's a good number for the team to reach you?",
-    'What number can we reach you on?',
-  ],
+  'ASK_VEHICLE_MOVABLE:tow': ['Does it roll and steer, or is it stuck where it is?', "Can it roll at all, do you think? If you're not sure, that's okay."],
+  ASK_VEHICLE_MOVABLE: ['Does it still start and drive, or is it dead?', "Can you still drive it? Not sure is fine."],
+  ASK_CUSTOMER_NAME: ['And who am I speaking with?', 'Can I get your name for the team? Just a first name is fine.'],
+  CONFIRM_CALLBACK_NUMBER: ['Is this the best number to reach you on?', 'Should the team call you back on this number, or a different one?'],
+  ASK_CALLBACK_NUMBER: ["What's the best number to call you back on?", "What's the best number for the team to call? You can say it slowly."],
   // After the read-back, whose own question is said word for word. Never that
   // question again: the caller heard it, and the eval fails a repeat.
   AWAIT_CONFIRMATION: ['Is all that right?', 'Does that sound right?', 'So, is everything right?', 'Are those details right?'],
@@ -382,6 +326,20 @@ export function askPhrasing(key: string, attempt: number, fill: Readonly<Record<
   if (!samples || samples.length === 0) return '';
   const sample = samples[Math.min(Math.max(0, attempt), samples.length - 1)]!;
   return sample.replace(/\{(\w+)\}/g, (placeholder, name: string) => fill[name] ?? placeholder);
+}
+
+/**
+ * The line for a question the caller has heard `heard` times before: its
+ * sample for that attempt, or none once every sample has been said to them.
+ */
+function wordingFor(key: string, heard: number, fill: Readonly<Record<string, string>> = {}): string {
+  const samples = ASK_PHRASINGS[key];
+  return samples && heard < samples.length ? askPhrasing(key, heard, fill) : '';
+}
+
+/** How often the caller has heard `action` put before this turn: the asks counted, and the times it was put again uncounted (`ConversationContext.talkedOver`). */
+function heardBefore(ctx: ConversationContext, action: string, turn: number | undefined): number {
+  return askedBefore(ctx, action, turn) + (ctx.talkedOver?.[action] ?? 0);
 }
 
 /** An instruction in plain words, then the line to say. The line comes last: the model does the last thing it reads. */
@@ -479,26 +437,22 @@ export function topicOfSlot(key: SlotKey): Topic | null {
 
 const show = (value: unknown) => (typeof value === 'boolean' ? (value ? 'yes' : 'no') : String(value));
 
-/**
- * A detail given up on gets one more ask before the read-back, once the
- * caller has answered something asked after it. On a real call the location
- * was asked three times while the caller talked about the weather; the caller
- * then answered every question, and the read-back had no location in it.
- * Due for the whole turn on which it is put, like every other ask.
- */
-function lastChanceDue(ctx: ConversationContext, id: Exclude<RequirementId, 'customerPhone'>, turn: number | undefined): boolean {
-  const last = ctx.asked?.[ASK_ACTION[id]];
-  if (!last) return false;
-  if (turn !== undefined && last.turn === turn) return true;
-  return REQUIREMENTS.some(
-    (r) => r.id !== id && r.id !== 'customerPhone' && r.isSatisfied(ctx.values) && (ctx.asked?.[ASK_ACTION[r.id]]?.turn ?? -1) > last.turn,
-  );
-}
-
 /** True once the caller has been asked to confirm the read-back on `MAX_CONFIRMATION_WAITS` turns without a yes. */
 export function confirmationOverdue(ctx: ConversationContext, turn: number | undefined): boolean {
   const current = ctx.pendingConfirmation?.kind === 'details' && ctx.pendingConfirmation.fieldVersion === (ctx.fieldVersion ?? 0);
   return current && askedBefore(ctx, 'AWAIT_CONFIRMATION', turn) >= MAX_CONFIRMATION_WAITS;
+}
+
+/**
+ * How often more of a location is asked for. Once, where a street is saved:
+ * a driver can find a street, and the house number or cross street is a help
+ * and not a need. On real calls (7a0baa79, d16a64b4) the cross street was
+ * asked for twice, after "No. That's it." and after "I don't know.". Twice
+ * for a highway, where the exit is what the driver needs, and for a place
+ * with no road in it at all.
+ */
+export function locationDetailLimit(location: LocationAssessment): number {
+  return location.road && STREET_NAME.test(location.road) ? 1 : MAX_LOCATION_DETAIL_ATTEMPTS;
 }
 
 /**
@@ -515,7 +469,7 @@ export function confirmationOverdue(ctx: ConversationContext, turn: number | und
  */
 export function locationSettled(ctx: ConversationContext, location: LocationAssessment, turn?: number): boolean {
   if (location.status === 'complete') return true;
-  if (location.status !== 'partial' || (ctx.locationDetailAttempts ?? 0) < MAX_LOCATION_DETAIL_ATTEMPTS) return false;
+  if (location.status !== 'partial' || (ctx.locationDetailAttempts ?? 0) < locationDetailLimit(location)) return false;
   return turn === undefined || ctx.locationDetailLastTurn === undefined || ctx.locationDetailLastTurn < turn;
 }
 
@@ -823,7 +777,7 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
   if (saved) facts.push(`saved: ${saved}`);
   if (ctx.values.location && location.status !== 'missing') {
     facts.push(
-      `location "${ctx.values.location}": ${location.status}, ${location.reason}, detail asked ${ctx.locationDetailAttempts ?? 0}/${MAX_LOCATION_DETAIL_ATTEMPTS}`,
+      `location "${ctx.values.location}": ${location.status}, ${location.reason}, detail asked ${ctx.locationDetailAttempts ?? 0}/${locationDetailLimit(location)}`,
     );
   }
 
@@ -923,14 +877,17 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
     );
   }
 
-  let lastChance: Requirement | null = null;
   for (const requirement of [...REQUIREMENTS].filter((r) => r.required).sort((a, b) => a.order - b.order)) {
     if (requirement.id === 'customerPhone') continue;
     if (!requirement.isSatisfied(ctx.values)) {
       const times = askedBefore(ctx, ASK_ACTION[requirement.id], turn);
-      // Asked on three turns and still not had: move on. The towing team
-      // gets it when they call, unless the caller, answering again, gives it
-      // when asked once more before the read-back.
+      // "I don't know", "not sure": an answer. Not asked again, and on the lead as "caller unsure".
+      if (ctx.callerUnsure?.includes(requirement.id)) {
+        known.add(TOPIC_OF_REQUIREMENT[requirement.id]);
+        facts.push(`${requirement.id}: the caller said they are not sure: not asked again, left for the towing team`);
+        continue;
+      }
+      // Asked on two turns and still not had: move on. The towing team gets it when they call.
       // "I don't know" twice to what they are driving: they have answered, and it is not asked a third time.
       const notKnown = requirement.id === 'vehicle' && (ctx.vehicleNotKnown ?? 0) >= 2;
       if (notKnown) {
@@ -947,20 +904,18 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
           return plan('ASK_SERVICE_TYPE', 'service', OPEN_DOOR_ASK, `no job described after ${times} asks: not asked again, and nothing else is asked until one is`);
         }
         known.add(TOPIC_OF_REQUIREMENT[requirement.id]);
-        if (times === MAX_ASKS && lastChanceDue(ctx, requirement.id, turn)) {
-          lastChance ??= requirement;
-          facts.push(`${requirement.id} asked ${MAX_ASKS} times without an answer; the caller has answered since, so asked once more before the read-back`);
-        } else {
-          facts.push(`${requirement.id} asked ${MAX_ASKS} times without an answer: left for the towing team`);
-        }
+        facts.push(`${requirement.id} asked ${MAX_ASKS} times without an answer: left for the towing team`);
         continue;
       }
       const question = askFor(requirement.id, ctx);
       const offered = question.key === 'ASK_SERVICE_TYPE:offer';
-      const line = askPhrasing(question.key, times, question.fill);
-      const ask = `${times > 0 ? ASK_AGAIN : ''}${sayLine(question.instruction, line)}`;
+      const heard = heardBefore(ctx, ASK_ACTION[requirement.id], turn);
+      // What kind of vehicle it is, asked of a caller who does not know the make and model, is another
+      // question than the one they have heard: its own first wording, though the vehicle was asked about before.
+      const line = wordingFor(question.key, question.key === 'ASK_VEHICLE:kind' ? Math.max(0, heard - 1) : heard, question.fill);
+      const ask = `${heard > 0 ? ASK_AGAIN : ''}${sayLine(question.instruction, line)}${line ? '' : OWN_WORDS}`;
       const why = `${requirement.id} missing${times > 0 ? `, asked ${times}/${MAX_ASKS} already` : ''}${offered ? '; what help they want is unclear, so the likeliest are offered' : ''}`;
-      return plan(ASK_ACTION[requirement.id], TOPIC_OF_REQUIREMENT[requirement.id], ask, why, {}, line);
+      return plan(ASK_ACTION[requirement.id], TOPIC_OF_REQUIREMENT[requirement.id], ask, why, {}, line || undefined);
     }
     // Asked about the vehicle, so the vehicle is not "settled" for this one
     // question, though the requirement is met.
@@ -973,30 +928,12 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
       return plan(
         'ASK_LOCATION_DETAIL',
         'location',
-        sayIt(
-          `"${ctx.values.location}" is too vague for a driver to find. Ask where exactly${where}.`,
-          key,
-          askedBefore(ctx, 'ASK_LOCATION_DETAIL', turn),
-          road ? { road } : {},
+        ((line: string) => `${sayLine(`"${ctx.values.location}" is too vague for a driver to find. Ask where exactly${where}.`, line)}${line ? '' : OWN_WORDS}`)(
+          wordingFor(key, heardBefore(ctx, 'ASK_LOCATION_DETAIL', turn), road ? { road } : {}),
         ),
-        `location "${ctx.values.location}" not precise enough to drive to (${location.reason}); detail asked ${ctx.locationDetailAttempts ?? 0}/${MAX_LOCATION_DETAIL_ATTEMPTS}`,
+        `location "${ctx.values.location}" not precise enough to drive to (${location.reason}); detail asked ${ctx.locationDetailAttempts ?? 0}/${locationDetailLimit(location)}`,
       );
     }
-  }
-
-  if (lastChance) {
-    const id = lastChance.id as Exclude<RequirementId, 'customerPhone'>;
-    const topic = TOPIC_OF_REQUIREMENT[id];
-    const question = askFor(id, ctx);
-    const line = askPhrasing(question.key, LAST_CHANCE_ATTEMPT, question.fill);
-    return plan(
-      ASK_ACTION[id],
-      topic,
-      `${LAST_TRY}${sayLine(question.instruction, line)}`,
-      `${id} missing, asked ${MAX_ASKS}/${MAX_ASKS} already; one last try before the read-back, as the caller has answered since`,
-      { settled: [...known].filter((t) => t !== topic) },
-      line,
-    );
   }
 
   // Everything a lead needs is saved or given up on, the name included: the
@@ -1005,7 +942,7 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
   if (year) return askOnce(year);
 
   const numberAction = ctx.phoneNeedsCollection || !ctx.values.customerPhone ? 'ASK_CALLBACK_NUMBER' : 'CONFIRM_CALLBACK_NUMBER';
-  // Asked three times with no answer: the number they called from stands, unconfirmed, and the lead says so.
+  // Asked twice with no answer: the number they called from stands, unconfirmed, and the lead says so.
   const numberGivenUp = askedBefore(ctx, numberAction, turn) >= MAX_ASKS;
   if (numberGivenUp) {
     known.add('callback_number');
@@ -1020,8 +957,8 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
         timesAsked > 0
           ? 'You asked for the best number to reach them. If they gave one: call update_call_information with it in customerPhone. Only if they did not: ask again.'
           : 'Ask for the best number to call them back on.';
-      const line = askPhrasing('ASK_CALLBACK_NUMBER', timesAsked);
-      return plan('ASK_CALLBACK_NUMBER', 'callback_number', sayLine(ask, line), numberWhy, {}, line);
+      const line = wordingFor('ASK_CALLBACK_NUMBER', heardBefore(ctx, 'ASK_CALLBACK_NUMBER', turn));
+      return plan('ASK_CALLBACK_NUMBER', 'callback_number', `${sayLine(ask, line)}${line ? '' : OWN_WORDS}`, numberWhy, {}, line || undefined);
     }
     // The number is not read out: a person says "the number you're calling
     // from", and the caller knows their own number. Asked again, the model is
@@ -1032,8 +969,8 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
       timesAsked > 0
         ? "You asked whether the number they're calling from is the best one. If they said yes: call update_call_information with callerIdConfirmed true and nothing else. If they said no, or gave another number: call update_call_information with callerIdConfirmed false, and the number in customerPhone if they gave one. Do not read the number out. Only if they did not answer: ask again."
         : "Ask whether the number they're calling from is the best one to reach them. Do not read the number out.";
-    const line = askPhrasing('CONFIRM_CALLBACK_NUMBER', timesAsked);
-    return plan('CONFIRM_CALLBACK_NUMBER', 'callback_number', sayLine(ask, line), numberWhy, {}, line);
+    const line = wordingFor('CONFIRM_CALLBACK_NUMBER', heardBefore(ctx, 'CONFIRM_CALLBACK_NUMBER', turn));
+    return plan('CONFIRM_CALLBACK_NUMBER', 'callback_number', `${sayLine(ask, line)}${line ? '' : OWN_WORDS}`, numberWhy, {}, line || undefined);
   }
 
   const summary = readBack(ctx);

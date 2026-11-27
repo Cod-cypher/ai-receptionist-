@@ -308,7 +308,8 @@ describe('a simulated call', () => {
       callId: 'plain-tow-1',
       businessId: 'simulated',
       startedAt: SIMULATION_EPOCH,
-      settings: { wordsWaitMs: 500, speakFirst: false, liveWords: false, fillers: true, gate: false, greetings: false },
+      // The gateway's own default for the wait (WORDS_WAIT_MS), which a simulated call is run with.
+      settings: { wordsWaitMs: 300, speakFirst: false, liveWords: false, fillers: true, gate: false, greetings: false },
     });
     expect(journal.entries[0]).toMatchObject({ seq: 0, t: SIMULATION_EPOCH, dir: 'in', source: 'twilio', name: 'start' });
     // In order, on the simulated clock.
