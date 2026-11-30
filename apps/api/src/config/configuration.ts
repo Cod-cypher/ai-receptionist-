@@ -150,6 +150,19 @@ const EnvSchema = z
      */
     AI_REALTIME_ENDPOINT: z.preprocess(unsetIfBlank, z.enum(['off', 'shadow']).default('shadow')),
     /**
+     * Two open turn models listening to each call in shadow: Silero VAD on
+     * every frame, and Smart Turn v3.2 (in a worker thread) at each quiet of
+     * about 200 ms after speech. What they make of each turn goes into its
+     * TURN_TIMING as `turnModels`; nothing a caller hears depends on them.
+     * Needs the models in TURN_MODELS_DIR (npm run models:fetch). off (the
+     * default): they are not loaded.
+     */
+    AI_REALTIME_TURN_MODELS: z.preprocess(unsetIfBlank, z.enum(['off', 'shadow']).default('off')),
+    /** Where the turn models are. Not set: apps/api/.cache/models. */
+    TURN_MODELS_DIR: z.preprocess(unsetIfBlank, z.string().optional()),
+    /** onnxruntime threads for Smart Turn, in its worker. */
+    AI_REALTIME_TURN_MODEL_THREADS: z.preprocess(unsetIfBlank, z.coerce.number().int().min(1).max(8).default(2)),
+    /**
      * Predictive response generation. end: when the gateway's own detector
      * takes the caller to have finished an answer whose follow-up question is
      * known, that reply is asked for at once, outside the conversation, kept

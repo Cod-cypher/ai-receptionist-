@@ -152,6 +152,8 @@ export interface JournalSettings {
   patienceMs?: number;
   /** A name that did not come through was asked to be spelled (AI_REALTIME_SPELL_NAME=on). Absent: saved as heard. */
   spellNames?: true;
+  /** Silero VAD and Smart Turn listened in shadow (AI_REALTIME_TURN_MODELS=shadow). Absent: they did not. */
+  turnModels?: 'shadow';
 }
 
 export interface JournalHeader {

@@ -77,6 +77,7 @@ vi.mock('../../realtime/caller-words', async (importOriginal) => {
  */
 
 import { FakeConversation, FakeTwilioSocket, settle } from './testing/call-fakes';
+import type { TurnModelsOfTurn, TurnModelsProvider, TurnModelsShadow } from '../../realtime/turn-models';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -170,7 +171,17 @@ beforeEach(() => {
  * as soon as the turn ends.
  */
 function connect(
-  options: { wordsWaitMs?: number; liveWords?: SttProvider; speakFirst?: boolean; transcript?: 'openai' | 'deepgram'; patienceMs?: number; spellNames?: boolean; predict?: 'off' | 'end' | 'speech'; release?: 'commit' | 'guarded' } = {},
+  options: {
+    wordsWaitMs?: number;
+    liveWords?: SttProvider;
+    speakFirst?: boolean;
+    transcript?: 'openai' | 'deepgram';
+    patienceMs?: number;
+    spellNames?: boolean;
+    predict?: 'off' | 'end' | 'speech';
+    release?: 'commit' | 'guarded';
+    turnModels?: TurnModelsProvider;
+  } = {},
 ) {
   const gateway = new RealtimeVoiceGateway(
     callSession as never,
@@ -191,6 +202,7 @@ function connect(
     options.transcript ?? 'openai',
     // Never the environment's either: a reply is made ahead of time only where a test asks for that.
     { patienceMs: options.patienceMs ?? 0, spellNames: options.spellNames ?? false, predict: options.predict ?? 'off', release: options.release ?? 'commit' },
+    options.turnModels,
   );
   socket = new FakeTwilioSocket();
   gateway.handleConnection(socket as never);
@@ -7645,5 +7657,100 @@ describe('a failure inside one call', () => {
     expect(first.socket.closed).toBe(true);
     expect(second.socket.closed).toBe(false);
     await works(second);
+  });
+});
+
+describe('Silero VAD and Smart Turn, in shadow', () => {
+  const events = (type: string) => callSession.logCallEvent.mock.calls.filter(([, , t]) => t === type).map(([, , , payload]) => payload as Record<string, unknown>);
+
+  /** A shadow the test speaks for: it counts the frames it is given, and says of each turn what the test says. */
+  function shadow() {
+    const seen = { frames: 0, bytes: 0, ends: [] as number[], closed: false };
+    const provider: TurnModelsProvider = {
+      forCall: () =>
+        ({
+          frame: (mulaw: Uint8Array) => {
+            seen.frames += 1;
+            seen.bytes += mulaw.length;
+          },
+          turnEnded: (atMs: number): TurnModelsOfTurn => {
+            seen.ends.push(atMs);
+            return {
+              speechMs: 960,
+              lastSpeechAtMs: atMs - 900,
+              endedAtMs: atMs,
+              asked: [{ atMs: atMs - 676, quietMs: 224, turnMs: 1_800, result: { probability: 0.91, complete: true, featuresMs: 70, inferenceMs: 140 } }],
+            };
+          },
+          close: () => {
+            seen.closed = true;
+          },
+        }) as unknown as TurnModelsShadow,
+    };
+    return { provider, seen };
+  }
+
+  /** A call of two caller turns; what went to Twilio and to the model, and the trail. */
+  async function aCall(turnModels?: TurnModelsProvider) {
+    connect({ turnModels });
+    await greeted();
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, 1_000);
+    callerAudio(QUIET, 900);
+    model.callbacks.onSpeechStopped?.(1_500);
+    await callerTurn('c1', MIKE);
+    model.callbacks.onCallerTranscript('c1', 'Exit 42, by the Shell station.');
+    await settle();
+    model.say('a1', 'Got it. What kind of vehicle?');
+    socket.play();
+    await settle();
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, 400);
+    callerAudio(QUIET, 600);
+    model.callbacks.onSpeechStopped?.(900);
+    await callerTurn('c2', MIKE);
+    await settle();
+    return {
+      twilio: socket.sent,
+      requests: model.requestResponse.mock.calls.map(([request]) => request),
+      notes: model.addNote.mock.calls.map(([text]) => text),
+      timings: events(CallEventType.TURN_TIMING),
+    };
+  }
+
+  it("hears every caller frame, is told where each turn ended, and its word goes into that turn's timing", async () => {
+    const { provider, seen } = shadow();
+    const call = await aCall(provider);
+    expect(seen.bytes).toBe((1_000 + 900 + 400 + 600) * 8);
+    expect(seen.ends).toEqual([1_900, 2_900]);
+    expect(call.timings[0]).toEqual(
+      expect.objectContaining({
+        turn: 1,
+        turnModels: {
+          speechMs: 960,
+          lastSpeechBeforeEndMs: 900,
+          asked: [{ beforeEndMs: 676, quietMs: 224, turnMs: 1_800, probability: 0.91, complete: true, featuresMs: 70, inferenceMs: 140 }],
+        },
+      }),
+    );
+  });
+
+  it('changes nothing sent to Twilio or to the model', async () => {
+    const without = await aCall();
+    callSession.logCallEvent.mockClear();
+    const { provider } = shadow();
+    const withShadow = await aCall(provider);
+    expect(withShadow.twilio).toEqual(without.twilio);
+    expect(withShadow.requests).toEqual(without.requests);
+    expect(withShadow.notes).toEqual(without.notes);
+    expect(without.timings[0]).not.toHaveProperty('turnModels');
+  });
+
+  it('lets the shadow go when the call ends', async () => {
+    const { provider, seen } = shadow();
+    await aCall(provider);
+    socket.fromTwilio({ event: 'stop', streamSid: 'MZ1' });
+    await settle();
+    expect(seen.closed).toBe(true);
   });
 });

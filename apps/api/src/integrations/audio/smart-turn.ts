@@ -82,9 +82,9 @@ export class SmartTurnWorker {
   private readonly waiting = new Map<number, { resolve: (result: SmartTurnResult) => void; reject: (error: Error) => void }>();
   private failed: Error | null = null;
 
-  private constructor(modelPath: string) {
+  private constructor(modelPath: string, threads: number) {
     const { file, execArgv } = workerFile();
-    this.worker = new Worker(file, { workerData: { modelPath }, ...(execArgv ? { execArgv } : {}) });
+    this.worker = new Worker(file, { workerData: { modelPath, threads }, ...(execArgv ? { execArgv } : {}) });
     // The worker never keeps the process alive.
     this.worker.unref();
     this.worker.on('message', (reply: SmartTurnReply | { ready: true }) => {
@@ -104,9 +104,9 @@ export class SmartTurnWorker {
     this.worker.on('exit', (code) => fail(new Error(`Smart Turn worker exited (${code})`)));
   }
 
-  /** Starts the worker and waits until its model is loaded. */
-  static start(modelPath: string): Promise<SmartTurnWorker> {
-    const made = new SmartTurnWorker(modelPath);
+  /** Starts the worker and waits until its model is loaded. `threads`: onnxruntime's for the model (2: about 140 ms on a 4-core laptop; 4: about 95 ms). */
+  static start(modelPath: string, threads = 2): Promise<SmartTurnWorker> {
+    const made = new SmartTurnWorker(modelPath, threads);
     return new Promise((resolve, reject) => {
       const onMessage = (message: unknown) => {
         if (typeof message === 'object' && message !== null && 'ready' in message) {

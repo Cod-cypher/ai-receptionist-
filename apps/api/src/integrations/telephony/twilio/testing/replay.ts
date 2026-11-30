@@ -131,11 +131,26 @@ export interface JournalComparison {
 
 /** The entries a comparison looks at: what the gateway did, and which timers fired. */
 function compared(entries: readonly JournalEntry[], options: CompareOptions): JournalEntry[] {
-  return entries.filter((entry) => {
-    if (entry.dir === 'in') return entry.source === 'timer';
-    if (options.decisionsOnly && entry.source === 'twilio' && (entry.name === 'media' || entry.name === 'mark')) return false;
-    return true;
-  });
+  return entries
+    .filter((entry) => {
+      if (entry.dir === 'in') return entry.source === 'timer';
+      if (options.decisionsOnly && entry.source === 'twilio' && (entry.name === 'media' || entry.name === 'mark')) return false;
+      return true;
+    })
+    .map(withoutShadowModels);
+}
+
+/**
+ * What Silero VAD and Smart Turn made of a turn (TURN_TIMING `turnModels`)
+ * is left out of the comparison: they listen in shadow, no decision reads
+ * them, and a replay has no models to make it again.
+ */
+function withoutShadowModels(entry: JournalEntry): JournalEntry {
+  if (entry.source !== 'call' || entry.name !== 'callSession.logCallEvent') return entry;
+  const args = (entry.data as { args?: { type?: unknown; payload?: Record<string, unknown> } } | undefined)?.args;
+  if (args?.type !== 'TURN_TIMING' || !args.payload || !('turnModels' in args.payload)) return entry;
+  const { turnModels: _shadow, ...payload } = args.payload;
+  return { ...entry, data: { ...(entry.data as object), args: { ...args, payload } } };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);

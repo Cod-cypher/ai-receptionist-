@@ -12,7 +12,8 @@ const port = parentPort;
 if (!port) throw new Error('smart-turn.worker runs only as a worker thread');
 
 void (async () => {
-  const model = await SmartTurnModel.load((workerData as { modelPath: string }).modelPath);
+  const { modelPath, threads } = workerData as { modelPath: string; threads?: number };
+  const model = await SmartTurnModel.load(modelPath, threads ?? 2);
   let queue: Promise<void> = Promise.resolve();
   port.on('message', (request: SmartTurnRequest) => {
     queue = queue.then(async () => {

@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+
 import { Logger, Module } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
@@ -10,6 +12,7 @@ import { RealtimeFillerBank } from '../realtime/filler-bank';
 import { GreetingBank } from '../realtime/greeting-bank';
 import { createLineStore } from '../realtime/line-store';
 import { REALTIME_LIVE_WORDS, createLiveWordsProvider } from '../realtime/live-words';
+import { REALTIME_TURN_MODELS, TurnModels } from '../realtime/turn-models';
 import { CALL_JOURNAL_SINK } from '../realtime/journal/call-journal';
 import { createJournalSink } from '../realtime/journal/file-sink';
 import { RealtimeVoiceGateway } from './twilio/realtime-voice.gateway';
@@ -100,6 +103,17 @@ function realtimeSpeed(value: unknown): number | undefined {
         });
         if (provider) new Logger('TelephonyModule').log(`The caller's words are read live by ${provider.name}; the first reply does not wait for the transcript.`);
         return provider;
+      },
+    },
+    {
+      // Silero VAD and Smart Turn, listening to each call in shadow, or null
+      // (AI_REALTIME_TURN_MODELS). Nothing a caller hears depends on them.
+      provide: REALTIME_TURN_MODELS,
+      inject: [ConfigService],
+      useFactory: async (config: ConfigService) => {
+        if (config.get<string>('VOICE_PIPELINE') !== 'chatgpt' || config.get<string>('AI_REALTIME_TURN_MODELS') !== 'shadow') return null;
+        const dir = config.get<string>('TURN_MODELS_DIR');
+        return TurnModels.load(dir ? resolve(dir) : undefined, config.get<number>('AI_REALTIME_TURN_MODEL_THREADS', 2));
       },
     },
     {

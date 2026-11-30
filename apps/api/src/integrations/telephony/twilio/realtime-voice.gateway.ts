@@ -228,6 +228,7 @@ import {
   type TurnRef,
 } from '../../realtime/kernel/reply';
 import { LiveWords, REALTIME_LIVE_WORDS, type PlacedWords } from '../../realtime/live-words';
+import { REALTIME_TURN_MODELS, turnModelsPayload, type TurnModelsOfTurn, type TurnModelsProvider, type TurnModelsShadow } from '../../realtime/turn-models';
 import { GreetingBank } from '../../realtime/greeting-bank';
 import {
   REALTIME_CONVERSATION_FACTORY,
@@ -799,6 +800,8 @@ export interface TurnTiming {
   ackAt?: number;
   /** What the gateway's own end-of-turn detector had said of the turn before OpenAI ended it, when it had said anything. */
   endpoint?: EndpointSaid;
+  /** What Silero VAD and Smart Turn made of the turn, in shadow; asks still out when the turn began fill in until it is recorded. */
+  turnModels?: TurnModelsOfTurn;
   /** What became of a reply made ahead of time for the turn, when one was. */
   prediction?: PredictionOutcome;
 }
@@ -832,6 +835,7 @@ export function turnTimingPayload(timing: TurnTiming): Record<string, unknown> {
     sinceLastSound: timing.lastSoundAt !== null,
     fillers: timing.fillers,
     ...(timing.endpoint ? { endpoint: timing.endpoint } : {}),
+    ...(timing.turnModels ? { turnModels: turnModelsPayload(timing.turnModels) } : {}),
     ...(timing.prediction ? { prediction: timing.prediction } : {}),
   };
 }
@@ -1180,6 +1184,10 @@ class RealtimeCallSession {
   endpointWentOn: number | null = null;
   /** What it had said of the turn OpenAI has just ended, until that turn's timing is begun. */
   endpointOfTurn: EndpointSaid | null = null;
+  /** Silero VAD and Smart Turn, listening in shadow (AI_REALTIME_TURN_MODELS); nothing but the turn's timing reads them. */
+  turnModels: TurnModelsShadow | null = null;
+  /** What they made of the turn OpenAI has just ended, until that turn's timing is begun. */
+  turnModelsOfTurn: TurnModelsOfTurn | null = null;
   /** Replies made ahead of time (`AnswerSettings.predict`): which is live, and how far it has got. */
   prediction: PredictionState = initialPrediction();
   /** What each one has made so far, by the conversation's tag for it: kept back until it is released. */
@@ -1368,6 +1376,12 @@ export class RealtimeVoiceGateway {
     @Optional() @Inject(REALTIME_TRANSCRIPT) transcript?: TranscriptSource,
     /** How the caller's answers are waited for and taken. Not given: AI_REALTIME_PATIENCE_MS and AI_REALTIME_SPELL_NAME. */
     @Optional() @Inject(REALTIME_ANSWERS) answers?: Partial<AnswerSettings>,
+    /**
+     * Silero VAD and Smart Turn, listening to each call in shadow
+     * (AI_REALTIME_TURN_MODELS=shadow). Nothing a caller hears depends on
+     * them: what they say goes only into each turn's timing.
+     */
+    @Optional() @Inject(REALTIME_TURN_MODELS) private readonly turnModels?: TurnModelsProvider | null,
   ) {
     this.wordsWaitMs = readWordsWait(wordsWaitMs ?? process.env.AI_REALTIME_WORDS_WAIT_MS);
     this.speakFirst = speakFirst ?? process.env.AI_REALTIME_SPEAK_FIRST === 'on';
@@ -1452,6 +1466,7 @@ export class RealtimeVoiceGateway {
       ...(this.transcript === 'deepgram' ? { transcript: 'deepgram' as const } : {}),
       ...(this.answers.patienceMs > 0 ? { patienceMs: this.answers.patienceMs } : {}),
       ...(this.answers.spellNames ? { spellNames: true as const } : {}),
+      ...(this.turnModels ? { turnModels: 'shadow' as const } : {}),
     };
   }
 
@@ -1649,6 +1664,7 @@ export class RealtimeVoiceGateway {
           if (session.conversation && session.modelAudioFrom === null) session.modelAudioFrom = atMs;
           session.conversation?.appendAudio(frame);
           session.liveWords?.write(frame, atMs);
+          session.turnModels?.frame(frame, atMs);
           if (this.answers.endpoint !== 'off') this.hearEndpoint(session, atMs, rms, frame.length / BYTES_PER_MS);
           // The floor hears every frame: the line's noise, the caller's own
           // level, their last sound and, while a hold is on, whether this is
@@ -1853,6 +1869,7 @@ export class RealtimeVoiceGateway {
         onWords: () => this.liveWordsHeard(session),
       });
     }
+    if (this.turnModels) session.turnModels = this.turnModels.forCall(() => session.callerAudioMs);
 
     // The greeting was chosen and stored by the voice webhook. Played from a
     // recording, it is put in the conversation as the model's own words, so
@@ -2374,6 +2391,7 @@ export class RealtimeVoiceGateway {
     // What they heard of a reply said early and stopped: the turn it was said in is in the conversation now, and this comes after it.
     for (const heard of session.heardEarly.splice(0)) session.conversation?.addAssistantMessage?.(heard);
     this.endpointTurnEnded(session);
+    session.turnModelsOfTurn = session.turnModels?.turnEnded(session.callerAudioMs) ?? null;
     // The turn before this one, if no reply has been asked for since it ended: its reply was held for its words,
     // or for the rest of a sentence, and this turn's reply takes its place (`startTurn` in the reply machine).
     // Its words are this turn's to answer too. Not words said over the receptionist, which are answered or let
@@ -4903,8 +4921,10 @@ export class RealtimeVoiceGateway {
           replies: [],
           fillers: 0,
           ...(session.endpointOfTurn ? { endpoint: session.endpointOfTurn } : {}),
+          ...(session.turnModelsOfTurn ? { turnModels: session.turnModelsOfTurn } : {}),
         };
         session.endpointOfTurn = null;
+        session.turnModelsOfTurn = null;
         this.timePrediction(session);
         if (finished) queueMicrotask(() => this.protect(session, "recording a turn's timing", () => this.recordTiming(session, finished)));
         return;
@@ -5578,6 +5598,8 @@ export class RealtimeVoiceGateway {
     session.conversation?.close();
     session.liveWords?.close();
     session.liveWords = null;
+    session.turnModels?.close();
+    session.turnModels = null;
 
     // Record what was said, as far as it was heard, before finalising.
     this.toPlayback(session, { type: 'teardown' });
