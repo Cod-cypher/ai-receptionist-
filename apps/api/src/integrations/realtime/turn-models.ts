@@ -54,6 +54,8 @@ export interface SmartTurnAsked {
   result?: SmartTurnResult;
   /** Where the caller's audio had got to when the answer came (live calls only). */
   answeredAtMs?: number;
+  /** Silero heard speech again before the answer came (live calls only): the answer is about a turn that went on. */
+  resumedBeforeAnswer?: true;
   error?: string;
 }
 
@@ -87,6 +89,8 @@ export class TurnListener {
   private quietMs = 0;
   /** Smart Turn may be asked at the next quiet: speech has come since it was last asked. */
   private armed = false;
+  /** Asks not yet answered. */
+  private readonly unanswered = new Set<SmartTurnAsked>();
 
   constructor(
     private readonly silero: SileroStream,
@@ -154,6 +158,7 @@ export class TurnListener {
         turn.lastSpeechAtMs = endMs;
         this.quietMs = 0;
         this.armed = true;
+        for (const asked of this.unanswered) asked.resumedBeforeAnswer = true;
       } else if (window.probability < QUIET_PROBABILITY && turn.lastSpeechAtMs !== null) {
         this.quietMs += SILERO_WINDOW_MS;
         if (this.armed && this.quietMs >= ASK_AFTER_QUIET_MS && turn.speechMs >= SPEECH_BEFORE_ASKING_MS) {
@@ -169,11 +174,13 @@ export class TurnListener {
     const samples = this.turnSoFar();
     const asked: SmartTurnAsked = { atMs, quietMs: this.quietMs, turnMs: Math.round(samples.length / 16) };
     turn.asked.push(asked);
+    this.unanswered.add(asked);
     try {
       asked.result = await this.smartTurn.predict(samples);
     } catch (error) {
       asked.error = error instanceof Error ? error.message : String(error);
     }
+    this.unanswered.delete(asked);
     if (this.now) asked.answeredAtMs = this.now();
   }
 }
@@ -199,6 +206,7 @@ export function turnModelsPayload(turn: TurnModelsOfTurn): Record<string, unknow
           ? { error: asked.error }
           : { pending: true }),
       ...(asked.answeredAtMs !== undefined ? { answeredBeforeEndMs: before(asked.answeredAtMs) } : {}),
+      ...(asked.resumedBeforeAnswer ? { resumedBeforeAnswer: true } : {}),
     })),
   };
 }

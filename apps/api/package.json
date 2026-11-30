@@ -25,6 +25,7 @@
     "call:timing": "tsx src/integrations/telephony/twilio/testing/call-timing.cli.ts",
     "call:regress": "tsx src/integrations/realtime/call-regress.ts",
     "call:endpoint": "tsx src/integrations/telephony/twilio/testing/call-endpoint.cli.ts",
+    "call:turns": "tsx src/integrations/telephony/twilio/testing/call-turns.cli.ts",
     "typesafe:check": "tsx src/integrations/judgment/typesafe-check.ts",
     "models:fetch": "tsx src/integrations/audio/fetch-turn-models.ts"
   },

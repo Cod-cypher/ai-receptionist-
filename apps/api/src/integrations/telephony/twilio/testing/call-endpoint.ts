@@ -83,8 +83,16 @@ export function answerType(action: string | null, transcript: string | null): An
   return 'other';
 }
 
-/** Runs the detector over one journal. */
-export function callEndpoints(file: string, entries: readonly JournalEntry[]): CallEndpoints {
+/**
+ * Runs the detector over one journal. `observe`, when given, is shown the
+ * detector after every event it is given, and where the caller's audio had
+ * got to by then: for measures that want its state at every moment.
+ */
+export function callEndpoints(
+  file: string,
+  entries: readonly JournalEntry[],
+  observe?: (event: Parameters<typeof step>[1], atMs: number, state: EndpointState) => void,
+): CallEndpoints {
   let state: EndpointState = initialEndpoint();
   let callerBytes = 0;
   const stretches: Stretch[] = [];
@@ -150,6 +158,7 @@ export function callEndpoints(file: string, entries: readonly JournalEntry[]): C
     }
     take(next.effects, t);
     state = next.state;
+    observe?.(event, callerBytes / 8, state);
   };
 
   for (const entry of entries) {
