@@ -3,7 +3,10 @@
  * calls, how often too soon, and what the sound before OpenAI's turns that
  * Silero took for speech was (`call-turns.ts`).
  *
- *   npm run call:turns -- [journal.jsonl | directory] [more] [--threads 2] [--turns] [--clips <dir>]
+ *   npm run call:turns -- [journal.jsonl | directory] [more] [--threads 2] [--turns] [--clips <dir>] [--echo-margin <dB>] [--smart-turn-ms 150|measured]
+ *
+ * `--echo-margin M`: Silero's speech counts only in frames the echo-aware
+ * voice test passes (call-echo.ts) at margin M dB.
  *
  * No place given: CALL_JOURNAL_DIR. Only journals with the caller's audio
  * beside them (CALL_JOURNAL_AUDIO=on) are measured. `--turns`: every turn,
@@ -23,6 +26,7 @@ import { SmartTurnModel } from '../../../audio/smart-turn';
 import { parseJournal } from '../../../realtime/journal/call-journal';
 import { mulawOfWav } from '../../../realtime/journal/caller-audio';
 import { samplesToWav } from '../../../realtime/journal/receptionist-audio';
+import { echoAwareMask, echoModel } from './call-echo';
 import {
   ALL_WAYS,
   SMART_TURN_TIMEOUT_MS,
@@ -56,8 +60,11 @@ async function main(): Promise<void> {
     return at >= 0 ? args[at + 1] : undefined;
   };
   const threads = Number(valueOf('--threads') ?? 2);
+  /** Each Smart Turn answer taken to take this long (`SmartTurnCache`); `--smart-turn-ms measured` uses the time each took here. */
+  const smartTurnMs = valueOf('--smart-turn-ms') === 'measured' ? null : Number(valueOf('--smart-turn-ms') ?? 150);
   const clipsDir = valueOf('--clips');
-  const skip = new Set([valueOf('--threads'), valueOf('--clips')].filter(Boolean));
+  const echoMargin = valueOf('--echo-margin') === undefined ? null : Number(valueOf('--echo-margin'));
+  const skip = new Set([valueOf('--threads'), valueOf('--clips'), valueOf('--echo-margin'), valueOf('--smart-turn-ms')].filter(Boolean));
   const places = args.filter((arg) => !arg.startsWith('--') && !skip.has(arg));
   const where = places.length > 0 ? places : process.env.CALL_JOURNAL_DIR ? [process.env.CALL_JOURNAL_DIR] : [];
   if (where.length === 0) throw new Error('No journals: give a file or directory, or set CALL_JOURNAL_DIR.');
@@ -72,8 +79,8 @@ async function main(): Promise<void> {
   const dir = turnModelsDir();
   const silero = await SileroVad.load(join(dir, 'silero_vad.onnx'));
   const smartTurn = await SmartTurnModel.load(join(dir, 'smart-turn-v3.2-cpu.onnx'), threads);
-  const cache = new SmartTurnCache((turn) => smartTurn.predict(turn));
-  console.log(`\nSmart Turn with ${threads} thread${threads === 1 ? '' : 's'}; ${withAudio.length} of ${files.length} journals have the caller's audio.\n`);
+  const cache = new SmartTurnCache((turn) => smartTurn.predict(turn), smartTurnMs);
+  console.log(`\nSmart Turn with ${threads} thread${threads === 1 ? '' : 's'}; ${withAudio.length} of ${files.length} journals have the caller's audio.${echoMargin === null ? '' : ` Echo-aware voice test on, margin ${echoMargin} dB.`}\n`);
 
   const calls: CallData[] = [];
   const results = new Map<Way, Array<{ data: CallData; result: WayResult }>>(ALL_WAYS.map((way) => [way, []]));
@@ -85,7 +92,8 @@ async function main(): Promise<void> {
     const mulaw = mulawOfWav(readFileSync(file.replace(/\.jsonl$/, '.wav')));
     const sentFile = file.replace(/\.jsonl$/, '-receptionist.wav');
     const sent = existsSync(sentFile) ? mulawOfWav(readFileSync(sentFile)) : null;
-    const data = await loadCall(call, journal.entries, mulaw, sent, silero.stream());
+    const loaded = await loadCall(call, journal.entries, mulaw, sent, silero.stream());
+    const data = echoMargin === null ? loaded : { ...loaded, voiceMask: echoAwareMask(echoModel(loaded), echoMargin) };
     calls.push(data);
     const turns = turnsOf(data);
     for (const way of ALL_WAYS) results.get(way)!.push({ data, result: await playWay(data, way, cache, turns) });
@@ -180,7 +188,7 @@ async function main(): Promise<void> {
   out.push(`WHILE THE RECEPTIONIST WAS PLAYING: ${play.frames} caller frames; gauge voice and Silero not ${play.gaugeOnly} (${share(play.gaugeOnly)}); Silero speech and gauge not ${play.sileroOnly} (${share(play.sileroOnly)}).`);
 
   const sileroTimes = calls.flatMap((call) => call.sileroMs);
-  const smart = cache.all().map((result) => result.featuresMs + result.inferenceMs);
+  const smart = cache.measured().map((result) => result.featuresMs + result.inferenceMs);
   out.push(`ON THIS MACHINE: Silero median ${(median(sileroTimes.map((v) => v * 100)) ?? 0) / 100} ms a window; Smart Turn ${smart.length} asks, features + model median ${ms(median(smart))} ms, p90 ${ms(pct(smart, 0.9))} ms.`);
   console.log(`\n${out.join('\n')}\n`);
 

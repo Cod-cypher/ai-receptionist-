@@ -124,6 +124,12 @@ export interface CallData {
   caller16k: Float32Array;
   /** What was played to the caller, on the caller's timeline; null when it was not kept. */
   played: Int16Array | null;
+  /**
+   * The echo-aware voice test (call-echo.ts), per 20 ms frame: 1 where the
+   * caller's energy is above what the played audio would explain. When set,
+   * a Silero window is speech only if one of its frames passes.
+   */
+  voiceMask?: Uint8Array;
 }
 
 const dataOf = (entry: JournalEntry) => (entry.data ?? {}) as Record<string, unknown>;
@@ -284,6 +290,13 @@ export interface Ask {
 
 function speechWindow(data: CallData, rule: AskRule, window: { endMs: number; probability: number }): 'speech' | 'quiet' | 'neither' {
   if (window.probability >= SPEECH_PROBABILITY) {
+    if (data.voiceMask) {
+      const first = Math.floor((window.endMs - WINDOW_MS) / 20);
+      const last = Math.floor((window.endMs - 1) / 20);
+      let passes = false;
+      for (let f = first; f <= last; f += 1) if (data.voiceMask[f] === 1) passes = true;
+      if (!passes) return 'quiet';
+    }
     if (rule.gatedSpeech && isPlaying(data, window.endMs - WINDOW_MS / 2) && gaugeVoicedIn(data, window.endMs - WINDOW_MS, window.endMs) === 0) return 'quiet';
     return 'speech';
   }
@@ -336,16 +349,29 @@ function spokeBetween(data: CallData, rule: AskRule, from: number, to: number): 
 export type Predict = (turn: Float32Array) => Promise<SmartTurnResult>;
 export class SmartTurnCache {
   private readonly answers = new Map<string, SmartTurnResult>();
-  constructor(private readonly predict: Predict) {}
+  /**
+   * `fixedMs`: the time each answer is taken to have taken, in place of the
+   * time it took here. The measured time changes with the machine's load (81
+   * to 215 ms medians on the same laptop on the same day), and with it which
+   * ends come in time: a fixed figure makes runs comparable. The measured
+   * times are kept in `measured()`.
+   */
+  constructor(
+    private readonly predict: Predict,
+    private readonly fixedMs: number | null = null,
+  ) {}
   async answer(data: CallData, ask: Ask): Promise<SmartTurnResult> {
     const key = `${data.call}:${ask.bufferFromMs}:${ask.atMs}`;
     const known = this.answers.get(key);
-    if (known) return known;
+    if (known) return this.timed(known);
     const result = await this.predict(data.caller16k.subarray(Math.round(ask.bufferFromMs * 16), Math.round(ask.atMs * 16)));
     this.answers.set(key, result);
-    return result;
+    return this.timed(result);
   }
-  all(): SmartTurnResult[] {
+  private timed(result: SmartTurnResult): SmartTurnResult {
+    return this.fixedMs === null ? result : { ...result, featuresMs: 0, inferenceMs: this.fixedMs };
+  }
+  measured(): SmartTurnResult[] {
     return [...this.answers.values()];
   }
 }
