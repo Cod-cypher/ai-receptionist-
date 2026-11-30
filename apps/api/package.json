@@ -25,7 +25,8 @@
     "call:timing": "tsx src/integrations/telephony/twilio/testing/call-timing.cli.ts",
     "call:regress": "tsx src/integrations/realtime/call-regress.ts",
     "call:endpoint": "tsx src/integrations/telephony/twilio/testing/call-endpoint.cli.ts",
-    "typesafe:check": "tsx src/integrations/judgment/typesafe-check.ts"
+    "typesafe:check": "tsx src/integrations/judgment/typesafe-check.ts",
+    "models:fetch": "tsx src/integrations/audio/fetch-turn-models.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.124.0",
@@ -45,6 +46,7 @@
     "drizzle-orm": "^0.38.3",
     "helmet": "^8.0.0",
     "ioredis": "^5.4.2",
+    "onnxruntime-node": "^1.31.1",
     "openai": "^4.77.0",
     "pg": "^8.13.1",
     "reflect-metadata": "^0.2.2",
