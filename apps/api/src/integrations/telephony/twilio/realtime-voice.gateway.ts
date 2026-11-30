@@ -87,7 +87,7 @@ import { CallEventType } from '@towai/shared';
 import { CallSessionService, type IntakeOperationResult } from '../../../call-session/call-session.service';
 import { checkReply } from '../../../conversation/guardrails';
 import type { IntakeOperation, IntakeSnapshot } from '../../../conversation/intake';
-import { ASKED_AS_ONE, type NextActionPlan, type Topic } from '../../../conversation/next-action';
+import { ASKED_AS_ONE, THOUGHT_OVER, type NextActionPlan, type Topic } from '../../../conversation/next-action';
 import { initialEndpoint, shapeOf, step as stepEndpoint, type EndpointEvent, type EndpointState } from '../../realtime/kernel/endpoint';
 import {
   initialPrediction,
@@ -479,22 +479,6 @@ export function readPatience(value: unknown): number {
   const ms = typeof value === 'string' && value.trim() === '' ? NaN : Number(value);
   return Number.isFinite(ms) && ms > 0 ? Math.min(Math.round(ms), PATIENCE_MAX_MS) : 0;
 }
-
-/**
- * The questions whose answers callers stop and think over, or give in
- * pieces: what happened, where they are, the vehicle, their name, a number.
- * Not a yes or no, nor the year, which are said at once.
- */
-const THOUGHT_OVER: ReadonlySet<string> = new Set([
-  'ASK_SERVICE_TYPE',
-  'ASK_LOCATION',
-  'ASK_LOCATION_DETAIL',
-  'ASK_VEHICLE',
-  'ASK_VEHICLE_DETAIL',
-  'ASK_VEHICLE_CONDITION',
-  'ASK_CUSTOMER_NAME',
-  'ASK_CALLBACK_NUMBER',
-]);
 
 /**
  * Whose words the call keeps for a caller turn: the line in the call's

@@ -1058,3 +1058,19 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
     { summary },
   );
 }
+
+/**
+ * The questions whose answers callers stop and think over, or give in
+ * pieces: what happened, where they are, the vehicle, their name, a number.
+ * Not a yes or no, nor the year, which are said at once.
+ */
+export const THOUGHT_OVER: ReadonlySet<string> = new Set([
+  'ASK_SERVICE_TYPE',
+  'ASK_LOCATION',
+  'ASK_LOCATION_DETAIL',
+  'ASK_VEHICLE',
+  'ASK_VEHICLE_DETAIL',
+  'ASK_VEHICLE_CONDITION',
+  'ASK_CUSTOMER_NAME',
+  'ASK_CALLBACK_NUMBER',
+]);
