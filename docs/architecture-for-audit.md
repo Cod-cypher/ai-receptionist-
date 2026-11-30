@@ -8,6 +8,29 @@ How to read the claims here:
 - **Simulated** means it holds on scripted calls run through the real gateway code, and nothing more.
 - Sections 10 (security) and parts of 11 are **carried over from the review of 25 November and were not rechecked** for this version. They are marked.
 
+## 0. What changed after this document was written (27 to 30 November 2026)
+
+Sections 1 to 12 describe the code at commit `d8e8691`, which is the uncommitted work mentioned above, now committed. Four commits follow it. **Everything in them is proven on simulated calls only**: no paid run and no phone call has been made on this code. Where this section and a later one disagree, this section is right.
+
+| Commit | What it changes | Sections it overrides |
+|---|---|---|
+| `d87d524` | No apology for a complaint about the call; "sorry" once a call at most, for a complaint about the company's service. No mid-call check of a doubted value (`CLARIFY_FIELD` is never planned): the value is marked not clearly heard and said in the read-back. Two transcripts are compared after normalising spellings (`comparable` in `caller-words.ts`); where they still differ the likelier reading is used. Makes and models are read against a list (`conversation/vehicle-names.ts`). | 2 (rule 5), 4 (step 8), 11 |
+| `467abfb` | The caller's words are passed with the read of a turn's state and read by the backend **before** the plan is chosen (`readWords` in `intake.ts`); words that arrive later cause a second read before the reply is asked for. "I don't know" closes any question as caller unsure. A question is asked twice at most, never twice in the same words; a cross street once. The wait for words is 300 ms. | 4 (step 5), 5 ("Known gap"), 11 (first structural point) |
+| `33d81f8` | Every turn a question waits on is answered by a reply that speaks and calls no tool; the save follows in its own reply. The model is given the list of details still needed and may ask for any of them; a reply is stopped only for a settled detail, a price, a time, a dispatch claim or thinking aloud. A recorded acknowledgement plays as the turn ends. 450 ms of the caller's voice stops a reply. | 4 (steps 6, 7), 6, 11 |
+| Phase 5 commit | `transcriptionSettings` sends `languages` and `keywords` to `gpt-transcribe` / `gpt-live-transcribe`. The defaults are still `gpt-realtime-mini` and `gpt-4o-transcribe`: the new models have not been tried. | 3 (settings table) |
+
+Settings now: `AI_REALTIME_PREDICT=off`, `AI_REALTIME_RELEASE=commit` (section 7 describes code that is switched off), `AI_REALTIME_SPEAK_FIRST=on` (the default), `AI_REALTIME_WORDS_WAIT_MS` 300.
+
+Checks on 30 November: 2,766 unit tests pass (3 skipped), typecheck clean. 1,000 fuzzed simulated calls: 998 hold every rule. Seed 871: an address given in two halves is lost to the two-ask limit. Seed 682: the known late reply after a stopped one.
+
+Known costs of these changes, measured in simulation:
+
+- With the 300 ms wait, 22 replies in 317 on simulated calls with measured timings were asked for before any transcript of the caller's words had arrived (none at 500 ms). Those replies go by what the model heard.
+- With two asks, a detail the caller gives badly twice is left for the towing team; with three it was sometimes rescued (seed 871).
+- The old save-then-speak path still exists (`AI_REALTIME_SPEAK_FIRST=off`) and most unit tests of the gateway still exercise it.
+
+To check any of this against the real services (costs money): `npm run call:regress -- --list`, then `npm run call:regress -- --all --label <name>`. It replays the recorded caller audio of ten real calls through the real gateway, model and transcribers and reports the gap before each reply, apologies, questions asked more than twice, and the outcome.
+
 ## 1. What the system does
 
 A phone receptionist for towing companies. When a company's phone goes unanswered, the call is forwarded to a Twilio number. An AI voice answers, collects the details of the job, reads them back, saves a lead, and notifies the company. It never dispatches, quotes a price or promises an arrival time.

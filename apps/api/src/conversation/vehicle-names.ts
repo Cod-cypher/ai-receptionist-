@@ -274,6 +274,11 @@ export function namedIn(text: string): { make: string; model?: string; makeGiven
   return { make: make!, makeGiven: true };
 }
 
+/** Every make, as it is saved: the short list for a transcriber that takes keywords. */
+export function vehicleMakes(): string[] {
+  return Object.keys(MODELS_BY_MAKE);
+}
+
 /** Every make and model as one list of words, for a transcriber that takes keywords. */
 export function vehicleKeywords(): string[] {
   const words = new Set<string>();

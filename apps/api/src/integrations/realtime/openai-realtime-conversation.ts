@@ -19,6 +19,7 @@
 import { Logger } from '@nestjs/common';
 import WebSocket from 'ws';
 
+import { vehicleMakes } from '../../conversation/vehicle-names';
 import { REALTIME_TOOLS } from './realtime-tools';
 
 export interface RealtimeToolCall {
@@ -79,6 +80,38 @@ export interface CallerTranscriptMeta {
 
 /** Told to the transcriber of the caller's turns, beside `language: 'en'`. */
 export const ENGLISH_ONLY_TRANSCRIPTION = 'The speaker is talking in English. Write only English words.';
+
+/**
+ * Words a caller to a towing company says that a transcriber gets wrong:
+ * the makes of vehicles, and the words of the trade. Given as `keywords` to
+ * the transcribers that take them. Hints, not required output.
+ */
+export const TRANSCRIPTION_KEYWORDS: readonly string[] = [
+  ...vehicleMakes(),
+  ...['tow', 'tow truck', 'jump start', 'flat tire', 'lockout', 'winch', 'mile marker', 'exit', 'interstate', 'cross street', 'make and model'],
+];
+
+/** The transcribers that take `languages` and `keywords` in place of `language` (OpenAI's reference, read 27 November 2026). */
+const TAKES_KEYWORDS = /^gpt-(?:live-)?transcribe(?:-|$)/;
+
+/**
+ * The `audio.input.transcription` block of the session, for the model named.
+ *
+ * `gpt-4o-transcribe`, `gpt-4o-mini-transcribe` and `whisper-1` take
+ * `language` (one ISO-639-1 code) and `prompt`. `gpt-transcribe` and
+ * `gpt-live-transcribe` take `languages` (a list) instead, and `keywords`;
+ * the reference says not to send both `language` and `languages`, and that a
+ * session update is refused for a keyword with `<`, `>` or a line break in
+ * it. Either way the language is documented as a hint to the transcriber,
+ * not a rule: on real calls English speech has come back in Turkish and
+ * German with `language: 'en'` set, which is why the prompt says it in words
+ * as well.
+ */
+export function transcriptionSettings(model: string, prompt: string, keywords: readonly string[] = TRANSCRIPTION_KEYWORDS): Record<string, unknown> {
+  if (!TAKES_KEYWORDS.test(model)) return { model, language: 'en', prompt };
+  const clean = [...new Set(keywords.map((word) => word.replace(/[<>\r\n]+/g, ' ').trim()).filter(Boolean))];
+  return { model, languages: ['en'], prompt, ...(clean.length > 0 ? { keywords: clean } : {}) };
+}
 
 export interface RealtimeConversationCallbacks {
   /** Caller voice activity began: possibly a barge-in. `heard`: where OpenAI places it, for the record. */
@@ -196,6 +229,8 @@ export interface RealtimeConversationOptions {
   transcriptionModel: string;
   /** Vocabulary for the transcriber: the business, its areas, common vehicles. */
   transcriptionPrompt?: string;
+  /** Key terms for a transcriber that takes them (`transcriptionSettings`). Default: `TRANSCRIPTION_KEYWORDS`. */
+  transcriptionKeywords?: readonly string[];
   instructions: string;
   callbacks: RealtimeConversationCallbacks;
   /** Names the call in the logs, so each session can be traced to the call that opened it. */
@@ -615,15 +650,11 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
                 // Phone audio is close-mic. Without this, road noise and the
                 // caller's own breathing start turns and interrupt the receptionist.
                 noise_reduction: noise === 'off' ? null : { type: noise },
-                transcription: {
-                  model: options.transcriptionModel,
-                  language: 'en',
-                  // `language` alone is taken as a hint: on real calls English speech was written in Turkish
-                  // ("Üç sokrola" for a Toyota Corolla), German and Arabic. The prompt says it in words as well.
-                  // It names nothing a caller might say: a prompt with the business's name in it once turned line
-                  // noise into "Hello, this is Liberty Towing".
-                  prompt: options.transcriptionPrompt ?? ENGLISH_ONLY_TRANSCRIPTION,
-                },
+                // The language is taken as a hint: on real calls English speech was written in Turkish
+                // ("Üç sokrola" for a Toyota Corolla), German and Arabic. The prompt says it in words as well.
+                // It names nothing a caller might say: a prompt with the business's name in it once turned line
+                // noise into "Hello, this is Liberty Towing".
+                transcription: transcriptionSettings(options.transcriptionModel, options.transcriptionPrompt ?? ENGLISH_ONLY_TRANSCRIPTION, options.transcriptionKeywords),
                 turn_detection: turnDetectionConfig(options),
               },
               output: { format: { type: 'audio/pcmu' }, voice: options.voice, ...(speed !== undefined ? { speed } : {}) },

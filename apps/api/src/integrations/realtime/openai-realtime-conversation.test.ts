@@ -13,6 +13,8 @@ import {
   shutdownWarning,
   turnDetectionConfig,
   responseCreateEvent,
+  transcriptionSettings,
+  TRANSCRIPTION_KEYWORDS,
   type RealtimeConversationOptions,
 } from './openai-realtime-conversation';
 import { REALTIME_TOOLS } from './realtime-tools';
@@ -528,5 +530,27 @@ describe("what OpenAI says of the caller's speech beside what the call uses", ()
       ['item_6', 'Yes.', { status: 'completed' }],
     ]);
     expect(callbacks.onError).not.toHaveBeenCalled();
+  });
+});
+
+describe('the transcription settings sent with the session', () => {
+  it('sends language and a prompt to the transcribers that take them', () => {
+    expect(transcriptionSettings('gpt-4o-transcribe', 'English only.')).toEqual({ model: 'gpt-4o-transcribe', language: 'en', prompt: 'English only.' });
+    expect(transcriptionSettings('whisper-1', 'English only.')).not.toHaveProperty('keywords');
+  });
+
+  it('sends languages and keywords, and no language, to gpt-transcribe and gpt-live-transcribe', () => {
+    for (const model of ['gpt-transcribe', 'gpt-live-transcribe']) {
+      const sent = transcriptionSettings(model, 'English only.');
+      expect(sent).toMatchObject({ model, languages: ['en'], prompt: 'English only.' });
+      expect(sent).not.toHaveProperty('language');
+      expect(sent.keywords).toEqual(expect.arrayContaining(['Toyota', 'Chevrolet', 'tow truck', 'mile marker']));
+    }
+  });
+
+  it('sends no keyword OpenAI would refuse the session for: none with <, > or a line break, none twice', () => {
+    const sent = transcriptionSettings('gpt-transcribe', 'p', ['Main <Street>', 'Oak Avenue', '  ', 'Oak Avenue', 'Elm\nRoad']);
+    expect(sent.keywords).toEqual(['Main  Street', 'Oak Avenue', 'Elm Road']);
+    for (const word of TRANSCRIPTION_KEYWORDS) expect(word).not.toMatch(/[<>\r\n]/);
   });
 });
