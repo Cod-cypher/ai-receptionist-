@@ -346,20 +346,34 @@ export function replyInstructions(state: IntakeSnapshot, said: CallerJustSaid, a
  * (`saveAfterInstructions`). `sample` is the question the backend worked out
  * would follow this answer.
  */
-export function speakFirstInstructions(said: string, sample: string): string {
+export function speakFirstInstructions(said: string, sample: string, acked = false): string {
   return [
     `The caller just answered your question: "${said}" (a rough transcript).`,
     'Do not call a tool in this reply: their answer is saved straight after it.',
-    `Say a short ack with their key word in it, then ask exactly: "${sample}"`,
+    // A recorded acknowledgement was played as their turn ended (`acked`): a second one is not said.
+    acked
+      ? `They have just heard a short acknowledgement from you. Do not say another: ask exactly: "${sample}"`
+      : // The line to ask stays the last thing in quotes: the model says the last thing it reads.
+        `${NO_ACK_WORD} Say their key word back in two or three words if it helps, then ask exactly: "${sample}"`,
     'Nothing else.',
   ].join('\n');
 }
 
 /** Instructions for the reply that saves, after the question has been asked. It must be a tool call and say nothing. */
-export function saveAfterInstructions(said: string): string {
+export function saveAfterInstructions(said: string, recover = false): string {
+  // They said they had answered already (`saysAskedAlready`): what they answered is in the conversation, and
+  // only the model heard it. Whatever of it CALL STATE lacks is saved now.
+  if (recover) {
+    return [
+      'The caller says they have already told you something you asked for again. Look back over what they have said on this call.',
+      `Call ${TOOL.UPDATE} with every detail of the job they gave that CALL STATE does not have yet, in their words, and nothing else. If there is none, call it with nothing new. Say nothing. Mark nothing as confirmed.`,
+    ].join('\n');
+  }
   return [
-    `Now save what the caller said just before your last question. "${said}" is a rough transcript: save what you heard them say, in their words.`,
-    `Call ${TOOL.UPDATE} with that and nothing else. Say nothing. Mark nothing as confirmed.`,
+    said
+      ? `Now save what the caller said just before your last reply. "${said}" is a rough transcript: save what you heard them say, in their words.`
+      : 'Now save what the caller said just before your last reply, as you heard it, in their words.',
+    `Call ${TOOL.UPDATE} with every detail of the job in it and nothing else. If it held no detail, call it with nothing new. Say nothing. Mark nothing as confirmed.`,
   ].join('\n');
 }
 
@@ -520,6 +534,57 @@ function liveRule(options: ActionNoteOptions, then: string, followUp?: NextQuest
   return [`If what they just said needs a reply, answer it in one sentence FIRST, then ${then}.`];
 }
 
+/** A detail still needed, as the note lists it: "the location (asked once)". */
+function neededLabel(need: { topic: Topic; asked: number }): string {
+  const times = need.asked === 0 ? '' : need.asked === 1 ? ' (asked once)' : ` (asked ${need.asked} times)`;
+  return `${TOPIC_LABEL[need.topic]}${times}`;
+}
+
+/**
+ * The backend names one question; the model may take another. On real calls
+ * every reply was held to the one pinned question, in the one pinned
+ * wording, and a reply that asked for the next missing detail instead was
+ * stopped half said. A person at a front desk asks what follows from what
+ * they were just told.
+ */
+const OTHER_ORDER =
+  'That is the usual next question. If another thing on the STILL NEEDED list follows better from what they just said, ask for that one instead, in your own short words. Never ask for something asked twice already, and never two things at once.';
+
+/** Told to every reply that speaks first: the recorded acknowledgement is the only one. The scripted model reads this sentence too. */
+export const NO_ACK_WORD = 'Do not open with an acknowledgement word ("Okay", "Got it", "Alright", "Sure").';
+
+/**
+ * Instructions for the one spoken reply to a caller's turn, when their words
+ * may hold an answer and no line is known beforehand to follow it
+ * (`speakFirstInstructions` is for when one is). The reply speaks and saves
+ * nothing: the save is asked for straight after, in a reply of its own
+ * (`saveAfterInstructions`). A model reply either speaks or saves; saved
+ * first, the caller waited about three seconds for the words (real calls
+ * 18120637, 57e0a497).
+ *
+ * `acked`: a recorded acknowledgement was played as their turn ended.
+ */
+export function speakThenSaveInstructions(state: IntakeSnapshot, said: CallerJustSaid | undefined, acked: boolean): string {
+  const needed = state.needed ?? [];
+  const first = needed[0] ? TOPIC_LABEL[needed[0].topic] : (state.topic ? TOPIC_LABEL[state.topic] : 'what you asked');
+  const next = needed[1] ? TOPIC_LABEL[needed[1].topic] : null;
+  // The acknowledgement is the gateway's to play, from a recording, as their turn ends or while the reply is
+  // on its way. Said by the model as well, the caller heard two ("Okay." "Sure. Do you need a tow", d16a64b4).
+  const open = acked ? `They have just heard a short acknowledgement from you: do not say another, start with the question itself. ${NO_ACK_WORD}` : `Start with their key word in two or three words if it helps ("A Civic."), or with the question itself. ${NO_ACK_WORD}`;
+  return [
+    said ? `The caller just said: ${quoteOf(said)} (a rough transcript: go by what you heard).` : 'The caller has just spoken. There is no transcript yet: go by what you heard.',
+    'Do not call a tool in this reply: what they said is saved straight after it.',
+    needed.length > 0 ? `Still needed, in order: ${needed.map(neededLabel).join('; ')}.` : '',
+    next
+      ? `If what they said gives ${first}: ${open} Then ask for ${next}, or for whichever other thing still needed follows best, in your own short words.`
+      : `If what they said gives ${first}: say a short ack and nothing else; the next step follows by itself.`,
+    `If it does not: answer anything they asked in one short sentence, then ask for it. ${state.ask}`,
+    'One question at most. No apology. Nothing else.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 /**
  * The saved values. The number they are calling from is not shown until it is
  * confirmed: shown, the model copied the caller ID into update_call_information
@@ -580,7 +645,11 @@ export function buildActionNote(state: IntakeSnapshot, options: ActionNoteOption
     lines.push(`The caller said "${options.answered}", and that answer to your question is saved: don't ask it again.`);
   }
 
+  // Everything still to get, with how often each has been asked: the model may ask for any of them.
+  const needed = then === 'ask the next thing' ? (state.needed ?? []) : [];
+  if (needed.length > 0) lines.push(`STILL NEEDED, in order: ${needed.map(neededLabel).join('; ')}`);
   lines.push('', `REQUIRED ACTION: ${state.nextAction}`, state.ask);
+  if (needed.length > 1) lines.push(OTHER_ORDER);
   if (state.readBack && state.readBackHeard !== undefined) {
     // The rest of a read-back the caller spoke over, word for word: handed
     // the whole list, the model starts again from the caller's name.
@@ -590,7 +659,9 @@ export function buildActionNote(state: IntakeSnapshot, options: ActionNoteOption
     // read-back itself on a real call and read the number as "+18174098408".
     lines.push(`To read the details back, say exactly: "${renderReadBack(state.readBack)}"`);
   }
-  if (state.doNotAsk.length > 0) lines.push(`DO NOT ASK ABOUT: ${state.doNotAsk.map((t) => TOPIC_LABEL[t]).join(', ')}`);
+  // Only what is settled: something still needed is never off limits, whichever comes first.
+  const offLimits = state.doNotAsk.filter((topic) => !needed.some((need) => need.topic === topic));
+  if (offLimits.length > 0) lines.push(`DO NOT ASK ABOUT: ${offLimits.map((t) => TOPIC_LABEL[t]).join(', ')}`);
 
   lines.push('');
   // An unanswered line from an earlier turn, unless it is the very line quoted last.

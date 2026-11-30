@@ -124,7 +124,7 @@ const EnvSchema = z
      * caller's words at the end of the turn (AI_REALTIME_LIVE_WORDS). Off
      * until measured on calls.
      */
-    AI_REALTIME_SPEAK_FIRST: z.preprocess(unsetIfBlank, z.enum(['on', 'off']).default('off')),
+    AI_REALTIME_SPEAK_FIRST: z.preprocess(unsetIfBlank, z.enum(['on', 'off']).default('on')),
     /**
      * Whose words the call keeps for each caller turn: the call's transcript,
      * what the backend and the judge read. openai: the realtime session's

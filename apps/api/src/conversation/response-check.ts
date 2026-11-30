@@ -156,7 +156,13 @@ export function checkReplyAgainstAction(text: string, plan: NextActionPlan): Act
     // A question that also covers the required topic ("where on I-95 — can it
     // still move?") is judged on its other topics only if none is the current one.
     if (question.topics.some((topic) => allowed.includes(topic))) continue;
-    const asked = question.topics.find((topic) => plan.doNotAsk.includes(topic));
+    // Before safety advice or the read-back nothing else may be asked. Otherwise only a question about
+    // something already settled is stopped: the caller has answered it. A question about another detail
+    // that is still missing is the model's to choose, and is never stopped: stopped, the caller heard half
+    // a question and then a different one (real call d16a64b4: "And who am I speaking with?" cut off for
+    // "what are you driving").
+    const strict = plan.topic === 'safety' || plan.topic === 'details' || plan.topic === null;
+    const asked = question.topics.find((topic) => (strict ? plan.doNotAsk.includes(topic) : plan.settled.includes(topic) || topic === 'destination'));
     if (asked) {
       return { deviation: { asked, question: question.text, reason: 'already_known_or_later' }, questionCount: questions.length };
     }

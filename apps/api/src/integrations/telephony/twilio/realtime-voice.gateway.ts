@@ -110,6 +110,8 @@ import {
   answersQuestion,
   classifyCallerWords,
   likelierReading,
+  saysAskedAlready,
+  saysUnsure,
   answerInDispute,
   completeAnswer,
   fieldsInDispute,
@@ -267,6 +269,7 @@ import {
   saveHeardNameInstructions,
   saveNameInstructions,
   speakFirstInstructions,
+  speakThenSaveInstructions,
   spellNameInstructions,
   spelledNameInstructions,
   renderReadBack,
@@ -313,6 +316,18 @@ export const PATIENT_NO_INPUT_MS = 25_000;
 // words are read when they come. Raise AI_REALTIME_WORDS_WAIT_MS if real
 // calls show replies that ignore what was said.
 export const WORDS_WAIT_MS = 300;
+/** The question each detail is first asked with, for telling a whole answer to it (`wholeAnswer`). */
+const ASK_OF_TOPIC: Partial<Record<Topic, string>> = {
+  service: 'ASK_SERVICE_TYPE',
+  location: 'ASK_LOCATION',
+  vehicle: 'ASK_VEHICLE',
+  condition: 'ASK_VEHICLE_CONDITION',
+  movable: 'ASK_VEHICLE_MOVABLE',
+  name: 'ASK_CUSTOMER_NAME',
+  callback_number: 'CONFIRM_CALLBACK_NUMBER',
+};
+/** Said when the caller made a sound over the greeting that nobody could make sense of (`overGreeting`): the end of the greeting, again. */
+export const GREETING_AGAIN_LINE = 'How can I help?';
 /** Far longer than any transcript has taken, and well inside the stall limit. */
 const WORDS_WAIT_MAX_MS = 2_000;
 /** Whether the next question is asked before the answer is saved, when a module provides it; without one, AI_REALTIME_SPEAK_FIRST is read. */
@@ -645,7 +660,7 @@ const PUTS_A_QUESTION = /^(?:ASK_|CLARIFY_FIELD$|CONFIRM_CALLBACK_NUMBER$)/;
  */
 export function questionWithSave(
   alreadySaid: string,
-  state: Pick<IntakeSnapshot, 'nextAction'> | undefined,
+  state: Pick<IntakeSnapshot, 'nextAction' | 'needed'> | undefined,
   plan: Pick<NextActionPlan, 'topic' | 'settled'> | null,
 ): { verdict: 'fits' } | { verdict: 'stray'; asked: Topic } | { verdict: 'unjudged' } | null {
   const questions = alreadySaid ? questionsIn(alreadySaid) : [];
@@ -654,6 +669,11 @@ export function questionWithSave(
   const asks = PUTS_A_QUESTION.test(state.nextAction);
   // Nothing to set it against: left as it was, and the reply to the results carries on from it.
   if (topics.length === 0) return asks ? { verdict: 'fits' } : { verdict: 'unjudged' };
+  // A question about any detail still needed is the caller's to answer, whichever the backend would have put
+  // first: the model chooses the order (`OTHER_ORDER` in action-note.ts). What the save refused or changed is
+  // picked up on the caller's next turn, from the state as it then stands.
+  const needed = (state.needed ?? []).map((need) => need.topic);
+  if (asks && topics.some((topic) => needed.includes(topic))) return { verdict: 'fits' };
   const wanted = plan?.topic ? [plan.topic, ASKED_AS_ONE[plan.topic]] : [];
   const fits = asks && topics.some((topic) => wanted.includes(topic) || Boolean(plan?.settled.includes(topic)));
   if (fits) return { verdict: 'fits' };
@@ -1040,7 +1060,7 @@ class RealtimeCallSession {
   tripped: { violations: string[]; detail: string; suppressed: string; heard: string; heardMs: number } | null = null;
   judging: { plan: NextActionPlan | null; state: IntakeSnapshot | undefined } | null = null;
   done: RealtimeResponseSummary | null = null;
-  spokeFirst: { words: CallerJustSaid; said: string; name?: string; nameAsHeard?: true } | null = null;
+  spokeFirst: { words: CallerJustSaid; said: string; name?: string; nameAsHeard?: true; recover?: true } | null = null;
   /** The tools of a reply have been run: what goes back with their results, worked out and sent when the reply machine says. */
   resultsDue: ((closing: boolean, callerSpokeMeanwhile: boolean) => void) | null = null;
   resultsSubmit: ((kind: RequestKind | null, tag: string | null) => void) | null = null;
@@ -1203,6 +1223,10 @@ class RealtimeCallSession {
    * note says so from here on.
    */
   saidSorry = false;
+  /** The caller turn a recorded acknowledgement was last played on as the turn ended (`ackAtTurnEnd`): never on two turns running. */
+  lastAckTurn = -1;
+  /** The caller spoke over the greeting and it was cut short: what they said then may be a sound the transcriber made words of (`overGreeting`). */
+  greetingCut = false;
 
   /** The recorded ack played for a reply that saves in silence, and which reply, so its results' note says it was said. */
   savedAck: { responseId: string; text: string } | null = null;
@@ -2250,7 +2274,7 @@ export class RealtimeVoiceGateway {
           ? saveNameInstructions(first.name)
           : first?.nameAsHeard
             ? saveHeardNameInstructions(first.words.text)
-            : saveAfterInstructions(first?.words.text ?? '');
+            : saveAfterInstructions(first?.words.text ?? '', first?.recover === true);
         this.send(session, tag, this.rightNow(session, { reason, toolChoice: 'required', instructions }), instructions);
         return;
       }
@@ -3132,9 +3156,68 @@ export class RealtimeVoiceGateway {
       hesitation: Boolean(plain && quoted && waitingOnThem && isHesitation(quoted.text)),
       unfinished: wait !== null,
       ...(wait ? { waitMs: wait.ms } : {}),
-      speakFirst: Boolean(next && answers),
+      speakFirst: Boolean(next && answers) || this.speaksThenSaves(session, reply, quoted),
       canDrop,
     };
+  }
+
+  /**
+   * The caller's first turn, said over the greeting, with a word or three
+   * that say nothing anyone can place. On a real call (57e0a497) a sound over
+   * the greeting was written "meaningful", and answered "Sure, what's going
+   * on with the car?" as if it had been a request. Such a line is treated as
+   * not heard: the end of the greeting is said again, and nothing is saved.
+   */
+  private overGreeting(session: RealtimeCallSession, reply: TurnReply, quoted: CallerJustSaid | undefined): boolean {
+    if (!session.greetingCut || reply.callerTurn !== 1 || reply.reason !== 'caller-turn' || reply.options.overlap || reply.options.answered) return false;
+    return quoted !== undefined && quoted.kind === 'unknown' && quoted.text.trim().split(/\s+/).length <= 3;
+  }
+
+  /**
+   * Whether a turn's reply speaks first and saves after, with no line known
+   * beforehand to follow the answer (`speakThenSaveInstructions`). Every
+   * plain turn a question is waiting on, whose words may hold an answer or
+   * are not here yet: the model never saves before it speaks. Not a line
+   * that only wants a reply (a question, small talk), which has nothing to
+   * save, unless it says they have answered already: then what they answered
+   * is saved from the conversation. Not a bare "okay" to a question that is
+   * not a yes-or-no one, which answers nothing. Not while a name is to be
+   * spelled, and not before the read-back's yes, which is not a save.
+   */
+  private speaksThenSaves(session: RealtimeCallSession, reply: TurnReply, quoted: CallerJustSaid | undefined): boolean {
+    const { reason, options, state } = reply;
+    if (!this.speakFirst || !state || reason !== 'caller-turn' || options.overlap || options.answered) return false;
+    if (!/^(?:ASK_|CONFIRM_CALLBACK_NUMBER$)/.test(state.nextAction)) return false;
+    if (this.overGreeting(session, reply, quoted)) return false;
+    // The last thing still needed: answered, there is nothing left to ask, and all a reply could say before the
+    // save is a bare ack with the read-back a second behind it, which a caller starts to answer. That turn is
+    // saved first and the read-back is the reply. Unless they say they answered already, which wants its reply.
+    const last = (state.needed ?? []).length <= 1;
+    if (last && !(quoted && (quoted.kind === 'question' || quoted.kind === 'complaint') && saysAskedAlready(quoted.text))) return false;
+    if (!quoted) return true;
+    if (this.nameHeard(session, state, quoted) === 'unclear' && this.answers.spellNames && !session.spellAsked) return false;
+    if (NEEDS_REPLY.includes(quoted.kind) || quoted.kind === 'asking_for_time') return (quoted.kind === 'question' || quoted.kind === 'complaint') && saysAskedAlready(quoted.text);
+    if (quoted.kind === 'backchannel') return /^(?:ASK_VEHICLE_MOVABLE|CONFIRM_CALLBACK_NUMBER)$/.test(state.nextAction);
+    return true;
+  }
+
+  /**
+   * Plays a recorded acknowledgement ("Got it.") the moment a turn's reply is
+   * asked for, so the caller hears something at once and the model's words
+   * follow it. Played when the tool call began, as before, it came after the
+   * wait and often on top of the model's own ack ("Okay." "Sure. Do you need
+   * a tow"). Only for a line that gave something to acknowledge, and never on
+   * two turns running: said every turn, it is a tic. True if one was played;
+   * the reply is then told not to open with another.
+   */
+  private ackAtTurnEnd(session: RealtimeCallSession, state: IntakeSnapshot, quoted: CallerJustSaid | undefined, turn: number): boolean {
+    if (!quoted || session.lastAckTurn >= turn - 1) return false;
+    if (quoted.kind !== 'detail' && !completeAnswer(state.nextAction, quoted.text)) return false;
+    // A no, or "I don't know", is not met with "Got it.".
+    if (readYesNo(quoted.text) === 'no' || saysUnsure(quoted.text)) return false;
+    if (this.ackSilentSave(session) === null) return false;
+    session.lastAckTurn = turn;
+    return true;
   }
 
   /**
@@ -3160,7 +3243,7 @@ export class RealtimeVoiceGateway {
       // nothing. Whether the words are RIGHT is another matter, and not
       // this one's: a whole answer two transcripts disagree on is still not
       // confirmed (`TurnHearing`).
-      if (completeAnswer(state.nextAction, words.text)) return null;
+      if (this.wholeAnswer(state, words.text)) return null;
       // What the turn already waited for its settled words is patience spent.
       const settling = session.settling;
       const spent = settling && settling.key === session.turnKey ? Date.now() - settling.since : 0;
@@ -3168,6 +3251,20 @@ export class RealtimeVoiceGateway {
       return ms > 0 ? { ms, why: 'thinking it over' } : null;
     }
     return null;
+  }
+
+  /**
+   * Whether a line is a whole answer to the question the backend named, or
+   * to any other still needed: the model may have asked for one of those
+   * instead (`OTHER_ORDER`), and "It's a Ford Explorer." is no less whole for
+   * the backend having expected where they are.
+   */
+  private wholeAnswer(state: IntakeSnapshot, text: string): boolean {
+    if (completeAnswer(state.nextAction, text)) return true;
+    return (state.needed ?? []).some((need) => {
+      const action = ASK_OF_TOPIC[need.topic];
+      return action !== undefined && action !== state.nextAction && completeAnswer(action, text);
+    });
   }
 
   /**
@@ -3182,7 +3279,7 @@ export class RealtimeVoiceGateway {
     const { reason, options, state } = reply;
     if (!state || !words?.interim || this.answers.patienceMs <= 0) return false;
     if (reason !== 'caller-turn' || options.overlap || options.answered) return false;
-    return THOUGHT_OVER.has(state.nextAction) && !NEEDS_REPLY.includes(words.kind) && completeAnswer(state.nextAction, words.text);
+    return THOUGHT_OVER.has(state.nextAction) && !NEEDS_REPLY.includes(words.kind) && this.wholeAnswer(state, words.text);
   }
 
   /**
@@ -3265,14 +3362,36 @@ export class RealtimeVoiceGateway {
       ...(waitedMs !== undefined ? { waitedMs } : {}),
       ...(reason === 'caller-turn' && session.callerTurn === callerTurn && endedAfterMs !== null ? { endpointMs: endedAfterMs } : {}),
     };
+    if (this.overGreeting(session, reply, quoted)) {
+      const instructions = exactLineInstructions(GREETING_AGAIN_LINE);
+      this.logger.log(`Call ${session.callId}: "${quoted?.text ?? ''}" was said over the greeting and says nothing: treated as not heard`);
+      this.send(session, tag, this.rightNow(session, { reason, toolChoice: 'none', instructions }), instructions, detail);
+      return;
+    }
+    // The follow-up line is known, and their words answer the question: it is asked word for word.
+    const lineKnown =
+      state?.ifAnswered !== undefined &&
+      quoted !== undefined &&
+      (state.nextAction === 'ASK_CUSTOMER_NAME' ? name !== null : answersQuestion(state.nextAction, quoted.text));
+    if (effect.kind === 'speakFirst' && state && !lineKnown) {
+      // No line is known to follow: the model is given what is still needed and asks for what comes next
+      // itself. Their words are saved straight after, in a reply of its own.
+      const recover = quoted !== undefined && NEEDS_REPLY.includes(quoted.kind);
+      const acked = !recover && this.ackAtTurnEnd(session, state, quoted, callerTurn);
+      const instructions = recover && quoted ? (replyInstructions(state, quoted, session.saidSorry) ?? speakThenSaveInstructions(state, quoted, acked)) : speakThenSaveInstructions(state, quoted, acked);
+      this.send(session, tag, this.rightNow(session, { reason: 'speak-first', toolChoice: 'none', instructions }), instructions, detail);
+      session.spokeFirst = { words: quoted ?? { text: '', kind: 'unknown' }, said: '', ...(recover ? { recover: true as const } : {}) };
+      return;
+    }
     if (effect.kind === 'speakFirst' && quoted && state?.ifAnswered) {
       // A name not known as one, with no spelling asked for, is thanked for and not said back: it is saved as the model heard it.
       const asHeard = name === 'unclear';
+      const acked = !named && !asHeard && this.ackAtTurnEnd(session, state, quoted, callerTurn);
       const instructions = named
         ? nameSpeakFirstInstructions(named.name, state.ifAnswered.sample)
         : asHeard
           ? heardNameSpeakFirstInstructions(quoted.text, state.ifAnswered.sample)
-          : speakFirstInstructions(quoted.text, state.ifAnswered.sample);
+          : speakFirstInstructions(quoted.text, state.ifAnswered.sample, acked);
       // Made ahead of time, and still what this turn's reply would be: it is said now, with no wait for the model.
       const predicted = !named && !asHeard && this.releasePrediction(session, { tag, instructions, detail }, callerTurn, state, quoted.text);
       if (!predicted) this.send(session, tag, this.rightNow(session, { reason: 'speak-first', toolChoice: 'none', instructions }), instructions, detail);
@@ -3849,6 +3968,9 @@ export class RealtimeVoiceGateway {
   private toolCallStarted(session: RealtimeCallSession, responseId: string, name: string | null): void {
     session.toolCallIn = responseId;
     if (name !== TOOL.UPDATE || session.closed || isEnding(session.reply) || isStale(session.reply, responseId)) return;
+    // Where the reply speaks first, the acknowledgement is played as the caller's turn ends (`ackAtTurnEnd`),
+    // not here: a save that begins now comes after the words, or is one the caller is not waiting on.
+    if (this.speakFirst) return;
     if (session.savedAck?.responseId === responseId) return;
     // The model spoke first in this reply: the caller has their ack.
     if (hasAudio(session.playback, responseId)) return;
@@ -3932,7 +4054,11 @@ export class RealtimeVoiceGateway {
       this.noReplyNeeded(socket, session, said);
       return;
     }
-    if (known && said && session.services.judge) {
+    // The judge is asked only where the word lists cannot tell: an "okay" that may be an answer, a line of no
+    // known kind. A question, a complaint or a detail is answered at once. On a real call (57e0a497) "Yeah,
+    // how's it going?" waited 0.39 s for the judge to say it was not an acknowledgement.
+    const plain = said ? ['question', 'complaint', 'line_check', 'small_talk', 'detail'].includes(classifyCallerWords(said)) : false;
+    if (known && said && session.services.judge && !plain) {
       this.judgeOverlap(socket, session, said).catch((error: unknown) => this.abandon(session, 'judging words said over the receptionist', error));
       return;
     }
@@ -4398,14 +4524,18 @@ export class RealtimeVoiceGateway {
         // was played as the tool call began, if OpenAI named the tool then.
         const saved = response.toolCalls.some((call) => call.name === TOOL.UPDATE);
         const acked =
-          session.savedAck?.responseId === response.id || (!spoken && saved && !ended && this.ackSilentSave(session) !== null);
+          session.savedAck?.responseId === response.id || (!this.speakFirst && !spoken && saved && !ended && this.ackSilentSave(session) !== null);
         // What the model itself said with the save. The recorded ack is not
         // quoted to it: it says again whatever it is shown in quotes.
         const alreadySaid = spoken;
         // The read-back is spoken word for word from the backend's summary:
         // it is what the caller is confirming, so the model may not rephrase it.
         const readBackLine =
-          latestState && !closing && latestState.nextAction === 'CONFIRM_DETAILS' && latestState.readBack
+          latestState &&
+          !closing &&
+          latestState.readBack &&
+          // Also one they spoke over and heard none of: it is read to them, not asked about.
+          (latestState.nextAction === 'CONFIRM_DETAILS' || (latestState.nextAction === 'AWAIT_CONFIRMATION' && latestState.readBackHeard === ''))
             ? exactLineInstructions(renderReadBack(latestState.readBack))
             : undefined;
         const readBack = readBackLine ? this.rightNow(session, { instructions: readBackLine, toolChoice: 'none', reason: 'read-back' }) : undefined;
@@ -5238,6 +5368,7 @@ export class RealtimeVoiceGateway {
     if (item.key.startsWith(PREDICTION_PREFIX)) this.predictionSettled(session, item);
     const isGreeting = item.responseId !== null && item.responseId === session.greetingResponseId;
     const asStored = Boolean(session.greeting) && comparable(session.greeting ?? '').startsWith(comparable(item.text));
+    if (session.callerTurn <= 1 && item.stopped === 'interrupted' && (isGreeting || asStored)) session.greetingCut = true;
     // The line gets its text, and everything the receptionist said, played
     // or not, goes on the trail with what asked for it.
     this.toTranscript(session, {

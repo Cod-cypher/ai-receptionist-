@@ -10,7 +10,10 @@ import {
   remarkInstructions,
   replyInstructions,
   redirectNote,
+  saveAfterInstructions,
   saveNameInstructions,
+  speakFirstInstructions,
+  speakThenSaveInstructions,
   spellNameInstructions,
   spelledNameInstructions,
   type ActionNoteOptions,
@@ -49,6 +52,18 @@ const conditionState = () => {
 const SAVE_AND_ASK = `If it answers your question: save it with ${TOOL.UPDATE} and, in the same reply, say a short ack and ask: "And who am I speaking with?"`;
 
 const lastLine = (note: string) => note.split('\n').at(-1)!;
+/**
+ * The two lines that give the model the choice of what to ask: the list of
+ * what is still needed, and the leave to take another of them than the one
+ * the backend names. The limits on the rest of the note are as they were
+ * before those lines; what the two cost has a limit of its own below.
+ */
+const CHOICE_LINES = ['STILL NEEDED, in order:', 'That is the usual next question.'];
+const withoutChoice = (note: string) =>
+  note
+    .split('\n')
+    .filter((line) => !CHOICE_LINES.some((start) => line.startsWith(start)))
+    .join('\n');
 const lineOf = (note: string, start: string) => note.split('\n').findIndex((line) => line.startsWith(start));
 
 /** One line per kind, from the real calls where there is one. */
@@ -204,6 +219,165 @@ describe('the action note', () => {
   it('has the safety advice given after an answer, not "the next thing" asked', () => {
     const note = buildActionNote({ ...state(), nextAction: 'HANDLE_SAFETY' }, { callerJustSaid: { text: 'Can you hear me?', kind: 'line_check' } });
     expect(lastLine(note)).toBe("They're checking the line. Say you can hear them, then give the safety advice.");
+  });
+});
+
+describe('what is still needed, and what is off limits', () => {
+  it('lists every detail still to get, in order, before the required action, and gives the leave to choose after its ask', () => {
+    const note = buildActionNote(state(), { beforeSave: true });
+    const lines = note.split('\n');
+    expect(state().needed).toEqual([
+      { topic: 'location', asked: 0 },
+      { topic: 'vehicle', asked: 0 },
+      { topic: 'condition', asked: 0 },
+      { topic: 'movable', asked: 0 },
+      { topic: 'callback_number', asked: 0 },
+    ]);
+    expect(lines).toContain('STILL NEEDED, in order: the location; the vehicle; what is wrong with the vehicle; whether it can move; the callback number');
+    expect(lineOf(note, 'STILL NEEDED, in order:')).toBeLessThan(lineOf(note, 'REQUIRED ACTION:'));
+    // The backend's own question first, then that another may be taken in its place.
+    expect(lines[lineOf(note, 'REQUIRED ACTION:') + 1]).toBe(state().ask);
+    expect(lines[lineOf(note, 'REQUIRED ACTION:') + 2]).toMatch(/^That is the usual next question\. If another thing on the STILL NEEDED list follows better/);
+    expect(lines[lineOf(note, 'REQUIRED ACTION:') + 2]).toContain('Never ask for something asked twice already, and never two things at once.');
+  });
+
+  it('keeps off limits only what is not still needed: what is saved, and where to take the vehicle', () => {
+    // The plan still has everything but the one question as not to be asked; the note no longer says so of what is missing.
+    expect(state().doNotAsk).toEqual(expect.arrayContaining(['vehicle', 'condition', 'movable', 'callback_number', 'name', 'service', 'destination']));
+    expect(buildActionNote(state(), { beforeSave: true }).split('\n')).toContain('DO NOT ASK ABOUT: their name, what help they need, where to take the vehicle');
+  });
+
+  it('says how often the caller has heard each one asked for', () => {
+    const ctx = {
+      ...initialContext({ customerPhone: '+18174098408', serviceType: 'tow', location: '3114 Holloway Street' }),
+      asked: { ASK_VEHICLE: { count: 1, turn: 2 } },
+      talkedOver: { ASK_VEHICLE: 1 },
+    };
+    const snapshot = describeIntake(ctx, determineNextAction(ctx, { emergencyNumber: '911' }));
+    expect(snapshot.nextAction).toBe('ASK_VEHICLE');
+    const listed = buildActionNote(snapshot).split('\n').find((line) => line.startsWith('STILL NEEDED'))!;
+    // Put once and counted, and once more talked over: twice in the caller's ears.
+    expect(listed).toBe('STILL NEEDED, in order: the vehicle (asked 2 times); what is wrong with the vehicle; whether it can move; their name; the callback number');
+    const once = { ...ctx, talkedOver: {} };
+    expect(buildActionNote(describeIntake(once, determineNextAction(once, { emergencyNumber: '911' })))).toContain('STILL NEEDED, in order: the vehicle (asked once); what is wrong');
+  });
+
+  it('lists the one thing left without the leave to choose, and nothing once there is nothing to ask', () => {
+    const ctx = {
+      ...initialContext({ customerPhone: '+18174098408', serviceType: 'tow', location: '3114 Holloway Street', vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: 'flat tire', vehicleMovable: false, customerName: 'Ali' }),
+      vehicleYear: '2016',
+    };
+    const last = describeIntake(ctx, determineNextAction(ctx, { emergencyNumber: '911' }));
+    expect(last.nextAction).toBe('CONFIRM_CALLBACK_NUMBER');
+    const note = buildActionNote(last, { beforeSave: true });
+    expect(note.split('\n')).toContain('STILL NEEDED, in order: the callback number');
+    expect(note).not.toContain('That is the usual next question.');
+    expect(note).toContain('DO NOT ASK ABOUT: what help they need, the location, the vehicle, what is wrong with the vehicle, whether it can move, their name, where to take the vehicle');
+
+    // The read-back and the safety advice are said as given: no list, and everything else stays off limits.
+    const done = { ...ctx, phoneConfirmed: true };
+    const readBack = describeIntake(done, determineNextAction(done, { emergencyNumber: '911' }));
+    expect(readBack.nextAction).toBe('CONFIRM_DETAILS');
+    expect(readBack.needed).toBeUndefined();
+    expect(buildActionNote(readBack)).not.toContain('STILL NEEDED');
+    const safety = buildActionNote({ ...state(), nextAction: 'HANDLE_SAFETY' }, { beforeSave: true });
+    expect(safety).not.toContain('STILL NEEDED');
+    expect(safety).not.toContain('That is the usual next question.');
+    expect(safety).toContain('DO NOT ASK ABOUT: the vehicle, what is wrong with the vehicle, whether it can move, their name, the callback number, what help they need, where to take the vehicle');
+  });
+});
+
+describe('the instructions for a reply that speaks first and is saved after', () => {
+  const said = { text: 'Exit 42.', kind: 'detail' } as const;
+
+  it('quote the words, forbid a tool, list what is still needed, and have the next thing asked for if the first was given', () => {
+    const lines = speakThenSaveInstructions(state(), said, false).split('\n');
+    expect(lines).toEqual([
+      'The caller just said: "Exit 42." (a rough transcript: go by what you heard).',
+      'Do not call a tool in this reply: what they said is saved straight after it.',
+      'Still needed, in order: the location; the vehicle; what is wrong with the vehicle; whether it can move; the callback number.',
+      // The acknowledgement is the gateway's, from a recording: the model starts with their word or the question.
+      'If what they said gives the location: Start with their key word in two or three words if it helps ("A Civic."), or with the question itself. Do not open with an acknowledgement word ("Okay", "Got it", "Alright", "Sure"). Then ask for the vehicle, or for whichever other thing still needed follows best, in your own short words.',
+      `If it does not: answer anything they asked in one short sentence, then ask for it. ${state().ask}`,
+      'One question at most. No apology. Nothing else.',
+    ]);
+    expect(lines.join('\n')).not.toContain(TOOL.UPDATE);
+  });
+
+  it('say there is no transcript when the words are not here yet, and are otherwise the same', () => {
+    const lines = speakThenSaveInstructions(state(), undefined, false).split('\n');
+    expect(lines[0]).toBe('The caller has just spoken. There is no transcript yet: go by what you heard.');
+    expect(lines.slice(1)).toEqual(speakThenSaveInstructions(state(), said, false).split('\n').slice(1));
+  });
+
+  it('show both readings of a line the two transcribers read differently', () => {
+    const text = speakThenSaveInstructions(state(), { text: 'Artó?', kind: 'unknown', other: 'At Coke.' }, false);
+    expect(text.split('\n')[0]).toBe('The caller just said: "Artó?" (a second transcript has: "At Coke.") (a rough transcript: go by what you heard).');
+  });
+
+  it('have no second acknowledgement said after a recorded one', () => {
+    const text = speakThenSaveInstructions(state(), said, true);
+    expect(text).toContain('If what they said gives the location: They have just heard a short acknowledgement from you: do not say another, start with the question itself. Do not open with an acknowledgement word ("Okay", "Got it", "Alright", "Sure"). Then ask for the vehicle');
+    expect(text).not.toContain('Start with their key word');
+    // With or without a recorded one, the model opens with no acknowledgement word of its own.
+    expect(speakThenSaveInstructions(state(), said, false)).toContain('Do not open with an acknowledgement word ("Okay", "Got it", "Alright", "Sure").');
+    expect(speakThenSaveInstructions(state(), said, false)).not.toContain('do not say another');
+  });
+
+  it('have only an ack said when the one thing still needed is given: what follows is not the model\'s to ask', () => {
+    const ctx = {
+      ...initialContext({ customerPhone: '+18174098408', serviceType: 'tow', location: '3114 Holloway Street', vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: 'flat tire', vehicleMovable: false, customerName: 'Ali' }),
+      vehicleYear: '2016',
+    };
+    const last = describeIntake(ctx, determineNextAction(ctx, { emergencyNumber: '911' }));
+    expect(last.needed).toEqual([{ topic: 'callback_number', asked: 0 }]);
+    const lines = speakThenSaveInstructions(last, { text: 'Yes.', kind: 'backchannel' }, false).split('\n');
+    expect(lines[2]).toBe('Still needed, in order: the callback number.');
+    expect(lines[3]).toBe('If what they said gives the callback number: say a short ack and nothing else; the next step follows by itself.');
+    expect(lines[4]).toBe(`If it does not: answer anything they asked in one short sentence, then ask for it. ${last.ask}`);
+    expect(lines.join('\n')).not.toContain('whichever other thing');
+  });
+
+  it('name the question\'s own topic, and list nothing, for a state that carries no list', () => {
+    const { needed: _none, ...bare } = state();
+    const lines = speakThenSaveInstructions(bare, said, false).split('\n');
+    expect(lines.some((line) => line.startsWith('Still needed'))).toBe(false);
+    expect(lines[2]).toBe('If what they said gives the location: say a short ack and nothing else; the next step follows by itself.');
+  });
+});
+
+describe('the instructions for the save after a spoken reply', () => {
+  it('quote the words as a rough transcript and ask for the tool alone, with every detail and no words', () => {
+    expect(saveAfterInstructions('Exit 42.').split('\n')).toEqual([
+      'Now save what the caller said just before your last reply. "Exit 42." is a rough transcript: save what you heard them say, in their words.',
+      `Call ${TOOL.UPDATE} with every detail of the job in it and nothing else. If it held no detail, call it with nothing new. Say nothing. Mark nothing as confirmed.`,
+    ]);
+  });
+
+  it('go by what the model heard when the words never came', () => {
+    const lines = saveAfterInstructions('').split('\n');
+    expect(lines[0]).toBe('Now save what the caller said just before your last reply, as you heard it, in their words.');
+    expect(lines[0]).not.toContain('""');
+    expect(lines[1]).toBe(saveAfterInstructions('Exit 42.').split('\n')[1]);
+  });
+
+  it('have the whole call looked back over for a caller who says they have answered already, and never quote that line as the detail', () => {
+    const lines = saveAfterInstructions('I already told you that.', true).split('\n');
+    expect(lines).toEqual([
+      'The caller says they have already told you something you asked for again. Look back over what they have said on this call.',
+      `Call ${TOOL.UPDATE} with every detail of the job they gave that CALL STATE does not have yet, in their words, and nothing else. If there is none, call it with nothing new. Say nothing. Mark nothing as confirmed.`,
+    ]);
+    expect(lines.join('\n')).not.toContain('I already told you that.');
+  });
+
+  it('tell the model, with the question known to follow, not to say a second acknowledgement after a recorded one', () => {
+    // The line to ask is the last thing in quotes, and no acknowledgement word opens the reply.
+    expect(speakFirstInstructions('A Honda Civic.', "What's wrong with it?").split('\n')[2]).toBe(
+      'Do not open with an acknowledgement word ("Okay", "Got it", "Alright", "Sure"). Say their key word back in two or three words if it helps, then ask exactly: "What\'s wrong with it?"',
+    );
+    expect(speakFirstInstructions('A Honda Civic.', "What's wrong with it?", true).split('\n')[2]).toBe(
+      'They have just heard a short acknowledgement from you. Do not say another: ask exactly: "What\'s wrong with it?"',
+    );
   });
 });
 
@@ -406,7 +580,8 @@ describe('the note that names the question after this one', () => {
           .join(' ')
           .split(/\s+/)
           .filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
-      expect(count(buildActionNote(vehicleState(), { beforeSave: true }))).toBeLessThanOrEqual(110);
+      // Without the list of what is still needed and the leave to choose among it (`CHOICE_LINES`).
+      expect(count(withoutChoice(buildActionNote(vehicleState(), { beforeSave: true })))).toBeLessThanOrEqual(110);
     });
   });
 
@@ -515,13 +690,15 @@ describe('the note is short', () => {
    * next-action engine's and is being made short in its own file; this one is
    * the length it aims at.
    */
-  const words = (note: string) =>
+  const all = (note: string) =>
     note
       .split('\n')
       .filter((line) => !line.startsWith('DO NOT ASK ABOUT:') && !line.includes('say exactly:'))
       .join(' ')
       .split(/\s+/)
       .filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
+  /** The same, without the list of what is still needed and the leave to choose among it: those two lines have their own limit. */
+  const words = (note: string) => all(withoutChoice(note));
   const midCall = (): IntakeSnapshot => ({ ...state(), ask: 'Ask exactly where on I-95. Say it like: "Where on I-95 are you? An exit or a mile marker?"' });
 
   it('is at most 90 words before the save, with the caller\'s words unknown', () => {
@@ -558,6 +735,21 @@ describe('the note is short', () => {
   it('is at most 90 words after a save, with what the model already said', () => {
     expect(words(buildActionNote(midCall(), { alreadySaid: 'Got it, Mike.' }))).toBeLessThanOrEqual(90);
     expect(words(buildActionNote(midCall(), { alreadySaid: 'Got it. What happened to the car?' }))).toBeLessThanOrEqual(90);
+  });
+
+  it('pays at most 70 words more for the list of what is still needed and the leave to choose among it', () => {
+    // Five things still needed on this call. The leave to choose is the same length whatever is needed; the list is as long as what is missing.
+    expect(midCall().needed).toHaveLength(5);
+    for (const options of [{ beforeSave: true }, { alreadySaid: 'Got it, Mike.' }] satisfies ActionNoteOptions[]) {
+      const note = buildActionNote(midCall(), options);
+      expect(all(note) - words(note)).toBeGreaterThan(0);
+      expect(all(note) - words(note)).toBeLessThanOrEqual(70);
+    }
+    // With one thing left there is no choice to give: the list alone.
+    const { needed, ...rest } = midCall();
+    const one = buildActionNote({ ...rest, needed: needed!.slice(0, 1) }, { beforeSave: true });
+    expect(one).not.toContain(CHOICE_LINES[1]);
+    expect(all(one) - words(one)).toBeLessThanOrEqual(10);
   });
 });
 

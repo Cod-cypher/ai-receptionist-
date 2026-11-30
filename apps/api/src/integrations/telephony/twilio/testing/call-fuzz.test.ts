@@ -519,8 +519,10 @@ describe('faults the fuzzer found', () => {
     // and given up when they go on: here 650 ms later, with none of it heard.
     const call = await runSimulatedCall(scenarioNamed('uh-huh-over-replies'), { seed: 7 });
     expect(breaks(call, ['starts-over-caller'])).toBe('');
+    // Since the reply to a turn speaks first and saves after (30 November 2026) no reply begins over the
+    // caller on this seed, so nothing is given up for it. Where one does, it is given up unheard.
     const given = trail(call, 'AI_INTERRUPTED').filter((cut) => cut.begunOver === true);
-    expect(given).toEqual([expect.objectContaining({ heard: '', via: 'gauge' })]);
+    for (const cut of given) expect(cut).toEqual(expect.objectContaining({ heard: '', via: 'gauge' }));
     // Their answer is saved and the next question asked, once.
     expect(call.finalContext.values).toMatchObject({ location: '3114 Holloway Street' });
     expect(call.receptionist.filter((line) => /What's the make and model\?/.test(line.text) && !line.stopped)).toHaveLength(1);
@@ -631,7 +633,11 @@ function callerSoundUnderPlaybackMs(entries: readonly JournalEntry[], from = 0, 
 const unfixed = process.env.CALL_FUZZ_SHOW_FAULTS === '1' ? it : it.fails;
 
 describe('faults reproduced, not yet fixed', () => {
-  unfixed('says something within five seconds when the reply after a stopped one fails and its retry saves in silence (lead 19)', async () => {
+  // No longer reached on this seed since 30 November 2026: a reply that spoke first and was stopped for
+  // breaking a rule is no longer followed by a save of its own beside its replacement, and a sound of
+  // listening is due 2.5 s after a recorded acknowledgement. The fault is still listed as open (OPEN_FAULTS):
+  // the same failure after a retry may be reached another way.
+  it('says something within five seconds when the reply after a stopped one fails and its retry saves in silence (lead 19; no longer reached on this seed)', async () => {
     const drawn = callFor(672);
     const call = await runSimulatedCall(drawn.scenario, drawn.options);
     expect(breaks(call, ['dead-air'])).toBe('');

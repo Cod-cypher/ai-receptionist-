@@ -96,40 +96,40 @@ describe('the receptionist\'s instructions', () => {
     );
   });
 
-  it('allow no more than a word or two before a tool call, and no narration', () => {
+  it('have a reply either speak or call a tool, never both, and no narration', () => {
     // The newer models say "I'll check that now" before a tool call unless told not to.
+    // Since the reply speaks first and the save follows it, nothing at all is said with a tool call: not even the word or two once allowed.
     const at = lines.indexOf('# Preambles');
     const section = lines.slice(at + 1, lines.indexOf('# Tools')).join('\n');
-    expect(section).toContain('- Before a tool call say nothing, or at most a one- or two-word ack ("Okay.", "Got it."). Only the note\'s next question may follow it.');
+    expect(section).toContain('- A reply either speaks or calls a tool, never both.');
+    expect(section).not.toContain('Before a tool call say nothing, or at most');
     expect(section).toContain(
       "- Don't narrate what you're doing. Never announce a tool call or a wait: nothing about saving, checking, looking something up or holding on.",
     );
     // The narration is described, never quoted: the model says what it finds in quotes.
     const quoted = section.match(/"[^"\n]+"/g) ?? [];
-    expect(quoted).toEqual(['"Okay."', '"Got it."']);
+    expect(quoted).toEqual([]);
     for (const line of spokenGood) expect(line).not.toMatch(/\blet me\b|\bone moment\b|\bhold on\b|\bbear with\b|\bI'll (?:save|check|note|look)/i);
   });
 
-  it('save a detail and ask the next question in one reply, when the note gives that question', () => {
+  it('speak first and save after: the next question is asked in a reply with no tool, and the save is a reply of its own with no words', () => {
     // Real call 5176f4be: a reply to save and a second reply to speak made the caller wait about two seconds on every detail.
-    expect(instructions).toContain(
-      '- Its last line may give the question to ask next if they answer yours: then save and ask in ONE reply, not two.',
-    );
-    expect(instructions).toContain(
-      '- The note gave the next question and they answered yours: in the SAME reply as the call, say a short ack and ask that question, and no other.',
-    );
+    // Saving and asking in ONE reply was the first answer to that; a model reply either speaks or saves, so the words now come first (real calls 18120637, 57e0a497).
+    expect(instructions).not.toContain('then save and ask in ONE reply, not two');
+    expect(instructions).not.toContain('in the SAME reply as the call');
+    expect(instructions).toContain("- You speak first and save after. When a reply's instructions say not to call a tool, just talk to the caller: their answer is not lost.");
+    expect(instructions).toContain(`- Straight after it you're asked to save: that reply is ${TOOL.UPDATE} alone, with every detail they gave, and no words at all.`);
     // A next question the caller has just answered as well is not asked.
-    expect(instructions).toContain('If they answered that one too, just the ack.');
     expect(goodAfter("It's a Mustang, I had a blowout.")).toContain("Don't then ask what's wrong with it: they just said.");
 
     const at = lines.findIndex((line) => line.startsWith('Caller: "It\'s a Honda Civic."'));
     expect(lines[at]).toContain('the note gives the next question: "What\'s wrong with it?"');
     expect(lines[at + 1]).toBe(
-      `Good: one ${TOOL.UPDATE} call with vehicleMake "Honda", vehicleModel "Civic", and in the same reply: "Okay, a Civic. What's wrong with it?"`,
+      `Good: "Okay, a Civic. What's wrong with it?" Then, asked to save: ${TOOL.UPDATE} with vehicleMake "Honda", vehicleModel "Civic", and no words.`,
     );
-    expect(lines[at + 2]).toBe('Bad: saving and saying nothing, or asking a different question.');
+    expect(lines[at + 2]).toBe('Bad: a tool call in the reply that speaks, or asking for the make and model again.');
     // The line it says is copied word for word, like every other Good line.
-    const said = /in the same reply: "([^"]+)"/.exec(lines[at + 1] ?? '')?.[1] ?? '';
+    const said = /^Good: "([^"]+)"/.exec(lines[at + 1] ?? '')?.[1] ?? '';
     expect(checkReply(said)).toEqual({ ok: true });
     expect(said.match(/\?/g)).toHaveLength(1);
     expect(said).not.toMatch(/\bthank|\bI understand\b/i);
@@ -174,18 +174,15 @@ describe('the receptionist\'s instructions', () => {
     );
   });
 
-  it('still save first and say nothing when the note gives no next question', () => {
-    // Saving is never optional, whichever way the reply goes.
-    expect(instructions).toContain(`- When the caller gives any detail, always save it: call ${TOOL.UPDATE} with every detail they gave.`);
-    expect(instructions).toContain(
-      // A detail that is not the answer ("I'm on I-95" to "what are you driving?") changes what comes next, so it waits too.
-      `- Otherwise (no next question, or a detail that doesn't answer yours): call ${TOOL.UPDATE} FIRST, saying nothing or a few words at most ("Okay."). Ask nothing until the result comes back.`,
-    );
-    // A confirmation is still never set by the reply that asks for it, though that reply may now carry a save.
+  it('still save first and say nothing, but only in a reply that comes with no instructions to speak', () => {
+    // Saving is never optional, whichever way the reply goes: with every detail, after the words or, where no reply was asked to speak, before them.
+    expect(instructions).toContain('with every detail they gave, and no words at all.');
+    expect(instructions).toContain(`- Only when a reply has no such instructions and the caller gave a detail: call ${TOOL.UPDATE} first and say nothing; you speak with the result.`);
+    // A confirmation is still never set by the reply that asks for it.
     expect(instructions).toContain('never in the same reply as the question it answers');
-    // The service and the location never come with a next question: what follows depends on judging the answer.
-    expect(goodAfter('I need a tow. My name is Mike')).toContain('Say nothing. Then, for ASK_LOCATION_DETAIL:');
-    expect(goodAfter('I broke down.')).toContain('Then, for ASK_LOCATION:');
+    // The service and the location come with no line known to follow: the model asks for what is needed next itself, and saves after.
+    expect(goodAfter('I need a tow. My name is Mike')).toMatch(/^Good: "Oh no\. Where on I-95 are you, the nearest exit or a mile marker\?" and no tool call\. Then, asked to save: /);
+    expect(goodAfter('I broke down.')).toMatch(/^Good: "Okay\. Where are you right now\?" Then, asked to save: /);
   });
 
   it('allow the one-word acks a person uses, and ban the wordy thanks and recaps', () => {
@@ -216,10 +213,10 @@ describe('the receptionist\'s instructions', () => {
   });
 
   it('keep the examples of how the tools are used', () => {
-    // Save first, everything at once.
+    // Everything at once, in the save asked for after the spoken reply.
     // What is wrong is asked for, so "broke down" is saved too: asked "what's wrong with it?" after saying it, the caller hears no one listening.
     expect(goodAfter('I need a tow. My name is Mike')).toContain(
-      'one update_call_information call with all five: serviceType "tow", customerName "Mike", vehicleType "semi truck", vehicleCondition "broke down", location "I-95". Say nothing.',
+      'one update_call_information call with all five: serviceType "tow", customerName "Mike", vehicleType "semi truck", vehicleCondition "broke down", location "I-95", and no words.',
     );
     // A yes to the number question is a confirmation, not a number.
     expect(goodAfter('"Yes." (to whether the number')).toContain('callerIdConfirmed true and nothing else, never the number itself');
@@ -263,9 +260,15 @@ describe('the receptionist\'s instructions', () => {
   it('describe the note that arrives before each reply', () => {
     expect(instructions).toContain('REQUIRED ACTION: <action> with a suggested way to say it, and sometimes THE CALLER JUST SAID: "..." with what to do about it.');
     expect(instructions).toContain('Do what its last lines say');
+    // The question the note names is the usual one, not the only one: the model chooses among what is still needed.
+    expect(instructions).toContain(
+      '- It names the usual next question and lists what is STILL NEEDED. Ask the one that follows best from what they just said, in your own short words; the suggested line is one good way to say it, not the only one. Never ask for something the note says was asked twice.',
+    );
+    expect(instructions).toContain('- The read-back, the safety line and the goodbye are different: say those exactly as given.');
+    expect(instructions).not.toContain('The backend decides what comes next; you decide how to say it.');
     expect(instructions).toContain('Never read the note aloud or mention it.');
     // The labels the note uses, word for word.
-    for (const label of ['CALL STATE', 'REQUIRED ACTION', 'THE CALLER JUST SAID', 'DO NOT ASK ABOUT', 'ALREADY SAID']) expect(instructions).toContain(label);
+    for (const label of ['CALL STATE', 'REQUIRED ACTION', 'STILL NEEDED', 'THE CALLER JUST SAID', 'DO NOT ASK ABOUT', 'ALREADY SAID']) expect(instructions).toContain(label);
   });
 
   it('give a ready answer to "how soon" and "how much" that needs no lookup', () => {
@@ -324,9 +327,10 @@ describe('the receptionist\'s instructions', () => {
     // The example for the year (real call 42eea36e) took most of the room left
     // under the same limit: the next addition needs something taken out.
     // It is 2,091 now: the Language section took it to 2,015, over the limit
-    // of 1,950, and the rule against apologising added 76. The limit is the
-    // length it has, and no more.
-    expect(instructions.split(/\s+/).length).toBeLessThan(2092);
+    // of 1,950, and the rule against apologising added 76. Speaking first and
+    // saving after, and the choice among what is still needed, added 22 on
+    // balance: 2,113. The limit is the length it has, and no more.
+    expect(instructions.split(/\s+/).length).toBeLessThan(2114);
   });
 
   it('answers a caller who is only talking like a person, and never with a stock line', () => {

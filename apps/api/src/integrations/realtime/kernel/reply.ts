@@ -315,6 +315,8 @@ export const FILLER_AFTER_REQUEST_MS = 1_200;
  * (`numbered`). Only on a turn that held a voice (`voiced`): a click the
  * turn detector took for speech is not answered "Mm-hm.".
  */
+/** How long a recorded acknowledgement covers the wait for the reply behind it, before a sound of listening is due. A reply starts well inside it. */
+export const ACK_COVERS_MS = 2_500;
 export const FILLER_WHEN_HELD_MS = 200;
 /** While the caller talks over a reply held for their words, how often to look whether they have stopped. */
 export const WORDS_WAIT_RECHECK_MS = 200;
@@ -791,8 +793,12 @@ export function step(state: ReplyState, event: ReplyEvent): ReplyStep {
       // started is left alone. The clip for a stall was played with the
       // clock's handle forgotten, and started nothing.
       if (event.kind !== 'stall' && draft.stall && !draft.stallCounts) armStall(draft, effects, draft.owed);
-      // The ack covers the wait: no second filler before the reply.
-      if (event.kind === 'ack') clearFiller(draft, effects);
+      // The ack covers the wait for a reply that comes as replies do. Not one that fails or stalls: the next
+      // sound is then due ACK_COVERS_MS after it, where it used to be left to the stall clock, five seconds on.
+      if (event.kind === 'ack') {
+        if (draft.filler !== null || draft.owed) armFiller(draft, effects, event.at, ACK_COVERS_MS);
+        else clearFiller(draft, effects);
+      }
       break;
     case 'reply.reached':
       draft.turnEndedAt = null;
@@ -1478,6 +1484,10 @@ function resultsReady(draft: Draft, effects: ReplyEffect[], event: Extract<Reply
   effects.push({ type: 'results.submit', kind, tag });
   if (kind) owe(draft, effects);
   draft.toolsRunning = false;
+  // Nothing is said to these results: the line is looked at now. Words the caller said over the reply before
+  // the save were put aside while it ran, and nothing else comes to answer them. With every turn saved after
+  // it is spoken to, that is any caller who answers quickly: left, they waited for the stall clock, five seconds.
+  if (!kind) effects.push({ type: 'idle.due' });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1486,6 +1496,10 @@ function resultsReady(draft: Draft, effects: ReplyEffect[], event: Extract<Reply
 
 function guardrailStopped(draft: Draft, effects: ReplyEffect[], at: number, selfTalk: boolean): void {
   draft.guardrailTrips += 1;
+  // A reply that spoke first and was stopped for breaking a rule is replaced by one that may save as well as
+  // speak: the save is not also asked for on its own. Asked for beside the replacement, the two ran one after
+  // the other and the caller waited through both (fuzz seeds 111, 154, 161).
+  if (draft.spokenFirst && !draft.savePending) draft.spokenFirst = null;
   const attempt = draft.guardrailTrips;
   effects.push({ type: 'guardrail.record', attempt });
   // Past a few stops on one caller turn nothing more is asked of the model.
@@ -1504,6 +1518,8 @@ function guardrailStopped(draft: Draft, effects: ReplyEffect[], at: number, self
 
 function redirect(draft: Draft, effects: ReplyEffect[], at: number, ref: number | undefined): void {
   const given = ref !== undefined ? { ref } : {};
+  // As when a reply is stopped for breaking a rule: the one asked for in its place may save, and no save is asked for beside it (fuzz seed 102).
+  if (draft.spokenFirst && !draft.savePending) draft.spokenFirst = null;
   // The backend took the caller's answer itself while this reply was under
   // way: the fresh plan is issued first, then the redirect.
   if (draft.replan !== null) {

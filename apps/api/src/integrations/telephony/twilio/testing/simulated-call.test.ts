@@ -490,9 +490,20 @@ describe('what a simulated call can be asked for', () => {
     expectCompleted(call);
     expect(call.journal!.header.settings.speakFirst).toBe(true);
     expect(requested(call)).toEqual(expect.arrayContaining(['speak-first', 'save-after']));
-    // It is the vehicle's answer that is followed so: "It's a Honda Civic." has a make and model in it.
-    const first = call.journal!.entries.find((entry) => entry.dir === 'out' && entry.source === 'model' && entry.name === 'requestResponse' && (entry.data as { request?: { reason?: string } }).request?.reason === 'speak-first');
-    expect(String((first!.data as { request: { instructions?: string } }).request.instructions)).toContain('ask exactly: "And who am I speaking with?"');
+    const spokenFirst = call.journal!.entries
+      .filter((entry) => entry.dir === 'out' && entry.source === 'model' && entry.name === 'requestResponse' && (entry.data as { request?: { reason?: string } }).request?.reason === 'speak-first')
+      .map((entry) => String((entry.data as { request: { instructions?: string } }).request.instructions));
+    // Every answer is spoken to first. Where no line is known to follow it, the model is given what is still needed:
+    // the first is the caller's opening line, which says what help they need and what is wrong.
+    expect(spokenFirst[0]).toContain('Do not call a tool in this reply: what they said is saved straight after it.');
+    expect(spokenFirst[0]).toContain('Still needed, in order: ');
+    expect(spokenFirst[0]).not.toContain('ask exactly:');
+    // Where one is known, it is asked word for word: "It's a Honda Civic." has a make and model in it, and the name follows.
+    const vehicle = spokenFirst.find((instructions) => instructions.includes('The caller just answered your question: "It\'s a Honda Civic."'));
+    expect(vehicle).toContain('ask exactly: "And who am I speaking with?"');
+    // Each is followed by its save, and the lead has everything.
+    expect(requested(call).filter((reason) => reason === 'save-after').length).toBe(requested(call).filter((reason) => reason === 'speak-first').length);
+    expect(call.finalContext.values).toMatchObject({ serviceType: 'tow', vehicleCondition: "won't start", location: '3114 Holloway Street', vehicleMake: 'Honda', vehicleModel: 'Civic', customerName: 'Ali' });
     expect(call.lead).not.toBeNull();
   });
 
@@ -579,7 +590,20 @@ describe('what a simulated call can be asked for', () => {
       expect(at('Do you know the make and model?')).toBeLessThan(at('who am I speaking with?'));
       // "No, I don't.": the call moves on, and no year is asked of a vehicle with no name.
       expect(said.some((text) => /\byear\b/i.test(text))).toBe(false);
-      expect(requested(call)).not.toContain('speak-first');
+      const pickup = eventsOf(call, 'REPLY_REQUESTED')
+        .map((event) => event.payload as { reason: string; said?: string; instructions?: string })
+        .filter((asked) => asked.said === "It's a pickup.");
+      expect(pickup).toHaveLength(1);
+      // Never answered with the line named to follow a make and model, asked word for word.
+      expect(String(pickup[0]!.instructions ?? '')).not.toContain('ask exactly:');
+      if ('speakFirst' in options) {
+        // The backend took the kind of vehicle from their words, so there is nothing left for a save after: the reply
+        // goes the ordinary way. Every other answer on the call is spoken to first.
+        expect(pickup[0]).toMatchObject({ reason: 'caller-turn' });
+        expect(requested(call)).toContain('speak-first');
+      } else {
+        expect(requested(call)).not.toContain('speak-first');
+      }
       expect(eventsOf(call, 'ACTION_DEVIATION'), JSON.stringify(options)).toEqual([]);
       expect(call.finalContext.detailsConfirmed).toBe(true);
       expect(said.find((text) => text.includes('Did I get all that right?'))).toBe("A tow for the pickup at 3114 Holloway Street. We'll call you back on this number. Did I get all that right?");

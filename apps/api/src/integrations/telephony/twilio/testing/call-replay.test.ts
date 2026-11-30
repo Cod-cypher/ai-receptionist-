@@ -525,7 +525,16 @@ async function recordAQuietCaller(): Promise<ParsedJournal> {
   rig.model().callbacks.onResponseDone({ id: 'resp-2', status: 'completed', toolCalls: [] });
   rig.model().callbacks.onCallerTurn('c2');
   await rig.rest();
-  pass(400);
+  // The question was asked first, so what they said is saved now, in a reply of its own that says nothing.
+  pass(150);
+  rig.model().callbacks.onResponseStarted('resp-save', true, 'save-after', rig.model().lastRequest()?.tag);
+  rig.model().callbacks.onResponseDone({
+    id: 'resp-save',
+    status: 'completed',
+    toolCalls: [{ callId: 't0', name: 'update_call_information', arguments: JSON.stringify({ vehicleCondition: 'keys locked in the car' }) }],
+  });
+  await rig.rest();
+  pass(250);
   rig.model().callbacks.onCallerTranscript('c2', 'Yeah.');
   await heard(rig, 900);
   pass(250);

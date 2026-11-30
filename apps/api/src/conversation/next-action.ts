@@ -391,7 +391,7 @@ const ORDER: Topic[] = ['safety', 'service', 'location', 'vehicle', 'condition',
  */
 export const ASKED_AS_ONE: Partial<Record<Topic, Topic>> = { service: 'condition', condition: 'service' };
 
-const TOPIC_OF_REQUIREMENT: Record<RequirementId, Topic> = {
+export const TOPIC_OF_REQUIREMENT: Record<RequirementId, Topic> = {
   serviceType: 'service',
   location: 'location',
   vehicle: 'vehicle',

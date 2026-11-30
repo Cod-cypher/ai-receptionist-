@@ -61,6 +61,7 @@ import {
   SPELL_YOUR_NAME,
   TURN_LIMIT_GOODBYE_INSTRUCTIONS,
   UNCONFIRMED_GOODBYE_INSTRUCTIONS,
+  classifyCallerWords,
 } from '../../../realtime/realtime-instructions';
 import { TOOL } from '../../../realtime/realtime-tools';
 import type { SttProvider, SttResultMeta, SttSession, SttSessionCallbacks, SttSessionOptions } from '../../../stt/stt-provider.interface';
@@ -865,6 +866,8 @@ class Brain {
   private directive: string | null = null;
   /** Details heard from the caller and not yet known to be saved. */
   private pending: ScriptedToolCall[] = [];
+  /** The caller's latest turn as they said it. Used only where a reply is asked for with no transcript: a real model answers what it heard. */
+  private heardText = '';
   /** Tool calls made whose results are not back, and the details each carries. */
   private readonly sent = new Map<string, ScriptedToolCall[]>();
   /** Tool calls whose arguments went out cut short: what they carried is sent again. */
@@ -887,6 +890,8 @@ class Brain {
 
   /** The caller's turn is in the conversation: the model has heard these lines, or these parts of lines. */
   heard(lines: readonly HeardPart[]): void {
+    // What it heard, whatever any transcriber writes of it: the model has the audio.
+    this.heardText = lines.map((line) => line.text).join(' ');
     for (const line of lines) {
       const calls = line.calls ?? [];
       // Heard, and not taken for a detail: it is never saved.
@@ -1005,9 +1010,15 @@ class Brain {
    */
   private line(oneOff: string | null, action: string | null, ack: string): { text: string; scripted: boolean } {
     const note = this.directive ?? '';
+    // Told to speak now and save after, with what is still needed (`speakThenSaveInstructions`).
+    if (oneOff?.includes('Do not call a tool in this reply: what they said is saved straight after it.')) {
+      return { text: this.speakThenSave(oneOff, ack), scripted: false };
+    }
     // Instructions about the caller's own words (`replyInstructions`, `remarkInstructions`) carry the rule and the ask themselves.
     const told = oneOff !== null && oneOff.startsWith('The caller just said: "') ? oneOff : null;
-    const saving = ['Now save what the caller said', "Now save the caller's name", 'The caller just spelled their name'].some((start) => oneOff?.startsWith(start));
+    const saving = ['Now save what the caller said', "Now save the caller's name", 'The caller just spelled their name', 'The caller says they have already told you'].some((start) =>
+      oneOff?.startsWith(start),
+    );
     // A yes that was not taken: it says what the refusal says to say, the line in quotes at its end.
     if (oneOff?.startsWith('Do not call a tool in this reply: speak.')) {
       const close = oneOff.lastIndexOf('"');
@@ -1031,8 +1042,37 @@ class Brain {
     const sample = SAMPLE_LINE.exec(told ?? note)?.[1];
     // An ack is not said twice, nor ahead of an answer or the safety line.
     const noAck =
-      Boolean(answer) || oneOff === NO_SECOND_ACK_INSTRUCTIONS || note.includes('has just heard a short ack') || note.includes('You ALREADY SAID:') || action === 'HANDLE_SAFETY';
+      Boolean(answer) || oneOff === NO_SECOND_ACK_INSTRUCTIONS || Boolean(oneOff?.includes('Do not open with an acknowledgement word')) || note.includes('has just heard a short ack') || note.includes('You ALREADY SAID:') || action === 'HANDLE_SAFETY';
     return { text: join(answer || (noAck ? '' : ack), sample ?? this.unsampled(action, note)), scripted: false };
+  }
+
+  /**
+   * The reply to `speakThenSaveInstructions`, as a model that follows them
+   * would make it. It knows what it heard and has not saved (`pending`): if
+   * that gives the first thing still needed, it asks for the next thing
+   * needed that it does not give; if not, it asks for the first, with the
+   * line the instructions carry. With nothing left to ask, an ack alone.
+   */
+  private speakThenSave(told: string, ack: string): string {
+    const listed = /^Still needed, in order: (.*)\.$/m.exec(told)?.[1] ?? '';
+    const needed = listed
+      .split('; ')
+      .map((item) => item.replace(/ \(asked [^)]*\)$/, ''))
+      .filter(Boolean);
+    const heard: Record<string, unknown> = {};
+    for (const call of this.pending) if (call.tool === TOOL.UPDATE) Object.assign(heard, call.args);
+    const given = (label: string) => (NEEDED_SLOTS[label] ?? []).some((key) => heard[key] !== undefined);
+    const acked = told.includes('do not say another') || told.includes('Do not open with an acknowledgement word');
+    const open = acked ? '' : ack;
+    const first = needed[0];
+    if (first === undefined || !given(first)) {
+      const fallback = told.split('\n').find((line) => line.startsWith('If it does not:')) ?? '';
+      // With no transcript it goes by what it heard: a question, a complaint or small talk is answered first.
+      const blind = told.startsWith('The caller has just spoken.') ? BLIND_ANSWERS[classifyCallerWords(this.heardText)] : undefined;
+      return join(blind ?? open, SAMPLE_LINE.exec(fallback)?.[1] ?? (first ? NEEDED_LINE[first] : undefined) ?? 'Go ahead.');
+    }
+    const next = needed.find((label) => !given(label));
+    return next ? join(acked ? '' : open || 'Okay.', NEEDED_LINE[next] ?? 'Go ahead.') : open || 'Got it.';
   }
 
   /** What to say for an ask that comes with no line to say it with. */
@@ -1050,6 +1090,36 @@ class Brain {
     return 'Go ahead.';
   }
 }
+
+/** What the scripted model says first to a line it heard and was given no transcript of, by the kind of line. */
+const BLIND_ANSWERS: Partial<Record<string, string>> = {
+  question: 'The team will go over that with you when they call.',
+  complaint: "You're right, I'm listening.",
+  line_check: 'Yes, I can hear you.',
+  small_talk: 'Doing well, thanks.',
+};
+
+/** The details the note lists as still needed (`TOPIC_LABEL`), by the fields of a save that give each. */
+const NEEDED_SLOTS: Readonly<Record<string, readonly string[]>> = {
+  'what help they need': ['serviceType'],
+  'the location': ['location'],
+  'the vehicle': ['vehicleMake', 'vehicleModel', 'vehicleType'],
+  'what is wrong with the vehicle': ['vehicleCondition'],
+  'whether it can move': ['vehicleMovable'],
+  'their name': ['customerName'],
+  'the callback number': ['callerIdConfirmed', 'customerPhone'],
+};
+
+/** A question of the scripted model's own for each of them: each is a question about that topic (`questionsIn`). */
+const NEEDED_LINE: Readonly<Record<string, string>> = {
+  'what help they need': 'So is it a tow you need?',
+  'the location': 'And where are you now?',
+  'the vehicle': "And the vehicle, what's the make?",
+  'what is wrong with the vehicle': "And what's wrong with it?",
+  'whether it can move': 'Can it move at all?',
+  'their name': 'And your name?',
+  'the callback number': 'Is this number okay to call you on?',
+};
 
 /** What the scripted model says for a question it is told to put in words of its own, by the action. Each is a question about that action's topic (`questionsIn`). */
 const OWN_WORDS_LINE: Readonly<Record<string, string>> = {

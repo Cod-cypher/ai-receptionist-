@@ -522,7 +522,7 @@ function pausedOverlap(call: Call): void {
 describe('the thresholds', () => {
   it("are the gateway's", () => {
     expect([BARGE_IN_VOICED_MS, PLAY_THROUGH_VOICED_MS, HOLD_RESUME_SILENCE_MS, HOLD_MAX_MS, TALKED_OVER_MS, ENDPOINT_MAX_MS, OVERLAP_TRANSCRIPT_WAIT_MS]).toEqual([
-      650, 300, 300, 1_200, 1_500, 10_000, 1_500,
+      450, 300, 300, 1_200, 1_500, 10_000, 1_500,
     ]);
     // The names the gateway's own timers are journalled under.
     expect([HOLD_TIMER, DEFERRED_TIMER]).toEqual(['hold', 'deferred']);
@@ -556,7 +556,7 @@ describe('barge-in', () => {
     // The whole line, settled as interrupted: how much was heard is in the event.
     expect(call.out).toContain(`settled ${JSON.stringify(['a1', 'Can you tell me the nearest exit', 'interrupted', 1600, 3200])}`);
     expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([
-      { heardMs: 200, text: 'Can you tell me the nearest exit', heard: 'Can you tell', holdMs: 660, voicedMs: 660, via: 'gauge', loudestRms: Math.round(LOUD), minVoicedRms: 250, turn: 0 },
+      { heardMs: 200, text: 'Can you tell me the nearest exit', heard: 'Can you tell', holdMs: 460, voicedMs: 460, via: 'gauge', loudestRms: Math.round(LOUD), minVoicedRms: 250, turn: 0 },
     ]);
     // The keys in the order the gateway writes them.
     expect(Object.keys(of(effects, 'trail')[0]!.payload)).toEqual(['heardMs', 'text', 'heard', 'holdMs', 'voicedMs', 'via', 'loudestRms', 'minVoicedRms']);
@@ -632,7 +632,7 @@ describe('barge-in', () => {
 
       speaksOverReply(call);
       expect(call.count('cancel')).toBe(1);
-      expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'gauge', minVoicedRms: 120, voicedMs: 660 })]);
+      expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'gauge', minVoicedRms: 120, voicedMs: 460 })]);
     });
 
     it('is not learned from while the receptionist is speaking, or while a hold is on', () => {
@@ -760,15 +760,16 @@ describe('barge-in', () => {
   it('gives the floor to a caller who is still talking when the pause runs out, however little of it counted as voice', () => {
     // The real call 8b6ae0a9: a sentence measured 540 ms voiced in 1.2 s; the
     // reply carried on and talked over the three seconds that followed.
+    // (540 ms is an interruption by its voice alone since the bar came down to 450; this is a sentence under it.)
     const call = greeted();
     call.say('a1', "Sure, what's going on with the car?", { chunks: 6, finish: false });
     call.echo(2);
 
     call.speechStarted();
-    // A sentence with gaps in it: paused for at 300 ms, 500 ms voiced in all, never 300 ms of quiet.
+    // A sentence with gaps in it: paused for at 300 ms, 400 ms voiced in all, never 300 ms of quiet.
     call.callerAudio(LOUD, 300);
     call.callerAudio(QUIET, 200);
-    call.callerAudio(LOUD, 200);
+    call.callerAudio(LOUD, 100);
     call.callerAudio(QUIET, 100);
     expect(call.count('clear')).toBe(1);
     const before = call.log.length;
@@ -777,7 +778,7 @@ describe('barge-in', () => {
     // The timer had gone off: it is not cleared.
     expect(types(call.log.slice(before))).toEqual(['playback.stop', 'trail']);
     expect(call.count('cancel')).toBe(1);
-    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'timer', voicedMs: 500, holdMs: 1_200 })]);
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'timer', voicedMs: 400, holdMs: 1_200 })]);
     expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([]);
   });
 
@@ -957,8 +958,8 @@ describe('barge-in', () => {
     // Paused again once they had gone on for 300 ms, then stopped for good.
     expect(types(effects)).toEqual(['timer.arm', 'playback.pause', 'timer.clear', 'playback.stop', 'trail']);
     expect(call.count('clear')).toBe(2);
-    // Judged afresh from the second pause: 360 ms from there to the frame that made it an interruption.
-    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'gauge', voicedMs: 660, holdMs: 360 })]);
+    // Judged afresh from the second pause: 160 ms from there to the frame that made it an interruption.
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'gauge', voicedMs: 460, holdMs: 160 })]);
   });
 
   // gateway: "barge-in > pauses again for a caller who carries on after the reply resumed, and resumes if that was brief too"
@@ -1029,7 +1030,7 @@ describe('barge-in', () => {
     expect(call.count('media')).toBe(sentBefore + 10); // now played in full
     expect(call.count('truncate')).toBe(0);
     const resumed = call.trail(CallEventType.HOLD_RESUMED);
-    expect(resumed).toEqual([expect.objectContaining({ nothingHeard: true, via: 'turn_ended', resumedMs: 200, pausedMs: 860, holdMs: 860, turn: 2 })]);
+    expect(resumed).toEqual([expect.objectContaining({ nothingHeard: true, via: 'turn_ended', resumedMs: 200, pausedMs: 660, holdMs: 660, turn: 2 })]);
     expect(resumed[0]).not.toHaveProperty('playedThrough');
     // Held for a reply they had heard none of: no hole was cut in anything.
     expect(pauses(call.floor)).toBe(0);
@@ -1111,7 +1112,7 @@ describe('barge-in', () => {
     brief.speechStarted();
     brief.speechStopped(BARGE_IN_VOICED_MS - 1);
     expect(brief.count('cancel')).toBe(0);
-    expect(brief.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ via: 'speech_stopped', spokenMs: 649, playedThrough: true })]);
+    expect(brief.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ via: 'speech_stopped', spokenMs: BARGE_IN_VOICED_MS - 1, playedThrough: true })]);
 
     const unheard = greeted();
     unheard.begin();
@@ -1565,7 +1566,7 @@ describe('kept as the gateway has it', () => {
     expect(call.count('cancel')).toBe(0);
   });
 
-  it('watching after a resume with nothing playing, a reply is never paused again: at 650 ms it is given up, counted from the first sound', () => {
+  it('watching after a resume with nothing playing, a reply is never paused again: at 450 ms it is given up, counted from the first sound', () => {
     const call = greeted();
     call.say('a1', 'Where exactly on I-95 are you?', { chunks: 2, finish: false });
     call.speechStarted();
@@ -1579,8 +1580,8 @@ describe('kept as the gateway has it', () => {
     // No pause at 300 ms: nothing was playing.
     expect(types(effects)).toEqual(['playback.stop', 'trail']);
     expect(call.count('cancel')).toBe(1);
-    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'gauge', voicedMs: 660, holdMs: call.now - began })]);
-    expect(call.now - began).toBe(3_160);
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'gauge', voicedMs: 460, holdMs: call.now - began })]);
+    expect(call.now - began).toBe(2_960);
   });
 
   it('the same with nothing left to stop: playback is told to stop, and nothing is recorded', () => {
@@ -1596,7 +1597,7 @@ describe('kept as the gateway has it', () => {
     expect(isHolding(call.floor)).toBe(false);
   });
 
-  it('and when the hold was for a reply they had heard none of, nothing happens from 650 ms on: the count is not started again either', () => {
+  it('and when the hold was for a reply they had heard none of, nothing happens from 450 ms on: the count is not started again either', () => {
     const call = greeted();
     call.begin(); // generating; it never says anything
     call.speechStarted();
@@ -1930,7 +1931,7 @@ describe('put right since, in step with the gateway', () => {
     expect(holdPhase(call.floor)).toBe('paused');
     expect(call.floor.hold).toMatchObject({ begunOver: true, nothingHeard: false, timer: true });
 
-    // The 200 ms they had said before it began count: 650 ms in all, and they have the floor.
+    // The 200 ms they had said before it began count: 450 ms in all, and they have the floor.
     call.callerAudio(LOUD, BARGE_IN_VOICED_MS - 200 - 20);
     expect(call.count('cancel')).toBe(0);
     call.callerAudio(LOUD, 20);
@@ -2261,6 +2262,8 @@ class Gateway {
 
   /** Voiced sound in the burst under way, with nothing playing (`FloorState.burstMs`). */
   burstMs = 0;
+  /** The same while the receptionist is playing (`FloorState.overMs`): what a new hold is credited with at OpenAI's word. */
+  overMs = 0;
 
   callerSounding(): boolean {
     return this.burstMs >= 120 && this.ear.trailingSilenceMs < 300;
@@ -2269,6 +2272,7 @@ class Gateway {
   media(rms: number, ms: number): void {
     const voiced = this.ear.feedLevel(rms, ms, this.voice.minVoicedRms);
     this.burstMs = this.playing ? 0 : voiced ? this.burstMs + ms : this.ear.trailingSilenceMs >= 300 ? 0 : this.burstMs;
+    this.overMs = !this.playing ? 0 : voiced ? this.overMs + ms : this.ear.trailingSilenceMs >= 300 ? 0 : this.overMs;
     if (voiced && this.callerSpeaking) this.lastVoicedAt = this.now;
     if (this.hold) this.judgeHold(rms, ms);
     else if (this.callerSpeaking && !this.playing) this.voice.feedLevel(rms);
@@ -2507,8 +2511,9 @@ class Gateway {
     const nothingHeard = !this.playing;
     if (nothingHeard) this.pausePlayback();
     const startedAt = this.now;
-    // What they said before OpenAI's word of it: the line's own burst, or what a hold already watching had counted.
-    const already = nothingHeard ? this.burstMs : this.hold ? Math.min(this.hold.gauge.voicedMs, 400) : 0;
+    // What they said before OpenAI's word of it: the line's own burst, what a hold already watching had counted,
+    // or, with no hold watching, the sound heard over the reply, up to what it takes to pause.
+    const already = nothingHeard ? this.burstMs : this.hold ? Math.min(this.hold.gauge.voicedMs, 400) : Math.min(this.overMs, 300);
     const heard = new SpeechGauge(undefined, this.voice.minVoicedRms);
     heard.heardAlready(already);
     this.hold = {
@@ -2560,7 +2565,7 @@ class Gateway {
     hold.timer = null;
     const stillTalking = hold.paused && this.callerSpeaking && hold.gauge.trailingSilenceMs < 300;
     if (hold.unconfirmed) this.endHold('resume', 'timer');
-    else if (hold.gauge.voicedMs < 650 && !stillTalking) this.endHold('resume', 'timer');
+    else if (hold.gauge.voicedMs < (hold.nothingHeard ? 650 : 450) && !stillTalking) this.endHold('resume', 'timer');
     else if (!hold.nothingHeard) this.endHold('interrupt', 'timer');
   }
 
@@ -2570,7 +2575,7 @@ class Gateway {
     hold.gauge.feedLevel(rms, ms);
 
     const earAlone = Boolean(hold.earOnly) && !this.callerSpeaking;
-    if (hold.gauge.voicedMs >= 650 && !hold.unconfirmed && !earAlone) {
+    if (hold.gauge.voicedMs >= (hold.nothingHeard ? 650 : 450) && !hold.unconfirmed && !earAlone) {
       if (!hold.nothingHeard) this.endHold('interrupt', 'gauge');
     } else if (hold.gauge.trailingSilenceMs >= 300) {
       if (!hold.resumed) this.endHold('resume', 'gauge');
@@ -2760,7 +2765,7 @@ function random(seed: number): () => number {
 const LINES = ['Where exactly on I-95 are you?', 'Okay. Does it roll? Take your time.', 'So that is a Honda Civic at exit 12 on I-95, and the best number is the one you are calling from.', 'Got it.'];
 const SAID = ['Okay.', 'Yes.', 'Hello? Hello?', 'Right, exit 14.', '', null];
 const CHUNKS = [1600, 1600, 1600, 3200, 800, 480, 37];
-const SPOKEN = [120, 400, 649, 650, 900, 1_499, 1_500, 1_500, 3_000, 3_000];
+const SPOKEN = [120, 400, 449, 450, 900, 1_499, 1_500, 1_500, 3_000, 3_000];
 
 /** What the rest of the call reads of the floor, and the floor itself, from the machine. */
 function ours(call: Call) {
@@ -2898,7 +2903,12 @@ function madeUpCall(seed: number, length: number) {
     if (before && after && before.resumed && before.nothingHeard && !after.resumed && !after.nothingHeard) kinds.add('a reply they had heard none of, paused again once it was playing');
     if (before && after && before.resumed && !after.resumed && after.startedAt !== before.startedAt && after.paused && before.timer === false) kinds.add('paused again after a resume');
     if (before && after && before.timer && !after.timer && !after.resumed) kinds.add('held past the longest pause');
-    if (before && after && before.resumed && after.gauge.voicedMs >= 650) kinds.add('watched on past 650 ms with nothing done');
+    if (before && after && before.resumed && after.gauge.voicedMs >= 450) kinds.add('watched on past 450 ms with nothing done');
+    // A hold begun at OpenAI's word over a reply being heard, with sound already counted: nothing was watching, so it is the credit (`overMs`).
+    if (!before && after && !after.nothingHeard && !after.begunOver && after.gauge.voicedMs > 0) {
+      kinds.add('a hold credited with what was heard over the reply before OpenAI said so');
+      if (after.gauge.voicedMs === 300) kinds.add('credited with all it takes to pause, and no more');
+    }
     for (const line of call.out) {
       if (line.startsWith('trail HOLD_RESUMED')) seen.resumes += 1;
       if (line.startsWith('trail AI_INTERRUPTED')) seen.interruptions += 1;
@@ -3233,6 +3243,126 @@ function madeUpCall(seed: number, length: number) {
   return { seen, kinds };
 }
 
+describe('half a second of words over a reply, and what was heard of them before OpenAI said so (57e0a497)', () => {
+  /** A reply the caller is hearing: 0.2 s of 1.2 s played. */
+  function hearing(): { call: Call; id: string } {
+    const call = greeted();
+    const id = call.say('a1', "Sure, what's going on with the car?", { chunks: 6, finish: false });
+    call.echo(2);
+    return { call, id };
+  }
+
+  it('gives the reply up at 450 ms of voice over it, and not a frame before', () => {
+    // "Yeah, how's it going?" was 500 ms of voice: under the old bar of 650, the reply played its last 1.3 s first.
+    const { call } = hearing();
+    call.speechStarted();
+    call.callerAudio(LOUD, BARGE_IN_VOICED_MS - 20);
+    expect(holdPhase(call.floor)).toBe('paused');
+    expect(call.count('cancel')).toBe(0);
+    expect(types(call.callerAudio(LOUD, 20))).toEqual(['timer.clear', 'playback.stop', 'trail']);
+    expect(call.count('cancel')).toBe(1);
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'gauge', voicedMs: 460, holdMs: 460, heardMs: 200 })]);
+    // Their turn is an ordinary one, answered for what they said.
+    call.speechStopped(900);
+    expect(of(call.callerTurn('c1'), 'turn.start')).toEqual([{ type: 'turn.start', key: 'c1' }]);
+  });
+
+  it('pauses for 300 ms of voice and carries on when quiet follows: a short word stops nothing', () => {
+    const { call } = hearing();
+    const sentBefore = call.count('media');
+    call.speechStarted();
+    expect(call.callerAudio(LOUD, 300).map((effect) => effect.type)).toEqual(['playback.pause']);
+    expect(holdPhase(call.floor)).toBe('paused');
+    const effects = call.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+    expect(types(effects)).toEqual(['timer.clear', 'playback.resume', 'trail', 'idle.check']);
+    expect(call.count('cancel')).toBe(0);
+    expect(call.count('truncate')).toBe(0);
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([]);
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ via: 'gauge', voicedMs: 300, nothingHeard: false })]);
+    expect(call.trail(CallEventType.HOLD_RESUMED)[0]).not.toHaveProperty('playedThrough');
+    // What the pause held back is sent again from where they stopped hearing it.
+    expect(call.count('media')).toBeGreaterThan(sentBefore);
+    expect(holdPhase(call.floor)).toBe('resumed');
+    // The same just under the bar for an interruption: 440 ms and then quiet.
+    const longer = hearing().call;
+    longer.speechStarted();
+    longer.callerAudio(LOUD, BARGE_IN_VOICED_MS - 20);
+    longer.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+    expect(longer.count('cancel')).toBe(0);
+    expect(longer.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ via: 'gauge', voicedMs: 440 })]);
+  });
+
+  it('counts the sound heard over the reply before OpenAI calls it speech, so the reply is paused at their next sound', () => {
+    // OpenAI's word comes some 400 ms after they began. Counted from zero, the reply played 300 ms more over them.
+    const { call } = hearing();
+    // No hold is watching: nothing is decided on the sound alone.
+    expect(call.callerAudio(LOUD, 400)).toEqual([]);
+    expect(call.floor.overMs).toBe(400);
+    expect(isHolding(call.floor)).toBe(false);
+    expect(call.count('clear')).toBe(0);
+
+    // OpenAI says they are speaking: the hold starts with what it takes to pause, and no more.
+    expect(call.speechStarted()).toEqual([{ type: 'quiet.clear' }, { type: 'timer.arm', name: 'hold', ms: 1_200 }]);
+    expect(call.floor.hold).toMatchObject({ paused: false, nothingHeard: false, begunOver: false });
+    expect(call.floor.hold?.gauge.voicedMs).toBe(PLAY_THROUGH_VOICED_MS);
+    expect(holdPhase(call.floor)).toBe('watching');
+    // Their next frame pauses the reply.
+    expect(call.callerAudio(LOUD, 20)).toEqual([{ type: 'playback.pause' }]);
+    expect(holdPhase(call.floor)).toBe('paused');
+    expect(call.count('cancel')).toBe(0);
+    // And it is given up at the first frame that takes them to 450 ms, the credit counted: 160 ms after OpenAI's word.
+    call.callerAudio(LOUD, BARGE_IN_VOICED_MS - PLAY_THROUGH_VOICED_MS - 40);
+    expect(call.count('cancel')).toBe(0);
+    call.callerAudio(LOUD, 20);
+    expect(call.count('cancel')).toBe(1);
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([expect.objectContaining({ via: 'gauge', voicedMs: 460, holdMs: 160 })]);
+  });
+
+  it('credits only the burst under way: a sound that ended 300 ms before, or one said with nothing playing, counts for nothing', () => {
+    const { call } = hearing();
+    call.callerAudio(LOUD, 200);
+    call.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS - 20);
+    expect(call.floor.overMs).toBe(200);
+    call.callerAudio(QUIET, 20);
+    expect(call.floor.overMs).toBe(0);
+    call.speechStarted();
+    expect(call.floor.hold?.gauge.voicedMs).toBe(0);
+
+    // A shorter sound is credited as it is, and does not pause the reply by itself.
+    const short = hearing().call;
+    short.callerAudio(LOUD, 200);
+    short.callerAudio(QUIET, 200);
+    short.speechStarted();
+    expect(short.floor.hold?.gauge.voicedMs).toBe(200);
+    expect(short.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS)).not.toContainEqual({ type: 'playback.pause' });
+    expect(short.count('clear')).toBe(0);
+    expect(short.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ playedThrough: true, voicedMs: 200 })]);
+
+    // With nothing playing there is nothing heard "over" a reply: the line's own burst is what counts there.
+    const silent = greeted();
+    silent.callerAudio(LOUD, 400);
+    expect(silent.floor.overMs).toBe(0);
+    expect(silent.floor.burstMs).toBe(400);
+  });
+
+  it('still does not give a reply up for an "mm-hm" or an "okay" of 400 ms that ended as OpenAI called it speech', () => {
+    const { call, id } = hearing();
+    const sentBefore = call.count('media');
+    call.callerAudio(LOUD, 400);
+    call.speechStarted();
+    call.callerAudio(QUIET, HOLD_RESUME_SILENCE_MS);
+    call.done(id);
+    // Not given up: nothing is cancelled or cut from the model's memory, and the caller is sent every frame of it.
+    // (Whether it is paused for on the way is not held to here: with the credit it is, for the 300 ms of quiet that follow.)
+    expect(call.count('cancel')).toBe(0);
+    expect(call.count('truncate')).toBe(0);
+    expect(call.trail(CallEventType.AI_INTERRUPTED)).toEqual([]);
+    expect(call.trail(CallEventType.HOLD_RESUMED)).toEqual([expect.objectContaining({ via: 'gauge' })]);
+    expect(call.count('media')).toBeGreaterThanOrEqual(sentBefore);
+    expect(holdPhase(call.floor)).toBe('resumed');
+  });
+});
+
 describe('how much voice a turn held', () => {
   it('measures the voice heard since the turn before, and starts again from nothing for the next', () => {
     const call = greeted();
@@ -3329,7 +3459,9 @@ describe('long made-up calls', () => {
         'the quiet timed as a hold resumed, speech_stopped',
         'the quiet timed as a hold resumed, timer',
         'the quiet timed as a hold resumed, turn_ended',
-        'watched on past 650 ms with nothing done',
+        'watched on past 450 ms with nothing done',
+        'a hold credited with what was heard over the reply before OpenAI said so',
+        'credited with all it takes to pause, and no more',
       ].sort(),
     );
   });

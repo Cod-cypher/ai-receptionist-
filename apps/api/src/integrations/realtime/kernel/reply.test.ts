@@ -5,6 +5,7 @@ import {
   FAILED_REPLY_RETRIES,
   FAILED_REPLY_RETRY_MS,
   FILLER_AFTER_MS,
+  ACK_COVERS_MS,
   FILLER_AFTER_REQUEST_MS,
   GOODBYE_LIMIT_MS,
   GUARDRAIL_STOPS_PER_TURN,
@@ -745,6 +746,49 @@ describe('the stall clock', () => {
     // Its tools are the save: `after` names the reply the caller heard.
     expect(of(call.ends('r2', { toolCalls: 1, reason: 'save-after' }), 'tools.run')).toEqual([{ type: 'tools.run', responseId: 'r2', after: { responseId: 'r1' } }]);
   });
+
+  it('looks at the line once results have gone back with no reply asked for: nothing else comes to answer what was said meanwhile', () => {
+    const call = new Call();
+    call.w.wordsIn = true;
+    call.w.speakFirst = true;
+    call.turn();
+    call.ready();
+    call.starts('r1', '1', 'speak-first');
+    call.send({ type: 'reply.heard', responseId: 'r1' });
+    call.ends('r1', { reason: 'speak-first' });
+    call.starts('r2', '2', 'save-after');
+    call.ends('r2', { toolCalls: 1, reason: 'save-after' });
+    // The caller is answering the question they heard: the results go back with no request, and the idle check follows them.
+    call.w.caller = true;
+    const effects = call.toolsDone();
+    expect(of(effects, 'results.submit')).toEqual([{ type: 'results.submit', kind: null, tag: null }]);
+    expect(types(effects).indexOf('idle.due')).toBeGreaterThan(types(effects).indexOf('results.submit'));
+    expect(areToolsRunning(call.state)).toBe(false);
+
+    // With a reply asked for, the line is not looked at here: that reply's own end does it.
+    const replied = asked();
+    replied.starts('r1', '1', 'caller-turn');
+    replied.ends('r1', { toolCalls: 1, reason: 'caller-turn' });
+    const asking = replied.toolsDone();
+    expect(of(asking, 'results.submit')).toEqual([{ type: 'results.submit', kind: 'toolResults', tag: '2' }]);
+    expect(types(asking)).not.toContain('idle.due');
+  });
+
+  it('asks for no save of its own after a reply that spoke first and was stopped for breaking a rule (fuzz seeds 111, 154, 161)', () => {
+    const call = new Call();
+    call.w.wordsIn = true;
+    call.w.speakFirst = true;
+    call.turn();
+    call.ready();
+    call.starts('r1', '1', 'speak-first');
+    expect(call.state.spokenFirst).toMatchObject({ turn: 1, responseId: 'r1' });
+    // Stopped: the reply that replaces it may save as well as speak.
+    expect(of(call.send({ type: 'guardrail.stopped', selfTalk: false }), 'request')[0]).toMatchObject({ kind: 'guardrailRecovery' });
+    expect(call.state.spokenFirst).toBeNull();
+    call.ends('r1', { status: 'cancelled', reason: 'speak-first' });
+    expect(call.requests).toEqual(['speak-first #1', 'guardrail-recovery #2']);
+    expect(call.state.savePending).toBe(false);
+  });
 });
 
 describe('which reply counts', () => {
@@ -1013,18 +1057,33 @@ describe('the turn filler and the ack', () => {
     expect(types(none.turn())).toEqual(['quiet.clear', 'timer.arm', 'state.read']);
   });
 
-  it('is not armed again for a turn that was a brief overlap, and is cleared by the ack for a silent save', () => {
+  it('is not armed again for a turn that was a brief overlap, and is put off by the ack for a silent save', () => {
     const call = asked();
     expect(call.send({ type: 'overlap.turn' })).toEqual([{ type: 'timer.clear', name: 'filler' }]);
     const saved = asked();
     saved.starts('r1', '1', 'caller-turn');
     saved.toolCall('r1');
     expect(saved.s).toContain('filler ack');
-    // The clock covering their silence starts again from the ack; the filler is let go.
+    // The clock covering their silence starts again from the ack, and the filler that was due is let go.
     expect(of(saved.log, 'timer.clear').slice(-2)).toEqual([
       { type: 'timer.clear', name: 'stall' },
       { type: 'timer.clear', name: 'filler' },
     ]);
+    // Not for good, as it used to be: the ack covers a reply that comes as replies do. One that does not is
+    // covered again ACK_COVERS_MS after the ack, where the caller used to hear nothing for five seconds.
+    expect(ACK_COVERS_MS).toBe(2_500);
+    expect(saved.log.at(-1)).toEqual({ type: 'timer.arm', name: 'filler', ms: ACK_COVERS_MS });
+    expect(saved.timers.has('filler')).toBe(true);
+    expect(saved.fire('filler')).toEqual([{ type: 'filler.play', stalled: false }]);
+  });
+
+  it('lets the filler go after an ack when none was due and no reply is owed: there is nothing left to cover', () => {
+    const call = asked();
+    call.starts('r1', '1', 'caller-turn');
+    call.send({ type: 'reply.reached' });
+    expect(call.timers.has('filler')).toBe(false);
+    expect(of(call.send({ type: 'filler.played', kind: 'ack' }), 'timer.arm').filter((effect) => effect.name === 'filler')).toEqual([]);
+    expect(call.timers.has('filler')).toBe(false);
   });
 });
 
@@ -1891,10 +1950,8 @@ class Gateway {
     if (this.turnEndedAt === null || this.w.speaking || this.w.overlaps) return null;
     const said = this.playFiller(false, 'detail');
     if (said === null) return null;
-    if (this.fillerTimer) {
-      this.clearTimeout(this.fillerTimer);
-      this.fillerTimer = null;
-    }
+    // The ack covers the wait for a reply that comes as replies do: the next sound is due 2.5 s after it (`ACK_COVERS_MS`).
+    if (this.fillerTimer || this.replyOwed) this.armFiller(2_500);
     return said;
   }
 
@@ -1998,6 +2055,7 @@ class Gateway {
     // try { for (...) await this.enqueue(...)
     this.tools.push({
       finish: (ended) => {
+        let looked = false;
         try {
           if (ended) this.beginEnding();
           const closing = ended || this.ending;
@@ -2013,10 +2071,13 @@ class Gateway {
             if (note) this.replanPending = null;
             this.s.push(`submit ${asked ?? 'none'} #${tag}`);
             if (asked) this.owe();
+            // Nothing is said to these results: the line is looked at now, as the machine does with the save over.
+            if (!asked) looked = true;
           }
         } finally {
           this.toolsRunning = false;
         }
+        if (looked) this.checkIdle();
       },
       fail: () => {
         this.toolsRunning = false;
@@ -2056,6 +2117,8 @@ class Gateway {
   /** checkGuardrails, once the reply is stopped. */
   checkGuardrails(selfTalk: boolean): void {
     this.guardrailTrips += 1;
+    // A reply that spoke first and was stopped is replaced by one that may save as well as speak: no save of its own is asked for.
+    if (this.spokenFirst && !this.savePending) this.spokenFirst = null;
     const attempt = this.guardrailTrips;
     this.q.push(`record ${attempt}`);
     this.guardrailStopsThisTurn += 1;
@@ -2075,6 +2138,8 @@ class Gateway {
 
   /** checkRequiredAction, once the question is stopped. */
   checkRequiredAction(ref: number): void {
+    // As for a reply stopped for breaking a rule: no save of its own is asked for beside the one asked for in its place.
+    if (this.spokenFirst && !this.savePending) this.spokenFirst = null;
     if (this.replanPending !== null) {
       const answered = this.replanPending;
       this.replanPending = null;

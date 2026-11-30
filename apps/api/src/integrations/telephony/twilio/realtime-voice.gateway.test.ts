@@ -29,7 +29,7 @@ import {
   readWordsWait,
   transcriptLine,
 } from './realtime-voice.gateway';
-import { FILLER_WHEN_HELD_MS, WORDS_LATE_MS } from '../../realtime/kernel/reply';
+import { ACK_COVERS_MS, FILLER_WHEN_HELD_MS, WORDS_LATE_MS } from '../../realtime/kernel/reply';
 import {
   ENDING_NOTE,
   NO_SECOND_ACK_INSTRUCTIONS,
@@ -50,11 +50,13 @@ import {
   nameSpeakFirstInstructions,
   redirectNote,
   remarkInstructions,
+  replyInstructions,
   renderReadBack,
   saveAfterInstructions,
   saveHeardNameInstructions,
   saveNameInstructions,
   speakFirstInstructions,
+  speakThenSaveInstructions,
   spellNameInstructions,
   spelledNameInstructions,
 } from '../../realtime/realtime-instructions';
@@ -726,18 +728,32 @@ describe('the backend decides what comes next', () => {
     );
   });
 
-  it('stops a question asked with a save that made something else the next step', async () => {
+  it('lets a question asked with a save stand when it is about another detail still needed, though the save made something else the next step', async () => {
     // The answer was not good enough to move on from (here the street has no
-    // number), so the question about the car has to wait.
+    // number). The question about the car used to be stopped half said for
+    // that; the vehicle is still needed, so the caller is left to answer it,
+    // and where on Main Street is asked from the state as it stands on their next turn.
     const said = 'Main Street, got it. What are you driving?';
     const state = await askedWhileSaving(said, { serviceType: 'tow', location: 'Main Street' }, undefined, false);
 
     expect(state.nextAction).toBe('ASK_LOCATION_DETAIL');
+    expect(state.needed?.map((need) => need.topic)).toContain('vehicle');
+    expect(socket.count('clear')).toBe(0);
+    expect(model.truncate).not.toHaveBeenCalled();
+    expect(model.addNote).not.toHaveBeenCalledWith(expect.stringContaining('was stopped'));
+    // Nothing more is asked: the results go back with the note that says the question was asked, and no reply is requested.
+    expect(model.submitToolResults).toHaveBeenLastCalledWith(expect.any(Array), buildActionNote(state, { alreadySaid: said }), null);
+    expect(callSession.logCallEvent).not.toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.ACTION_DEVIATION, expect.objectContaining({ redirected: true }));
+  });
+
+  it('still stops a question asked with a save when what comes next is not a question at all', async () => {
+    // The safety advice is due: a question about the car, needed or not, is in its way.
+    const said = 'Got it. What are you driving?';
+    const state = await askedWhileSaving(said, { serviceType: 'tow', location: 'I-95 near exit 42' }, 'being stopped on a high-speed road', false);
+
+    expect(state.nextAction).toBe('HANDLE_SAFETY');
     expect(socket.count('clear')).toBe(1);
     expect(model.truncate).toHaveBeenCalledWith('a1', 0);
-    const plan = determineNextAction(initialContext({ customerPhone: '+18174098408', serviceType: 'tow', location: 'Main Street' }), { emergencyNumber: '911' });
-    expect(model.addNote).toHaveBeenCalledWith(redirectNote('vehicle', plan, ''));
-    // The reply to the results follows the fresh plan, and is not told to wait for an answer to the stopped question.
     const [, note, request] = model.submitToolResults.mock.calls.at(-1)!;
     expect(note).toBe(buildActionNote(state, {}));
     expect(request).toEqual(expect.objectContaining({ reason: 'tool-results' }));
@@ -745,7 +761,7 @@ describe('the backend decides what comes next', () => {
       'biz-1',
       'call-1',
       CallEventType.ACTION_DEVIATION,
-      expect.objectContaining({ asked: 'vehicle', required: 'ASK_LOCATION_DETAIL', redirected: true, afterSave: true }),
+      expect.objectContaining({ asked: 'vehicle', required: 'HANDLE_SAFETY', redirected: true, afterSave: true }),
     );
   });
 
@@ -775,29 +791,47 @@ describe('the backend decides what comes next', () => {
     expect(model.requestResponse).not.toHaveBeenCalled();
   });
 
-  it('stops a reply that asks about something that must wait, and redirects once per turn', async () => {
+  it('stops a reply that asks about something already settled, and redirects once per turn', async () => {
     await greeted();
     await callerTurn('c1', MIKE);
     model.addNote.mockClear();
 
-    model.say('a1', 'Got it, Mike. Can you confirm if this is the best number to reach you?', { finish: false });
+    // They have said what they need: asked again, the caller hears no one listening.
+    model.say('a1', 'Got it, Mike. So what do you need, a tow or something else?', { finish: false });
     await settle();
 
     expect(model.cancelResponse).toHaveBeenCalled();
     expect(socket.count('clear')).toBe(1);
     expect(model.truncate).toHaveBeenCalledWith('a1', 0);
-    expect(model.lastNote()).toBe(redirectNote('callback_number', backend(MIKE).plan, ''));
+    expect(model.lastNote()).toBe(redirectNote('service', backend(MIKE).plan, ''));
+    expect(model.lastNote()).toContain('what help they need is already settled, so do not ask about it again');
     expect(callSession.logCallEvent).toHaveBeenCalledWith(
       'biz-1',
       'call-1',
       CallEventType.ACTION_DEVIATION,
-      expect.objectContaining({ asked: 'callback_number', required: 'ASK_LOCATION_DETAIL', redirected: true }),
+      expect.objectContaining({ asked: 'service', required: 'ASK_LOCATION_DETAIL', redirected: true }),
     );
 
     // A second deviation in the same turn is logged, not redirected again.
     model.say('a2', 'What is your name?', { finish: false });
     await settle();
     expect(model.addNote).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets a reply through that asks for another detail still missing, where it used to be stopped half said (real call d16a64b4)', async () => {
+    // Once the live failure the check was written for: the number asked for while the location is "I-95".
+    await greeted();
+    await callerTurn('c1', MIKE);
+    expect(stateOf(MIKE).needed?.map((need) => need.topic)).toContain('callback_number');
+    model.addNote.mockClear();
+
+    model.say('a1', 'Got it, Mike. Can you confirm if this is the best number to reach you?');
+    await settle();
+
+    expect(model.cancelResponse).not.toHaveBeenCalled();
+    expect(socket.count('clear')).toBe(0);
+    expect(model.addNote).not.toHaveBeenCalled();
+    expect(callSession.logCallEvent).not.toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.ACTION_DEVIATION, expect.objectContaining({ redirected: true }));
   });
 
   it('lets the right question through', async () => {
@@ -811,7 +845,8 @@ describe('the backend decides what comes next', () => {
 });
 
 describe('what the transcript records', () => {
-  const QUESTION = 'Got it, Mike. Can you confirm if this is the best number to reach you?';
+  // A question about something settled (the name is saved), which is stopped: one about a detail still missing no longer is.
+  const QUESTION = 'Got it, Mike. Can you tell me your name again for the driver, please?';
 
   /** The model speaks `chunks` × 0.2 s of audio, the caller hears `played` marks of it, then its words arrive. */
   function speakHeard(itemId: string, text: string, chunks: number, played: number) {
@@ -838,7 +873,7 @@ describe('what the transcript records', () => {
       expect.objectContaining({ redirected: true, heard: '', heardMs: 0 }),
     );
     // Told that none of it was heard.
-    expect(model.lastNote()).toBe(redirectNote('callback_number', backend(MIKE).plan, ''));
+    expect(model.lastNote()).toBe(redirectNote('name', backend(MIKE).plan, ''));
   });
 
   it('tells the model what the caller heard of a stopped question, so it does not carry on as if nothing was said', async () => {
@@ -850,12 +885,12 @@ describe('what the transcript records', () => {
     await settle();
 
     expect(callSession.appendAiTranscriptLine).toHaveBeenCalledWith('biz-1', 'call-1', `${QUESTION} [stopped]`);
-    expect(model.lastNote()).toBe(redirectNote('callback_number', backend(MIKE).plan, 'Got it, Mike. Can you confirm if'));
+    expect(model.lastNote()).toBe(redirectNote('name', backend(MIKE).plan, 'Got it, Mike. Can you tell me'));
     expect(callSession.logCallEvent).toHaveBeenCalledWith(
       'biz-1',
       'call-1',
       CallEventType.ACTION_DEVIATION,
-      expect.objectContaining({ heard: 'Got it, Mike. Can you confirm if', heardMs: 400 }),
+      expect.objectContaining({ heard: 'Got it, Mike. Can you tell me', heardMs: 400 }),
     );
   });
 
@@ -1226,22 +1261,23 @@ describe('barge-in', () => {
   it('gives the floor to a caller who is still talking when the pause runs out, however little of it counted as voice', async () => {
     // The real call 8b6ae0a9: a sentence measured 540 ms voiced in 1.2 s; the
     // reply carried on and talked over the three seconds that followed.
+    // (540 ms is an interruption by its voice alone since the bar came down to 450; this is a sentence under it.)
     await greeted();
     model.say('a1', "Sure, what's going on with the car?", { chunks: 6, finish: false });
     socket.play(2);
 
     model.callbacks.onSpeechStarted();
-    // A sentence with gaps in it: paused for at 300 ms, 500 ms voiced in all, never 300 ms of quiet.
+    // A sentence with gaps in it: paused for at 300 ms, 400 ms voiced in all, never 300 ms of quiet.
     callerAudio(LOUD, 300);
     callerAudio(QUIET, 200);
-    callerAudio(LOUD, 200);
+    callerAudio(LOUD, 100);
     callerAudio(QUIET, 100);
     expect(socket.count('clear')).toBe(1);
     vi.advanceTimersByTime(1_200);
     await settle();
 
     expect(model.cancelResponse).toHaveBeenCalled();
-    expect(callSession.logCallEvent).toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.AI_INTERRUPTED, expect.objectContaining({ via: 'timer', voicedMs: 500 }));
+    expect(callSession.logCallEvent).toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.AI_INTERRUPTED, expect.objectContaining({ via: 'timer', voicedMs: 400 }));
     expect(callSession.logCallEvent).not.toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.HOLD_RESUMED, expect.anything());
   });
 
@@ -1406,15 +1442,62 @@ describe('barge-in', () => {
     briefOverlap();
     model.callbacks.onCallerTurn('c1');
     socket.play();
-    // "Right" alone is a backchannel to the word lists; the judge hears a correction.
-    judge.judgeOverlap.mockResolvedValueOnce({ overlap: { text: 'Right, exit 14.', answers: 0.92 } });
+    // "Right" alone is a backchannel to the word lists, and "Right, fourteen." fits none of them; the judge hears a correction.
+    // (A line the lists do place as a detail, "Right, exit 14.", is no longer the judge's to read: see below.)
+    expect(classifyCallerWords('Right, fourteen.')).toBe('unknown');
+    judge.judgeOverlap.mockResolvedValueOnce({ overlap: { text: 'Right, fourteen.', answers: 0.92 } });
     stateIs(MIKE);
-    model.callbacks.onCallerTranscript('c1', 'Right, exit 14.');
+    model.callbacks.onCallerTranscript('c1', 'Right, fourteen.');
     await settle();
 
-    expect(judge.judgeOverlap).toHaveBeenCalledWith('Right, exit 14.', text);
+    expect(judge.judgeOverlap).toHaveBeenCalledWith('Right, fourteen.', text);
     expect(callSession.applyIntakeOperation).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'state' }, { callerTurn: 1 });
-    expect(model.lastNote()).toBe(buildActionNote(stateOf(MIKE), { beforeSave: true, overlap: 'Right, exit 14.' }));
+    expect(model.lastNote()).toBe(buildActionNote(stateOf(MIKE), { beforeSave: true, overlap: 'Right, fourteen.' }));
+  });
+
+  it.each([
+    ['a question', "What exit did you say?", 'question'],
+    ['small talk', "Yeah, how's it going?", 'small_talk'],
+    ['a complaint', 'I asked you something else.', 'complaint'],
+    ['a detail', 'Right, exit 14.', 'detail'],
+  ] as const)('does not ask the judge about %s said over the receptionist: it is answered at once (real call 57e0a497)', async (_what, said, kind) => {
+    // "Yeah, how's it going?" waited 0.39 s for the judge to say it was not an acknowledgement.
+    expect(classifyCallerWords(said)).toBe(kind);
+    await greeted();
+    model.say('a1', 'So that is a Honda Civic at exit 12 on I-95.', { chunks: 2 });
+    socket.play(1);
+
+    briefOverlap();
+    model.callbacks.onCallerTurn('c1');
+    socket.play();
+    model.requestResponse.mockClear();
+    // Whatever the judge would say, it is not asked.
+    judge.judgeOverlap.mockResolvedValue({ overlap: { text: said, answers: 0.01 } });
+    stateIs(MIKE);
+    model.callbacks.onCallerTranscript('c1', said);
+    await settle();
+
+    expect(judge.judgeOverlap).not.toHaveBeenCalled();
+    expect(model.requestResponse).toHaveBeenCalledTimes(1);
+    expect(callSession.logCallEvent).toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.OVERLAP_DECIDED, expect.objectContaining({ said, by: 'word lists', decision: 'answer' }));
+    expect(callSession.logCallEvent).not.toHaveBeenCalledWith('biz-1', 'call-1', CallEventType.OVERLAP_DECIDED, expect.objectContaining({ by: 'judge' }));
+  });
+
+  it('still asks the judge about an "okay" said over a question, which may be the answer to it', async () => {
+    await greeted();
+    const text = 'Is this the best number to reach you on?';
+    model.say('a1', text, { chunks: 2 });
+    socket.play(1);
+
+    briefOverlap();
+    model.callbacks.onCallerTurn('c1');
+    socket.play();
+    judge.judgeOverlap.mockResolvedValueOnce({ overlap: { text: 'Okay.', answers: 0.5 } });
+    stateIs(MIKE);
+    model.callbacks.onCallerTranscript('c1', 'Okay.');
+    await settle();
+
+    expect(judge.judgeOverlap).toHaveBeenCalledWith('Okay.', text);
   });
 
   it('leaves an overlap the judge reads as an acknowledgement, in words the lists do not know', async () => {
@@ -2341,7 +2424,7 @@ describe('a reply made ahead of time (AI_REALTIME_PREDICT=end)', () => {
   let heard: SttSessionCallbacks;
 
   /** A call on which the vehicle has just been asked about, and heard: the caller is about to answer. */
-  async function asked(values: SlotValues = ASKING, predict: 'off' | 'end' | 'speech' = 'end', release: 'commit' | 'guarded' = 'commit') {
+  async function asked(values: SlotValues = ASKING, predict: 'off' | 'end' | 'speech' = 'end', release: 'commit' | 'guarded' = 'commit', question = "What's the make and model?") {
     const liveWords: SttProvider = {
       name: 'fake',
       open: async (opened) => {
@@ -2354,8 +2437,14 @@ describe('a reply made ahead of time (AI_REALTIME_PREDICT=end)', () => {
     await callerTurn('c0', values);
     model.callbacks.onCallerTranscript('c0', 'I need a tow.');
     await settle();
-    model.say('a0', "What's the make and model?");
+    model.say('a0', question);
     socket.play();
+    await settle();
+    // That turn was spoken to first, like every turn a question waits on: its save follows, and is done before they answer.
+    expect(model.lastRequest()?.reason).toBe('save-after');
+    model.callbacks.onResponseStarted('resp-save0', true, 'save-after', model.lastRequest()?.tag);
+    callSession.applyIntakeOperation.mockResolvedValueOnce(backend(values));
+    model.callbacks.onResponseDone({ id: 'resp-save0', status: 'completed', toolCalls: [{ callId: 'fc0', name: 'update_call_information', arguments: JSON.stringify({ serviceType: 'tow' }) }] });
     await settle();
     model.requestResponse.mockClear();
     callSession.logCallEvent.mockClear();
@@ -2550,7 +2639,8 @@ describe('a reply made ahead of time (AI_REALTIME_PREDICT=end)', () => {
   it('is not made for a name or an address, which are not taken on one transcriber\'s word', async () => {
     const NAMING: SlotValues = { serviceType: 'tow', location: '3114 Holloway Street', vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: "won't start", vehicleMovable: false };
     expect(stateOf(NAMING).nextAction).toBe('ASK_CUSTOMER_NAME');
-    await asked(NAMING);
+    // The question put is the one that is next: a question about the vehicle, which is saved, would be stopped.
+    await asked(NAMING, 'end', 'commit', 'And who am I speaking with?');
     says('Mike.');
     expect(model.predict).not.toHaveBeenCalled();
   });
@@ -2632,7 +2722,10 @@ describe('the next question asked before the answer is saved', () => {
     await answers(ANSWER);
     expect(reasons()).toEqual(['speak-first']);
     expect(model.lastRequest()).toEqual(expect.objectContaining({ toolChoice: 'none' }));
-    expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${speakFirstInstructions(ANSWER, "What's wrong with it?")}`);
+    // A recorded acknowledgement was played as their turn ended: the reply is told not to open with another.
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+    expect(fillers.next).toHaveBeenLastCalledWith('detail');
+    expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${speakFirstInstructions(ANSWER, "What's wrong with it?", true)}`);
 
     model.say('a1', SPOKEN);
     socket.play();
@@ -2648,26 +2741,47 @@ describe('the next question asked before the answer is saved', () => {
     expect(note).toContain(`You ALREADY SAID: "${SPOKEN}"`);
     expect(note).toContain('REQUIRED ACTION: ASK_VEHICLE_CONDITION');
     expect(reasons()).toEqual(['speak-first', 'save-after']);
-    expect(fillers.next).not.toHaveBeenCalled();
+    // No second acknowledgement: not when the save began, and not with its results.
+    expect(fillers.next).toHaveBeenCalledTimes(1);
   });
 
-  it('asks again under the fresh plan when the save changed what comes next and the question was not heard out', async () => {
+  it('leaves the question standing when the save changed what comes next, since what it asks for is still needed', async () => {
+    // It used to be stopped and asked again under the fresh plan. The caller is answering a question about
+    // something still missing: the vehicle is asked for again on their next turn, from the state as it then stands.
     await answers(ANSWER);
     model.say('a1', SPOKEN, { chunks: 4 });
     await settle();
     // The value was refused: the vehicle is still what is needed.
     await saves(backend(ASKING));
 
+    expect(stateOf(ASKING).needed?.map((need) => need.topic)).toEqual(expect.arrayContaining(['vehicle', 'condition']));
     const [, note, request] = model.submitToolResults.mock.calls.at(-1)!;
-    expect(request).toEqual(expect.objectContaining({ reason: 'tool-results' }));
+    expect(request).toBeNull();
     expect(note).toContain('REQUIRED ACTION: ASK_VEHICLE');
-    expect(model.addNote.mock.calls.map(([text]) => text)).toContainEqual(expect.stringContaining('has to wait'));
+    expect(note).toContain(`You ALREADY SAID: "${SPOKEN}"`);
+    expect(model.addNote.mock.calls.map(([text]) => text)).not.toContainEqual(expect.stringContaining('has to wait'));
+    expect(socket.count('clear')).toBe(0);
   });
 
-  it('goes the ordinary way, saved first, for a line that is not the answer to the question', async () => {
-    await answers("I'm on the shoulder now.");
-    expect(reasons()).toEqual(['caller-turn']);
-    expect(model.lastRequest()).not.toHaveProperty('toolChoice');
+  it('speaks first for a line that is not the answer to the question too: the model is given what is still needed, and the save follows', async () => {
+    // It used to go the ordinary way, saved first, and the caller waited through a silent reply for the words.
+    const said = "I'm on the shoulder now.";
+    await answers(said);
+    expect(reasons()).toEqual(['speak-first']);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ toolChoice: 'none' }));
+    const state = stateOf(ASKING);
+    // No line is known to follow this one: the model asks for what comes next itself.
+    const kind = classifyCallerWords(said);
+    const acked = fillers.next.mock.calls.length === 1;
+    expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${speakThenSaveInstructions(state, { text: said, kind }, acked)}`);
+    expect(model.lastRequest()!.instructions).not.toContain('ask exactly:');
+
+    model.say('a1', "Okay, you're on the shoulder. What's the make and model?");
+    socket.play();
+    await settle();
+    expect(reasons()).toEqual(['speak-first', 'save-after']);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ toolChoice: 'required' }));
+    expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${saveAfterInstructions(said)}`);
   });
 
   it('goes the ordinary way for a question, and when it is switched off', async () => {
@@ -2830,9 +2944,17 @@ describe("the caller's name", () => {
     await settle();
 
     await answers('c2', "It's Tavern.");
-    expect(reasons()).toEqual(['caller-turn', 'caller-turn']);
-    expect(model.lastRequest()).not.toHaveProperty('toolChoice');
+    // Spoken to first like any other answer: thanked for, with none of it said back, and saved as heard straight after.
+    expect(reasons()).toEqual(['caller-turn', 'speak-first']);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ toolChoice: 'none' }));
+    expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${heardNameSpeakFirstInstructions("It's Tavern.", NEXT())}`);
     expect(model.lastRequest()!.instructions ?? '').not.toContain(SPELL_YOUR_NAME);
+
+    model.say('a2', `Thanks. ${NEXT()}`);
+    socket.play();
+    await settle();
+    expect(reasons()).toEqual(['caller-turn', 'speak-first', 'save-after']);
+    expect(model.lastRequest()!.instructions).toContain(`RIGHT NOW\n${saveHeardNameInstructions("It's Tavern.")}`);
   });
 
   it('is given a moment to go on as it is spelled, and the letters that follow are read with it', async () => {
@@ -3639,14 +3761,25 @@ describe('a reply that has started and says nothing', () => {
 
   it('is covered by a filler once the caller has heard nothing for the stall interval, and is not recorded as a stalled reply', async () => {
     await saving();
-    vi.advanceTimersByTime(REPLY_STALL_MS - 1);
+    // The ack covers the wait for a reply that comes as replies do. This one does not: a sound of listening is due
+    // ACK_COVERS_MS after the ack, where the caller used to hear nothing until the stall interval was up.
+    vi.advanceTimersByTime(ACK_COVERS_MS - 1);
     await settle();
     expect(fillers.next).not.toHaveBeenCalled();
-
     vi.advanceTimersByTime(1);
     socket.play();
     await settle();
     expect(fillers.next).toHaveBeenCalledTimes(1);
+    expect(fillers.next).toHaveBeenLastCalledWith('turn');
+
+    // Something has been said: the stall interval is counted from that sound.
+    vi.advanceTimersByTime(REPLY_STALL_MS - 1);
+    await settle();
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    socket.play();
+    await settle();
+    expect(fillers.next).toHaveBeenCalledTimes(2);
     expect(fillers.next).toHaveBeenLastCalledWith('stall');
     // The model is at work: nothing has stalled, and the quiet is not the caller's.
     expect(stalled()).toEqual([]);
@@ -3657,17 +3790,23 @@ describe('a reply that has started and says nothing', () => {
     // It used to be covered with "One moment." every five seconds for as long as it ran.
     await saving();
     const failed = () => callSession.logCallEvent.mock.calls.filter(([, , type, payload]) => type === CallEventType.PROVIDER_ERROR && payload.stage === 'fatal');
+    // The sound of listening that follows the ack, from which the stall intervals are counted.
+    vi.advanceTimersByTime(ACK_COVERS_MS);
+    socket.play();
+    await settle();
+    expect(fillers.next).toHaveBeenCalledTimes(1);
     for (let i = 1; i < REPLY_STALL_LIMIT; i += 1) {
       vi.advanceTimersByTime(REPLY_STALL_MS);
       socket.play();
       await settle();
     }
-    expect(fillers.next).toHaveBeenCalledTimes(REPLY_STALL_LIMIT - 1);
+    expect(fillers.next).toHaveBeenCalledTimes(REPLY_STALL_LIMIT);
+    expect(fillers.next.mock.calls.slice(1).every(([kind]) => kind === 'stall')).toBe(true);
     expect(failed()).toEqual([]);
 
     vi.advanceTimersByTime(REPLY_STALL_MS);
     await settle();
-    expect(fillers.next).toHaveBeenCalledTimes(REPLY_STALL_LIMIT - 1);
+    expect(fillers.next).toHaveBeenCalledTimes(REPLY_STALL_LIMIT);
     expect(failed()).toHaveLength(1);
     // Nothing had stalled in the old sense: the reply had started.
     expect(stalled()).toEqual([]);
@@ -3676,17 +3815,25 @@ describe('a reply that has started and says nothing', () => {
   it('goes on being covered through the reply to the save\'s results, until the caller hears it', async () => {
     await saving();
     vi.advanceTimersByTime(3_000);
+    socket.play();
+    // The sound of listening that follows the ack has been played, ACK_COVERS_MS after it.
+    expect(fillers.next).toHaveBeenCalledTimes(1);
+    expect(fillers.next).toHaveBeenLastCalledWith('turn');
     callSession.applyIntakeOperation.mockResolvedValueOnce(backend({ ...MIKE, location: 'I-95, exit 42' }));
     model.callbacks.onResponseDone({ id: 'r1', status: 'completed', toolCalls: SAVE });
     await settle();
     expect(model.submitToolResults.mock.calls.at(-1)![2]).toEqual(expect.objectContaining({ reason: 'tool-results' }));
 
     // Asked for 3 s into the silence, and it starts at once: the clock is the caller's, not this reply's.
+    // It runs from the last thing they heard, the sound of listening, and not from this reply's start.
     model.callbacks.onResponseStarted('r2', true, 'tool-results', model.submitToolResults.mock.calls.at(-1)![2].tag);
-    vi.advanceTimersByTime(2_000);
-    socket.play();
+    vi.advanceTimersByTime(ACK_COVERS_MS + REPLY_STALL_MS - 3_000 - 1);
     await settle();
     expect(fillers.next).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    socket.play();
+    await settle();
+    expect(fillers.next).toHaveBeenCalledTimes(2);
     expect(fillers.next).toHaveBeenLastCalledWith('stall');
 
     // They hear the reply: nothing more covers it, however long it goes on being generated.
@@ -3695,7 +3842,7 @@ describe('a reply that has started and says nothing', () => {
     socket.play();
     vi.advanceTimersByTime(REPLY_STALL_MS * 2);
     await settle();
-    expect(fillers.next).toHaveBeenCalledTimes(1);
+    expect(fillers.next).toHaveBeenCalledTimes(2);
     expect(stalled()).toEqual([]);
   });
 
@@ -4386,6 +4533,19 @@ describe('questionWithSave', () => {
   it('is stray when it is about something that has to wait, or the next step is not a question', () => {
     expect(questionWithSave("What's your name?", asking, plan as never)).toEqual({ verdict: 'stray', asked: 'name' });
     expect(questionWithSave("What's wrong with it?", { nextAction: 'HANDLE_SAFETY' }, { topic: 'safety', settled: [] })).toEqual({ verdict: 'stray', asked: 'condition' });
+  });
+
+  it('fits when it is about anything still needed, whichever the backend would have put first', () => {
+    const needed = [
+      { topic: 'condition', asked: 0 },
+      { topic: 'movable', asked: 0 },
+      { topic: 'name', asked: 1 },
+    ] as const;
+    expect(questionWithSave("What's your name?", { ...asking, needed: [...needed] }, plan as never)).toEqual({ verdict: 'fits' });
+    expect(questionWithSave('Does it roll and steer, or is it stuck where it is?', { ...asking, needed: [...needed] }, plan as never)).toEqual({ verdict: 'fits' });
+    // Not something that is neither needed nor the plan's own, and never before a step that is not a question.
+    expect(questionWithSave('Is this the best number to reach you on?', { ...asking, needed: [...needed] }, plan as never)).toEqual({ verdict: 'stray', asked: 'callback_number' });
+    expect(questionWithSave("What's your name?", { nextAction: 'HANDLE_SAFETY', needed: [...needed] }, { topic: 'safety', settled: [] })).toEqual({ verdict: 'stray', asked: 'name' });
   });
 
   it('takes the number confirmation for a question put to the caller', () => {
@@ -5418,9 +5578,9 @@ The caller just said: "${said}"`);
       vi.advanceTimersByTime(FILLER_WHEN_HELD_MS);
       await settle();
       expect(fillers.next).toHaveBeenCalledTimes(1);
-      // They go on with their sentence while the "Mm-hm." is still playing.
+      // They go on with their sentence while the "Mm-hm." is still playing: 400 ms of voice, under the bar for an interruption.
       model.callbacks.onSpeechStarted();
-      callerAudio(LOUD, 500);
+      callerAudio(LOUD, 400);
       callerAudio(QUIET, 600);
       model.callbacks.onSpeechStopped?.(1_400);
       await callerTurn('c2', MIKE);
@@ -7072,6 +7232,277 @@ describe('the journal of a call', () => {
       expect(failing.write).toHaveBeenCalledTimes(1);
       expect(callSession.handleEvent).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'HANGUP' }, expect.objectContaining({ phrase: false }));
     }
+  });
+});
+
+describe('every answer is spoken to first and saved after (real calls 18120637, 57e0a497)', () => {
+  // A reply of the model either speaks or saves. Saved first, the caller
+  // waited about three seconds for the words. With the setting on, every
+  // plain turn a question is waiting on gets the words first, whether or not
+  // a line is known beforehand to follow the answer, and the save straight after.
+  const ASKING: SlotValues = { serviceType: 'tow', location: '3114 Holloway Street' };
+  const reasons = () => model.requestResponse.mock.calls.map(([request]) => request?.reason);
+  const rightNow = () => (model.lastRequest()?.instructions ?? '').split('RIGHT NOW\n')[1];
+
+  async function begin(speakFirst = true) {
+    connect({ wordsWaitMs: WORDS_WAIT_MS, speakFirst });
+    await greeted();
+    model.requestResponse.mockClear();
+    fillers.next.mockClear();
+  }
+
+  /** The caller's turn ends on `said`, known before the reply is asked for; the backend's state for it is `state`. */
+  async function says(itemId: string, said: string, state: ReturnType<typeof backend>) {
+    nextStateIs({}, state);
+    await callerTurn(itemId);
+    model.callbacks.onCallerTranscript(itemId, said);
+    await settle();
+  }
+
+  /** The model's reply that saves, as asked for after the spoken one. */
+  async function saves(args: Record<string, unknown>, state: ReturnType<typeof backend>) {
+    const id = `resp-save-${model.requestResponse.mock.calls.length}`;
+    model.callbacks.onResponseStarted(id, true, 'save-after', model.lastRequest()?.tag);
+    callSession.applyIntakeOperation.mockResolvedValueOnce(state);
+    model.callbacks.onResponseDone({ id, status: 'completed', toolCalls: [{ callId: `fc-${id}`, name: 'update_call_information', arguments: JSON.stringify(args) }] });
+    await settle();
+  }
+
+  it('asks for a reply with no tool for a plain answer with no line known to follow it, and for the save on its own once that reply is done', async () => {
+    await begin();
+    // Where they are is asked: what follows depends on judging the answer, so the plan names no question after it.
+    const state = backend({ serviceType: 'tow' });
+    expect(state.output.state.nextAction).toBe('ASK_LOCATION');
+    expect(state.output.state.ifAnswered).toBeUndefined();
+    await says('c1', "I'm at 3114 Holloway Street.", state);
+
+    expect(reasons()).toEqual(['speak-first']);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'speak-first', toolChoice: 'none' }));
+    // The model is given what is still needed, and chooses what to ask next itself. A recorded ack was played as the turn ended.
+    expect(rightNow()).toBe(speakThenSaveInstructions(state.output.state, { text: "I'm at 3114 Holloway Street.", kind: 'detail' }, true));
+    expect(rightNow()).toContain('Still needed, in order: the location; the vehicle;');
+    // Nothing is saved yet, and nothing is sent to the backend but their words.
+    expect(model.submitToolResults).not.toHaveBeenCalled();
+
+    model.say('a1', "What's the make and model?");
+    socket.play();
+    await settle();
+    expect(reasons()).toEqual(['speak-first', 'save-after']);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'save-after', toolChoice: 'required' }));
+    expect(rightNow()).toBe(saveAfterInstructions("I'm at 3114 Holloway Street."));
+
+    // The save comes back with the vehicle next, which is what was asked: nothing more is said.
+    await saves({ location: '3114 Holloway Street' }, backend(ASKING));
+    const [, note, request] = model.submitToolResults.mock.calls.at(-1)!;
+    expect(request).toBeNull();
+    expect(note).toContain('You ALREADY SAID: "What\'s the make and model?"');
+    expect(reasons()).toEqual(['speak-first', 'save-after']);
+  });
+
+  it('does the same before the caller\'s words are here: the reply goes by what the model heard', async () => {
+    connect({ wordsWaitMs: 0, speakFirst: true });
+    await greeted();
+    model.requestResponse.mockClear();
+    const state = backend({ serviceType: 'tow' });
+    nextStateIs({}, state);
+    await callerTurn('c1');
+
+    expect(reasons()).toEqual(['speak-first']);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ toolChoice: 'none' }));
+    expect(rightNow()).toBe(speakThenSaveInstructions(state.output.state, undefined, false));
+    model.say('a1', "Okay. What's the make and model?");
+    socket.play();
+    await settle();
+    expect(reasons()).toEqual(['speak-first', 'save-after']);
+    expect(rightNow()).toBe(saveAfterInstructions(''));
+  });
+
+  it.each([
+    ['a question', 'How long will it take?'],
+    ['a sound of needing time', 'Hold on, let me find the exit.'],
+    ['a bare "okay" to a question that is not a yes or no', 'Okay.'],
+  ])('goes the ordinary way for %s, which has nothing to save', async (_what, said) => {
+    await begin();
+    await says('c1', said, backend({ serviceType: 'tow' }));
+    vi.advanceTimersByTime(UNFINISHED_WAIT_MS);
+    await settle();
+    expect(reasons()).not.toContain('speak-first');
+    expect(reasons()).not.toContain('save-after');
+  });
+
+  it('goes the ordinary way before the read-back and the safety advice, which are said as given', async () => {
+    const DONE: SlotValues = { ...ASKING, vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: 'flat tire', vehicleMovable: false, customerName: 'Ali' };
+    const readBack = backend(DONE, { phoneConfirmed: true });
+    expect(readBack.output.state.nextAction).toBe('CONFIRM_DETAILS');
+    await begin();
+    await says('c1', 'Yes, that is the one.', readBack);
+    expect(reasons()).toEqual(['caller-turn']);
+
+    const ctx = { ...initialContext({ customerPhone: '+18174098408', serviceType: 'tow', location: 'I-95 near exit 42' }), asked: VEHICLE_ASKED, safety: { hazard: 'being stopped on a high-speed road', issuedAtTurn: null } };
+    const plan = determineNextAction(ctx, { emergencyNumber: '911' });
+    const safety = { output: { state: describeIntake(ctx, plan) }, ended: false, outcome: null, plan };
+    expect(safety.output.state.nextAction).toBe('HANDLE_SAFETY');
+    await begin();
+    await says('c1', "I'm on the shoulder now.", safety as never);
+    expect(reasons()).toEqual(['caller-turn']);
+  });
+
+  it('saves what a caller says they have told already from the whole call, after answering them', async () => {
+    await begin();
+    const state = backend(ASKING);
+    await says('c1', 'I already told you that.', state);
+    expect(classifyCallerWords('I already told you that.')).toBe('complaint');
+    expect(reasons()).toEqual(['speak-first']);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ toolChoice: 'none' }));
+    // Answered as any such line is, with no ack played over it.
+    expect(rightNow()).toBe(replyInstructions(state.output.state, { text: 'I already told you that.', kind: 'complaint' }));
+    expect(fillers.next).not.toHaveBeenCalled();
+
+    model.say('a1', "Okay, I've got that you need a tow at 3114 Holloway Street. What's the make and model?");
+    socket.play();
+    await settle();
+    expect(reasons()).toEqual(['speak-first', 'save-after']);
+    expect(rightNow()).toBe(saveAfterInstructions('I already told you that.', true));
+  });
+
+  describe('the recorded acknowledgement, played as the turn ends', () => {
+    it('is played for a line that gave a detail, and the reply is told not to open with another', async () => {
+      await begin();
+      const state = backend({ serviceType: 'tow' });
+      await says('c1', "I'm at 3114 Holloway Street.", state);
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+      expect(fillers.next).toHaveBeenLastCalledWith('detail');
+      expect(rightNow()).toContain('They have just heard a short acknowledgement from you: do not say another, start with the question itself.');
+      expect(rightNow()).not.toContain('Open with a short ack');
+    });
+
+    it('is not played on two turns running: the second answer is acknowledged by the model itself', async () => {
+      await begin();
+      await says('c1', "I'm at 3114 Holloway Street.", backend({ serviceType: 'tow' }));
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+      model.say('a1', "What's the make and model?");
+      socket.play();
+      await settle();
+      await saves({ location: '3114 Holloway Street' }, backend(ASKING));
+
+      const SAVED: SlotValues = { ...ASKING, vehicleMake: 'Honda', vehicleModel: 'Civic' };
+      await says('c2', "It's a Honda Civic.", backend(ASKING));
+      expect(reasons().at(-1)).toBe('speak-first');
+      expect(fillers.next).toHaveBeenCalledTimes(1);
+      expect(rightNow()).toBe(speakFirstInstructions("It's a Honda Civic.", "What's wrong with it?"));
+      model.say('a2', "Okay, a Civic. What's wrong with it?");
+      socket.play();
+      await settle();
+      await saves({ vehicleMake: 'Honda', vehicleModel: 'Civic' }, backend(SAVED));
+
+      // And on the turn after that it is played again.
+      await says('c3', 'It has a flat tire.', backend(SAVED));
+      expect(fillers.next).toHaveBeenCalledTimes(2);
+      expect(fillers.next).toHaveBeenLastCalledWith('detail');
+      expect(rightNow()).toBe(speakThenSaveInstructions(backend(SAVED).output.state, { text: 'It has a flat tire.', kind: 'detail' }, true));
+    });
+
+    it.each(['No.', 'Nope, it is stuck.', "I don't know."])('is not played for "%s": a no, or not knowing, is not met with "Got it."', async (said) => {
+      const MOVES: SlotValues = { ...ASKING, vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: 'flat tire' };
+      expect(stateOf(MOVES).nextAction).toBe('ASK_VEHICLE_MOVABLE');
+      await begin();
+      await says('c1', said, backend(MOVES));
+      expect(reasons()).toEqual(['speak-first']);
+      expect(fillers.next).not.toHaveBeenCalled();
+      expect(rightNow()).not.toContain('They have just heard a short acknowledgement');
+    });
+
+    it('is not played when the save begins, or with its results: the caller has had their words by then', async () => {
+      await begin();
+      await says('c1', 'No.', backend({ ...ASKING, vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: 'flat tire' }));
+      model.say('a1', 'Okay, no. And who am I speaking with?');
+      socket.play();
+      await settle();
+      expect(reasons()).toEqual(['speak-first', 'save-after']);
+      const id = 'resp-save';
+      model.callbacks.onResponseStarted(id, true, 'save-after', model.lastRequest()?.tag);
+      model.callbacks.onToolCallStarted?.(id, 'update_call_information');
+      await saves({ vehicleMovable: false }, backend({ ...ASKING, vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleCondition: 'flat tire', vehicleMovable: false }));
+      expect(fillers.next).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('a sound over the greeting that nobody could make sense of (real call 57e0a497)', () => {
+  // A sound over the greeting was written "meaningful", and answered "Sure,
+  // what's going on with the car?" as if it had been a request.
+  const reasons = () => model.requestResponse.mock.calls.map(([request]) => request?.reason);
+  const rightNow = () => (model.lastRequest()?.instructions ?? '').split('RIGHT NOW\n')[1];
+
+  /** The caller speaks over the greeting, which is cut short, and their first turn ends on `said`. */
+  async function overTheGreeting(said: string, speakFirst = true) {
+    connect({ wordsWaitMs: WORDS_WAIT_MS, speakFirst });
+    await startCall();
+    model.say('greet', GREETING, { chunks: 4, finish: false });
+    socket.play(2);
+    model.callbacks.onSpeechStarted();
+    callerAudio(LOUD, BARGE_IN_VOICED_MS);
+    await settle();
+    expect(model.cancelResponse).toHaveBeenCalled();
+    callerAudio(QUIET, 600);
+    model.callbacks.onSpeechStopped?.(1_000);
+    model.requestResponse.mockClear();
+    fillers.next.mockClear();
+    stateIs({});
+    await callerTurn('c1');
+    model.callbacks.onCallerTranscript('c1', said);
+    await settle();
+  }
+
+  it.each([true, false])('is treated as not heard: the end of the greeting is said again, word for word, and nothing is saved (speak first: %s)', async (speakFirst) => {
+    await overTheGreeting('Meaningful.', speakFirst);
+    expect(classifyCallerWords('Meaningful.')).toBe('unknown');
+    expect(reasons()).toEqual(['caller-turn']);
+    expect(model.lastRequest()).toEqual(expect.objectContaining({ reason: 'caller-turn', toolChoice: 'none' }));
+    expect(rightNow()).toBe(exactLineInstructions('How can I help?'));
+    expect(fillers.next).not.toHaveBeenCalled();
+
+    // No save is asked for after it.
+    model.say('a1', 'How can I help?');
+    socket.play();
+    await settle();
+    expect(reasons()).toEqual(['caller-turn']);
+    expect(model.submitToolResults).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a request', 'Tow truck please', 'detail'],
+    ['a line of more than three words', 'The sun rises over there.', 'unknown'],
+    ['a check of the line', 'Hello?', 'line_check'],
+    ['a question', 'Can you help me?', 'question'],
+  ] as const)('is not %s: that is answered as on any turn', async (_what, said, kind) => {
+    expect(classifyCallerWords(said)).toBe(kind);
+    await overTheGreeting(said);
+    expect(rightNow() ?? '').not.toContain('How can I help?');
+  });
+
+  it('is only the first turn, and only after a greeting they cut short', async () => {
+    // Heard out: the same word is a turn like any other.
+    connect({ wordsWaitMs: WORDS_WAIT_MS, speakFirst: true });
+    await greeted();
+    model.requestResponse.mockClear();
+    stateIs({});
+    await callerTurn('c1');
+    model.callbacks.onCallerTranscript('c1', 'Meaningful.');
+    await settle();
+    expect(rightNow() ?? '').not.toContain('How can I help?');
+
+    // Cut short, and then their second turn.
+    await overTheGreeting('Meaningful.');
+    model.say('a1', 'How can I help?');
+    socket.play();
+    await settle();
+    model.requestResponse.mockClear();
+    await callerTurn('c2');
+    model.callbacks.onCallerTranscript('c2', 'Meaningful.');
+    await settle();
+    expect(model.requestResponse).toHaveBeenCalledTimes(1);
+    expect(rightNow() ?? '').not.toContain('Say exactly this and nothing else: "How can I help?"');
   });
 });
 

@@ -206,9 +206,48 @@ describe("every phrasing in the engine's table", () => {
 });
 
 describe('checkReplyAgainstAction', () => {
-  it('flags the live failure: asking for the phone number while the location is "I-95"', () => {
-    const check = checkReplyAgainstAction('Got it, Mike. Can you confirm if this is the best number to reach you?', planFor(MIKE));
-    expect(check.deviation?.asked).toBe('callback_number');
+  it('no longer flags a question about a detail that is still missing: the phone number while the location is "I-95"', () => {
+    // Once the live failure this check was written for. The number is still to get, so the order is the model's to choose.
+    const plan = planFor(MIKE);
+    expect(plan.action).toBe('ASK_LOCATION_DETAIL');
+    expect(plan.doNotAsk).toContain('callback_number');
+    expect(plan.settled).not.toContain('callback_number');
+    const check = checkReplyAgainstAction('Got it, Mike. Can you confirm if this is the best number to reach you?', plan);
+    expect(check.deviation).toBeNull();
+    expect(check.questionCount).toBe(1);
+  });
+
+  describe('a question about something other than the one required', () => {
+    it('passes when it is about another detail still missing, whichever comes first in the order (real call d16a64b4)', () => {
+      const vehicle = planFor({ serviceType: 'tow', location: 'exit 42 on I-95' });
+      expect(vehicle.action).toBe('ASK_VEHICLE');
+      for (const line of ['And who am I speaking with?', 'Does it roll and steer, or is it stuck where it is?', 'Is this the best number to reach you on?']) {
+        expect(checkReplyAgainstAction(line, vehicle).deviation, line).toBeNull();
+      }
+    });
+
+    it('is still stopped when it is about a detail that is settled', () => {
+      const vehicle = planFor({ serviceType: 'tow', location: 'exit 42 on I-95', customerName: 'Ali' });
+      expect(vehicle.action).toBe('ASK_VEHICLE');
+      expect(vehicle.settled).toEqual(expect.arrayContaining(['location', 'name']));
+      expect(checkReplyAgainstAction('Where are you right now?', vehicle).deviation).toMatchObject({ asked: 'location', reason: 'already_known_or_later' });
+      expect(checkReplyAgainstAction('And who am I speaking with?', vehicle).deviation?.asked).toBe('name');
+    });
+
+    it('is still stopped, missing or not, before the safety advice', () => {
+      const safety = planFor({ serviceType: 'tow' }, { safety: { hazard: 'an accident', issuedAtTurn: null } });
+      expect(safety.action).toBe('HANDLE_SAFETY');
+      expect(safety.settled).not.toContain('name');
+      expect(checkReplyAgainstAction('And who am I speaking with?', safety).deviation?.asked).toBe('name');
+      expect(checkReplyAgainstAction('Where are you right now?', safety).deviation?.asked).toBe('location');
+    });
+
+    it('is still stopped before the read-back', () => {
+      const readBack = planFor({ ...MIKE, location: 'exit 42 on I-95', vehicleMovable: false }, { phoneConfirmed: true });
+      expect(readBack.action).toBe('CONFIRM_DETAILS');
+      expect(checkReplyAgainstAction('And who am I speaking with?', readBack).deviation?.asked).toBe('name');
+      expect(checkReplyAgainstAction('Is this the best number to reach you on?', readBack).deviation?.asked).toBe('callback_number');
+    });
   });
 
   it('accepts the right question', () => {
@@ -322,8 +361,9 @@ describe('checkReplyAgainstAction', () => {
       expect(checkReplyAgainstAction('Oh no. What happened to it?', service).deviation).toBeNull();
     });
 
-    it('still stops a question about what is wrong before its turn, or once it is known', () => {
-      expect(checkReplyAgainstAction("What's wrong with the car?", planFor({ serviceType: 'tow', location: 'I-95' })).deviation?.asked).toBe('condition');
+    it('lets a question about what is wrong through before its turn, and still stops it once it is known', () => {
+      // Still missing: the model may ask it ahead of the backend's order.
+      expect(checkReplyAgainstAction("What's wrong with the car?", planFor({ serviceType: 'tow', location: 'I-95' })).deviation).toBeNull();
 
       const known = planFor({ serviceType: 'tow', ...where, vehicleCondition: 'overheated', vehicleMovable: true });
       expect(known.action).toBe('ASK_CUSTOMER_NAME');
@@ -353,19 +393,24 @@ describe('checkReplyAgainstAction', () => {
       expect(checkReplyAgainstAction("What's the make and model?", vehicle).deviation).toBeNull();
     });
 
-    it('lets nothing else through', () => {
-      expect(checkReplyAgainstAction("What's your name?", vehicle).deviation?.asked).toBe('name');
-      expect(checkReplyAgainstAction('Does it roll and steer, or is it stuck where it is?', vehicle).deviation?.asked).toBe('movable');
-      expect(checkReplyAgainstAction('Is this the best number to reach you on?', vehicle).deviation?.asked).toBe('callback_number');
+    it('lets through whatever else is still missing, and nothing that is settled', () => {
+      expect(checkReplyAgainstAction("What's your name?", vehicle).deviation).toBeNull();
+      expect(checkReplyAgainstAction('Does it roll and steer, or is it stuck where it is?', vehicle).deviation).toBeNull();
+      expect(checkReplyAgainstAction('Is this the best number to reach you on?', vehicle).deviation).toBeNull();
+      expect(checkReplyAgainstAction('Where are you right now?', vehicle).deviation?.asked).toBe('location');
     });
 
-    it('is still stopped under a plan that names none', () => {
+    it('is not stopped under a plan that names none either, while what it asks for is still missing', () => {
       const location = planFor({ serviceType: 'tow' });
       expect(location.ifAnswered).toBeUndefined();
-      expect(checkReplyAgainstAction("What's wrong with it?", location).deviation?.asked).toBe('condition');
-      // Without the follow-up, the same plan stops the same reply.
+      expect(checkReplyAgainstAction("What's wrong with it?", location).deviation).toBeNull();
+      // Without the follow-up, the same plan lets the same reply through: it is the model's choice among what is missing.
       const { ifAnswered: _named, ...alone } = vehicle;
-      expect(checkReplyAgainstAction("A Civic, got it. What's wrong with it?", alone).deviation?.asked).toBe('condition');
+      expect(checkReplyAgainstAction("A Civic, got it. What's wrong with it?", alone).deviation).toBeNull();
+      // Once it is known, it is stopped, follow-up or none.
+      const known = planFor({ serviceType: 'tow', location: 'exit 42 on I-95', vehicleCondition: 'flat tire', vehicleMovable: false });
+      expect(known.action).toBe('ASK_VEHICLE');
+      expect(checkReplyAgainstAction("A Civic, got it. What's wrong with it?", known).deviation?.asked).toBe('condition');
     });
 
     it('is named for the vehicle on a call where nothing has been asked yet, as on `vehicle` above', () => {
@@ -383,7 +428,9 @@ describe('checkReplyAgainstAction', () => {
       const last = freshPlanFor({ serviceType: 'tow', location: 'exit 42 on I-95', vehicleCondition: 'flat tire', vehicleMovable: false, customerName: 'Ali' });
       expect(last.action).toBe('ASK_VEHICLE');
       expect(last.ifAnswered).toBeUndefined();
-      expect(checkReplyAgainstAction('Is this the best number to reach you on?', last).deviation?.asked).toBe('callback_number');
+      // The number is still to get: asked now, it is not stopped. The name, which is saved, is.
+      expect(checkReplyAgainstAction('Is this the best number to reach you on?', last).deviation).toBeNull();
+      expect(checkReplyAgainstAction('And who am I speaking with?', last).deviation?.asked).toBe('name');
     });
   });
 
@@ -396,15 +443,17 @@ describe('checkReplyAgainstAction', () => {
       expect(detail.action).toBe('ASK_VEHICLE_DETAIL');
       expect(checkReplyAgainstAction("A pickup, got it. What's the make and model of the pickup?", detail).deviation).toBeNull();
       expect(checkReplyAgainstAction('Do you know the make and model?', detail).deviation).toBeNull();
-      // Everything after the vehicle still waits.
-      expect(checkReplyAgainstAction("What's wrong with it?", detail).deviation?.asked).toBe('condition');
+      // What comes after the vehicle is still missing, and may be asked for instead; what is saved may not.
+      expect(checkReplyAgainstAction("What's wrong with it?", detail).deviation).toBeNull();
+      expect(checkReplyAgainstAction('Where are you right now?', detail).deviation?.asked).toBe('location');
 
       // The year: once the name is saved, and before the number.
       const year = freshPlanFor(SETTLED);
       expect(year.action).toBe('ASK_VEHICLE_YEAR');
       expect(checkReplyAgainstAction('What year is the Civic?', year).deviation).toBeNull();
       expect(checkReplyAgainstAction('And what year is it?', year).deviation).toBeNull();
-      expect(checkReplyAgainstAction('Is this the best number to reach you on?', year).deviation?.asked).toBe('callback_number');
+      // The number is the one thing still missing after it; the name is saved.
+      expect(checkReplyAgainstAction('Is this the best number to reach you on?', year).deviation).toBeNull();
       expect(checkReplyAgainstAction('And who am I speaking with?', year).deviation?.asked).toBe('name');
     });
 

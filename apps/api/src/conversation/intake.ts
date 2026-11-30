@@ -64,6 +64,7 @@ import {
   type NextActionOptions,
   type NextActionPlan,
   type Topic,
+  TOPIC_OF_REQUIREMENT,
   MAX_ASKS,
   MAX_LOCATION_DETAIL_ATTEMPTS,
 } from './next-action';
@@ -93,6 +94,13 @@ export interface IntakeSnapshot {
   nextAction: NextAction;
   /** What it is about, when it is a question about one thing. */
   topic?: Topic;
+  /**
+   * Every detail still to get, in the order the towing team needs them, each
+   * with how often the caller has heard it asked for. The model is given the
+   * list and may ask for any of them, in its own words: `nextAction` is the
+   * one the backend would ask for, not the only one allowed.
+   */
+  needed?: Array<{ topic: Topic; asked: number }>;
   /** Caller turns before this one on which the caller heard this question put, counted or not. */
   putBefore?: number;
   /**
@@ -295,6 +303,32 @@ function putBefore(ctx: ConversationContext, plan: NextActionPlan, turn: number 
   return Math.max(0, counted) + (ctx.talkedOver?.[plan.action] ?? 0);
 }
 
+/** The question each missing detail is asked with, for its count of asks. The location's is its own, or the request for more of one that is saved. */
+function askOf(ctx: ConversationContext, id: RequirementId): string {
+  if (id === 'customerPhone') return ctx.phoneNeedsCollection || !ctx.values.customerPhone ? 'ASK_CALLBACK_NUMBER' : 'CONFIRM_CALLBACK_NUMBER';
+  if (id === 'location') return ctx.values.location ? 'ASK_LOCATION_DETAIL' : 'ASK_LOCATION';
+  const actions: Record<Exclude<RequirementId, 'customerPhone' | 'location'>, string> = {
+    serviceType: 'ASK_SERVICE_TYPE',
+    vehicle: 'ASK_VEHICLE',
+    vehicleCondition: 'ASK_VEHICLE_CONDITION',
+    vehicleMovable: 'ASK_VEHICLE_MOVABLE',
+    customerName: 'ASK_CUSTOMER_NAME',
+  };
+  return actions[id];
+}
+
+/** The details still to get that have not been given up on or answered with "I don't know", in order, each with how often the caller has heard it asked. */
+function stillNeeded(ctx: ConversationContext, plan: NextActionPlan, turn: number | undefined): Array<{ topic: Topic; asked: number }> {
+  return missingRequirements(ctx, plan)
+    .filter((id) => !plan.settled.includes(TOPIC_OF_REQUIREMENT[id]) || TOPIC_OF_REQUIREMENT[id] === plan.topic)
+    .map((id) => {
+      const action = askOf(ctx, id);
+      const asked = ctx.asked?.[action];
+      const counted = asked ? (turn !== undefined && asked.turn === turn ? asked.count - 1 : asked.count) : 0;
+      return { topic: TOPIC_OF_REQUIREMENT[id], asked: Math.max(0, counted) + (ctx.talkedOver?.[action] ?? 0) };
+    });
+}
+
 /** What the caller has asked that the towing team must come back to them on. */
 function withAsked(ctx: ConversationContext, asked: readonly AskedAbout[]): ConversationContext {
   const fresh = asked.filter((topic) => !ctx.callerAsked?.includes(topic));
@@ -326,6 +360,7 @@ export function describeIntake(
     nextAction: plan.action,
     ...(plan.topic ? { topic: plan.topic } : {}),
     ...(putBefore(ctx, plan, turn) > 0 ? { putBefore: putBefore(ctx, plan, turn) } : {}),
+    ...(status === 'collecting' && stillNeeded(ctx, plan, turn).length > 0 ? { needed: stillNeeded(ctx, plan, turn) } : {}),
     ask: plan.ask,
     doNotAsk: plan.doNotAsk,
     ...(plan.ifAnswered ? { ifAnswered: { topic: plan.ifAnswered.topic, sample: plan.ifAnswered.sample } } : {}),
@@ -1282,6 +1317,8 @@ function confirmedByJudge(step: Step, turn: number, planOptions: NextActionOptio
   const judged = ctx.judgments?.confirmation;
   const pending = ctx.pendingConfirmation;
   if (!judged || !pending || judged.callerTurn !== turn || turn <= pending.callerTurn || !isConfirmation(judged)) return null;
+  // Not a yes to a read-back they spoke over and heard none of.
+  if (pending.kind === 'details' && pending.cutAfter === '') return null;
   const evidence = { kind: pending.kind, text: judged.text, confirms: judged.confirms, corrects: judged.corrects, turn };
 
   if (pending.kind === 'callback_number') {
@@ -1891,6 +1928,12 @@ function complete(ctx: ConversationContext, callerConfirmed: boolean, turn: numb
   const pending = ctx.pendingConfirmation;
   const current = pending?.kind === 'details' && pending.fieldVersion === (ctx.fieldVersion ?? 0);
   const judged = current ? latestConfirmation(ctx, turn) : null;
+  // They spoke over the read-back and heard none of it: whatever they said, it was not a yes to details
+  // nobody had read to them. It is read to them first (`AWAIT_CONFIRMATION`, cut).
+  if (callerConfirmed && current && pending!.cutAfter === '') {
+    const reason = 'The caller spoke over the read-back and heard none of it. Read the details to them first, then wait for their answer.';
+    return { context: ctx, effects: [log(CallEventType.CONFIRMATION_REJECTED, { kind: 'details', reason })], output: { success: false, needsConfirmation: true, reason }, ended: false };
+  }
   if (callerConfirmed && current && turn > pending!.callerTurn && (!judged || isConfirmation(judged))) {
     const again = confirmedAfterCorrection(ctx);
     if (again) return { context: again.context, effects: [again.effect], output: { success: false, needsConfirmation: true, reason: again.reason }, ended: false };
