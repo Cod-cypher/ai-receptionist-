@@ -6,13 +6,26 @@
  *   a  OpenAI's server VAD: when its end of the turn reached the gateway.
  *   b  kernel/endpoint.ts as it is (call-endpoint.ts replays it): the
  *      first time it is `sure`.
- *   c  Silero VAD and Smart Turn (realtime/turn-models.ts): the first time
- *      Smart Turn, asked at a quiet of about 200 ms after speech, says the
- *      turn is complete, plus the time it took to say so. An answer that
- *      comes after Silero has heard speech again is about a turn that went
- *      on, and is not taken: Smart Turn is asked again at the next quiet.
+ *   c  Silero VAD and Smart Turn (realtime/turn-models.ts): Smart Turn
+ *      asked at 224 ms of quiet after speech (seven 32 ms windows), the turn
+ *      ended when it says complete. An answer that comes after Silero has
+ *      heard speech again is about a turn that went on, and is not taken.
  *   d  b and c together: b's `sure`, or c's complete while the detector's
  *      words for the stretch are `other` or `none`, whichever comes first.
+ *   e  c, and no words, no turn: a stretch of speech ends a turn only once
+ *      the live transcriber has at least one word placed in it (interim
+ *      words count); an end Smart Turn gave earlier waits for that word.
+ *   f  e, and while the receptionist's audio is playing, speech needs Silero
+ *      AND the gauge (a Silero window with no voiced frame of the gauge in it
+ *      is quiet).
+ *   g  f, asked early: Smart Turn at 128 ms of quiet (four windows), the turn
+ *      ended at 250 ms of quiet when it says complete and the caller is
+ *      still quiet.
+ *   h  g with holds, or endpoint.ts's `sure`, whichever is earlier. No end
+ *      by either while: the words are "don't know" or unsure on a question
+ *      people think over (THOUGHT_OVER); their shape is hesitation or
+ *      unfinished; or the question is ASK_CALLBACK_NUMBER and they hold
+ *      some digits but not a whole number.
  *
  * Every time is a position in the caller's audio, counted from their last
  * voiced frame in the turn (endpoint.ts's gauge: a run of voice of at
@@ -20,112 +33,119 @@
  * detector heard the speech begin (`audioStartMs`, placed in the caller's
  * audio by call-positions.ts, plus the 300 ms of `prefix_padding_ms` it
  * includes) to where its end of the turn reached the gateway. Only turns
- * with speech in them count, and a Smart Turn ask belongs to a turn only
- * when the speech it followed is the turn's own.
+ * with speech in them count.
  *
- * An end a way would have made after OpenAI's turn before and before this
- * one began is on sound OpenAI never took for speech (the receptionist's
- * own voice coming back, a noise, words over the reply): it is counted
- * apart, as an end of a turn that OpenAI never had.
- *
- * A FALSE END: the caller voiced more of the turn after the moment a way
- * would have ended it, before OpenAI ended it. A way that never ended a
- * turn itself is left to OpenAI's end there, as it would be on a call.
+ * A FALSE END: the caller voiced more of the turn after it. "More words" when
+ * the live transcriber placed a word beginning after it, in the turn;
+ * "wordless sound" otherwise. A PHANTOM TURN: an end made of sound before
+ * OpenAI's turn began (sound it never took for speech). A way that never
+ * ended a turn itself is left to OpenAI's end there, as it would be today.
  */
 
-import { classifyCallerWords } from '../../../realtime/caller-words';
+import { comparable, saysDoesNotKnow, saysUnsure } from '../../../realtime/caller-words';
 import type { JournalEntry } from '../../../realtime/journal/call-journal';
-import { receptionistTimeline } from '../../../realtime/journal/receptionist-audio';
+import { receptionistSamples, receptionistTimeline } from '../../../realtime/journal/receptionist-audio';
 import { shapeOf, SPEECH_RUN_MS, type WordsShape } from '../../../realtime/kernel/endpoint';
-import { SPEECH_PROBABILITY, TurnListener, type SmartTurnRunner, type TurnModelsOfTurn } from '../../../realtime/turn-models';
+import { QUIET_PROBABILITY, SPEECH_BEFORE_ASKING_MS, SPEECH_PROBABILITY } from '../../../realtime/turn-models';
+import { Upsample8kTo16k, mulawToFloat } from '../../../audio/resample';
+import { mulawToLinear } from '../../../audio/g711';
 import type { SileroStream } from '../../../audio/silero-vad';
+import type { SmartTurnResult } from '../../../audio/smart-turn';
+import { THOUGHT_OVER } from '../../../../conversation/next-action';
 import { callEndpoints } from './call-endpoint';
 import { checkPositions } from './call-positions';
 
-export type Way = 'a' | 'b' | 'c' | 'd';
+export type Way = 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h';
 export const WAYS: Record<Way, string> = {
   a: "OpenAI's server VAD",
   b: 'endpoint.ts as it is (sure)',
-  c: 'Silero quiet + Smart Turn',
+  c: 'Silero 224 ms + Smart Turn',
   d: 'b, or c on other/none words',
+  e: 'c, no words no turn',
+  f: 'e, Silero AND gauge over playback',
+  g: 'f, asked at 128, ended at 250 ms',
+  h: 'g with holds, or endpoint sure',
 };
+export const ALL_WAYS = Object.keys(WAYS) as Way[];
 
-export interface TurnEnds {
-  call: string;
-  turn: number;
-  /** OpenAI's transcript of the turn. */
-  transcript: string | null;
-  action: string | null;
-  /** In the caller's audio, ms: where OpenAI put the start of the turn's speech (or, unplaced, where its turn before ended). */
-  startMs: number;
-  /** Whether OpenAI's start of the turn could be placed in the caller's audio. */
-  placed: boolean;
-  /** Ways that would have ended a turn between OpenAI's turn before and this one, on sound OpenAI did not take for speech. */
-  endedBefore: Way[];
-  /** For c's end before the turn: whether the speech Silero heard just before it was while the receptionist's audio was playing. */
-  endedBeforeOverPlayback?: boolean;
-  /** For c's end before the turn: its last speech, how far before OpenAI's start of this turn, and the live words placed within 1.5 s of it. */
-  endedBeforeDetail?: { speechBeforeStartMs: number; words: string };
-  openAiEndMs: number;
-  lastVoicedMs: number;
-  /** Where each way would have ended the turn; null: it did not, before OpenAI. */
-  ends: Record<Way, number | null>;
-  /** What d went by, when it ended the turn itself. */
-  dBy?: 'endpoint' | 'smart turn';
-  /** The voiced frames of the turn, [start, end) each, for telling whether the caller went on. */
-  voiced: Array<[number, number]>;
-  /** Every Smart Turn answer of the turn: where it was asked, its probability, when it would have been known. */
-  asked: Array<{ atMs: number; lastSpeechMs: number; resumed: boolean; probability: number; knownAtMs: number; shape: WordsShape }>;
-  /** The live transcriber's settled words, each placed in the caller's audio by its own timing. */
-  liveWords: Array<{ fromMs: number; toMs: number; text: string }>;
-}
-
-export interface CallTurns {
-  call: string;
-  turns: TurnEnds[];
-  /** Frames heard while the receptionist's audio was playing, by what the gauge and Silero said of them. */
-  whilePlaying: { frames: number; both: number; gaugeOnly: number; sileroOnly: number; neither: number };
-  /** Model timings on this machine. */
-  sileroMs: number[];
-  smartTurnMs: number[];
-  /** The caller's audio held as much as the journal says was received. */
-  audioMatches: boolean;
-}
-
-/** OpenAI's `audioStartMs` includes this much audio before the speech it detected (turn_detection prefix_padding_ms, openai-realtime-conversation.ts). */
+/** OpenAI's `audioStartMs` includes this much audio before the speech it detected (turn_detection prefix_padding_ms). */
 const PREFIX_PADDING_MS = 300;
+const WINDOW_MS = 32;
+/** A word is placed in a stretch when its middle is within it, give or take this. */
+const PLACE_SLACK_MS = 120;
+/** Part B's ceilings, from the caller's last voiced frame. */
+export const CEILING_MS = { yesNo: 800, default: 1_200, long: 1_800 } as const;
+/** Part B: Smart Turn not answered this long after it was asked is not waited for. */
+export const SMART_TURN_TIMEOUT_MS = 400;
+
+/* ------------------------------------------------------------------ data */
+
+interface Frame {
+  atMs: number;
+  voiced: boolean;
+  counted: boolean;
+}
+interface Moment {
+  atMs: number;
+  shape: WordsShape;
+  band: string;
+  words: string;
+}
+export interface PlacedWord {
+  fromMs: number;
+  toMs: number;
+  text: string;
+  /** Where the caller's audio had got to when the transcriber sent it. */
+  arrivedMs: number;
+  final: boolean;
+}
+interface Commit {
+  atMs: number;
+  itemId: string | null;
+  action: string | null;
+}
+
+/** One call, read once: everything the ways are played over. */
+export interface CallData {
+  call: string;
+  audioMatches: boolean;
+  frames: Frame[];
+  moments: Moment[];
+  commits: Commit[];
+  transcripts: Map<string, string>;
+  spans: Map<string, { startMs: number; endMs: number }>;
+  origin: number | null;
+  words: PlacedWord[];
+  playing: Array<readonly [number, number]>;
+  windows: Array<{ endMs: number; probability: number }>;
+  sileroMs: number[];
+  /** The caller's audio at 8 kHz (linear) and 16 kHz (floats, for Smart Turn). */
+  caller8k: Int16Array;
+  caller16k: Float32Array;
+  /** What was played to the caller, on the caller's timeline; null when it was not kept. */
+  played: Int16Array | null;
+}
 
 const dataOf = (entry: JournalEntry) => (entry.data ?? {}) as Record<string, unknown>;
 const record = (value: unknown): Record<string, unknown> => (typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {});
 const num = (value: unknown): number | undefined => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
 
-/** The models to measure with: Silero for the call, and Smart Turn run in this thread. */
-export interface Models {
-  silero: () => SileroStream;
-  smartTurn: SmartTurnRunner;
-}
-
-/** Measures one call. `mulaw`: the caller's audio as kept beside the journal. */
-export async function callTurns(call: string, entries: readonly JournalEntry[], mulaw: Uint8Array, models: Models): Promise<CallTurns> {
-  // b, and what the detector heard: every frame voiced or not, and the shape of its words at every moment.
-  const frames: Array<{ atMs: number; voiced: boolean; counted: boolean }> = [];
-  const shapes: Array<{ atMs: number; shape: WordsShape; band: string }> = [];
+/** Reads a call: the journal, the caller's audio, what was sent to them (when kept), and Silero over all of it. */
+export async function loadCall(call: string, entries: readonly JournalEntry[], mulaw: Uint8Array, sent: Buffer | null, silero: SileroStream): Promise<CallData> {
+  const frames: Frame[] = [];
+  const moments: Moment[] = [];
   callEndpoints(call, entries, (event, atMs, state) => {
     if (event.type === 'frame') frames.push({ atMs: event.atMs, voiced: state.runMs > 0, counted: state.runMs >= SPEECH_RUN_MS });
-    shapes.push({ atMs, shape: shapeOf(state.action, state.words), band: state.open ? state.band : 'wait' });
+    moments.push({ atMs, shape: shapeOf(state.action, state.words), band: state.open ? state.band : 'wait', words: state.words?.text ?? '' });
   });
 
-  // OpenAI's turns: where each ended in the caller's audio, its transcript, the question on the table.
   let callerBytes = 0;
   let action: string | null = null;
   let sttOrigin: number | null = null;
-  /** Word by word, where the transcriber gave word timings; a whole segment where it did not. */
-  const live: Array<{ fromMs: number; toMs: number; text: string }> = [];
-  const commits: Array<{ atMs: number; itemId: string | null; action: string | null }> = [];
+  const words: PlacedWord[] = [];
+  const commits: Commit[] = [];
   const transcripts = new Map<string, string>();
-  /** OpenAI's own span of each turn's speech, in its count of the audio. */
   const spans = new Map<string, { startMs: number; endMs: number }>();
-  const origin = checkPositions(entries, call).openai.originMs;
   for (const entry of entries) {
     const data = dataOf(entry);
     if (entry.dir === 'in' && entry.source === 'twilio' && entry.name === 'media') callerBytes += num(data.bytes) ?? 0;
@@ -140,68 +160,223 @@ export async function callTurns(call: string, entries: readonly JournalEntry[], 
       transcripts.set(data.itemId, typeof data.text === 'string' ? data.text.trim() : '');
     } else if (entry.dir === 'in' && entry.source === 'stt') {
       if (entry.name === 'opened' && sttOrigin === null) sttOrigin = callerBytes / 8;
+      const final = entry.name === 'onSettledSegment';
+      if (!final && entry.name !== 'onInterimTranscript') continue;
       const meta = record(data.meta);
       const text = typeof data.text === 'string' ? data.text.trim() : '';
-      if (entry.name === 'onSettledSegment' && text && sttOrigin !== null && num(meta.startMs) !== undefined && num(meta.endMs) !== undefined) {
-        const words = (Array.isArray(meta.words) ? meta.words : []).map(record).filter((word) => typeof word.word === 'string' && num(word.startMs) !== undefined && num(word.endMs) !== undefined);
-        if (words.length > 0) for (const word of words) live.push({ fromMs: sttOrigin + num(word.startMs)!, toMs: sttOrigin + num(word.endMs)!, text: String(word.word) });
-        else live.push({ fromMs: sttOrigin + num(meta.startMs)!, toMs: sttOrigin + num(meta.endMs)!, text });
-      }
+      if (!text || sttOrigin === null || num(meta.startMs) === undefined || num(meta.endMs) === undefined) continue;
+      const timed = (Array.isArray(meta.words) ? meta.words : []).map(record).filter((word) => typeof word.word === 'string' && num(word.startMs) !== undefined && num(word.endMs) !== undefined);
+      const arrivedMs = callerBytes / 8;
+      if (timed.length > 0) for (const word of timed) words.push({ fromMs: sttOrigin + num(word.startMs)!, toMs: sttOrigin + num(word.endMs)!, text: String(word.word), arrivedMs, final });
+      else words.push({ fromMs: sttOrigin + num(meta.startMs)!, toMs: sttOrigin + num(meta.endMs)!, text, arrivedMs, final });
     } else if (entry.dir === 'out' && entry.source === 'call' && entry.name === 'callSession.logCallEvent') {
       const args = record(data.args);
       const payload = record(args.payload);
       if (args.type === 'MODEL_NOTE' && typeof payload.action === 'string') action = payload.action;
     }
   }
-  const audioMatches = mulaw.length === callerBytes;
 
-  // c: the two models over the caller's audio, told where OpenAI ended each turn.
-  const windows: Array<{ endMs: number; probability: number }> = [];
+  const usable = Math.min(mulaw.length, callerBytes) - (Math.min(mulaw.length, callerBytes) % 160);
+  const audio = mulaw.subarray(0, usable);
+  const caller8k = Int16Array.from(audio, (byte) => mulawToLinear(byte));
+  const caller16k = new Upsample8kTo16k().push(mulawToFloat(audio));
+  const windows: CallData['windows'] = [];
   const sileroMs: number[] = [];
-  const listener = new TurnListener(models.silero(), models.smartTurn, null, (window) => {
-    windows.push({ endMs: window.endMs, probability: window.probability });
-    sileroMs.push(window.ms);
-  });
-  const modelTurns: TurnModelsOfTurn[] = [];
-  let next = 0;
-  const usable = Math.min(mulaw.length, callerBytes);
-  for (let at = 0; at + 160 <= usable; at += 160) {
-    const atMs = at / 8;
-    while (next < commits.length && commits[next]!.atMs <= atMs) modelTurns.push(listener.turnEnded(commits[next++]!.atMs));
-    await listener.frame(mulaw.subarray(at, at + 160), atMs);
-  }
-  while (next < commits.length) modelTurns.push(listener.turnEnded(commits[next++]!.atMs));
-  const smartTurnMs = modelTurns.flatMap((turn) => turn.asked.flatMap((asked) => (asked.result ? [asked.result.featuresMs + asked.result.inferenceMs] : [])));
-
-  const playing = receptionistTimeline({ entries: [...entries] }).stretches.map((stretch) => [stretch.atMs, stretch.atMs + stretch.bytes / 8] as const);
-  const isPlaying = (ms: number) => playing.some(([from, to]) => from <= ms && ms < to);
-  /** Silero heard speech in a window ending after `from` and beginning before `to`. */
-  const spokeBetween = (from: number, to: number) => windows.some((window) => window.probability >= SPEECH_PROBABILITY && window.endMs > from && window.endMs - 32 < to);
-  const shapeAt = (ms: number): { shape: WordsShape; band: string } => {
-    let lo = 0;
-    let hi = shapes.length - 1;
-    let found = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (shapes[mid]!.atMs <= ms) {
-        found = mid;
-        lo = mid + 1;
-      } else hi = mid - 1;
+  for (let at = 0; at < usable; at += 160) {
+    for (const window of await silero.push(mulawToFloat(audio.subarray(at, at + 160)))) {
+      windows.push({ endMs: (window.index + 1) * WINDOW_MS, probability: window.probability });
+      sileroMs.push(window.ms);
     }
-    return found >= 0 ? shapes[found]! : { shape: 'none', band: 'wait' };
+  }
+  const timeline = receptionistTimeline({ entries: [...entries] });
+  const playing = timeline.stretches.map((stretch) => [stretch.atMs, stretch.atMs + stretch.bytes / 8] as const);
+  const played = sent ? receptionistSamples(sent, timeline.stretches, caller8k.length) : null;
+  return {
+    call,
+    audioMatches: mulaw.length === callerBytes,
+    frames,
+    moments,
+    commits,
+    transcripts,
+    spans,
+    origin: checkPositions(entries, call).openai.originMs,
+    words,
+    playing,
+    windows,
+    sileroMs,
+    caller8k,
+    caller16k,
+    played,
   };
+}
 
-  const turns: TurnEnds[] = [];
-  commits.forEach((commit, i) => {
-    const previousEnd = i === 0 ? 0 : commits[i - 1]!.atMs;
-    const span = commit.itemId ? spans.get(commit.itemId) : undefined;
-    const placed = origin !== null && span !== undefined;
-    const startMs = placed ? Math.max(previousEnd, Math.min(commit.atMs, origin + span.startMs + PREFIX_PADDING_MS)) : previousEnd;
-    const inTurn = frames.filter((frame) => frame.atMs >= startMs && frame.atMs < commit.atMs);
+/* ----------------------------------------------------------- the helpers */
+
+function isPlaying(data: CallData, ms: number): boolean {
+  return data.playing.some(([from, to]) => from <= ms && ms < to);
+}
+
+function playingMs(data: CallData, from: number, to: number): number {
+  return data.playing.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, to) - Math.max(a, from)), 0);
+}
+
+function gaugeVoicedIn(data: CallData, from: number, to: number): number {
+  let voiced = 0;
+  for (const frame of data.frames) if (frame.voiced && frame.atMs + 20 > from && frame.atMs < to) voiced += 20;
+  return voiced;
+}
+
+function momentAt(data: CallData, ms: number): Moment {
+  let lo = 0;
+  let hi = data.moments.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (data.moments[mid]!.atMs <= ms) {
+      found = mid;
+      lo = mid + 1;
+    } else hi = mid - 1;
+  }
+  return found >= 0 ? data.moments[found]! : { atMs: 0, shape: 'none', band: 'wait', words: '' };
+}
+
+/** Words placed in [from, to], by the middle of each. */
+function wordsIn(data: CallData, from: number, to: number): PlacedWord[] {
+  return data.words.filter((word) => {
+    const mid = (word.fromMs + word.toMs) / 2;
+    return mid >= from - PLACE_SLACK_MS && mid <= to + PLACE_SLACK_MS;
+  });
+}
+
+/** What the live transcriber had placed in [from, to] by `byMs`, as text: of words over the same audio, the last to arrive. */
+function textBy(data: CallData, from: number, to: number, byMs: number): string {
+  const known = wordsIn(data, from, to).filter((word) => word.arrivedMs <= byMs);
+  const kept: PlacedWord[] = [];
+  for (const word of [...known].sort((x, y) => x.arrivedMs - y.arrivedMs)) {
+    for (let i = kept.length - 1; i >= 0; i -= 1) if (kept[i]!.fromMs < word.toMs && word.fromMs < kept[i]!.toMs) kept.splice(i, 1);
+    kept.push(word);
+  }
+  return kept
+    .sort((x, y) => x.fromMs - y.fromMs)
+    .map((word) => word.text)
+    .join(' ');
+}
+
+/* ------------------------------------------------------------- the asks */
+
+interface AskRule {
+  /** While playing, speech needs Silero and the gauge. */
+  gatedSpeech: boolean;
+  /** Quiet after speech at which Smart Turn is asked. */
+  askAfterMs: number;
+}
+
+export interface Ask {
+  /** Where the quiet reached the rule's mark. */
+  atMs: number;
+  /** The end of the last speech window before it. */
+  lastSpeechMs: number;
+  /** Where the speech it followed began (after a quiet that long or longer). */
+  segmentStartMs: number;
+  /** Where the turn's audio given to Smart Turn begins: OpenAI's end of the turn before. */
+  bufferFromMs: number;
+}
+
+function speechWindow(data: CallData, rule: AskRule, window: { endMs: number; probability: number }): 'speech' | 'quiet' | 'neither' {
+  if (window.probability >= SPEECH_PROBABILITY) {
+    if (rule.gatedSpeech && isPlaying(data, window.endMs - WINDOW_MS / 2) && gaugeVoicedIn(data, window.endMs - WINDOW_MS, window.endMs) === 0) return 'quiet';
+    return 'speech';
+  }
+  return window.probability < QUIET_PROBABILITY ? 'quiet' : 'neither';
+}
+
+/** When Smart Turn would be asked, over the whole call: the live listener's rules, with the rule's speech and quiet. */
+export function asksOf(data: CallData, rule: AskRule): Ask[] {
+  const asks: Ask[] = [];
+  let commit = 0;
+  let bufferFrom = 0;
+  let speechMs = 0;
+  let lastSpeech: number | null = null;
+  let quietMs = 0;
+  let armed = false;
+  let segmentStart = 0;
+  for (const window of data.windows) {
+    while (commit < data.commits.length && data.commits[commit]!.atMs <= window.endMs - WINDOW_MS / 2) {
+      bufferFrom = data.commits[commit]!.atMs;
+      commit += 1;
+      speechMs = 0;
+      lastSpeech = null;
+      quietMs = 0;
+      armed = false;
+    }
+    const kind = speechWindow(data, rule, window);
+    if (kind === 'speech') {
+      if (lastSpeech === null || quietMs >= rule.askAfterMs) segmentStart = window.endMs - WINDOW_MS;
+      speechMs += WINDOW_MS;
+      lastSpeech = window.endMs;
+      quietMs = 0;
+      armed = true;
+    } else if (kind === 'quiet' && lastSpeech !== null) {
+      quietMs += WINDOW_MS;
+      if (armed && quietMs >= rule.askAfterMs && speechMs >= SPEECH_BEFORE_ASKING_MS) {
+        armed = false;
+        asks.push({ atMs: window.endMs, lastSpeechMs: lastSpeech, segmentStartMs: segmentStart, bufferFromMs: bufferFrom });
+      }
+    }
+  }
+  return asks;
+}
+
+/** Whether speech (by the rule) was heard in a window ending after `from` and beginning before `to`. */
+function spokeBetween(data: CallData, rule: AskRule, from: number, to: number): boolean {
+  return data.windows.some((window) => window.endMs > from && window.endMs - WINDOW_MS < to && speechWindow(data, rule, window) === 'speech');
+}
+
+/** Smart Turn, and a cache: the same ask made by two ways is answered once. */
+export type Predict = (turn: Float32Array) => Promise<SmartTurnResult>;
+export class SmartTurnCache {
+  private readonly answers = new Map<string, SmartTurnResult>();
+  constructor(private readonly predict: Predict) {}
+  async answer(data: CallData, ask: Ask): Promise<SmartTurnResult> {
+    const key = `${data.call}:${ask.bufferFromMs}:${ask.atMs}`;
+    const known = this.answers.get(key);
+    if (known) return known;
+    const result = await this.predict(data.caller16k.subarray(Math.round(ask.bufferFromMs * 16), Math.round(ask.atMs * 16)));
+    this.answers.set(key, result);
+    return result;
+  }
+  all(): SmartTurnResult[] {
+    return [...this.answers.values()];
+  }
+}
+
+/* ------------------------------------------------------------ the turns */
+
+export interface Turn {
+  call: string;
+  index: number;
+  transcript: string | null;
+  action: string | null;
+  previousEndMs: number;
+  startMs: number;
+  openAiEndMs: number;
+  placed: boolean;
+  lastVoicedMs: number;
+  voiced: Array<[number, number]>;
+  /** When the first live word placed in the turn arrived; null: none ever did. */
+  firstWordMs: number | null;
+}
+
+export function turnsOf(data: CallData): Turn[] {
+  const turns: Turn[] = [];
+  data.commits.forEach((commit, i) => {
+    const previousEnd = i === 0 ? 0 : data.commits[i - 1]!.atMs;
+    const span = commit.itemId ? data.spans.get(commit.itemId) : undefined;
+    const placed = data.origin !== null && span !== undefined;
+    const startMs = placed ? Math.max(previousEnd, Math.min(commit.atMs, data.origin! + span.startMs + PREFIX_PADDING_MS)) : previousEnd;
+    const inTurn = data.frames.filter((frame) => frame.atMs >= startMs && frame.atMs < commit.atMs);
     const counted = inTurn.filter((frame) => frame.counted);
     if (counted.length === 0) return;
-    const lastVoicedMs = counted.at(-1)!.atMs + 20;
-    // Each voiced run that counted as speech, from its first frame.
     const voiced: Array<[number, number]> = [];
     for (let k = 0; k < inTurn.length; k += 1) {
       if (!inTurn[k]!.voiced) continue;
@@ -210,212 +385,382 @@ export async function callTurns(call: string, entries: readonly JournalEntry[], 
       if (inTurn.slice(k, end + 1).some((frame) => frame.counted)) voiced.push([inTurn[k]!.atMs, inTurn[end]!.atMs + 20]);
       k = end;
     }
-    const sureBefore = shapes.some((point) => point.atMs > previousEnd && point.atMs <= startMs && point.band === 'sure');
-    const firstSure = shapes.find((point) => point.atMs > startMs && point.atMs <= commit.atMs && point.band === 'sure')?.atMs ?? null;
-    const models = modelTurns[i];
-    const asked = (models?.asked ?? []).flatMap((item) =>
-      item.result ? [{ atMs: item.atMs, lastSpeechMs: item.atMs - item.quietMs, resumed: spokeBetween(item.atMs, item.atMs + item.result.featuresMs + item.result.inferenceMs), probability: item.result.probability, knownAtMs: item.atMs + item.result.featuresMs + item.result.inferenceMs, shape: shapeAt(item.atMs + item.result.featuresMs + item.result.inferenceMs).shape }] : [],
-    );
-    const before = (ms: number | null) => (ms !== null && ms < commit.atMs ? ms : null);
-    // Asked of the quiet after sound that came before OpenAI's turn began: an end of a turn OpenAI never had.
-    const early = asked.filter((item) => item.lastSpeechMs <= startMs && item.knownAtMs < commit.atMs && !item.resumed);
-    const inside = asked.filter((item) => item.lastSpeechMs > startMs);
-    const taken = inside.filter((item) => !item.resumed);
-    const c = before(taken.find((item) => item.probability > 0.5)?.knownAtMs ?? null);
-    const smartTurnOnOther = before(taken.find((item) => item.probability > 0.5 && (item.shape === 'other' || item.shape === 'none'))?.knownAtMs ?? null);
-    const cBefore = early.some((item) => item.probability > 0.5);
-    const dBefore = sureBefore || early.some((item) => item.probability > 0.5 && (item.shape === 'other' || item.shape === 'none'));
-    const b = before(firstSure);
-    const d = b !== null && (smartTurnOnOther === null || b <= smartTurnOnOther) ? b : smartTurnOnOther;
+    const nextEnd = data.commits[i + 1]?.atMs ?? Infinity;
+    const placedWords = wordsIn(data, startMs - PREFIX_PADDING_MS, commit.atMs).filter((word) => word.arrivedMs < nextEnd);
     turns.push({
-      call,
-      turn: i + 1,
-      transcript: commit.itemId ? (transcripts.get(commit.itemId) ?? null) : null,
+      call: data.call,
+      index: i + 1,
+      transcript: commit.itemId ? (data.transcripts.get(commit.itemId) ?? null) : null,
       action: commit.action,
+      previousEndMs: previousEnd,
       startMs,
-      placed,
-      ...(cBefore
-        ? (() => {
-            const first = early.find((item) => item.probability > 0.5)!;
-            const near = live.filter((words) => words.toMs > first.lastSpeechMs - 1_500 && words.fromMs < first.lastSpeechMs + 100).map((words) => words.text);
-            return {
-              endedBeforeOverPlayback: isPlaying(first.lastSpeechMs - 16),
-              endedBeforeDetail: { speechBeforeStartMs: Math.round(startMs - first.lastSpeechMs), words: near.join(' ') },
-            };
-          })()
-        : {}),
-      endedBefore: [...(sureBefore ? (['b'] as Way[]) : []), ...(cBefore ? (['c'] as Way[]) : []), ...(dBefore ? (['d'] as Way[]) : [])],
       openAiEndMs: commit.atMs,
-      lastVoicedMs,
-      ends: { a: commit.atMs, b, c, d },
-      ...(d !== null ? { dBy: d === b ? ('endpoint' as const) : ('smart turn' as const) } : {}),
+      placed,
+      lastVoicedMs: counted.at(-1)!.atMs + 20,
       voiced,
-      asked: inside,
-      liveWords: live.filter((words) => words.toMs > startMs && words.fromMs < commit.atMs),
+      firstWordMs: placedWords.length > 0 ? Math.min(...placedWords.map((word) => word.arrivedMs)) : null,
     });
   });
+  return turns;
+}
 
-  // Silero against the gauge, frame by frame, while the receptionist was playing.
-  const whilePlaying = { frames: 0, both: 0, gaugeOnly: 0, sileroOnly: 0, neither: 0 };
-  let p = 0;
-  let w = 0;
-  for (const frame of frames) {
-    const mid = frame.atMs + 10;
-    while (p < playing.length && playing[p]![1] <= mid) p += 1;
-    if (p >= playing.length || playing[p]![0] > mid) continue;
-    while (w < windows.length && windows[w]!.endMs <= mid) w += 1;
-    const window = windows[w];
-    if (!window || window.endMs - 32 > mid) continue;
-    const silero = window.probability >= SPEECH_PROBABILITY;
-    whilePlaying.frames += 1;
-    if (frame.voiced && silero) whilePlaying.both += 1;
-    else if (frame.voiced) whilePlaying.gaugeOnly += 1;
-    else if (silero) whilePlaying.sileroOnly += 1;
-    else whilePlaying.neither += 1;
+/** A way's end of a stretch of sound: of a turn, or of sound before one. */
+export interface Candidate {
+  atMs: number;
+  /** The end of the speech it ends. */
+  lastSpeechMs: number;
+  by: 'smart turn' | 'endpoint';
+  probability?: number;
+  /** What the end would have been without the words gate, to tell how late the gate made it. */
+  ungatedMs?: number;
+}
+
+/** The holds of (h): a reason not to end the turn early on what is known, or null. */
+export function holdOf(action: string | null, words: string, shape: WordsShape): string | null {
+  if (shape === 'hesitation' || shape === 'unfinished') return shape;
+  if (action && THOUGHT_OVER.has(action) && words && (saysUnsure(words) || saysDoesNotKnow(words))) return "don't know";
+  if (action === 'ASK_CALLBACK_NUMBER') {
+    const digits = comparable(words).join('').replace(/\D/g, '').length;
+    if (digits > 0 && digits < 10) return 'part of a number';
   }
-
-  return { call, turns, whilePlaying, sileroMs, smartTurnMs, audioMatches };
+  return null;
 }
 
-/** Whether a way's end of a turn came before the caller had finished it: voice of the turn after it. */
-export function falseEnd(turn: TurnEnds, way: Way): boolean {
-  const end = turn.ends[way];
-  return end !== null && turn.voiced.some(([, voicedEnd]) => voicedEnd > end + 20);
+interface WayRule {
+  ask: AskRule;
+  gate: boolean;
+  endAtQuietMs: number | null;
+  holds: boolean;
+  sure: boolean;
+  /** d: Smart Turn only while the words are other or none. */
+  otherOnly: boolean;
+  smartTurn: boolean;
 }
 
-/** What the caller said after a way's false end: the live transcriber's words that begin after it. */
-export function wordsAfter(turn: TurnEnds, way: Way): string {
-  const end = turn.ends[way]!;
-  const after = turn.liveWords.filter((words) => words.fromMs >= end).map((words) => words.text);
-  const through = turn.liveWords.filter((words) => words.fromMs < end && words.toMs > end).map((words) => words.text);
-  return [through.length > 0 ? `word under the end: "${through.join(' ')}"` : '', after.length > 0 ? `words after: "${after.join(' ')}"` : 'no live word begins after it'].filter(Boolean).join('; ');
-}
-
-/** How the caller went on after a false end: after a pause, or with voice the gauge heard right through the end. */
-export function wentOn(turn: TurnEnds, way: Way): { afterMs: number; voicedAfterMs: number } {
-  const end = turn.ends[way]!;
-  const after = turn.voiced.filter(([, voicedEnd]) => voicedEnd > end + 20);
-  return { afterMs: Math.max(0, Math.round(after[0]![0] - end)), voicedAfterMs: Math.round(after.reduce((sum, [from, to]) => sum + to - Math.max(from, end), 0)) };
-}
-
-const pct = (values: readonly number[], p: number): number | null => {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((x, y) => x - y);
-  return Math.round(sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p + 0.5))]!);
+const PLAIN: AskRule = { gatedSpeech: false, askAfterMs: 224 };
+const GATED: AskRule = { gatedSpeech: true, askAfterMs: 224 };
+const EARLY: AskRule = { gatedSpeech: true, askAfterMs: 128 };
+const RULES: Record<Exclude<Way, 'a'>, WayRule> = {
+  b: { ask: PLAIN, gate: false, endAtQuietMs: null, holds: false, sure: true, otherOnly: false, smartTurn: false },
+  c: { ask: PLAIN, gate: false, endAtQuietMs: null, holds: false, sure: false, otherOnly: false, smartTurn: true },
+  d: { ask: PLAIN, gate: false, endAtQuietMs: null, holds: false, sure: true, otherOnly: true, smartTurn: true },
+  e: { ask: PLAIN, gate: true, endAtQuietMs: null, holds: false, sure: false, otherOnly: false, smartTurn: true },
+  f: { ask: GATED, gate: true, endAtQuietMs: null, holds: false, sure: false, otherOnly: false, smartTurn: true },
+  g: { ask: EARLY, gate: true, endAtQuietMs: 250, holds: false, sure: false, otherOnly: false, smartTurn: true },
+  h: { ask: EARLY, gate: true, endAtQuietMs: 250, holds: true, sure: true, otherOnly: false, smartTurn: true },
 };
-const median = (values: readonly number[]): number | null => {
+
+export interface WayTurn {
+  turn: Turn;
+  /** The way's own end of the turn, or null: left to OpenAI. */
+  endMs: number | null;
+  by?: Candidate['by'];
+  probability?: number;
+  /** How much later the words gate made the end than it would have been without it. */
+  lateMs?: number;
+  /** What held the turn open, the first time something did. */
+  heldBy?: string;
+  /** Smart Turn took longer than the 400 ms Part B allows, on an ask of this turn. */
+  slow?: boolean;
+}
+
+export interface WayResult {
+  way: Way;
+  turns: WayTurn[];
+  /** Ends of sound before OpenAI's turn began. */
+  phantoms: Array<{ call: string; beforeTurn: number; turnStartMs: number; candidate: Candidate; asked?: Ask }>;
+}
+
+/** Plays one way over one call. */
+export async function playWay(data: CallData, way: Way, cache: SmartTurnCache, turns = turnsOf(data)): Promise<WayResult> {
+  if (way === 'a') return { way, turns: turns.map((turn) => ({ turn, endMs: null })), phantoms: [] };
+  const rule = RULES[way];
+  const asks = rule.smartTurn ? asksOf(data, rule.ask) : [];
+  const result: WayResult = { way, turns: [], phantoms: [] };
+  for (const turn of turns) {
+    const candidates: Array<Candidate & { asked?: Ask }> = [];
+    let heldBy: string | undefined;
+    let slow = false;
+    const hold = (atMs: number): string | null => {
+      if (!rule.holds) return null;
+      const moment = momentAt(data, atMs);
+      const words = textBy(data, turn.previousEndMs, atMs, atMs) || moment.words;
+      const why = holdOf(turn.action, words, moment.shape);
+      return why ? `${why} on "${moment.words || words}"` : null;
+    };
+    for (const ask of asks.filter((item) => item.bufferFromMs === turn.previousEndMs)) {
+      const answer = await cache.answer(data, ask);
+      if (ask.lastSpeechMs > turn.startMs && answer.featuresMs + answer.inferenceMs > SMART_TURN_TIMEOUT_MS) slow = true;
+      if (!answer.complete) continue;
+      const known = ask.atMs + answer.featuresMs + answer.inferenceMs;
+      let end = rule.endAtQuietMs === null ? known : Math.max(known, ask.lastSpeechMs + rule.endAtQuietMs);
+      if (end >= turn.openAiEndMs) continue;
+      if (spokeBetween(data, rule.ask, ask.atMs, end)) continue;
+      if (rule.otherOnly && !['other', 'none'].includes(momentAt(data, end).shape)) continue;
+      const ungated = end;
+      if (rule.gate) {
+        const placed = wordsIn(data, ask.segmentStartMs, ask.lastSpeechMs).filter((word) => word.arrivedMs < turn.openAiEndMs);
+        if (placed.length === 0) continue;
+        const first = Math.min(...placed.map((word) => word.arrivedMs));
+        if (first > end) {
+          if (first >= turn.openAiEndMs || spokeBetween(data, rule.ask, end, first)) continue;
+          end = first;
+        }
+      }
+      const held = hold(end);
+      if (held) {
+        if (ask.lastSpeechMs > turn.startMs) heldBy ??= held;
+        continue;
+      }
+      candidates.push({ atMs: end, lastSpeechMs: ask.lastSpeechMs, by: 'smart turn', probability: answer.probability, ungatedMs: ungated, asked: ask });
+    }
+    if (rule.sure) {
+      let before = 'wait';
+      for (const moment of data.moments) {
+        if (moment.atMs <= turn.previousEndMs || moment.atMs >= turn.openAiEndMs) continue;
+        if (moment.band === 'sure' && before !== 'sure') {
+          const held = hold(moment.atMs);
+          if (held) heldBy ??= held;
+          else candidates.push({ atMs: moment.atMs, lastSpeechMs: lastVoicedBefore(data, moment.atMs), by: 'endpoint' });
+        }
+        before = moment.band;
+      }
+    }
+    candidates.sort((x, y) => x.atMs - y.atMs);
+    let own: (typeof candidates)[number] | null = null;
+    for (const candidate of candidates) {
+      if (candidate.lastSpeechMs <= turn.startMs) {
+        result.phantoms.push({ call: data.call, beforeTurn: turn.index, turnStartMs: turn.startMs, candidate, ...(candidate.asked ? { asked: candidate.asked } : {}) });
+        continue;
+      }
+      own = candidate;
+      break;
+    }
+    result.turns.push({
+      turn,
+      endMs: own?.atMs ?? null,
+      ...(own ? { by: own.by } : {}),
+      ...(own?.probability !== undefined ? { probability: own.probability } : {}),
+      ...(own?.ungatedMs !== undefined && own.atMs > own.ungatedMs ? { lateMs: Math.round(own.atMs - own.ungatedMs) } : {}),
+      ...(heldBy ? { heldBy } : {}),
+      ...(slow ? { slow } : {}),
+    });
+  }
+  return result;
+}
+
+function lastVoicedBefore(data: CallData, ms: number): number {
+  for (let i = data.frames.length - 1; i >= 0; i -= 1) {
+    const frame = data.frames[i]!;
+    if (frame.atMs < ms && frame.counted) return frame.atMs + 20;
+  }
+  return 0;
+}
+
+/* --------------------------------------------------------- judging ends */
+
+export function endOf(item: WayTurn): number {
+  return item.endMs ?? item.turn.openAiEndMs;
+}
+
+/** The caller voiced more of the turn after this end. */
+export function isFalseEnd(item: WayTurn): boolean {
+  const end = item.endMs;
+  return end !== null && item.turn.voiced.some(([, voicedEnd]) => voicedEnd > end + 20);
+}
+
+/** "words" when the live transcriber placed a word beginning after the end, in the turn; "sound" otherwise. */
+export function falseEndKind(data: CallData, item: WayTurn): 'words' | 'sound' {
+  const end = item.endMs!;
+  return data.words.some((word) => word.fromMs >= end && word.fromMs < item.turn.openAiEndMs) ? 'words' : 'sound';
+}
+
+export function wordsAfterEnd(data: CallData, item: WayTurn): string {
+  return textBy(data, item.endMs!, item.turn.openAiEndMs, Infinity);
+}
+
+/** Part B's ceiling for a turn, by its question and any hold. */
+export function ceilingOf(action: string | null, held: boolean): number {
+  if (held || action === 'ASK_LOCATION' || action === 'ASK_LOCATION_DETAIL' || action === 'ASK_CALLBACK_NUMBER') return CEILING_MS.long;
+  if (action === 'CONFIRM_CALLBACK_NUMBER' || action === 'AWAIT_CONFIRMATION') return CEILING_MS.yesNo;
+  return CEILING_MS.default;
+}
+
+/**
+ * h as Part B would run it, with no OpenAI behind it: h's own end when
+ * Smart Turn answered within 400 ms, or else the first quiet of the turn
+ * that reaches the ceiling, counted from the last voiced frame before it.
+ */
+export function withCeiling(item: WayTurn): WayTurn {
+  const ceiling = ceilingOf(item.turn.action, item.heldBy !== undefined);
+  const runs = item.turn.voiced;
+  let ceilingEnd = item.turn.lastVoicedMs + ceiling;
+  for (let i = 0; i + 1 < runs.length; i += 1) {
+    if (runs[i + 1]![0] - runs[i]![1] >= ceiling) {
+      ceilingEnd = runs[i]![1] + ceiling;
+      break;
+    }
+  }
+  const own = item.endMs !== null && !item.slow ? item.endMs : null;
+  return { ...item, endMs: own !== null ? Math.min(own, ceilingEnd) : ceilingEnd };
+}
+
+/* ------------------------------------------------------------ summaries */
+
+export interface WaySummary {
+  turns: number;
+  ownEnds: number;
+  falseWords: number;
+  falseSound: number;
+  phantoms: number;
+  /** Ends, from the last voiced frame, of turns not ended falsely. */
+  endedMs: number[];
+  /** Turns with no live word placed in them at all: the words gate never opens them. */
+  missed: number;
+  /** Turns whose end the words gate made later, and by how much. */
+  lateMs: number[];
+  /** Turns that had no live word by the time this way ended them. */
+  noWordByEnd: number;
+}
+
+export function summarise(calls: ReadonlyArray<{ data: CallData; result: WayResult }>, gated: boolean): WaySummary {
+  const out: WaySummary = { turns: 0, ownEnds: 0, falseWords: 0, falseSound: 0, phantoms: 0, endedMs: [], missed: 0, lateMs: [], noWordByEnd: 0 };
+  for (const { data, result } of calls) {
+    out.phantoms += result.phantoms.length;
+    for (const item of result.turns) {
+      out.turns += 1;
+      if (item.endMs !== null) out.ownEnds += 1;
+      if (gated && item.turn.firstWordMs === null) out.missed += 1;
+      if (item.lateMs !== undefined) out.lateMs.push(item.lateMs);
+      if (item.turn.firstWordMs === null || item.turn.firstWordMs > endOf(item)) out.noWordByEnd += 1;
+      if (isFalseEnd(item)) {
+        if (falseEndKind(data, item) === 'words') out.falseWords += 1;
+        else out.falseSound += 1;
+        continue;
+      }
+      out.endedMs.push(endOf(item) - item.turn.lastVoicedMs);
+    }
+  }
+  return out;
+}
+
+export const median = (values: readonly number[]): number | null => {
   if (values.length === 0) return null;
   const sorted = [...values].sort((x, y) => x - y);
   const mid = Math.floor(sorted.length / 2);
   return Math.round(sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2);
 };
-const ms = (value: number | null) => (value === null ? '  n/a' : `${String(value).padStart(5)}`);
+export const pct = (values: readonly number[], p: number): number | null => {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((x, y) => x - y);
+  return Math.round(sorted[Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p + 0.5))]!);
+};
 
-export interface WaySummary {
-  turns: number;
-  ownEnds: number;
-  falseEnds: number;
-  /** From the last voiced frame to the end, on turns it did not end falsely: its own end, or OpenAI's where it left the turn to OpenAI. */
-  endedMs: number[];
-  /** The same, on the turns it ended itself and truly. */
-  ownEndedMs: number[];
+/* ------------------------------------------------------ phantom segments */
+
+export interface PhantomSegment {
+  call: string;
+  beforeTurn: number;
+  startMs: number;
+  durationMs: number;
+  sileroMean: number;
+  sileroMax: number;
+  gaugeVoicedMs: number;
+  playingMs: number;
+  /** Receptionist audio playing in the 800 ms before the segment, ms. */
+  playedBeforeMs: number;
+  /** Live words placed in it or within 200 ms of it, interim (~) and final, as they came. */
+  words: string[];
+  /** The best normalised cross-correlation with what was played 0 to 800 ms before; null when it was not kept. */
+  echo: { ncc: number; lagMs: number; baseline: number } | null;
+  /** How long before OpenAI's start of the next turn the segment ended. */
+  beforeOpenAiMs: number;
 }
 
-export function summarise(calls: readonly CallTurns[], way: Way): WaySummary {
-  const out: WaySummary = { turns: 0, ownEnds: 0, falseEnds: 0, endedMs: [], ownEndedMs: [] };
-  for (const turn of calls.flatMap((call) => call.turns)) {
-    out.turns += 1;
-    const end = turn.ends[way];
-    if (end !== null && way !== 'a') out.ownEnds += 1;
-    if (falseEnd(turn, way)) {
-      out.falseEnds += 1;
-      continue;
+/** The speech a phantom end ended: from where Silero's speech began after a quiet of the ask's length, to its last speech window. */
+export function phantomSegment(data: CallData, phantom: WayResult['phantoms'][number]): PhantomSegment {
+  const end = phantom.candidate.lastSpeechMs;
+  const start = phantom.asked?.segmentStartMs ?? end - WINDOW_MS;
+  const inside = data.windows.filter((window) => window.endMs > start && window.endMs <= end && window.probability >= SPEECH_PROBABILITY);
+  const probabilities = inside.map((window) => window.probability);
+  const words = data.words.filter((word) => word.toMs > start - 200 && word.fromMs < end + 200).map((word) => `${word.final ? '' : '~'}${word.text}`);
+  return {
+    call: data.call,
+    beforeTurn: phantom.beforeTurn,
+    startMs: Math.round(start),
+    durationMs: Math.round(end - start),
+    sileroMean: probabilities.length > 0 ? probabilities.reduce((x, y) => x + y, 0) / probabilities.length : 0,
+    sileroMax: probabilities.length > 0 ? Math.max(...probabilities) : 0,
+    gaugeVoicedMs: gaugeVoicedIn(data, start, end),
+    playingMs: Math.round(playingMs(data, start, end)),
+    playedBeforeMs: Math.round(playingMs(data, start - 800, start)),
+    words: [...new Set(words)],
+    echo: data.played ? echoOf(data.caller8k, data.played, start, end) : null,
+    beforeOpenAiMs: Math.round(phantom.turnStartMs - end),
+  };
+}
+
+/**
+ * The best normalised cross-correlation of the caller's audio in [from, to]
+ * with what was played 0 to 800 ms before it, and at what lag; `baseline`,
+ * the same against what was played 3 to 3.8 s before: what an unrelated
+ * stretch of the receptionist's voice scores.
+ */
+export function echoOf(caller: Int16Array, played: Int16Array, fromMs: number, toMs: number): { ncc: number; lagMs: number; baseline: number } {
+  const from = Math.max(0, Math.round(fromMs * 8));
+  const to = Math.min(caller.length, Math.round(toMs * 8));
+  let energyC = 0;
+  for (let t = from; t < to; t += 1) energyC += caller[t]! * caller[t]!;
+  const best = (minLag: number, maxLag: number) => {
+    let top = 0;
+    let at = 0;
+    if (energyC === 0) return { ncc: 0, lag: 0 };
+    for (let lag = minLag; lag <= maxLag; lag += 1) {
+      let dot = 0;
+      let energyP = 0;
+      for (let t = from; t < to; t += 1) {
+        const i = t - lag;
+        const p = i >= 0 && i < played.length ? played[i]! : 0;
+        dot += caller[t]! * p;
+        energyP += p * p;
+      }
+      if (energyP === 0) continue;
+      const ncc = Math.abs(dot) / Math.sqrt(energyC * energyP);
+      if (ncc > top) {
+        top = ncc;
+        at = lag;
+      }
     }
-    out.endedMs.push((end ?? turn.ends.a!) - turn.lastVoicedMs);
-    if (end !== null && way !== 'a') out.ownEndedMs.push(end - turn.lastVoicedMs);
+    return { ncc: top, lag: at };
+  };
+  const near = best(0, 6_400);
+  const far = best(24_000, 30_400);
+  return { ncc: near.ncc, lagMs: near.lag / 8, baseline: far.ncc };
+}
+
+/** The caller's audio and what was played over [fromMs, toMs]. */
+export function clipOf(data: CallData, fromMs: number, toMs: number): { caller: Int16Array; played: Int16Array | null } {
+  const from = Math.max(0, Math.round(fromMs * 8));
+  const to = Math.min(data.caller8k.length, Math.round(toMs * 8));
+  return { caller: data.caller8k.slice(from, to), played: data.played ? data.played.slice(from, to) : null };
+}
+
+/** Frames heard while the receptionist's audio played, by what the gauge and Silero said of them. */
+export function disagreement(data: CallData): { frames: number; both: number; gaugeOnly: number; sileroOnly: number; neither: number } {
+  const out = { frames: 0, both: 0, gaugeOnly: 0, sileroOnly: 0, neither: 0 };
+  let w = 0;
+  for (const frame of data.frames) {
+    const mid = frame.atMs + 10;
+    if (!isPlaying(data, mid)) continue;
+    while (w < data.windows.length && data.windows[w]!.endMs <= mid) w += 1;
+    const window = data.windows[w];
+    if (!window || window.endMs - WINDOW_MS > mid) continue;
+    const silero = window.probability >= SPEECH_PROBABILITY;
+    out.frames += 1;
+    if (frame.voiced && silero) out.both += 1;
+    else if (frame.voiced) out.gaugeOnly += 1;
+    else if (silero) out.sileroOnly += 1;
+    else out.neither += 1;
   }
   return out;
-}
-
-/** The report, as printed. */
-export function describeTurns(calls: readonly CallTurns[]): string {
-  const out: string[] = [];
-  const turns = calls.flatMap((call) => call.turns);
-  out.push(`${calls.length} calls with the caller's audio kept, ${turns.length} OpenAI turns with speech in them.`);
-  const unplaced = turns.filter((turn) => !turn.placed).length;
-  if (unplaced > 0) out.push(`${unplaced} turns could not be placed by OpenAI's own start of the speech, and run from its end of the turn before.`);
-  const mismatched = calls.filter((call) => !call.audioMatches).map((call) => call.call);
-  if (mismatched.length > 0) out.push(`Caller audio shorter or longer than the journal says on: ${mismatched.join(', ')} (measured as far as both go).`);
-  out.push('');
-  out.push('Time from the caller\'s last voiced frame to the end of the turn, ms. Ends that were false are counted, not timed;');
-  out.push('a way that never ended a turn itself is timed at OpenAI\'s end there.');
-  out.push('');
-  out.push(`${'way'.padEnd(34)} ${'median'.padStart(6)} ${'p90'.padStart(6)}   false ends          ended it itself: n, median, p90`);
-  for (const way of Object.keys(WAYS) as Way[]) {
-    const s = summarise(calls, way);
-    const rate = s.turns > 0 ? ((100 * s.falseEnds) / s.turns).toFixed(1) : '0.0';
-    const own = way === 'a' ? '' : `${String(s.ownEnds).padStart(4)}, ${ms(median(s.ownEndedMs))}, ${ms(pct(s.ownEndedMs, 0.9))}`;
-    out.push(`${`${way}) ${WAYS[way]}`.padEnd(34)} ${ms(median(s.endedMs)).padStart(6)} ${ms(pct(s.endedMs, 0.9)).padStart(6)}   ${String(s.falseEnds).padStart(3)} of ${String(s.turns).padEnd(4)} ${`(${rate}%)`.padEnd(8)}  ${own}`);
-  }
-  const dSmart = turns.filter((turn) => turn.dBy === 'smart turn').length;
-  out.push(`   d ended ${turns.filter((turn) => turn.dBy === 'endpoint').length} turns by endpoint.ts's sure and ${dSmart} by Smart Turn.`);
-
-  out.push('');
-  out.push("ENDS OF A TURN OPENAI NEVER HAD: between OpenAI's turn before and the start of this one's speech, on sound it did not take for speech.");
-  for (const way of ['b', 'c', 'd'] as Way[]) {
-    const where = turns.filter((turn) => turn.endedBefore.includes(way));
-    out.push(`  ${way}) ${WAYS[way]}: ${where.length}${where.length > 0 ? ` (before ${where.map((turn) => `${turn.call} ${turn.turn}`).join(', ')})` : ''}`);
-  }
-  const overPlayback = turns.filter((turn) => turn.endedBeforeOverPlayback === true).length;
-  const cBefore = turns.filter((turn) => turn.endedBefore.includes('c')).length;
-  if (cBefore > 0) out.push(`  Of c's ${cBefore}, ${overPlayback} came after speech Silero heard while the receptionist's audio was playing:`);
-  for (const turn of turns.filter((item) => item.endedBeforeDetail)) {
-    const detail = turn.endedBeforeDetail!;
-    out.push(
-      `     ${turn.call} before turn ${String(turn.turn).padStart(2)}: speech ending ${detail.speechBeforeStartMs} ms before OpenAI's start${turn.endedBeforeOverPlayback ? ', over playback' : ''}; live words there: ${detail.words ? `"${detail.words}"` : 'none'}`,
-    );
-  }
-
-  out.push('');
-  out.push('EVERY FALSE END, with what the caller went on to say:');
-  for (const way of ['a', 'b', 'c', 'd'] as Way[]) {
-    const wrong = turns.filter((turn) => falseEnd(turn, way));
-    const through = wrong.filter((turn) => wentOn(turn, way).afterMs === 0).length;
-    out.push(`  ${way}) ${WAYS[way]}: ${wrong.length}${wrong.length > 0 ? ` (${wrong.length - through} went on after a pause; ${through} had voice the gauge heard running through the end)` : ''}`);
-    for (const turn of wrong) {
-      const end = turn.ends[way]!;
-      const went = wentOn(turn, way);
-      const extra = way === 'c' || (way === 'd' && turn.dBy === 'smart turn') ? `, Smart Turn ${turn.asked.find((item) => item.knownAtMs === end)?.probability.toFixed(2) ?? '?'}` : '';
-      out.push(
-        `     ${turn.call} turn ${String(turn.turn).padStart(2)} ${(turn.action ?? '-').padEnd(24)} ended ${Math.round(end - turn.startMs)} ms into the turn${extra}; ${went.afterMs > 0 ? `they went on ${went.afterMs} ms later` : 'voice ran through the end'}, ${went.voicedAfterMs} ms voiced after it. ${wordsAfter(turn, way)}`,
-      );
-      out.push(`        whole turn: "${turn.transcript ?? ''}"${turn.transcript && classifyCallerWords(turn.transcript) === 'unfinished' ? ' (reads as broken off)' : ''}`);
-    }
-  }
-
-  out.push('');
-  const play = calls.reduce(
-    (sum, call) => ({
-      frames: sum.frames + call.whilePlaying.frames,
-      both: sum.both + call.whilePlaying.both,
-      gaugeOnly: sum.gaugeOnly + call.whilePlaying.gaugeOnly,
-      sileroOnly: sum.sileroOnly + call.whilePlaying.sileroOnly,
-      neither: sum.neither + call.whilePlaying.neither,
-    }),
-    { frames: 0, both: 0, gaugeOnly: 0, sileroOnly: 0, neither: 0 },
-  );
-  const share = (n: number) => (play.frames > 0 ? `${((100 * n) / play.frames).toFixed(1)}%` : 'n/a');
-  out.push(`WHILE THE RECEPTIONIST WAS PLAYING: ${play.frames} caller frames (20 ms).`);
-  out.push(`  both voice ${play.both} (${share(play.both)}), neither ${play.neither} (${share(play.neither)})`);
-  out.push(`  DISAGREE: gauge voice, Silero not ${play.gaugeOnly} (${share(play.gaugeOnly)}); Silero speech, gauge not ${play.sileroOnly} (${share(play.sileroOnly)})`);
-  for (const call of calls) {
-    const w = call.whilePlaying;
-    if (w.frames > 0) out.push(`    ${call.call}: ${String(w.frames).padStart(5)} frames, gauge only ${String(w.gaugeOnly).padStart(4)}, Silero only ${String(w.sileroOnly).padStart(4)}`);
-  }
-
-  const silero = calls.flatMap((call) => call.sileroMs);
-  const smart = calls.flatMap((call) => call.smartTurnMs);
-  out.push('');
-  out.push(`ON THIS MACHINE: Silero ${silero.length} windows, median ${(median(silero.map((v) => v * 100)) ?? 0) / 100} ms, p90 ${(pct(silero.map((v) => v * 100), 0.9) ?? 0) / 100} ms; Smart Turn ${smart.length} asks, features + model median ${ms(median(smart))} ms, p90 ${ms(pct(smart, 0.9))} ms.`);
-  return out.join('\n');
 }
