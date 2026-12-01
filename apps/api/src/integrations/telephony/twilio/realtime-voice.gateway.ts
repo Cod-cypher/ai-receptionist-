@@ -1970,6 +1970,9 @@ export class RealtimeVoiceGateway {
    * not logged. `detail`: the caller's words it was asked for with.
    */
   private send(session: RealtimeCallSession, tag: string, request: ResponseRequest, oneOff?: string, detail?: ReplyDetail): void {
+    // Torn down: nobody is on the line to hear it. A save asked for after a reply that spoke first, whose end came
+    // just after the hang-up, was asked for all the same (a fuzzed call with our own turn ends, seed 554).
+    if (session.closed) return;
     this.logEvent(session, CallEventType.REPLY_REQUESTED, {
       reason: request.reason ?? 'unspecified',
       ...(request.toolChoice ? { toolChoice: request.toolChoice } : {}),
@@ -3574,9 +3577,11 @@ export class RealtimeVoiceGateway {
    * if not, the model is asked for it.
    */
   private wordless(session: RealtimeCallSession, key: string | null, reply: TurnReply | null, words: CallerJustSaid | undefined): { noWords: boolean; spoke: boolean; lineReady: boolean } {
-    // With our own turn ends, a turn no transcriber has words for gets no reply of its own, once the wait for them is
-    // over (the reply machine waits for the session's transcript first: `pending`). Otherwise: two transcribers heard it.
-    const heardOut = this.answers.endpoint === 'own' ? true : Boolean(session.liveWords?.listening && transcribed(session.transcript, key ?? ''));
+    // Settled as having none: two transcribers heard it, the session's own having answered. With our own turn ends,
+    // the session's answer is enough: a turn it heard nothing in gets no reply of its own whether or not the live
+    // transcriber is there. A transcript only late is not that: it is waited for a little longer (`pending`), and
+    // if it is later still the reply is asked for on the audio, as before.
+    const heardOut = key !== null && transcribed(session.transcript, key) && (this.answers.endpoint === 'own' || Boolean(session.liveWords?.listening));
     const noWords = Boolean(key !== null && reply && !words && heardOut && reply.reason === 'caller-turn' && !reply.options.overlap);
     const spoke = Boolean(key !== null && !words && (session.turnVoiced.get(key) ?? 0) >= UNHEARD_SPEECH_VOICED_MS);
     // Looked for only where it would be played: a turn that has words, or may yet, is asked nothing of the kind.
@@ -3752,10 +3757,13 @@ export class RealtimeVoiceGateway {
 
   private afterOwn(session: RealtimeCallSession, effect: OwnTurnsEffect): void {
     switch (effect.type) {
+      // Written in the journal as OpenAI's were, so what reads a journal knows when the caller was speaking.
       case 'speech.started':
+        session.journal?.input('turns', 'speechStarted', { atMs: effect.atMs });
         this.speechStarted(session);
         return;
       case 'speech.stopped':
+        session.journal?.input('turns', 'speechStopped', { durationMs: effect.durationMs });
         this.speechStopped(session, effect.durationMs);
         return;
       case 'open':

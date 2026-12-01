@@ -465,6 +465,14 @@ export const oneVoiceAtATime: Rule = (entries) => {
  * A call with no filler lines has only the reply itself to break the silence,
  * and the rule holds it to the same bound.
  */
+/**
+ * The caller's speech beginning and ending, as the call heard it: OpenAI's
+ * turn detector, or with AI_REALTIME_ENDPOINT=own the gateway's own
+ * (`turns speechStarted` / `speechStopped`, kernel/own-turns.ts).
+ */
+const speechStarted = (entry: JournalEntry) => isIn(entry, 'model', 'onSpeechStarted') || isIn(entry, 'turns', 'speechStarted');
+const speechStopped = (entry: JournalEntry) => isIn(entry, 'model', 'onSpeechStopped') || isIn(entry, 'turns', 'speechStopped');
+
 export const noDeadAir: Rule = (entries, options = {}) => {
   const bound = options.deadAirMs ?? DEFAULT_DEAD_AIR_MS;
   const reading = read(entries);
@@ -500,8 +508,8 @@ export const noDeadAir: Rule = (entries, options = {}) => {
         const id = text(fields(entry.data).responseId) ?? '';
         const early = id.startsWith('prediction:') ? reading.items.get(`${id}:audio`) : undefined;
         if (early?.firstMedia && early.firstMedia.seq < turn.seq && !early.truncated) break;
-      } else if (isIn(entry, 'model', 'onSpeechStarted')) speaking = true;
-      else if (isIn(entry, 'model', 'onSpeechStopped')) {
+      } else if (speechStarted(entry)) speaking = true;
+      else if (speechStopped(entry)) {
         speaking = false;
         deadline = entry.t + bound;
         since = entry;
@@ -1321,10 +1329,10 @@ export const lineClosesAfterGoodbye: Rule = (entries, options = {}) => {
   let speaking = false;
   let spoke = false;
   for (const entry of entries) {
-    if (isIn(entry, 'model', 'onSpeechStarted')) {
+    if (speechStarted(entry)) {
       speaking = true;
       if (entry.seq > ending.seq) spoke = true;
-    } else if (isIn(entry, 'model', 'onSpeechStopped')) speaking = false;
+    } else if (speechStopped(entry)) speaking = false;
     if (entry === ending && speaking) spoke = true;
   }
   if (spoke) return found;
@@ -1443,8 +1451,8 @@ export const nothingStartsOverTheCaller: Rule = (entries, options = {}) => {
 
   for (const entry of entries) {
     if (reading.teardown && entry.seq >= reading.teardown.seq) break;
-    if (isIn(entry, 'model', 'onSpeechStarted')) speaking = entry;
-    else if (isIn(entry, 'model', 'onSpeechStopped')) {
+    if (speechStarted(entry)) speaking = entry;
+    else if (speechStopped(entry)) {
       speaking = null;
       begun = [];
     } else if (isOut(entry, 'twilio', 'clear')) begun = [];
@@ -1615,13 +1623,15 @@ export const quietLineNotLeftAlone: Rule = (entries, options = {}) => {
       found.push(violation('left-in-silence', entry, `nothing was said, heard or asked for on an open line for ${entry.t - since.t} ms (the bound is ${bound} ms)`, [since, entry]));
       break;
     }
-    if (isIn(entry, 'model', 'onSpeechStarted')) speaking = true;
-    else if (isIn(entry, 'model', 'onSpeechStopped')) speaking = false;
+    if (speechStarted(entry)) speaking = true;
+    else if (speechStopped(entry)) speaking = false;
     const alive =
       isOut(entry, 'twilio', 'media') ||
       reading.played.has(entry.seq) ||
       requestOf(entry) !== null ||
-      (isIn(entry, 'model') && ['onSpeechStarted', 'onSpeechStopped', 'onCallerTurn', 'onResponseStarted', 'onResponseDone', 'onAudio'].includes(entry.name));
+      speechStarted(entry) ||
+      speechStopped(entry) ||
+      (isIn(entry, 'model') && ['onCallerTurn', 'onResponseStarted', 'onResponseDone', 'onAudio'].includes(entry.name));
     if (alive) since = entry;
   }
   return found;

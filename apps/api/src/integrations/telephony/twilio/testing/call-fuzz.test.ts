@@ -1036,6 +1036,38 @@ describe('the schedule fuzzer', () => {
     Math.max(60_000, EARLY_SEEDS * 1_500),
   );
 
+  /**
+   * Every call here has its turns ended by the gateway itself
+   * (AI_REALTIME_ENDPOINT=own): the scripted session detects nothing, and
+   * Silero and Smart Turn are stood in for. The same calls as above, every
+   * rule of the journal and of the script; providers say where they place
+   * the caller's words, which the gate needs. CALL_FUZZ_OWN_SEEDS for more.
+   */
+  const OWN_SEEDS = Number(process.env.CALL_FUZZ_OWN_SEEDS ?? 100);
+  it.skipIf(ONE_SEED !== null || OWN_SEEDS <= 0)(
+    `holds every rule on ${OWN_SEEDS} simulated calls whose turns the gateway ends itself`,
+    async () => {
+      const broken: string[] = [];
+      const byRule = new Map<string, number[]>();
+      let leads = 0;
+      for (let seed = 0; seed < OWN_SEEDS; seed += 1) {
+        const { call, violations, problems, callBroken } = await run(seed, { endpoint: 'own', providerMeta: true });
+        if (call.lead) leads += 1;
+        const all = [...problems, ...violations.map((violation) => `[${violation.rule}] ${violation.message}`), ...callBroken.map((violation) => `[${violation.rule}] ${violation.message}`)];
+        if (all.length === 0) continue;
+        for (const rule of new Set([...violations.map((v) => v.rule), ...callBroken.map((v) => v.rule), ...problems.map(() => 'problem')])) byRule.set(rule, [...(byRule.get(rule) ?? []), seed]);
+        if (broken.length < 8) {
+          keep(seed, call);
+          broken.push(`seed ${seed} (${labelFor(seed)}, own turn ends):\n  ${all.slice(0, 4).join('\n  ')}`);
+        }
+      }
+      // eslint-disable-next-line no-console
+      console.log(`${OWN_SEEDS} calls with our own turn ends: ${leads} left a lead; ${[...byRule.entries()].map(([rule, seeds]) => `${rule}: ${seeds.length} (seeds ${seeds.slice(0, 10).join(', ')})`).join('; ') || 'no rule broken'}`);
+      expect(broken.join('\n\n')).toBe('');
+    },
+    Math.max(60_000, OWN_SEEDS * 1_500),
+  );
+
   it.skipIf(ONE_SEED === null)('holds every rule on the one seed asked for', async () => {
     const seed = ONE_SEED!;
     const { call, violations: fresh, open, problems, callBroken: freshCall, callOpen } = await run(seed);

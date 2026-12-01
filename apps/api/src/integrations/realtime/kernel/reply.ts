@@ -1224,8 +1224,18 @@ function stateReady(draft: Draft, effects: ReplyEffect[], event: Extract<ReplyEv
  * is left as one request leaves it.
  */
 function wordless(draft: Draft, effects: ReplyEffect[], at: number, spoke: boolean, lineReady: boolean): void {
+  const endedAt = draft.turnEndedAt;
   noReply(draft, effects, spoke ? 'unintelligible' : 'noise');
-  if (spoke && !lineReady && !draft.closed && !draft.ending) request(draft, effects, at, 'notCaught');
+  if (spoke && !lineReady && !draft.closed && !draft.ending) {
+    request(draft, effects, at, 'notCaught');
+    // The caller is waiting for that line as for any reply: a filler covers it if it is slow to come. Left to the
+    // stall clock, started only now, a line queued behind a reply still being made reached them after more than
+    // 5 s of silence (fuzzed calls with our own turn ends, seeds 170 and 472).
+    if (endedAt !== null) {
+      draft.turnEndedAt = endedAt;
+      armFiller(draft, effects, at, FILLER_AFTER_REQUEST_MS);
+    }
+  }
 }
 
 /** The caller's own words on their latest turn are the ones to quote. */

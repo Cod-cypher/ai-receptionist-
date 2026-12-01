@@ -62,6 +62,45 @@ async function fingerprint(call: GoldenCall): Promise<{ sha: string; entries: nu
   return { sha: createHash('sha256').update(serializeJournal(result.journal)).digest('hex'), entries: result.journal.entries.length };
 }
 
+/**
+ * The same, for calls whose turns the gateway ends itself
+ * (AI_REALTIME_ENDPOINT=own), kept apart in their own file: a steady live
+ * transcriber that says where it places the words, as the gate needs, and
+ * Silero and Smart Turn stood in for.
+ */
+const OWN_FILE = join(__dirname, 'golden-own-calls.json');
+const OWN_CALLS = SCENARIOS.flatMap((scenario) =>
+  [false, true].flatMap((unruly) => SEEDS.map((seed) => ({ key: `${scenario.name} | ${unruly ? 'misbehaving' : 'obedient'} | own | seed ${seed}`, scenario: scenario.name, unruly, seed }))),
+);
+
+async function ownFingerprint(call: (typeof OWN_CALLS)[number]): Promise<{ sha: string; entries: number }> {
+  const scenario = SCENARIOS.find((s) => s.name === call.scenario)!;
+  const result = await runSimulatedCall(scenario, { seed: call.seed, misbehaviour: call.unruly ? UNRULY : OBEDIENT, endpoint: 'own', liveWords: true, providerMeta: true });
+  if (!result.journal) throw new Error(`${call.key}: no journal came back`);
+  return { sha: createHash('sha256').update(serializeJournal(result.journal)).digest('hex'), entries: result.journal.entries.length };
+}
+
+describe('golden calls with our own turn ends', () => {
+  it(
+    UPDATE ? `writes the fingerprints of ${OWN_CALLS.length} simulated calls with our own turn ends` : `${OWN_CALLS.length} simulated calls with our own turn ends do exactly what they did before`,
+    async () => {
+      const now: Record<string, { sha: string; entries: number }> = {};
+      for (const call of OWN_CALLS) now[call.key] = await ownFingerprint(call);
+      if (UPDATE) {
+        writeFileSync(OWN_FILE, `${JSON.stringify(now, null, 2)}\n`);
+        return;
+      }
+      expect(existsSync(OWN_FILE), `${OWN_FILE} is missing: write it with CALL_GOLDEN_UPDATE=1`).toBe(true);
+      const before = JSON.parse(readFileSync(OWN_FILE, 'utf8')) as typeof now;
+      const changed = OWN_CALLS.filter((call) => before[call.key]?.sha !== now[call.key]!.sha).map(
+        (call) => `${call.key}: ${before[call.key] ? `${before[call.key]!.entries} entries before, ${now[call.key]!.entries} now` : 'not in the file'}`,
+      );
+      expect(changed, 'these simulated calls no longer do what they did').toEqual([]);
+    },
+    120_000,
+  );
+});
+
 describe('golden calls', () => {
   it(
     UPDATE ? `writes the fingerprints of ${CALLS.length} simulated calls` : `${CALLS.length} simulated calls do exactly what they did before`,
