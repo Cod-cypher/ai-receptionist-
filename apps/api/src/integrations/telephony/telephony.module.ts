@@ -111,7 +111,9 @@ function realtimeSpeed(value: unknown): number | undefined {
       provide: REALTIME_TURN_MODELS,
       inject: [ConfigService],
       useFactory: async (config: ConfigService) => {
-        if (config.get<string>('VOICE_PIPELINE') !== 'chatgpt' || config.get<string>('AI_REALTIME_TURN_MODELS') !== 'shadow') return null;
+        // Also when the gateway ends the caller's turns itself (AI_REALTIME_ENDPOINT=own), which runs on them.
+        const wanted = config.get<string>('AI_REALTIME_TURN_MODELS') === 'shadow' || config.get<string>('AI_REALTIME_ENDPOINT') === 'own';
+        if (config.get<string>('VOICE_PIPELINE') !== 'chatgpt' || !wanted) return null;
         const dir = config.get<string>('TURN_MODELS_DIR');
         return TurnModels.load(dir ? resolve(dir) : undefined, config.get<number>('AI_REALTIME_TURN_MODEL_THREADS', 2));
       },
@@ -157,7 +159,7 @@ function realtimeSpeed(value: unknown): number | undefined {
           ];
           for (const warning of warnings) if (warning) new Logger('TelephonyModule').warn(warning);
         }
-        return ({ instructions, callbacks, label, transcriptionPrompt }) =>
+        return ({ instructions, callbacks, label, transcriptionPrompt, manualTurns }) =>
           new OpenAiRealtimeConversation({
             apiKey: config.get<string>('OPENAI_API_KEY') ?? '',
             model,
@@ -173,6 +175,7 @@ function realtimeSpeed(value: unknown): number | undefined {
             instructions,
             callbacks,
             label,
+            ...(manualTurns ? { manualTurns } : {}),
           });
       },
     },

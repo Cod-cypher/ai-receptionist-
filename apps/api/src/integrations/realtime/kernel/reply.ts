@@ -436,6 +436,13 @@ export interface ReplySettings {
   readonly fillers: boolean;
   /** How long the first reply to a turn may wait for the caller's words; 0 asks at once. */
   readonly wordsWaitMs: number;
+  /**
+   * No words, no reply (AI_REALTIME_ENDPOINT=own): the first reply to a turn
+   * is held for its words always, also with no filler to cover the wait and
+   * with the wait set to 0, and a turn whose words never come is answered as
+   * one with none (`wordless`). Not given: as before.
+   */
+  readonly wordsRequired?: boolean;
 }
 
 export interface ReplyState {
@@ -1228,14 +1235,15 @@ function ordinary(state: Pick<ReplyState, 'callerTurn'>, turn: TurnRef): boolean
 
 /** Holds the first reply to an ordinary turn until the caller's words are transcribed. True if it is held. */
 function holdForWords(draft: Draft, effects: ReplyEffect[], event: Extract<ReplyEvent, { type: 'state.ready' }>): boolean {
-  const { wordsWaitMs } = draft.settings;
-  if (wordsWaitMs <= 0 || !event.hasState || event.key === null || draft.turnEndedAt === null) return false;
+  const { wordsWaitMs, wordsRequired } = draft.settings;
+  if ((wordsWaitMs <= 0 && !wordsRequired) || !event.hasState || event.key === null || draft.turnEndedAt === null) return false;
   // With no filler recorded there is nothing to cover the wait.
-  if (event.fillersEmpty) return false;
+  if (event.fillersEmpty && !wordsRequired) return false;
   if (event.wordsIn) return false;
   // Tools started while the state was read: their results' reply follows at once.
   if (draft.toolsRunning) return false;
-  const left = wordsWaitMs - (event.at - draft.turnEndedAt);
+  // With words required, a wait already spent still holds the reply: the timer then looks at once (`pending`).
+  const left = wordsRequired ? Math.max(1, wordsWaitMs - (event.at - draft.turnEndedAt)) : wordsWaitMs - (event.at - draft.turnEndedAt);
   if (left <= 0) return false;
   dropWordsWait(draft, effects);
   draft.wordsWait = { key: event.key, turn: event.turn, since: event.at, timer: true };

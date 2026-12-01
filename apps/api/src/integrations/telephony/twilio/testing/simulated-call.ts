@@ -580,6 +580,8 @@ export interface SayStep {
 
 export type CallerStep =
   | SayStep
+  /** A breath, a sigh, a rustle: sound on the line that is not speech, and that no transcriber makes words of. */
+  | { kind: 'breath'; ms: number; when?: When }
   /** Says nothing for this long once the receptionist's reply has been heard; the next step's own timing starts after it. */
   | { kind: 'silent'; ms: number }
   | { kind: 'hangup'; when?: When };
@@ -1226,6 +1228,12 @@ export class ScriptedModel implements RealtimeConversation {
      * the journals of the calls kept as fingerprints have none.
      */
     private readonly withMeta = false,
+    /**
+     * The gateway ends the caller's turns itself (AI_REALTIME_ENDPOINT=own):
+     * this session detects nothing, sends no speech events, and makes a turn
+     * of what was said only when the gateway commits it (`commit`).
+     */
+    private readonly ownTurns = false,
   ) {
     this.more = unruly.fork('more');
     this.lagRng = rng.fork('vad-lag');
@@ -1576,7 +1584,7 @@ export class ScriptedModel implements RealtimeConversation {
    * next.
    */
   partEnded(part: HeardPart): void {
-    if (this.onsetTimer || this.speaking) this.stretch.push(part);
+    if (this.ownTurns || this.onsetTimer || this.speaking) this.stretch.push(part);
   }
 
   /**
@@ -1597,6 +1605,11 @@ export class ScriptedModel implements RealtimeConversation {
    */
   hear(loud: boolean): void {
     const now = Date.now();
+    if (this.ownTurns) {
+      // No turn detection on this session: the sound is only noted, for the turn the gateway commits.
+      if (loud) this.lastSoundAt = now;
+      return;
+    }
     if (loud) {
       this.lastSoundAt = now;
       if (this.sounding) return;
@@ -1632,6 +1645,35 @@ export class ScriptedModel implements RealtimeConversation {
       this.stretchBeganAt = null;
       this.stretch = [];
     }
+  }
+
+  /**
+   * The gateway has ended the caller's turn itself (AI_REALTIME_ENDPOINT=own)
+   * and commits what it appended: the parts said in full since the last
+   * commit are the turn's. A part still being said is the next turn's.
+   */
+  commit(): void {
+    this.record('gateway', 'commit', {});
+    if (!this.ownTurns || this.closed || this.gone) return;
+    const now = Date.now();
+    const lines = this.stretch;
+    this.stretch = [];
+    const turn: SimulatedTurn = {
+      item: null,
+      parts: lines,
+      firstSoundAt: lines[0]?.beganAt ?? null,
+      lastSoundAt: lines.at(-1)?.endedAt ?? this.lastSoundAt - this.epoch,
+      decidedAt: now - this.epoch,
+      stoppedAt: now - this.epoch,
+      committedAt: null,
+      transcriptAt: null,
+      transcript: null,
+      requestedAt: null,
+      responseStartedAt: null,
+      firstAudioDueAt: null,
+    };
+    this.turns.push(turn);
+    this.later(this.rng.in(this.timings.commitMs), () => this.commitTurn(lines, turn));
   }
 
   /** Where a moment of the call lies in the audio the session has been sent, in milliseconds of that audio: its own clock. */
@@ -1689,12 +1731,12 @@ export class ScriptedModel implements RealtimeConversation {
       const commitIn = this.rng.in(this.timings.commitMs);
       // The turn follows the end of its speech, and the start of whatever they say next follows the turn.
       if (this.timings.vadEventLagMs.max > 0) this.deliverAfter = Math.max(this.deliverAfter, Date.now() + commitIn + 1);
-      this.later(commitIn, () => this.commit(lines, turn));
+      this.later(commitIn, () => this.commitTurn(lines, turn));
     });
   }
 
   /** The turn is in the conversation; its transcript follows. */
-  private commit(lines: HeardPart[], turn: SimulatedTurn): void {
+  private commitTurn(lines: HeardPart[], turn: SimulatedTurn): void {
     const itemId = `item_${this.idPrefix}c${++this.callerItems}`;
     this.callerTurns += 1;
     turn.item = itemId;
@@ -2011,6 +2053,9 @@ const QUIET = Buffer.alloc(160, 0xff);
 const mediaMessage = (frame: Buffer) => Buffer.from(JSON.stringify({ event: 'media', media: { payload: frame.toString('base64') } }));
 const LOUD_MESSAGE = mediaMessage(LOUD);
 const QUIET_MESSAGE = mediaMessage(QUIET);
+/** A breath: faint sound, far below a voice. */
+const BREATH = Buffer.alloc(160, 0x70);
+const BREATH_MESSAGE = mediaMessage(BREATH);
 
 /**
  * The caller: says the scenario's lines one after another, each when its
@@ -2035,6 +2080,8 @@ class ScriptedCaller {
   readonly segments: HeardPart[] = [];
   /** For a silent step: when the silence is over, once it has begun. */
   private silentUntil: number | null = null;
+  /** For a breath: when it is over, once it has begun. */
+  private breathingUntil: number | null = null;
   private readonly givesUpAfter: number;
 
   constructor(
@@ -2056,9 +2103,17 @@ class ScriptedCaller {
   }
 
   /** The caller's next 20 ms: sound, quiet, or the end of the call. */
-  frame(now: number): 'loud' | 'quiet' | 'hangup' {
+  frame(now: number): 'loud' | 'quiet' | 'breath' | 'hangup' {
     const playing = this.line.playing;
     if (playing) this.quietSince = now + FRAME_MS;
+
+    if (this.breathingUntil !== null) {
+      if (now < this.breathingUntil) return 'breath';
+      this.breathingUntil = null;
+      this.note(now, 'finished', '(breath)');
+      this.next(now, false);
+      return 'quiet';
+    }
 
     if (this.inParts) return this.partFrame(now);
 
@@ -2102,6 +2157,11 @@ class ScriptedCaller {
     if (step.kind === 'hangup') {
       this.note(now, 'hung up');
       return 'hangup';
+    }
+    if (step.kind === 'breath') {
+      this.breathingUntil = now + step.ms;
+      this.note(now, 'began', '(breath)');
+      return 'breath';
     }
     if (step.parts && step.parts.length > 0) {
       // Said in parts: each is its own stretch of sound, and what the pauses between them do is not decided here.
@@ -2311,6 +2371,12 @@ export interface LiveTranscription {
   staleInterim: number;
   /** The settled text of a stretch arrives a second time. */
   duplicateFinal: number;
+  /**
+   * Its first connection stops sending anything this far into the call, and
+   * stays open: Deepgram on a real call (073065aa). A connection opened
+   * again afterwards works. Not set: it never stalls.
+   */
+  stallAtMs?: number;
 }
 
 export const STEADY_TRANSCRIBER: LiveTranscription = { failsToOpen: 0, lateSettle: 0, neverSettles: 0, hearsNothing: 0, drops: 0, noSpeechFinal: 0, staleInterim: 0, duplicateFinal: 0 };
@@ -2364,7 +2430,18 @@ class LiveTranscriber implements SttProvider {
     this.extra = rng.fork('extra');
   }
 
+  /** Connections opened, the first included: only the first stalls (`stallAtMs`). */
+  private sessions = 0;
+  /** Times the gateway asked it to settle what it holds at once. */
+  finalized = 0;
+
   open(options: SttSessionOptions): Promise<SttSession> {
+    this.sessions += 1;
+    if (this.sessions > 1) {
+      // Opened again in place of one that stalled: its count of audio starts again with what it is sent.
+      this.opened = false;
+      this.frames = 0;
+    }
     this.callbacks = options.callbacks;
     const fails = this.rng.chance(this.behaviour.failsToOpen);
     const ms = this.rng.in(this.timings.sttOpenMs);
@@ -2382,6 +2459,10 @@ class LiveTranscriber implements SttProvider {
             this.frames += 1;
           },
           finish: async () => undefined,
+          finalize: () => {
+            this.finalized += 1;
+          },
+          backlog: () => 0,
           close: () => this.close(),
         });
       });
@@ -2548,6 +2629,9 @@ class LiveTranscriber implements SttProvider {
 
   private report(name: 'onInterimTranscript' | 'onSettledSegment' | 'onFinalTranscript', text: string, confidence?: number, meta?: SttResultMeta): void {
     if (!this.opened || this.over || !this.callbacks) return;
+    // Stalled: the first connection sends nothing more.
+    const stallAt = this.behaviour.stallAtMs;
+    if (stallAt !== undefined && this.sessions === 1 && Date.now() - SIMULATION_EPOCH >= stallAt) return;
     try {
       // With nothing beside the text, each is called as it always was.
       if (name === 'onFinalTranscript') {
@@ -2576,6 +2660,66 @@ class LiveTranscriber implements SttProvider {
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Silero and Smart Turn, stood in for                                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The turn models a call has when the gateway ends its turns itself
+ * (AI_REALTIME_ENDPOINT=own). Not the models: what they would say of the
+ * script's sound. Silero hears a frame of voice as speech (0.97), a breath
+ * as neither (0.45) and silence as quiet (0.02), every 32 ms as the real
+ * one does. Smart Turn takes the caller to have finished when the last
+ * stretch they said ends as a sentence does ("I don't know." yes, "I'm at
+ * 5532" no), and answers `answerMs` later.
+ */
+class SimulatedTurnModels {
+  constructor(
+    private readonly saidInFull: (atMs: number) => boolean,
+    private readonly answerMs: number,
+  ) {}
+
+  forOwnCall() {
+    const chunks: Array<{ samples: number; probability: number }> = [];
+    let held = 0;
+    let index = 0;
+    let origin: number | null = null;
+    const answerMs = this.answerMs;
+    const saidInFull = this.saidInFull;
+    return {
+      frame(mulaw: Uint8Array, atMs: number, windows: (list: ReadonlyArray<{ endMs: number; probability: number }>) => void): void {
+        origin ??= atMs;
+        chunks.push({ samples: mulaw.length, probability: mulaw[0] === 0x00 ? 0.97 : mulaw[0] === 0x70 ? 0.45 : 0.02 });
+        held += mulaw.length;
+        const list: Array<{ endMs: number; probability: number }> = [];
+        while (held >= 256) {
+          let need = 256;
+          let probability = 0;
+          while (need > 0) {
+            const chunk = chunks[0]!;
+            const take = Math.min(need, chunk.samples);
+            probability = Math.max(probability, chunk.probability);
+            chunk.samples -= take;
+            need -= take;
+            if (chunk.samples === 0) chunks.shift();
+          }
+          held -= 256;
+          index += 1;
+          list.push({ endMs: origin + index * 32, probability });
+        }
+        if (list.length > 0) void Promise.resolve().then(() => windows(list));
+      },
+      ask(_fromMs: number, toMs: number) {
+        const complete = saidInFull(toMs);
+        return new Promise<{ probability: number; complete: boolean; featuresMs: number; inferenceMs: number }>((resolve) =>
+          setTimeout(() => resolve({ probability: complete ? 0.92 : 0.06, complete, featuresMs: 0, inferenceMs: answerMs }), answerMs),
+        );
+      },
+      close(): void {},
+    };
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /*  The call                                                                  */
 /* -------------------------------------------------------------------------- */
 
@@ -2600,6 +2744,14 @@ export interface SimulationOptions {
   spellNames?: boolean;
   /** Replies made ahead of time (AI_REALTIME_PREDICT). Needs `speakFirst`, `liveWords` and `providerMeta`. Default: off. */
   predict?: 'off' | 'end' | 'speech';
+  /**
+   * The gateway ends the caller's turns itself (AI_REALTIME_ENDPOINT=own), on
+   * Silero and Smart Turn stood in for (`SimulatedTurnModels`); the scripted
+   * session detects nothing. Default: OpenAI's detector, stood in for.
+   */
+  endpoint?: 'own';
+  /** With `endpoint: 'own'`: how long Smart Turn takes to answer. Default: 120 ms. */
+  smartTurnMs?: number;
   /** When a reply made ahead of time may be said (AI_REALTIME_RELEASE). Default: commit. */
   release?: 'commit' | 'guarded';
   /** Simulated time after which a call still up is cut off, and `endedBy` says so. Default: five minutes. */
@@ -2833,6 +2985,8 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
 
     let model: ScriptedModel | null = null;
     const models: ScriptedModel[] = [];
+    /** Whether the caller had said a whole sentence by a moment of the call: set once the caller is made. */
+    let saidInFull = (_atMs: number): boolean => false;
     const judge = options.judge === 'rules' ? new RulesJudge() : new NoopJudge();
     const flow: FlowConfig = options.flow ? { ...EVAL_CONFIG, ...options.flow } : EVAL_CONFIG;
     const session = options.flow ? new InMemoryCallSession(() => model?.callerTurns ?? 0, judge, flow) : new InMemoryCallSession(() => model?.callerTurns ?? 0, judge);
@@ -2884,9 +3038,9 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
 
     const modelDelays = seeded.fork('model');
     const unruly = seeded.fork('misbehaviour');
-    const factory: RealtimeConversationFactory = ({ callbacks }) => {
+    const factory: RealtimeConversationFactory = ({ callbacks, manualTurns }) => {
       // A second session on one call is a fault of its own (a repeated start): its ids are its own, as OpenAI's would be.
-      model = new ScriptedModel(callbacks, timings, misbehaviour, modelDelays, unruly, SIMULATION_EPOCH, models.length === 0 ? '' : `s${models.length + 1}_`, options.providerMeta ?? false);
+      model = new ScriptedModel(callbacks, timings, misbehaviour, modelDelays, unruly, SIMULATION_EPOCH, models.length === 0 ? '' : `s${models.length + 1}_`, options.providerMeta ?? false, manualTurns ?? false);
       models.push(model);
       return model;
     };
@@ -2927,13 +3081,25 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
       options.speakFirst ?? false,
       options.journal === false ? null : sink,
       options.transcript ?? 'openai',
-      { patienceMs: options.patienceMs ?? 0, spellNames: options.spellNames ?? false, predict: options.predict ?? 'off', release: options.release ?? 'commit' },
+      {
+        patienceMs: options.patienceMs ?? 0,
+        spellNames: options.spellNames ?? false,
+        predict: options.predict ?? 'off',
+        release: options.release ?? 'commit',
+        ...(options.endpoint === 'own' ? { endpoint: 'own' as const } : {}),
+      },
+      options.endpoint === 'own' ? new SimulatedTurnModels((atMs) => saidInFull(atMs), options.smartTurnMs ?? 120) : undefined,
     );
     const twilioFaults: TwilioFaults = { ...NO_TWILIO_FAULTS, ...options.twilio };
     const line = new TwilioLine(SIMULATION_EPOCH, seeded.fork('twilio').in(timings.markEchoMs), twilioFaults, options.twilio ? seeded.fork('twilio-faults') : null, timings.lateMarkMs);
     gateway.handleConnection(line as never);
 
     const caller = new ScriptedCaller(scenario.steps, line, () => model, timings, seeded.fork('caller'), SIMULATION_EPOCH, (step, ms) => transcriber?.hear(step, ms), greetingClip ? SIMULATION_EPOCH : null, options.callerWaitsOutCutOffs ?? false);
+    saidInFull = (atMs) => {
+      // What the stand-in for Smart Turn goes by: the last stretch said by then ends as a sentence does.
+      const last = caller.segments.filter((part) => part.endedAt <= atMs).at(-1);
+      return last !== undefined && /[.!?]["')]*\s*$/.test(last.text);
+    };
     const hangUp = () => {
       // As Twilio does when the caller hangs up: the stream is stopped, then its socket closes.
       line.fromTwilio({ event: 'stop' });
@@ -2967,7 +3133,7 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
         } else {
           // One frame from Twilio, heard by OpenAI and by the gateway, then the 20 ms it stands for.
           (model as ScriptedModel | null)?.hear(move === 'loud');
-          line.emit('message', move === 'loud' ? LOUD_MESSAGE : QUIET_MESSAGE);
+          line.emit('message', move === 'loud' ? LOUD_MESSAGE : move === 'breath' ? BREATH_MESSAGE : QUIET_MESSAGE);
           await advance(FRAME_MS);
         }
       }

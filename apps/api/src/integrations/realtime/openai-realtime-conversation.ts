@@ -225,6 +225,12 @@ export interface RealtimeConversationOptions {
    * would never start.
    */
   reasoningEffort?: ReasoningEffort;
+  /**
+   * The gateway ends the caller's turns itself (AI_REALTIME_ENDPOINT=own):
+   * `turn_detection` is null, OpenAI sends no speech events, and a turn is
+   * the audio appended since the last commit, committed by `commit()`.
+   */
+  manualTurns?: boolean;
   /** Model used to transcribe the caller for the call record. */
   transcriptionModel: string;
   /** Vocabulary for the transcriber: the business, its areas, common vehicles. */
@@ -276,6 +282,13 @@ export function responseCreateEvent(id: string, request: ResponseRequest): Recor
 /** One live session. An interface so the call gateway can be tested with a fake. */
 export interface RealtimeConversation {
   appendAudio(chunk: Buffer): void;
+  /**
+   * The caller's turn is over (AI_REALTIME_ENDPOINT=own): the audio appended
+   * since the last commit becomes their turn, as OpenAI's own detector would
+   * have made it; `onCallerTurn` follows. Only on a session opened with
+   * `manualTurns`.
+   */
+  commit?(): void;
   /** Asks for a response now, or as soon as the one in progress finishes. */
   requestResponse(request?: ResponseRequest): void;
   /**
@@ -317,7 +330,7 @@ export interface RealtimeConversation {
 }
 
 export type RealtimeConversationFactory = (
-  options: Pick<RealtimeConversationOptions, 'instructions' | 'callbacks' | 'label' | 'transcriptionPrompt'>,
+  options: Pick<RealtimeConversationOptions, 'instructions' | 'callbacks' | 'label' | 'transcriptionPrompt' | 'manualTurns'>,
 ) => RealtimeConversation;
 
 export const REALTIME_CONVERSATION_FACTORY = Symbol('REALTIME_CONVERSATION_FACTORY');
@@ -541,8 +554,10 @@ export function shutdownWarning(setting: string, model: string): string | undefi
 
 /** The `turn_detection` block of the session, for the configured mode. */
 export function turnDetectionConfig(
-  options: Pick<RealtimeConversationOptions, 'silenceMs' | 'turnDetection' | 'eagerness'>,
-): Record<string, unknown> {
+  options: Pick<RealtimeConversationOptions, 'silenceMs' | 'turnDetection' | 'eagerness' | 'manualTurns'>,
+): Record<string, unknown> | null {
+  // The gateway ends the caller's turns itself (AI_REALTIME_ENDPOINT=own) and commits each: OpenAI detects none.
+  if (options.manualTurns) return null;
   // The gateway starts each reply itself, right after pinning the backend's
   // required action, so the model never replies blind. It also decides what
   // caller speech interrupts: a word of acknowledgement must not cut the
@@ -711,6 +726,10 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
           // After the outbox, so a greeting added as already said comes
           // before anything the caller said over it.
           this.flushEarlyAudio();
+          if (this.commitWhenReady) {
+            this.commitWhenReady = false;
+            this.send({ type: 'input_audio_buffer.commit' });
+          }
         }
         break;
 
@@ -954,6 +973,19 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
     }
     this.send({ type: 'input_audio_buffer.append', audio: chunk.toString('base64') });
   }
+
+  commit(): void {
+    if (this.closed) return;
+    // Audio held for a session not yet ready is appended once it is, after the outbox: the commit waits behind it.
+    if (!this.ready) {
+      this.commitWhenReady = true;
+      return;
+    }
+    this.send({ type: 'input_audio_buffer.commit' });
+  }
+
+  /** A commit asked for before the session was ready: sent after the audio held for it. */
+  private commitWhenReady = false;
 
   /**
    * Keeps the latest audio, up to the cap: what is appended at ready then

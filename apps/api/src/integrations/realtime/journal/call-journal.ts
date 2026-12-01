@@ -116,7 +116,7 @@
 
 export const JOURNAL_VERSION = 1;
 
-export type JournalInputSource = 'twilio' | 'model' | 'stt' | 'timer' | 'result';
+export type JournalInputSource = 'twilio' | 'model' | 'stt' | 'timer' | 'result' | 'turns';
 export type JournalOutputTarget = 'twilio' | 'model' | 'call';
 
 export interface JournalEntry {
@@ -154,6 +154,8 @@ export interface JournalSettings {
   spellNames?: true;
   /** Silero VAD and Smart Turn listened in shadow (AI_REALTIME_TURN_MODELS=shadow). Absent: they did not. */
   turnModels?: 'shadow';
+  /** The gateway ended the caller's turns itself (AI_REALTIME_ENDPOINT=own): Silero's windows and Smart Turn's answers are inputs (`turns`). Absent: OpenAI's detector did. */
+  endpoint?: 'own';
 }
 
 export interface JournalHeader {

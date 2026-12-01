@@ -146,9 +146,12 @@ const EnvSchema = z
      * The gateway's own end-of-turn detector. shadow: it listens to every
      * call and writes, beside each turn's timing, how much sooner than
      * OpenAI it would have known the caller had finished; nothing a caller
-     * hears depends on it. off: it does not run.
+     * hears depends on it. off: it does not run. own: the gateway ends the
+     * caller's turns itself, with Silero VAD and Smart Turn (loaded for it
+     * from TURN_MODELS_DIR), and OpenAI detects none (`turn_detection: null`);
+     * AI_REALTIME_PATIENCE_MS and AI_REALTIME_PREDICT are not applied.
      */
-    AI_REALTIME_ENDPOINT: z.preprocess(unsetIfBlank, z.enum(['off', 'shadow']).default('shadow')),
+    AI_REALTIME_ENDPOINT: z.preprocess(unsetIfBlank, z.enum(['off', 'shadow', 'own']).default('shadow')),
     /**
      * Two open turn models listening to each call in shadow: Silero VAD on
      * every frame, and Smart Turn v3.2 (in a worker thread) at each quiet of

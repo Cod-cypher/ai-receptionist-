@@ -228,7 +228,8 @@ import {
   type TurnRef,
 } from '../../realtime/kernel/reply';
 import { LiveWords, REALTIME_LIVE_WORDS, type PlacedWords } from '../../realtime/live-words';
-import { REALTIME_TURN_MODELS, turnModelsPayload, type TurnModelsOfTurn, type TurnModelsProvider, type TurnModelsShadow } from '../../realtime/turn-models';
+import { REALTIME_TURN_MODELS, turnModelsPayload, type OwnTurnModels, type TurnModelsOfTurn, type TurnModelsProvider, type TurnModelsShadow } from '../../realtime/turn-models';
+import { SILERO_WINDOW_MS, initialOwnTurns, stepOwnTurns, type EndedBy, type OpenedBy, type OwnTurnsEffect, type OwnTurnsEvent, type OwnTurnsState } from '../../realtime/kernel/own-turns';
 import { GreetingBank } from '../../realtime/greeting-bank';
 import {
   REALTIME_CONVERSATION_FACTORY,
@@ -363,9 +364,13 @@ export interface AnswerSettings {
    * The gateway's own end-of-turn detector (kernel/endpoint.ts,
    * AI_REALTIME_ENDPOINT). `shadow`: it listens to every call and writes what
    * it would have said beside each turn's timing; nothing a caller hears
-   * depends on it. `off`: it does not run.
+   * depends on it. `off`: it does not run. `own`: the gateway ends the
+   * caller's turns itself (kernel/own-turns.ts), on Silero VAD and Smart
+   * Turn; OpenAI detects none, and is sent only the audio of turns the gate
+   * opened. `patienceMs` and `predict` are not applied then: both were set
+   * against OpenAI's detector.
    */
-  endpoint: 'off' | 'shadow';
+  endpoint: 'off' | 'shadow' | 'own';
   /**
    * Predictive response generation (kernel/prediction.ts,
    * AI_REALTIME_PREDICT). `end`: when the gateway's own detector takes the
@@ -473,6 +478,39 @@ type WaitReason = 'broke off' | 'spelling' | 'thinking it over';
 
 /** Longest patience a setting may ask for: past this a caller who has finished waits in silence. */
 const PATIENCE_MAX_MS = 2_000;
+
+/**
+ * AI_REALTIME_ENDPOINT=own. The model is sent only the audio of turns the
+ * gate has opened. A turn opens after some of it has been said (strong voice
+ * at the ask, 128 ms into the quiet after it; a word as late as the live
+ * transcriber is), so the caller's recent frames are kept, and the turn's
+ * audio is sent from this long before its first speech: its first word whole,
+ * with a moment of the line before it, as OpenAI's own detector pads a turn.
+ */
+const OWN_PREROLL_MS = 300;
+/** Less audio than this is never committed: OpenAI refuses an empty buffer, and a few frames are no turn. */
+const OWN_MIN_COMMIT_MS = 200;
+/** The caller's recent frames kept (10 s): for a turn opened late, and for a new transcriber connection. */
+const OWN_FRAMES_KEPT = 500;
+/** What a transcriber connection opened in place of a stalled one is sent first. */
+const STALL_REPLAY_MS = 1_500;
+/** Audio waiting to be sent to the transcriber past which it is taken to have stalled: 2 s of μ-law. */
+const STALL_BACKLOG_BYTES = 16_000;
+/** How often the live transcriber's health is written in the journal, on a call whose turns the gateway ends. */
+const STT_HEALTH_MS = 1_000;
+
+/** What opened and ended a turn the gateway ended itself, for its timing (TURN_TIMING `own`). */
+export interface OwnTurnRecord {
+  openedBy: OpenedBy;
+  endedBy: EndedBy;
+  /** Smart Turn's last answer on the turn; null when it gave none in time. */
+  probability: number | null;
+  /** From the last speech to the end of the turn. */
+  endedMs: number;
+  ceilingMs: number;
+  /** Audio sent to the model for the turn. */
+  appendedMs: number;
+}
 
 /** A patience from a setting: unset or unreadable is none; never negative, never past the cap. */
 export function readPatience(value: unknown): number {
@@ -679,6 +717,7 @@ function saysWhatIsNeeded(op: Awaited<ReturnType<CallSessionService['judgeCaller
 
 /** What reached a call, in words, for the log when handling it failed. */
 const ENTERED: Record<JournalInputSource, (name: string) => string> = {
+  turns: (name) => `the turn models' ${name}`,
   twilio: (name) => `the stream's ${name}`,
   model: (name) => `the model's ${name}`,
   stt: (name) => `the live transcriber's ${name}`,
@@ -788,6 +827,8 @@ export interface TurnTiming {
   turnModels?: TurnModelsOfTurn;
   /** What became of a reply made ahead of time for the turn, when one was. */
   prediction?: PredictionOutcome;
+  /** What opened and ended the turn, when the gateway ended it itself (AI_REALTIME_ENDPOINT=own). */
+  own?: OwnTurnRecord;
 }
 
 /** A turn's timing as it is recorded: every figure in milliseconds. */
@@ -821,11 +862,12 @@ export function turnTimingPayload(timing: TurnTiming): Record<string, unknown> {
     ...(timing.endpoint ? { endpoint: timing.endpoint } : {}),
     ...(timing.turnModels ? { turnModels: turnModelsPayload(timing.turnModels) } : {}),
     ...(timing.prediction ? { prediction: timing.prediction } : {}),
+    ...(timing.own ? { own: { ...timing.own, probability: timing.own.probability === null ? null : Math.round(timing.own.probability * 1_000) / 1_000 } } : {}),
   };
 }
 
 /** The timers a call arms, each by the name its firing is journalled under. */
-type TimerName = 'start' | 'limit' | 'stall' | 'retry' | 'unfinished' | 'wordsWait' | 'filler' | 'deferred' | 'end' | 'hold' | 'noInput' | 'line';
+type TimerName = 'start' | 'limit' | 'stall' | 'retry' | 'unfinished' | 'wordsWait' | 'filler' | 'deferred' | 'end' | 'hold' | 'noInput' | 'line' | 'sttHealth';
 
 /** What a call asks of the rest of the system: the backend, the judge, the stream gate and the recorded greetings. */
 interface Collaborators {
@@ -903,8 +945,18 @@ function journalledFillers(journal: CallJournal, picker: FillerPicker): FillerPi
  */
 function journalledConversation(journal: CallJournal, inner: RealtimeConversation): RealtimeConversation {
   const addAssistantMessage = inner.addAssistantMessage?.bind(inner);
+  const commit = inner.commit?.bind(inner);
   return {
     appendAudio: (chunk) => inner.appendAudio(chunk),
+    // Only a session opened with manual turns is asked to (AI_REALTIME_ENDPOINT=own).
+    ...(commit
+      ? {
+          commit: () => {
+            journal.output('model', 'commit', {});
+            commit();
+          },
+        }
+      : {}),
     requestResponse: (...a) => {
       journal.output('model', 'requestResponse', { request: a[0] });
       inner.requestResponse(...a);
@@ -1172,6 +1224,22 @@ class RealtimeCallSession {
   turnModels: TurnModelsShadow | null = null;
   /** What they made of the turn OpenAI has just ended, until that turn's timing is begun. */
   turnModelsOfTurn: TurnModelsOfTurn | null = null;
+  /** AI_REALTIME_ENDPOINT=own: the machine that opens and ends the caller's turns (kernel/own-turns.ts). */
+  own: OwnTurnsState = initialOwnTurns();
+  /** The models it runs on; null when they could not be loaded, and turns open on the live words alone. */
+  ownModels: OwnTurnModels | null = null;
+  /** The caller's recent frames, with what was known of each as it came. */
+  readonly ownFrames: Array<{ atMs: number; frame: Buffer; voiced: boolean; db: number; playing: boolean }> = [];
+  /** A turn is open: the caller's frames go to the model as they come. */
+  ownAppending = false;
+  /** Audio sent to the model for the turn open now. */
+  ownAppendedMs = 0;
+  /** What opened and ended the turn just committed, until its timing is begun. */
+  ownOfTurn: OwnTurnRecord | null = null;
+  /** Caller turns committed while the live transcriber was stalled: its words are not taken for them. */
+  readonly liveStalledTurns = new Set<string>();
+  /** The live transcriber's health is written in the journal once a second. */
+  sttHealthTimer: NodeJS.Timeout | null = null;
   /** Replies made ahead of time (`AnswerSettings.predict`): which is live, and how far it has got. */
   prediction: PredictionState = initialPrediction();
   /** What each one has made so far, by the conversation's tag for it: kept back until it is released. */
@@ -1370,11 +1438,14 @@ export class RealtimeVoiceGateway {
     this.wordsWaitMs = readWordsWait(wordsWaitMs ?? process.env.AI_REALTIME_WORDS_WAIT_MS);
     this.speakFirst = speakFirst ?? process.env.AI_REALTIME_SPEAK_FIRST === 'on';
     this.transcript = readTranscriptSource(transcript ?? process.env.AI_REALTIME_TRANSCRIPT);
+    const endpoint = answers?.endpoint ?? (process.env.AI_REALTIME_ENDPOINT === 'off' ? 'off' : process.env.AI_REALTIME_ENDPOINT === 'own' ? 'own' : 'shadow');
+    // Our own turn ends: the patience was a wait on top of OpenAI's detector, and a reply made ahead was released by it.
+    const own = endpoint === 'own';
     this.answers = {
-      patienceMs: readPatience(answers?.patienceMs ?? process.env.AI_REALTIME_PATIENCE_MS),
+      patienceMs: own ? 0 : readPatience(answers?.patienceMs ?? process.env.AI_REALTIME_PATIENCE_MS),
       spellNames: answers?.spellNames ?? process.env.AI_REALTIME_SPELL_NAME === 'on',
-      endpoint: answers?.endpoint ?? (process.env.AI_REALTIME_ENDPOINT === 'off' ? 'off' : 'shadow'),
-      predict: answers?.predict ?? (process.env.AI_REALTIME_PREDICT === 'end' ? 'end' : process.env.AI_REALTIME_PREDICT === 'speech' ? 'speech' : 'off'),
+      endpoint,
+      predict: own ? 'off' : (answers?.predict ?? (process.env.AI_REALTIME_PREDICT === 'end' ? 'end' : process.env.AI_REALTIME_PREDICT === 'speech' ? 'speech' : 'off')),
       release: answers?.release ?? (process.env.AI_REALTIME_RELEASE === 'guarded' ? 'guarded' : 'commit'),
     };
     this.services = {
@@ -1403,7 +1474,7 @@ export class RealtimeVoiceGateway {
   handleConnection(socket: MediaSocket, _request?: IncomingMessage): void {
     const session = new RealtimeCallSession(socket, this.services);
     session.fillers = this.fillers?.forCall() ?? null;
-    session.reply = initialReply({ fillers: session.fillers !== null, wordsWaitMs: this.wordsWaitMs });
+    session.reply = initialReply({ fillers: session.fillers !== null, wordsWaitMs: this.wordsWaitMs, ...(this.answers.endpoint === 'own' ? { wordsRequired: true } : {}) });
     if (this.journalSink) {
       // Read when asked, not kept: a replay puts its own clock in place of `Date`.
       const journal = new CallJournal(this.journalSettings(), () => Date.now());
@@ -1450,7 +1521,8 @@ export class RealtimeVoiceGateway {
       ...(this.transcript === 'deepgram' ? { transcript: 'deepgram' as const } : {}),
       ...(this.answers.patienceMs > 0 ? { patienceMs: this.answers.patienceMs } : {}),
       ...(this.answers.spellNames ? { spellNames: true as const } : {}),
-      ...(this.turnModels ? { turnModels: 'shadow' as const } : {}),
+      ...(this.turnModels?.forCall && this.answers.endpoint !== 'own' ? { turnModels: 'shadow' as const } : {}),
+      ...(this.answers.endpoint === 'own' ? { endpoint: 'own' as const } : {}),
     };
   }
 
@@ -1646,7 +1718,8 @@ export class RealtimeVoiceGateway {
           const atMs = session.callerAudioMs;
           session.callerAudioMs += frame.length / BYTES_PER_MS;
           if (session.conversation && session.modelAudioFrom === null) session.modelAudioFrom = atMs;
-          session.conversation?.appendAudio(frame);
+          // With our own turn ends, only the audio of turns the gate opened goes to the model (`ownFrame`).
+          if (this.answers.endpoint !== 'own') session.conversation?.appendAudio(frame);
           session.liveWords?.write(frame, atMs);
           session.turnModels?.frame(frame, atMs);
           if (this.answers.endpoint !== 'off') this.hearEndpoint(session, atMs, rms, frame.length / BYTES_PER_MS);
@@ -1655,6 +1728,7 @@ export class RealtimeVoiceGateway {
           // an interruption yet. 50 times a second: the event is built whole
           // here, and on most frames the floor asks for nothing.
           this.stepFloor(session, { type: 'frame', at: Date.now(), rms, ms: frame.length / BYTES_PER_MS, playing: isPlaying(session.playback) });
+          if (this.answers.endpoint === 'own') this.ownFrame(session, frame, atMs, rms);
         }
         return;
       }
@@ -1767,6 +1841,7 @@ export class RealtimeVoiceGateway {
     const conversation = this.createConversation({
       label: session.callId,
       instructions: session.instructions,
+      ...(this.answers.endpoint === 'own' ? { manualTurns: true } : {}),
       // No vocabulary prompt for the transcriber: on the first real call it
       // turned line noise into "Hello, this is Liberty Towing", twice.
       callbacks: (session.modelHandlers = this.fromModel(session, {
@@ -1782,22 +1857,15 @@ export class RealtimeVoiceGateway {
         // With the "Mm-hm." played as soon as a turn is held for its words, a caller who went on with their sentence
         // as it began was taken to have spoken over a reply: their words were put aside until it had finished, and
         // answered late (a simulated call: "It's a", "Mm-hm.", "2019."). Their turn is an ordinary one.
+        // With our own turn ends there are none from OpenAI (`turn_detection` is null): the floor hears ours (`afterOwn`).
         onSpeechStarted: () => {
-          const playing = isPlaying(session.playback);
-          this.toFloor(session, {
-            type: 'speech.started',
-            playing,
-            responding: isResponding(session.reply),
-            ...(playing && !isSayingSomething(session.playback) ? { listeningOnly: true } : {}),
-          });
+          if (this.answers.endpoint !== 'own') this.speechStarted(session);
         },
         // OpenAI's own verdict on how long the caller spoke, which ends a hold still judging.
         onSpeechStopped: (durationMs, heard) => {
+          if (this.answers.endpoint === 'own') return;
           this.turnHeard(session, heard);
-          // A reply under way that has begun a tool call is saving: given up, what it saves would be lost.
-          const current = currentResponse(session.reply);
-          const saving = isResponding(session.reply) && current !== null && session.toolCallIn === current;
-          this.toFloor(session, { type: 'speech.stopped', durationMs, ...(saving ? { saving } : {}) });
+          this.speechStopped(session, durationMs);
         },
         onCallerTurn: (itemId) => this.callerTurn(session, itemId),
         onCallerTranscript: (itemId, text) => this.callerTranscript(session, itemId, text),
@@ -1853,7 +1921,11 @@ export class RealtimeVoiceGateway {
         onWords: () => this.liveWordsHeard(session),
       });
     }
-    if (this.turnModels) session.turnModels = this.turnModels.forCall(() => session.callerAudioMs);
+    if (this.answers.endpoint === 'own') {
+      session.ownModels = this.turnModels?.forOwnCall?.() ?? null;
+      if (!session.ownModels) this.logger.warn(`Call ${session.callId}: AI_REALTIME_ENDPOINT=own, but the turn models are not loaded: turns open on the live words alone`);
+      if (session.liveWords) this.armSttHealth(session);
+    } else if (this.turnModels?.forCall) session.turnModels = this.turnModels.forCall(() => session.callerAudioMs);
 
     // The greeting was chosen and stored by the voice webhook. Played from a
     // recording, it is put in the conversation as the model's own words, so
@@ -2400,6 +2472,7 @@ export class RealtimeVoiceGateway {
     // Counted here as the reply machine counts it just below: the turn this item is.
     session.turnOfItem.set(itemId, session.callerTurn + 1);
     session.turnCommittedAt.set(itemId, Date.now());
+    if (session.liveWords?.isStalled) session.liveStalledTurns.add(itemId);
     session.liveSince = speechBeganAt(session.floor) ?? Date.now() - LIVE_WORDS_LOOKBACK_MS;
     if (this.keepsLiveLines(session)) session.turnSince.set(itemId, session.liveSince);
     this.takeLiveWords(session, itemId);
@@ -3482,7 +3555,10 @@ export class RealtimeVoiceGateway {
       // Only on a call with no live transcriber: there the session's transcript is the one source of the words,
       // and it does not come within the wait. With one listening, the wait for words ends when the wait ends
       // (AI_REALTIME_WORDS_WAIT_MS, 300 ms): the reply is asked for on what the model heard.
-      pending: Boolean(fromTimer && held && reply && !words && !session.liveWords?.listening && !transcribed(session.transcript, held.key) && reply.reason === 'caller-turn' && !reply.options.overlap),
+      // With our own turn ends there is no reply without words (`wordless`): the session's transcript is always waited for.
+      pending: Boolean(
+        fromTimer && held && reply && !words && (!session.liveWords?.listening || this.answers.endpoint === 'own') && !transcribed(session.transcript, held.key) && reply.reason === 'caller-turn' && !reply.options.overlap,
+      ),
       ask: this.askFacts(session, reply, words),
     };
     this.toReplyAbout(session, reply, words, fromTimer ? { type: 'timer.fired', name: 'wordsWait', ...facts } : { type: 'words.in', ...facts });
@@ -3498,7 +3574,10 @@ export class RealtimeVoiceGateway {
    * if not, the model is asked for it.
    */
   private wordless(session: RealtimeCallSession, key: string | null, reply: TurnReply | null, words: CallerJustSaid | undefined): { noWords: boolean; spoke: boolean; lineReady: boolean } {
-    const noWords = Boolean(key !== null && reply && !words && session.liveWords?.listening && transcribed(session.transcript, key) && reply.reason === 'caller-turn' && !reply.options.overlap);
+    // With our own turn ends, a turn no transcriber has words for gets no reply of its own, once the wait for them is
+    // over (the reply machine waits for the session's transcript first: `pending`). Otherwise: two transcribers heard it.
+    const heardOut = this.answers.endpoint === 'own' ? true : Boolean(session.liveWords?.listening && transcribed(session.transcript, key ?? ''));
+    const noWords = Boolean(key !== null && reply && !words && heardOut && reply.reason === 'caller-turn' && !reply.options.overlap);
     const spoke = Boolean(key !== null && !words && (session.turnVoiced.get(key) ?? 0) >= UNHEARD_SPEECH_VOICED_MS);
     // Looked for only where it would be played: a turn that has words, or may yet, is asked nothing of the kind.
     return { noWords, spoke, lineReady: noWords && spoke && Boolean(session.fillers?.line?.(NOT_CAUGHT_LINE)) };
@@ -3586,6 +3665,177 @@ export class RealtimeVoiceGateway {
    * used, and nor is any after it: the turn is then placed by when the
    * words arrived, as before there were positions.
    */
+  /* ------------------------------------------------------------------------ */
+  /*  Our own turn ends (AI_REALTIME_ENDPOINT=own, kernel/own-turns.ts)       */
+  /* ------------------------------------------------------------------------ */
+
+  /** The caller has begun to speak: a hold begins if a reply is playing or being generated (`speech.started`). */
+  private speechStarted(session: RealtimeCallSession): void {
+    // `listeningOnly`: all that is playing is a sound of listening, which their speech is no interruption of.
+    // With the "Mm-hm." played as soon as a turn is held for its words, a caller who went on with their sentence
+    // as it began was taken to have spoken over a reply: their words were put aside until it had finished, and
+    // answered late (a simulated call: "It's a", "Mm-hm.", "2019."). Their turn is an ordinary one.
+    const playing = isPlaying(session.playback);
+    this.toFloor(session, {
+      type: 'speech.started',
+      playing,
+      responding: isResponding(session.reply),
+      ...(playing && !isSayingSomething(session.playback) ? { listeningOnly: true } : {}),
+    });
+  }
+
+  /** The caller's speech has stopped, and lasted `durationMs`: it ends a hold still judging. */
+  private speechStopped(session: RealtimeCallSession, durationMs: number): void {
+    // A reply under way that has begun a tool call is saving: given up, what it saves would be lost.
+    const current = currentResponse(session.reply);
+    const saving = isResponding(session.reply) && current !== null && session.toolCallIn === current;
+    this.toFloor(session, { type: 'speech.stopped', durationMs, ...(saving ? { saving } : {}) });
+  }
+
+  /**
+   * One frame of the caller's audio, with our own turn ends: kept with what
+   * is known of it (the gauge's voice, its level, whether the receptionist
+   * was playing), sent to the model while a turn is open, and given to
+   * Silero, whose windows come back through `enter` as `turns window`.
+   */
+  private ownFrame(session: RealtimeCallSession, frame: Buffer, atMs: number, rms: number): void {
+    const voiced = session.endpoint.runMs > 0;
+    const db = rms > 0 ? 20 * Math.log10(rms / 32_768) : -90;
+    session.ownFrames.push({ atMs, frame, voiced, db, playing: isPlaying(session.playback) });
+    if (session.ownFrames.length > OWN_FRAMES_KEPT) session.ownFrames.shift();
+    if (session.ownAppending) this.appendOwn(session, frame);
+    session.ownModels?.frame(frame, atMs, (windows) => {
+      for (const window of windows) {
+        this.enter(session, 'turns', 'window', { endMs: window.endMs, p: window.probability }, () => this.ownWindow(session, window.endMs, window.probability));
+      }
+    });
+  }
+
+  private appendOwn(session: RealtimeCallSession, frame: Buffer): void {
+    session.conversation?.appendAudio(frame);
+    session.ownAppendedMs += frame.length / BYTES_PER_MS;
+  }
+
+  /** Silero's verdict on 32 ms of the caller's audio, with what the frames under it said. */
+  private ownWindow(session: RealtimeCallSession, endMs: number, probability: number): void {
+    if (session.closed) return;
+    const from = endMs - SILERO_WINDOW_MS;
+    const under = session.ownFrames.filter((kept) => kept.atMs + kept.frame.length / BYTES_PER_MS > from && kept.atMs < endMs);
+    this.toOwn(session, {
+      type: 'window',
+      endMs,
+      probability,
+      playing: under.some((kept) => kept.playing),
+      gaugeVoiced: under.some((kept) => kept.voiced),
+      peakDb: under.length > 0 ? Math.max(...under.map((kept) => kept.db)) : -90,
+      action: session.activePlan?.action ?? null,
+    });
+  }
+
+  /** The live transcriber has placed words: they may open the caller's turn. Not the receptionist's own words heard back. */
+  private ownWords(session: RealtimeCallSession): void {
+    const live = session.liveWords;
+    if (!live || session.closed) return;
+    const placed = live.latestPlaced();
+    if (placed && this.isEcho(session, placed.text)) return;
+    const at = session.callerAudioMs;
+    // With no place in the audio, they are taken to be of what was said just before they came.
+    this.toOwn(session, { type: 'words', fromMs: placed?.fromMs ?? at - 600, toMs: placed?.toMs ?? at - 300, atMs: at });
+  }
+
+  private toOwn(session: RealtimeCallSession, event: OwnTurnsEvent): void {
+    if (session.closed) return;
+    const next = stepOwnTurns(session.own, event);
+    session.own = next.state;
+    for (const effect of next.effects) this.afterOwn(session, effect);
+  }
+
+  private afterOwn(session: RealtimeCallSession, effect: OwnTurnsEffect): void {
+    switch (effect.type) {
+      case 'speech.started':
+        this.speechStarted(session);
+        return;
+      case 'speech.stopped':
+        this.speechStopped(session, effect.durationMs);
+        return;
+      case 'open':
+        // The turn is the caller's: its audio from a moment before its first speech, and the rest as it comes.
+        for (const kept of session.ownFrames) if (kept.atMs >= effect.fromMs - OWN_PREROLL_MS) this.appendOwn(session, kept.frame);
+        session.ownAppending = true;
+        return;
+      case 'ask': {
+        const models = session.ownModels;
+        if (!models) return;
+        const { id } = effect;
+        models.ask(effect.fromMs, effect.atMs).then(
+          (result) =>
+            this.enter(session, 'turns', 'smartTurn', { id, probability: result.probability, complete: result.complete, ms: Math.round(result.featuresMs + result.inferenceMs) }, () =>
+              this.toOwn(session, { type: 'answer', id, probability: result.probability, complete: result.complete, atMs: session.callerAudioMs }),
+            ),
+          (error: unknown) => this.enter(session, 'turns', 'smartTurnFailed', { id, message: describe(error) }, () => undefined),
+        );
+        return;
+      }
+      case 'end':
+        this.ownTurnEnded(session, effect);
+        return;
+      case 'stalled':
+        this.liveStalled(session, `${effect.strongMs} ms of the caller's voice and no word`);
+        return;
+    }
+  }
+
+  /**
+   * Our rule has ended the caller's turn: what was sent of it is committed,
+   * and OpenAI's `committed` comes back as the turn (`callerTurn`), as its
+   * own detector's did. The stretch it holds is ours to say, on our clock.
+   * The live transcriber is asked to settle what it holds now.
+   */
+  private ownTurnEnded(session: RealtimeCallSession, effect: Extract<OwnTurnsEffect, { type: 'end' }>): void {
+    session.ownAppending = false;
+    const appendedMs = session.ownAppendedMs;
+    session.ownAppendedMs = 0;
+    if (appendedMs < OWN_MIN_COMMIT_MS || !session.conversation?.commit) {
+      this.logger.warn(`Call ${session.callId}: a turn ended with ${Math.round(appendedMs)} ms of audio sent for it; nothing is committed`);
+      return;
+    }
+    session.ownOfTurn = { openedBy: effect.openedBy, endedBy: effect.endedBy, probability: effect.probability, endedMs: effect.atMs - effect.lastSpeechMs, ceilingMs: effect.ceilingMs, appendedMs };
+    session.heardSpan = { fromMs: Math.max(effect.fromMs, session.turnEndedAtMs), toMs: Math.max(effect.lastSpeechMs, effect.fromMs), spokenMs: Math.max(0, effect.lastSpeechMs - effect.fromMs) };
+    session.conversation.commit();
+    session.liveWords?.finalize();
+  }
+
+  /**
+   * The live transcriber has stalled: a second of the caller's strong voice
+   * and no word, or two seconds of audio waiting to be sent to it. Its words
+   * are not taken from here (replies wait for the session's own transcript),
+   * and a new connection is opened in its place, sent the last 1.5 s first;
+   * after two, it is given up for the call. With our own turn ends there is
+   * no speech event of OpenAI's to fall back on: turns go on opening on
+   * strong voice.
+   */
+  private liveStalled(session: RealtimeCallSession, why: string): void {
+    const live = session.liveWords;
+    if (!live || live.isStalled || session.closed) return;
+    live.stalled();
+    const recent = session.ownFrames.filter((kept) => kept.atMs >= session.callerAudioMs - STALL_REPLAY_MS).map((kept) => ({ frame: kept.frame, atMs: kept.atMs }));
+    const again = live.reconnect(recent);
+    this.logger.warn(`Call ${session.callId}: the live transcriber has stalled (${why}); ${again ? `connecting again (${live.reconnects} of 2)` : 'given up for the call'}`);
+  }
+
+  /** Once a second: what is waiting to be sent to the live transcriber, and how far it has got, for the journal. Too much waiting is a stall. */
+  private armSttHealth(session: RealtimeCallSession): void {
+    session.sttHealthTimer = this.timer(session, 'sttHealth', STT_HEALTH_MS, () => {
+      session.sttHealthTimer = null;
+      const live = session.liveWords;
+      if (session.closed || !live) return;
+      const health = live.health();
+      session.journal?.input('stt', 'health', { ...health, callerMs: session.callerAudioMs });
+      if (health.backlogBytes !== null && health.backlogBytes > STALL_BACKLOG_BYTES) this.liveStalled(session, `${health.backlogBytes} bytes waiting to be sent`);
+      this.armSttHealth(session);
+    });
+  }
+
   private turnHeard(session: RealtimeCallSession, heard: CallerSpeechTiming | undefined): void {
     session.heardSpan = null;
     if (!heard || session.modelAudioAdrift || session.modelAudioFrom === null) return;
@@ -3611,6 +3861,8 @@ export class RealtimeVoiceGateway {
    * has no stretch, or the transcriber's count is not the call's).
    */
   private placedWords(session: RealtimeCallSession, key: string): PlacedWords | null {
+    // Committed while the live transcriber was stalled: the session's own transcript is the turn's.
+    if (session.liveStalledTurns.has(key)) return null;
     const span = session.turnSpans.get(key);
     return span && session.liveWords ? session.liveWords.between(span.fromMs, span.toMs) : null;
   }
@@ -3646,7 +3898,7 @@ export class RealtimeVoiceGateway {
    */
   private takeLiveWords(session: RealtimeCallSession, key: string, fallback = false): boolean {
     const live = session.liveWords;
-    if (!live || session.liveText.has(key)) return false;
+    if (!live || session.liveText.has(key) || session.liveStalledTurns.has(key)) return false;
     // As a fallback, also once the session's transcript has come with no words.
     if (fallback ? callerWords(session.transcript, key) : transcribed(session.transcript, key)) return false;
     // By where they lie in the call's audio, when that is known: the words
@@ -3727,6 +3979,7 @@ export class RealtimeVoiceGateway {
    * Not while the caller is talking again: those words are their next turn's.
    */
   private liveWordsHeard(session: RealtimeCallSession): void {
+    if (this.answers.endpoint === 'own') this.ownWords(session);
     const held = heldForWords(session.reply);
     if (!held || session.closed || isEnding(session.reply) || isCallerSpeaking(session.floor) || isHolding(session.floor)) return;
     if (this.takeLiveWords(session, held.key)) {
@@ -4906,9 +5159,11 @@ export class RealtimeVoiceGateway {
           fillers: 0,
           ...(session.endpointOfTurn ? { endpoint: session.endpointOfTurn } : {}),
           ...(session.turnModelsOfTurn ? { turnModels: session.turnModelsOfTurn } : {}),
+          ...(session.ownOfTurn ? { own: session.ownOfTurn } : {}),
         };
         session.endpointOfTurn = null;
         session.turnModelsOfTurn = null;
+        session.ownOfTurn = null;
         this.timePrediction(session);
         if (finished) queueMicrotask(() => this.protect(session, "recording a turn's timing", () => this.recordTiming(session, finished)));
         return;
@@ -5584,6 +5839,10 @@ export class RealtimeVoiceGateway {
     session.liveWords = null;
     session.turnModels?.close();
     session.turnModels = null;
+    session.ownModels?.close();
+    session.ownModels = null;
+    if (session.sttHealthTimer) clearTimeout(session.sttHealthTimer);
+    session.sttHealthTimer = null;
 
     // Record what was said, as far as it was heard, before finalising.
     this.toPlayback(session, { type: 'teardown' });
