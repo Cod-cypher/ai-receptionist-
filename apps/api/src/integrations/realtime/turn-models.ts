@@ -246,6 +246,70 @@ export class TurnModelsShadow {
   }
 }
 
+/**
+ * The models for a call whose turns the gateway ends itself
+ * (AI_REALTIME_ENDPOINT=own, kernel/own-turns.ts): Silero's verdict on every
+ * 32 ms of the caller's audio, handed back as it comes, and Smart Turn asked
+ * on demand about any stretch of the last ten seconds. What to make of them
+ * is the machine's; this only runs them.
+ */
+export interface OwnTurnModels {
+  /** One frame of the caller's 8 kHz μ-law, beginning at `atMs`; `windows` is given each 32 ms it completes, in order. */
+  frame(mulaw: Uint8Array, atMs: number, windows: (list: ReadonlyArray<{ endMs: number; probability: number }>) => void): void;
+  /** Smart Turn on the caller's audio from `fromMs` to `toMs` (it looks at the last 8 s of it). */
+  ask(fromMs: number, toMs: number): Promise<SmartTurnResult>;
+  close(): void;
+}
+
+/** The caller's audio kept for Smart Turn: a little more than it looks at. */
+const OWN_KEPT_MS = 10_000;
+
+class OwnListener implements OwnTurnModels {
+  private readonly logger = new Logger('TurnModels');
+  private readonly upsample = new Upsample8kTo16k();
+  private readonly kept: Array<{ atMs: number; samples: Float32Array }> = [];
+  private origin: number | null = null;
+  private failed = false;
+
+  constructor(
+    private readonly silero: SileroStream,
+    private readonly smartTurn: SmartTurnRunner,
+  ) {}
+
+  frame(mulaw: Uint8Array, atMs: number, windows: (list: ReadonlyArray<{ endMs: number; probability: number }>) => void): void {
+    if (this.failed) return;
+    if (this.origin === null) this.origin = atMs;
+    const samples = mulawToFloat(mulaw);
+    this.kept.push({ atMs, samples: this.upsample.push(samples) });
+    while (this.kept.length > 0 && atMs - this.kept[0]!.atMs > OWN_KEPT_MS) this.kept.shift();
+    const origin = this.origin;
+    this.silero.push(samples).then(
+      (judged) => {
+        if (judged.length > 0) windows(judged.map((window) => ({ endMs: origin + (window.index + 1) * SILERO_WINDOW_MS, probability: window.probability })));
+      },
+      (error: unknown) => {
+        this.failed = true;
+        this.logger.warn(`Silero failed on a call, and its turns are opened by the live words alone from here: ${error instanceof Error ? error.message : String(error)}`);
+      },
+    );
+  }
+
+  ask(fromMs: number, toMs: number): Promise<SmartTurnResult> {
+    const parts = this.kept.filter((part) => part.atMs >= fromMs && part.atMs < toMs).map((part) => part.samples);
+    const audio = new Float32Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let at = 0;
+    for (const part of parts) {
+      audio.set(part, at);
+      at += part.length;
+    }
+    return this.smartTurn.predict(audio);
+  }
+
+  close(): void {
+    this.silero.close();
+  }
+}
+
 /** The models, loaded once for the process; a shadow made from them for each call. */
 export class TurnModels {
   private constructor(
@@ -275,7 +339,12 @@ export class TurnModels {
   forCall(now: () => number): TurnModelsShadow {
     return new TurnModelsShadow(this.vad.stream(), this.smartTurn, now);
   }
+
+  /** For a call whose turns the gateway ends itself (AI_REALTIME_ENDPOINT=own). */
+  forOwnCall(): OwnTurnModels {
+    return new OwnListener(this.vad.stream(), this.smartTurn);
+  }
 }
 
-/** What the gateway is given: something that makes a shadow for a call. */
-export type TurnModelsProvider = Pick<TurnModels, 'forCall'>;
+/** What the gateway is given: something that makes a shadow for a call, and the models for a call it ends the turns of. */
+export type TurnModelsProvider = Partial<Pick<TurnModels, 'forCall' | 'forOwnCall'>>;
