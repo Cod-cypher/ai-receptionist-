@@ -34,6 +34,8 @@ const ASK_AFTER_QUIET_MS = EARLY.askAfterMs;
 const SPEECH_BEFORE_ASKING_MS = 96;
 /** Smart Turn's complete ends the turn no sooner than this much quiet. */
 export const SMART_TURN_END_QUIET_MS = 250;
+/** Smart Turn not answered this long after it was asked: the ceiling ends the turn. */
+export const SMART_TURN_WAIT_MS = 400;
 /** A word arriving later than this after the sound it is placed in does not open it: the transcriber has stalled. */
 export const WORD_WITHIN_MS = 2_000;
 /** The caller's level is known after this many counted 20 ms frames in turns the words opened. */
@@ -48,6 +50,9 @@ export interface StrongVoice {
   l: number;
   /** Peak within this many dB of the caller's speech level. */
   d: number;
+  /** A shorter length that is enough when Silero's mean is at least `shortP`. */
+  shortL?: number;
+  shortP?: number;
 }
 export interface Gate {
   words: boolean;
@@ -177,7 +182,8 @@ export function segmentsOf(data: CallData): Segment[] {
 }
 
 export function isStrongVoice(segment: Segment, strong: StrongVoice): boolean {
-  if (segment.sileroMean < strong.p || segment.lengthMs < strong.l) return false;
+  const longEnough = segment.lengthMs >= strong.l || (strong.shortL !== undefined && segment.lengthMs >= strong.shortL && segment.sileroMean >= (strong.shortP ?? 1));
+  if (segment.sileroMean < strong.p || !longEnough) return false;
   return segment.peakDb >= (segment.levelDb === null ? FIXED_FLOOR_DB : segment.levelDb - strong.d);
 }
 
@@ -231,6 +237,12 @@ export async function standalone(data: CallData, gate: Gate, ceilings: Ceilings,
   let turnFrom: number | null = null;
   let open: { atMs: number; by: 'words' | 'strong voice' } | null = null;
   let pending: Omit<OwnEnd, 'call' | 'turnFromMs' | 'openedBy'> | null = null;
+  /** The end the last ask set, before the turn was open: taken up when a word opens it later. */
+  let unopened: Omit<OwnEnd, 'call' | 'turnFromMs' | 'openedBy'> | null = null;
+  /** A turn of words alone (no Silero speech in it): where its last word ends. */
+  let wordsTo: number | null = null;
+  const words = [...data.words].sort((x, y) => x.arrivedMs - y.arrivedMs);
+  let nextWord = 0;
   const settle = (atMs: number) => {
     if (!pending || pending.endMs > atMs) return;
     ends.push({ call: data.call, ...pending, turnFromMs: turnFrom ?? pending.segment.startMs, openedBy: open!.by });
@@ -242,12 +254,39 @@ export async function standalone(data: CallData, gate: Gate, ceilings: Ceilings,
     turnFrom = null;
     open = null;
     pending = null;
+    unopened = null;
+    wordsTo = null;
+  };
+  /** Words that arrive by `atMs`: each opens the turn, even where Silero heard no speech. */
+  const hear = (atMs: number) => {
+    while (nextWord < words.length && words[nextWord]!.arrivedMs <= atMs) {
+      const word = words[nextWord]!;
+      nextWord += 1;
+      settle(word.arrivedMs);
+      // A word of a turn already ended, or one so late the transcriber has stalled, opens nothing.
+      if ((word.fromMs + word.toMs) / 2 < bufferFrom || word.arrivedMs - word.toMs > WORD_WITHIN_MS) continue;
+      if (open === null) open = { atMs: word.arrivedMs, by: 'words' };
+      if (lastSpeech === null) {
+        // No speech from Silero in this turn: it ends at the ceiling from the last word.
+        wordsTo = Math.max(wordsTo ?? 0, word.toMs);
+        turnFrom ??= word.fromMs;
+        const segment = describeSegment(data, env, level, turnFrom, wordsTo, word.arrivedMs, bufferFrom);
+        pending = { endMs: Math.max(wordsTo + ceilingFor(ceilings, actionAt(data, wordsTo)), word.arrivedMs), lastSpeechMs: wordsTo, by: 'ceiling', probability: NaN, segment };
+      } else if (pending) pending.endMs = Math.max(pending.endMs, open.atMs);
+      else if (unopened) {
+        pending = { ...unopened, endMs: Math.max(unopened.endMs, open.atMs) };
+        unopened = null;
+      }
+    }
   };
   for (const window of data.windows) {
     settle(window.endMs - WINDOW_MS);
+    hear(window.endMs - WINDOW_MS);
     const kind = speechWindow(data, EARLY, window);
     if (kind === 'speech') {
       pending = null;
+      unopened = null;
+      wordsTo = null;
       if (lastSpeech === null || quietMs >= ASK_AFTER_QUIET_MS) segmentStart = window.endMs - WINDOW_MS;
       turnFrom ??= segmentStart;
       speechMs += WINDOW_MS;
@@ -266,17 +305,21 @@ export async function standalone(data: CallData, gate: Gate, ceilings: Ceilings,
         const answer = await cache.answer(data, { atMs: window.endMs, lastSpeechMs: lastSpeech, segmentStartMs: segmentStart, bufferFromMs: bufferFrom });
         let endMs = lastSpeech + ceilingFor(ceilings, actionAt(data, lastSpeech));
         let by: OwnEnd['by'] = 'ceiling';
-        if (answer.complete) {
-          const smart = Math.max(window.endMs + answer.featuresMs + answer.inferenceMs, lastSpeech + SMART_TURN_END_QUIET_MS);
+        const answeredIn = answer.featuresMs + answer.inferenceMs;
+        if (answer.complete && answeredIn <= SMART_TURN_WAIT_MS) {
+          const smart = Math.max(window.endMs + answeredIn, lastSpeech + SMART_TURN_END_QUIET_MS);
           if (smart <= endMs) {
             endMs = smart;
             by = 'smart turn';
           }
         }
-        pending = open ? { endMs: Math.max(endMs, open.atMs), lastSpeechMs: lastSpeech, by, probability: answer.probability, segment } : null;
+        const end = { endMs, lastSpeechMs: lastSpeech, by, probability: answer.probability, segment };
+        pending = open ? { ...end, endMs: Math.max(endMs, open.atMs) } : null;
+        unopened = open ? null : end;
       }
     }
   }
+  hear(Infinity);
   settle(Infinity);
   return { ends, segments };
 }

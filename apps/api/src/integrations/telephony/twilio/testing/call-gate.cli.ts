@@ -243,8 +243,11 @@ async function main(): Promise<void> {
   const ranked = [...sweep].sort((x, y) => x.missedOutside - y.missedOutside || x.phantoms - y.phantoms || x.missed - y.missed);
   const best = gateArg
     ? (() => {
-        const [p, l, d] = gateArg.split(',').map(Number);
-        return { gate: { words: true, strong: { p: p!, l: l!, d: d! } }, name: `words or P ${p} L ${l} D ${d}` };
+        const [p, l, d, shortL, shortP] = gateArg.split(',').map(Number);
+        const gate: Gate = { words: true, strong: { p: p!, l: l!, d: d!, ...(shortL ? { shortL, shortP: shortP ?? 0.9 } : {}) } };
+        const name = `words or P ${p} L ${l}${shortL ? ` (${shortL} at P ${shortP ?? 0.9})` : ''} D ${d}`;
+        row(name, gate);
+        return { gate, name };
       })()
     : ranked[0]!;
   out.push(`    Best (fewest real turns missed outside the stall, then fewest phantoms opened): ${ranked[0]!.name}.${gateArg ? ` Standalone uses --gate: ${best.name}.` : ''}`);
@@ -293,7 +296,7 @@ async function main(): Promise<void> {
         for (const line of result.lines.filter((text) => /^(MISSED|PHANTOM|FALSE)/.test(text))) details.push(`    ${line}`);
         continue;
       }
-      details.push('', `  ${label}: phantoms by group: ${GROUPS.map((group) => `${group} ${result.phantoms.filter((item) => item.group === group).length}`).join(', ')}; ended turns ${result.endedMs.length}; Smart Turn ended ${pctOf(result.bySmart, result.bySmart + result.byCeiling)}, the ceiling ${pctOf(result.byCeiling, result.bySmart + result.byCeiling)}.`);
+      details.push('', `  ${label}: phantoms by group: ${GROUPS.map((group) => `${group} ${result.phantoms.filter((item) => item.group === group).length}`).join(', ')}; ended turns ${result.endedMs.length}; Smart Turn ended ${pctOf(result.bySmart, result.bySmart + result.byCeiling)}, the ceiling ${pctOf(result.byCeiling, result.bySmart + result.byCeiling)} (of those, ${result.wordsAlone} turns of words alone, where Silero heard no speech).`);
       details.push(`    Smart Turn's probability on the ceiling ends: ${histogram(result.ceilingP)}`);
       for (const line of result.lines) details.push(`    ${line}`);
     }
@@ -333,6 +336,8 @@ async function standaloneSummary(
     bySmart: 0,
     byCeiling: 0,
     ceilingP: [] as number[],
+    /** Turns of words alone, where Silero heard no speech: ended at the ceiling, Smart Turn never asked. */
+    wordsAlone: 0,
     lines: [] as string[],
   };
   for (const loaded of calls) {
@@ -381,7 +386,8 @@ async function standaloneSummary(
       if (first.by === 'smart turn') result.bySmart += 1;
       else {
         result.byCeiling += 1;
-        result.ceilingP.push(first.probability);
+        if (Number.isFinite(first.probability)) result.ceilingP.push(first.probability);
+        else result.wordsAlone += 1;
       }
       if (isFalseEnd(item)) {
         const kind = falseEndKind(loaded.data, item);
