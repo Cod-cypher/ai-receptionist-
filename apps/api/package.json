@@ -27,6 +27,7 @@
     "call:endpoint": "tsx src/integrations/telephony/twilio/testing/call-endpoint.cli.ts",
     "call:turns": "tsx src/integrations/telephony/twilio/testing/call-turns.cli.ts",
     "call:echo": "tsx src/integrations/telephony/twilio/testing/call-echo.cli.ts",
+    "call:gate": "tsx src/integrations/telephony/twilio/testing/call-gate.cli.ts",
     "typesafe:check": "tsx src/integrations/judgment/typesafe-check.ts",
     "models:fetch": "tsx src/integrations/audio/fetch-turn-models.ts"
   },
