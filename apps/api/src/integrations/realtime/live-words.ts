@@ -32,6 +32,10 @@ export type LiveWordsSetting = 'off' | 'deepgram';
 const EARLY_FRAMES = 250;
 /** Caller audio is 8 kHz mu-law: 8 bytes a millisecond. */
 const BYTES_PER_MS = 8;
+/** New connections tried for a transcriber that stalls, before it is given up for the call. */
+const RECONNECTS_MAX = 2;
+/** A result this close behind the audio sent is on time. */
+const ON_TIME_MS = 1_000;
 
 /** Whether a text carries on from a running text before it: it begins with the same word. A transcriber revises the end of a stretch as it goes, and seldom its first word. */
 function carriesOn(before: string, next: string): boolean {
@@ -199,17 +203,37 @@ export class LiveWords {
    */
   private adrift = false;
 
+  /** Which connection is the current one: callbacks of one given up for a new one are not listened to. */
+  private generation = 0;
+  /** Connections opened again after a stall (`reconnect`). */
+  reconnects = 0;
+  /**
+   * The transcriber has stalled (`stalled()`): its words are not waited for
+   * and not taken, as if it were not there, until a result comes on time
+   * again from the connection opened in its place.
+   */
+  private stalledSince: number | null = null;
+  /** The furthest into its own audio it has placed a result: how far it has got, in ITS count. */
+  private heardMs = 0;
+
   constructor(
-    provider: SttProvider,
+    private readonly provider: SttProvider,
     private readonly options: LiveWordsOptions,
   ) {
-    provider
+    this.connect();
+  }
+
+  private connect(): void {
+    const generation = this.generation;
+    const mine = () => generation === this.generation;
+    this.provider
       .open({
         encoding: 'mulaw',
         sampleRate: 8000,
         language: 'en',
         callbacks: {
           onInterimTranscript: (text, meta) => {
+            if (!mine()) return;
             // A running text of a stretch already settled: an event out of its order, which changes nothing.
             if (this.place(text, meta, false) === 'stale') return;
             const at = Date.now();
@@ -223,6 +247,7 @@ export class LiveWords {
             this.options.onWords();
           },
           onSettledSegment: (text, meta) => {
+            if (!mine()) return;
             this.inParts = true;
             // The same settled text for the same stretch of audio, a second time: it was said once.
             if (this.place(text, meta, true) === 'again') return;
@@ -230,19 +255,21 @@ export class LiveWords {
             this.settle(text, !meta);
           },
           onFinalTranscript: (text, _confidence, meta) => {
-            if (this.inParts) return;
+            if (!mine() || this.inParts) return;
             if (this.place(text, meta, true) === 'again') return;
             if (!meta && this.repeated(text)) return;
             this.settle(text, !meta);
           },
-          onError: (error) => this.fail(error.message),
+          onError: (error) => {
+            if (mine()) this.fail(error.message);
+          },
           onClose: () => {
-            if (!this.closed) this.fail('the connection closed');
+            if (mine() && !this.closed) this.fail('the connection closed');
           },
         },
       })
       .then((session) => {
-        if (this.closed) {
+        if (this.closed || !mine()) {
           session.close();
           return;
         }
@@ -250,7 +277,72 @@ export class LiveWords {
         for (const frame of this.early) session.write(frame);
         this.early = [];
       })
-      .catch((error: unknown) => this.fail(error instanceof Error ? error.message : String(error)));
+      .catch((error: unknown) => {
+        if (mine()) this.fail(error instanceof Error ? error.message : String(error));
+      });
+  }
+
+  /** The caller's turn has ended: the transcriber is asked to settle what it holds now (Deepgram's `Finalize`). */
+  finalize(): void {
+    if (!this.closed && !this.failed) this.session?.finalize?.();
+  }
+
+  /** For the journal, once a second: what is waiting to be sent, what has been sent, and how far into it the transcriber has placed results (its own count). */
+  health(): { backlogBytes: number | null; sentMs: number; heardMs: number; stalled: boolean; reconnects: number } {
+    return { backlogBytes: this.session?.backlog?.() ?? null, sentMs: this.sentMs, heardMs: this.heardMs, stalled: this.stalledSince !== null, reconnects: this.reconnects };
+  }
+
+  /** The last result placed in the call's audio: where its words lie. Null when none has a place. */
+  latestPlaced(): { fromMs: number; toMs: number; text: string } | null {
+    const last = this.placed.reduce<Placed | null>((latest, result) => (latest === null || result.at >= latest.at ? result : latest), null);
+    if (!last || !this.positioned) return null;
+    return last.words && last.words.length > 0
+      ? { fromMs: last.words[0]!.startMs, toMs: last.words.at(-1)!.endMs, text: last.text }
+      : { fromMs: last.startMs, toMs: last.endMs, text: last.text };
+  }
+
+  /**
+   * The transcriber has stalled (AI_REALTIME_ENDPOINT=own: a second of the
+   * caller's strong voice and no word). From now its words are not taken
+   * for a turn, and replies wait for the session's own transcript, until a
+   * result comes on time from a connection opened in its place.
+   */
+  stalled(): void {
+    if (this.stalledSince === null) this.stalledSince = Date.now();
+  }
+
+  get isStalled(): boolean {
+    return this.stalledSince !== null;
+  }
+
+  /**
+   * Gives the stalled connection up and opens another, which is sent the
+   * caller's last frames first (`recent`, with where each begins in the
+   * call's audio): what they said as it stalled is heard again. Its count of
+   * audio begins at the first of them. False once two have been tried: the
+   * transcriber is then given up for the call.
+   */
+  reconnect(recent: ReadonlyArray<{ frame: Buffer; atMs: number }>): boolean {
+    if (this.closed || this.failed) return false;
+    if (this.reconnects >= RECONNECTS_MAX) {
+      this.fail(`it stalled again after ${RECONNECTS_MAX} new connections`);
+      return false;
+    }
+    this.reconnects += 1;
+    this.generation += 1;
+    this.session?.close();
+    this.session = null;
+    this.origin = recent[0]?.atMs ?? null;
+    this.sentMs = 0;
+    this.heardMs = 0;
+    this.adrift = false;
+    this.early = [];
+    for (const { frame } of recent) {
+      this.sentMs += frame.length / BYTES_PER_MS;
+      this.early.push(frame);
+    }
+    this.connect();
+    return true;
   }
 
   /** The latest settled text, and when it came: kept through `clear`, to know a repeat of it by. */
@@ -342,7 +434,7 @@ export class LiveWords {
 
   /** The transcriber is connected and hearing the call: what it has not made out was probably not said. */
   get listening(): boolean {
-    return this.session !== null && !this.failed && !this.closed;
+    return this.session !== null && !this.failed && !this.closed && this.stalledSince === null;
   }
 
   /**
@@ -389,6 +481,9 @@ export class LiveWords {
       this.adrift = true;
       return 'unplaced';
     }
+    this.heardMs = Math.max(this.heardMs, endMs);
+    // On time again, from a connection opened in place of one that stalled: its words are taken from here.
+    if (this.stalledSince !== null && this.reconnects > 0 && this.sentMs - endMs <= ON_TIME_MS) this.stalledSince = null;
     const start = this.origin + startMs;
     const end = this.origin + endMs;
     // The same stretch, give or take what a count of frames is out by.

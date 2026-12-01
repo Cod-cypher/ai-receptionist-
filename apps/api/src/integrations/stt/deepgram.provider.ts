@@ -232,6 +232,21 @@ class DeepgramSession implements SttSession {
     return this.droppedBytes / 8;
   }
 
+  /**
+   * Deepgram's `Finalize` control message (developers.deepgram.com/docs/finalize,
+   * read 2 December 2026): it processes the audio it holds and returns final
+   * results at once, marked `from_finalize`, and the stream stays open. Not
+   * guaranteed to answer when little audio is pending.
+   */
+  finalize(): void {
+    if (this.socket.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ type: 'Finalize' }));
+  }
+
+  /** Bytes sent on the socket and not yet handed to the network: the `ws` library's `bufferedAmount`. */
+  backlog(): number {
+    return this.socket.bufferedAmount + this.pending.reduce((sum, chunk) => sum + chunk.length, 0);
+  }
+
   async finish(): Promise<void> {
     if (this.socket.readyState === WebSocket.OPEN) {
       // Asks Deepgram to flush rather than dropping a half-recognised utterance.

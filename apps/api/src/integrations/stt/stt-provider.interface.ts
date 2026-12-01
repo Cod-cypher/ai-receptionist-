@@ -85,6 +85,14 @@ export interface SttSession {
   write(chunk: Buffer): void;
   /** Signal end of input and let the provider flush any pending transcript. */
   finish(): Promise<void>;
+  /**
+   * The caller's turn has ended: settle what is pending now, without waiting
+   * for the provider's own quiet, and keep listening. Optional: a provider
+   * without it settles in its own time.
+   */
+  finalize?(): void;
+  /** How much audio given to it is still waiting to be sent, in bytes. Optional. */
+  backlog?(): number;
   close(): void;
 }
 
