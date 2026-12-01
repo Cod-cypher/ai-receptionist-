@@ -247,7 +247,7 @@ function momentAt(data: CallData, ms: number): Moment {
 }
 
 /** Words placed in [from, to], by the middle of each. */
-function wordsIn(data: CallData, from: number, to: number): PlacedWord[] {
+export function wordsIn(data: CallData, from: number, to: number): PlacedWord[] {
   return data.words.filter((word) => {
     const mid = (word.fromMs + word.toMs) / 2;
     return mid >= from - PLACE_SLACK_MS && mid <= to + PLACE_SLACK_MS;
@@ -270,7 +270,7 @@ function textBy(data: CallData, from: number, to: number, byMs: number): string 
 
 /* ------------------------------------------------------------- the asks */
 
-interface AskRule {
+export interface AskRule {
   /** While playing, speech needs Silero and the gauge. */
   gatedSpeech: boolean;
   /** Quiet after speech at which Smart Turn is asked. */
@@ -288,7 +288,7 @@ export interface Ask {
   bufferFromMs: number;
 }
 
-function speechWindow(data: CallData, rule: AskRule, window: { endMs: number; probability: number }): 'speech' | 'quiet' | 'neither' {
+export function speechWindow(data: CallData, rule: AskRule, window: { endMs: number; probability: number }): 'speech' | 'quiet' | 'neither' {
   if (window.probability >= SPEECH_PROBABILITY) {
     if (data.voiceMask) {
       const first = Math.floor((window.endMs - WINDOW_MS) / 20);
@@ -341,7 +341,7 @@ export function asksOf(data: CallData, rule: AskRule): Ask[] {
 }
 
 /** Whether speech (by the rule) was heard in a window ending after `from` and beginning before `to`. */
-function spokeBetween(data: CallData, rule: AskRule, from: number, to: number): boolean {
+export function spokeBetween(data: CallData, rule: AskRule, from: number, to: number): boolean {
   return data.windows.some((window) => window.endMs > from && window.endMs - WINDOW_MS < to && speechWindow(data, rule, window) === 'speech');
 }
 
@@ -465,7 +465,7 @@ interface WayRule {
 
 const PLAIN: AskRule = { gatedSpeech: false, askAfterMs: 224 };
 const GATED: AskRule = { gatedSpeech: true, askAfterMs: 224 };
-const EARLY: AskRule = { gatedSpeech: true, askAfterMs: 128 };
+export const EARLY: AskRule ={ gatedSpeech: true, askAfterMs: 128 };
 const RULES: Record<Exclude<Way, 'a'>, WayRule> = {
   b: { ask: PLAIN, gate: false, endAtQuietMs: null, holds: false, sure: true, otherOnly: false, smartTurn: false },
   c: { ask: PLAIN, gate: false, endAtQuietMs: null, holds: false, sure: false, otherOnly: false, smartTurn: true },
