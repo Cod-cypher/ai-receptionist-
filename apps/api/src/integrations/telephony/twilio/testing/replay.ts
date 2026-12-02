@@ -89,7 +89,9 @@ import type {
   RealtimeConversationCallbacks,
   RealtimeResponseSummary,
 } from '../../../realtime/openai-realtime-conversation';
-import type { SttMomentMeta, SttProvider, SttResultMeta, SttSession, SttSessionCallbacks } from '../../../stt/stt-provider.interface';
+import type { SttHealth, SttMomentMeta, SttProvider, SttResultMeta, SttSession, SttSessionCallbacks } from '../../../stt/stt-provider.interface';
+import type { SmartTurnResult } from '../../../audio/smart-turn';
+import type { OwnTurnModels } from '../../../realtime/turn-models';
 import { RealtimeVoiceGateway } from '../realtime-voice.gateway';
 
 /* -------------------------------------------------------------------------- */
@@ -447,6 +449,14 @@ class Replay {
 
   private readonly frames = new Map<number, Buffer>();
   private readonly socket = new ReplaySocket(this);
+
+  // A call whose turns the gateway ended itself (`settings.endpoint: 'own'`).
+  /** Where the gateway takes Silero's windows: handed the recorded ones at their places. */
+  private windowsTo: ((list: ReadonlyArray<{ endMs: number; probability: number }>) => void) | null = null;
+  /** Smart Turn's asks still out, oldest first: each is answered by the next recorded answer. */
+  private readonly asks: Array<{ resolve: (result: SmartTurnResult) => void; reject: (error: Error) => void }> = [];
+  /** The recorded health entries of the live transcriber, by `seq`. */
+  private readonly healths: JournalEntry[];
   private readonly gateway: ReplayGateway;
   readonly sink = new MemoryJournalSink();
 
@@ -465,6 +475,7 @@ class Replay {
       if (entry.dir === 'in' && entry.source === 'result' && isRecord(entry.data) && typeof entry.data.of === 'number') this.results.set(entry.data.of, entry);
     }
     this.openings = this.inputs.filter((entry) => entry.source === 'stt' && kindOf(entry) === 'settle');
+    this.healths = this.inputs.filter((entry) => entry.source === 'stt' && entry.name === 'health');
 
     const { settings } = header;
     // A conversation is told a recorded greeting as the model's own words only
@@ -482,9 +493,9 @@ class Replay {
         judgeCallerLine: () => this.answer('callSession.judgeCallerLine'),
       } as unknown as CallSessionService,
       { load: () => this.answer('businessConfig.load') } as unknown as BusinessConfigService,
-      ({ callbacks }) => {
+      ({ callbacks, manualTurns }) => {
         this.model = callbacks;
-        return conversation(takesMessages);
+        return conversation(takesMessages, manualTurns ?? false);
       },
       settings.fillers ? { ...fillers, forCall: () => fillers } : undefined,
       settings.judge ? { judgeOverlap: () => this.answer('judge.judgeOverlap') } : undefined,
@@ -497,8 +508,34 @@ class Replay {
       settings.speakFirst,
       this.sink,
       settings.transcript ?? 'openai',
-      { patienceMs: settings.patienceMs ?? 0, spellNames: settings.spellNames ?? false },
+      { patienceMs: settings.patienceMs ?? 0, spellNames: settings.spellNames ?? false, ...(settings.endpoint === 'own' ? { endpoint: 'own' as const } : {}) },
+      settings.endpoint === 'own' ? { forOwnCall: () => this.ownModels() } : undefined,
     );
+  }
+
+  /** Silero and Smart Turn for a call whose turns the gateway ended itself: what they said is in the journal. */
+  private ownModels(): OwnTurnModels {
+    return {
+      frame: (_mulaw, _atMs, windows) => {
+        this.windowsTo = windows;
+      },
+      ask: () => new Promise<SmartTurnResult>((resolve, reject) => this.asks.push({ resolve, reject })),
+      close: () => undefined,
+    };
+  }
+
+  /**
+   * The live transcriber's health as the recording had it at this place: the
+   * health entry about to be written, or, once it has been, the last written.
+   * The gateway asks twice on one tick: once to write it, once to judge it.
+   */
+  private recordedHealth(): SttHealth | undefined {
+    const at = this.written();
+    const entry = this.healths.find((health) => health.seq === at) ?? [...this.healths].reverse().find((health) => health.seq < at);
+    if (!entry || !isRecord(entry.data)) return undefined;
+    const data = entry.data;
+    const count = (key: string) => (typeof data[key] === 'number' ? (data[key] as number) : null);
+    return { backlogBytes: count('backlogBytes'), sentMs: count('sentMs') ?? 0, heardMs: count('heardMs'), behindMs: count('behindMs'), ready: data.ready === true };
   }
 
   /* ---------------------------- the whole call ---------------------------- */
@@ -819,6 +856,27 @@ class Replay {
       }
     }
 
+    if (entry.source === 'turns') {
+      switch (entry.name) {
+        case 'window':
+          this.windowsTo?.([{ endMs: Number(data.endMs), probability: Number(data.p) }]);
+          return;
+        case 'smartTurn':
+          this.asks.shift()?.resolve({ probability: Number(data.probability), complete: Boolean(data.complete), featuresMs: 0, inferenceMs: Number(data.ms) || 0 });
+          return;
+        case 'smartTurnFailed':
+          this.asks.shift()?.reject(new Error(text('message') ?? 'failed'));
+          return;
+        // Written by the gateway itself, from the windows: nothing to hand it.
+        case 'speechStarted':
+        case 'speechStopped':
+          return;
+        default:
+          this.notes.push(`The recording has a turn models' input the replay does not know: ${entry.name} (#${entry.seq}).`);
+          return;
+      }
+    }
+
     if (entry.source === 'model') {
       const to = this.model;
       if (!to) {
@@ -880,6 +938,9 @@ class Replay {
         return to.onError(new Error(text('message') ?? 'error'));
       case 'onClose':
         return to.onClose?.();
+      // Written by the gateway itself, once a second; what it reads is `recordedHealth`.
+      case 'health':
+        return;
       default:
         this.notes.push(`The recording has a transcriber input the replay does not know: ${entry.name} (#${entry.seq}).`);
     }
@@ -889,7 +950,7 @@ class Replay {
 
   /** A live transcriber that opens, or fails to, when the journal says it did, and reports what the journal has it report. */
   private transcriberStub(): SttProvider {
-    const session: SttSession = { write: () => undefined, finish: () => Promise.resolve(), close: () => undefined };
+    const session: SttSession = { write: () => undefined, finish: () => Promise.resolve(), finalize: () => undefined, health: () => this.recordedHealth() ?? { backlogBytes: null, sentMs: 0, heardMs: null, behindMs: null, ready: false }, close: () => undefined };
     return {
       name: 'replay',
       open: (options) => {
@@ -914,10 +975,11 @@ class Replay {
 }
 
 /** The model's end: takes whatever is asked of it and does nothing. What the model did is in the journal. */
-function conversation(takesMessages: boolean): RealtimeConversation {
+function conversation(takesMessages: boolean, manualTurns: boolean): RealtimeConversation {
   const nothing = () => undefined;
   return {
     appendAudio: nothing,
+    ...(manualTurns ? { commit: nothing } : {}),
     requestResponse: nothing,
     submitToolResults: nothing,
     addNote: nothing,

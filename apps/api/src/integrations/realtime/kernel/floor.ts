@@ -579,7 +579,7 @@ export type FloorEvent =
    * spoke. `saving`: the reply under way has begun a tool call, which would
    * be lost if the reply were given up.
    */
-  | { type: 'speech.stopped'; at: number; durationMs: number; saving?: boolean }
+  | { type: 'speech.stopped'; at: number; durationMs: number; saving?: boolean; talkedOverMs?: number }
   /** The caller's turn ended and its audio is in the conversation. `key`: the turn's audio item. */
   | { type: 'caller.turn'; at: number; key: string }
   /** One of the timers this machine armed has gone off. */
@@ -691,7 +691,7 @@ export function step(state: FloorState, event: FloorEvent): FloorStep {
       speechStarted(draft, effects, event);
       break;
     case 'speech.stopped':
-      speechStopped(draft, effects, event.at, event.durationMs, event.saving ?? false);
+      speechStopped(draft, effects, event.at, event.durationMs, event.saving ?? false, event.talkedOverMs ?? TALKED_OVER_MS);
       break;
     case 'reply.begins':
       replyBegins(draft, effects, event.at);
@@ -984,7 +984,7 @@ function replyBegins(draft: Draft, effects: FloorEffect[], at: number): void {
  * said, is given up (`nothingHeard`); unless it is saving, whose results'
  * reply answers them.
  */
-function speechStopped(draft: Draft, effects: FloorEffect[], at: number, durationMs: number, saving: boolean): void {
+function speechStopped(draft: Draft, effects: FloorEffect[], at: number, durationMs: number, saving: boolean, talkedOverMs: number): void {
   draft.callerSpeaking = false;
   // The sound so far was the speech that has just ended: what counts as sound now is sound after it.
   draft.burstMs = 0;
@@ -1003,7 +1003,7 @@ function speechStopped(draft: Draft, effects: FloorEffect[], at: number, duratio
     }
     return;
   }
-  if (durationMs >= TALKED_OVER_MS && !hold.begunOver) {
+  if (durationMs >= talkedOverMs && !hold.begunOver) {
     // The reply carried on, and OpenAI heard the caller speaking all along:
     // the receptionist talked over them. Recorded, so a call shows it.
     effects.push({

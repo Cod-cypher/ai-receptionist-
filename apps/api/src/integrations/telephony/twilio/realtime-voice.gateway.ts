@@ -227,7 +227,7 @@ import {
   type RequestKind,
   type TurnRef,
 } from '../../realtime/kernel/reply';
-import { LiveWords, REALTIME_LIVE_WORDS, type PlacedWords } from '../../realtime/live-words';
+import { LiveWords, REALTIME_LIVE_WORDS, STALL_BACKLOG_BYTES, type PlacedWords } from '../../realtime/live-words';
 import { REALTIME_TURN_MODELS, turnModelsPayload, type OwnTurnModels, type TurnModelsOfTurn, type TurnModelsProvider, type TurnModelsShadow } from '../../realtime/turn-models';
 import { SILERO_WINDOW_MS, initialOwnTurns, stepOwnTurns, type EndedBy, type OpenedBy, type OwnTurnsEffect, type OwnTurnsEvent, type OwnTurnsState } from '../../realtime/kernel/own-turns';
 import { GreetingBank } from '../../realtime/greeting-bank';
@@ -494,10 +494,17 @@ const OWN_MIN_COMMIT_MS = 200;
 const OWN_FRAMES_KEPT = 500;
 /** What a transcriber connection opened in place of a stalled one is sent first. */
 const STALL_REPLAY_MS = 1_500;
-/** Audio waiting to be sent to the transcriber past which it is taken to have stalled: 2 s of μ-law. */
-const STALL_BACKLOG_BYTES = 16_000;
 /** How often the live transcriber's health is written in the journal, on a call whose turns the gateway ends. */
 const STT_HEALTH_MS = 1_000;
+/** With our own turn ends, OpenAI's measure of a stretch of speech past which a reply that carried on talked over the caller. Ours counts the speech only, not the padding and silence of OpenAI's (TALKED_OVER_MS, 1,500). */
+const OWN_TALKED_OVER_MS = 700;
+
+/** Settled words that say all a caller will say: a check of the line, a yes, a no, an acknowledgement. */
+function isShortCompleteLine(text: string): boolean {
+  const kind = classifyCallerWords(text);
+  if (kind === 'line_check' || kind === 'backchannel') return true;
+  return readYesNo(text) !== null && text.trim().split(/\s+/).length <= 4;
+}
 
 /** What opened and ended a turn the gateway ended itself, for its timing (TURN_TIMING `own`). */
 export interface OwnTurnRecord {
@@ -660,7 +667,10 @@ function withoutState(result: { callId: string; output: unknown }): { callId: st
  * (`unask` in intake.ts); it used to be given up for good, and the lead said
  * it had been given.
  */
-const COUNTED_ASK = /^(?:ASK_|CONFIRM_CALLBACK_NUMBER$|HANDLE_SAFETY$|CLARIFY_FIELD$)/;
+// The wait for a yes to the read-back too: it is given up after MAX_CONFIRMATION_WAITS, and on a real call (151e1a32)
+// two turns whose replies were dropped unheard were counted, and the call was closed as unconfirmed while the caller
+// was saying "No, no, no" and correcting their name.
+const COUNTED_ASK = /^(?:ASK_|CONFIRM_CALLBACK_NUMBER$|HANDLE_SAFETY$|CLARIFY_FIELD$|AWAIT_CONFIRMATION$)/;
 
 /** Among them, the plain questions: asked up to `MAX_ASKS` times and then left, with no count of their own besides. */
 const PLAIN_ASK = /^ASK_(?!LOCATION_DETAIL$)/;
@@ -1210,6 +1220,8 @@ class RealtimeCallSession {
    * the question was never answered.
    */
   readonly unansweredBefore = new Map<string, string[]>();
+  /** For a caller turn, by its audio item: the turn before it, whose reply was on its way and unheard when it began (`overtakenWords`). */
+  readonly replyOnItsWay = new Map<string, string>();
   /** Caller turns let pass with no reply, by audio item: a sound of thinking, a noise. Nothing in them is waiting for an answer. */
   readonly passed = new Set<string>();
   /** The gateway's own end-of-turn detector, listening (`AnswerSettings.endpoint`). */
@@ -2461,6 +2473,12 @@ export class RealtimeVoiceGateway {
     const before = session.turnKey;
     if (before !== null && before !== itemId && !isOverlap(session.floor, before) && !session.passed.has(before) && !askedSinceTurn(session.reply)) {
       session.unansweredBefore.set(itemId, [...(session.unansweredBefore.get(before) ?? []), before].slice(-UNANSWERED_TURNS_MAX));
+    } else if (before !== null && before !== itemId && !isOverlap(session.floor, before) && !session.passed.has(before) && session.heardReplyKnew < (session.turnOfItem.get(before) ?? Infinity)) {
+      // Its reply is on its way and the caller has heard none of it. If this turn needs a reply of its own, that one
+      // takes its place, and must answer both: on a real call (151e1a32) "No, no, no." to the read-back lost its reply
+      // that way, and the turn after it was answered without it. A sound of thinking leaves the reply on its way to be
+      // said (`replyOnItsWay`).
+      session.replyOnItsWay.set(itemId, before);
     }
     session.turnKey = itemId;
     // The stretch of audio the turn detector just reported is this turn's, unless it named another item.
@@ -3610,7 +3628,7 @@ export class RealtimeVoiceGateway {
     const own = hearing.selected;
     // What they said before it that nobody has answered: the start of a sentence they broke off, or whole turns
     // no reply reached them for. A turn with no words of its own (a noise) is then quoted as those alone.
-    const before = session.carried?.key === key ? session.carried.text : this.unansweredWords(session, key);
+    const before = session.carried?.key === key ? session.carried.text : [this.unansweredWords(session, key), this.overtakenWords(session, key, own)].filter(Boolean).join(' ');
     // Only once it is settled that the turn has none: while its own words are still on their way, it has no words yet.
     if (!own) return before && transcribed(session.transcript, key) ? readTurn(before) : undefined;
     const second = hearing.live && hearing.live !== own ? hearing.live : undefined;
@@ -3621,6 +3639,22 @@ export class RealtimeVoiceGateway {
     const other = first === own ? second : own;
     const reading = readTurn(whole(first), other ? whole(other) : undefined);
     return { ...reading, ...(hearing.final ? {} : { interim: true as const }), ...(hearing.disputed ? { disputed: true as const } : {}) };
+  }
+
+  /**
+   * The words of the turn before `key` whose reply was still on its way, unheard, when `key` began
+   * (`replyOnItsWay`): quoted with `key`'s own when those need a reply of their own, which takes that reply's place.
+   * Not for a sound of thinking, an acknowledgement or a noise: the reply on its way is still the one to say.
+   */
+  private overtakenWords(session: RealtimeCallSession, key: string, own: string | null | undefined): string {
+    const earlier = session.replyOnItsWay.get(key);
+    // Words of its own enough to stand as a line: not the first word of a running text ("No,"), which may yet be anything.
+    if (!earlier || !own?.trim() || own.trim().split(/\s+/).length < 2) return '';
+    const kind = classifyCallerWords(own);
+    if (kind === 'backchannel' || kind === 'unknown' || isHesitation(own)) return '';
+    // Heard some of a reply made knowing it since all the same: answered.
+    if (session.heardReplyKnew >= (session.turnOfItem.get(earlier) ?? Infinity)) return '';
+    return this.hearingOfTurn(session, earlier).selected?.trim() ?? '';
   }
 
   /** The words of the turns before `key` that no reply had reached the caller for when it began (`unansweredBefore`), as one line; empty when there are none. */
@@ -3694,7 +3728,7 @@ export class RealtimeVoiceGateway {
     // A reply under way that has begun a tool call is saving: given up, what it saves would be lost.
     const current = currentResponse(session.reply);
     const saving = isResponding(session.reply) && current !== null && session.toolCallIn === current;
-    this.toFloor(session, { type: 'speech.stopped', durationMs, ...(saving ? { saving } : {}) });
+    this.toFloor(session, { type: 'speech.stopped', durationMs, ...(saving ? { saving } : {}), ...(this.answers.endpoint === 'own' ? { talkedOverMs: OWN_TALKED_OVER_MS } : {}) });
   }
 
   /**
@@ -3744,8 +3778,10 @@ export class RealtimeVoiceGateway {
     const placed = live.latestPlaced();
     if (placed && this.isEcho(session, placed.text)) return;
     const at = session.callerAudioMs;
+    // Settled words that are a line check, a yes, a no or a backchannel end the turn at 500 ms, whatever Smart Turn says.
+    const short = Boolean(placed?.final && isShortCompleteLine(placed.text));
     // With no place in the audio, they are taken to be of what was said just before they came.
-    this.toOwn(session, { type: 'words', fromMs: placed?.fromMs ?? at - 600, toMs: placed?.toMs ?? at - 300, atMs: at });
+    this.toOwn(session, { type: 'words', fromMs: placed?.fromMs ?? at - 600, toMs: placed?.toMs ?? at - 300, atMs: at, ...(short ? { short } : {}) });
   }
 
   private toOwn(session: RealtimeCallSession, event: OwnTurnsEvent): void {
@@ -3787,9 +3823,6 @@ export class RealtimeVoiceGateway {
       case 'end':
         this.ownTurnEnded(session, effect);
         return;
-      case 'stalled':
-        this.liveStalled(session, `${effect.strongMs} ms of the caller's voice and no word`);
-        return;
     }
   }
 
@@ -3814,24 +3847,26 @@ export class RealtimeVoiceGateway {
   }
 
   /**
-   * The live transcriber has stalled: a second of the caller's strong voice
-   * and no word, or two seconds of audio waiting to be sent to it. Its words
-   * are not taken from here (replies wait for the session's own transcript),
-   * and a new connection is opened in its place, sent the last 1.5 s first;
-   * after two, it is given up for the call. With our own turn ends there is
-   * no speech event of OpenAI's to fall back on: turns go on opening on
-   * strong voice.
+   * The live transcriber has stalled (`stallSeen`: more than 3 s behind the
+   * audio sent to it, or more than 2 s of it waiting in the socket, judged
+   * only once the connection is open, its start-up queue sent, and it has
+   * once been on time). Its words are not taken from here (replies wait for
+   * the session's own transcript), and a new connection is opened in its
+   * place, sent the last 1.5 s first. It is never given up: a connection that
+   * does not catch up is replaced again, soon for the first two, then every
+   * 20 s (`retryDue`). With our own turn ends there is no speech event of
+   * OpenAI's to fall back on: turns go on opening on strong voice.
    */
   private liveStalled(session: RealtimeCallSession, why: string): void {
     const live = session.liveWords;
-    if (!live || live.isStalled || session.closed) return;
+    if (!live || session.closed) return;
     live.stalled();
     const recent = session.ownFrames.filter((kept) => kept.atMs >= session.callerAudioMs - STALL_REPLAY_MS).map((kept) => ({ frame: kept.frame, atMs: kept.atMs }));
-    const again = live.reconnect(recent);
-    this.logger.warn(`Call ${session.callId}: the live transcriber has stalled (${why}); ${again ? `connecting again (${live.reconnects} of 2)` : 'given up for the call'}`);
+    live.reconnect(recent);
+    this.logger.warn(`Call ${session.callId}: the live transcriber has stalled (${why}); connecting again (${live.reconnects})`);
   }
 
-  /** Once a second: what is waiting to be sent to the live transcriber, and how far it has got, for the journal. Too much waiting is a stall. */
+  /** Once a second: how the live transcriber is keeping up, for the journal; a stall seen, or a new connection due. */
   private armSttHealth(session: RealtimeCallSession): void {
     session.sttHealthTimer = this.timer(session, 'sttHealth', STT_HEALTH_MS, () => {
       session.sttHealthTimer = null;
@@ -3839,7 +3874,9 @@ export class RealtimeVoiceGateway {
       if (session.closed || !live) return;
       const health = live.health();
       session.journal?.input('stt', 'health', { ...health, callerMs: session.callerAudioMs });
-      if (health.backlogBytes !== null && health.backlogBytes > STALL_BACKLOG_BYTES) this.liveStalled(session, `${health.backlogBytes} bytes waiting to be sent`);
+      if (!live.isStalled && live.stallSeen) {
+        this.liveStalled(session, health.backlogBytes !== null && health.backlogBytes > STALL_BACKLOG_BYTES ? `${health.backlogBytes} bytes waiting to be sent` : `${Math.round(health.behindMs ?? 0)} ms behind`);
+      } else if (live.retryDue) this.liveStalled(session, 'the connection opened in its place has not caught up');
       this.armSttHealth(session);
     });
   }

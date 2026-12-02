@@ -23,6 +23,7 @@ import type { SttProvider, SttSession, SttSessionCallbacks } from '../../../stt/
 import { RealtimeVoiceGateway } from '../realtime-voice.gateway';
 import { FakeConversation, FakeTwilioSocket, settle } from './call-fakes';
 import { compareJournals, describeDifference, replayJournal, type ReplayResult } from './replay';
+import { PLAIN_TOW, runSimulatedCall } from './simulated-call';
 
 /**
  * A recorded call, run through the gateway again, must do the same things.
@@ -928,6 +929,22 @@ describe.skipIf(ONE_FILE)('a recorded call, replayed', () => {
     // Entry for entry, inputs and results too, and nothing after.
     expect(serializeJournal(result.replayed)).toBe(serializeJournal(recorded));
     expect(vi.isFakeTimers()).toBe(false);
+  });
+
+  it('does again what it did on a call whose turns the gateway ended itself (AI_REALTIME_ENDPOINT=own)', { timeout: REPLAY_TIMEOUT_MS }, async () => {
+    // Silero's windows, Smart Turn's answers and the live transcriber's health are inputs: handed back as recorded.
+    const call = await runSimulatedCall(PLAIN_TOW, { seed: 1, endpoint: 'own', liveWords: true, providerMeta: true });
+    const recorded = parseJournal(serializeJournal(call.journal!));
+    expect(recorded.header.settings.endpoint).toBe('own');
+    expect(recorded.entries.some((entry) => entry.source === 'turns' && entry.name === 'smartTurn')).toBe(true);
+    expectSame(await replayJournal(recorded));
+  });
+
+  it('does again what it did on such a call when the live transcriber stalled and was connected again', { timeout: REPLAY_TIMEOUT_MS }, async () => {
+    const call = await runSimulatedCall(PLAIN_TOW, { seed: 2, endpoint: 'own', providerMeta: true, liveWords: { stallAtMs: 12_000 } });
+    const recorded = parseJournal(serializeJournal(call.journal!));
+    expect(recorded.entries.filter((entry) => entry.source === 'stt' && entry.name === 'opened').length).toBeGreaterThanOrEqual(2);
+    expectSame(await replayJournal(recorded));
   });
 
   it('does again what it did on a call with a gate, a live transcriber, a silence and its own hang-up', { timeout: REPLAY_TIMEOUT_MS }, async () => {

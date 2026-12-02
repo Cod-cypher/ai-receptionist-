@@ -91,9 +91,26 @@ export interface SttSession {
    * without it settles in its own time.
    */
   finalize?(): void;
-  /** How much audio given to it is still waiting to be sent, in bytes. Optional. */
-  backlog?(): number;
+  /** How the connection is keeping up (`SttHealth`). Optional: a provider without it is never judged stalled. */
+  health?(): SttHealth;
   close(): void;
+}
+
+/**
+ * How a provider's connection is keeping up with the audio sent to it. All
+ * of it in the provider's own count of that audio, from its first byte.
+ */
+export interface SttHealth {
+  /** Audio sent on the socket and not yet handed to the network, in bytes; null before the socket is open. */
+  backlogBytes: number | null;
+  /** Audio handed to the socket so far. */
+  sentMs: number;
+  /** How far into it the provider has reported results, empty ones included; null before any. */
+  heardMs: number | null;
+  /** The audio sent, less how far it had got, when it last reported: how far behind it was then. */
+  behindMs: number | null;
+  /** The socket is open, what was queued while it opened has been sent, and the provider has once been on time since: from here it can be judged. */
+  ready: boolean;
 }
 
 export interface SttSessionOptions {

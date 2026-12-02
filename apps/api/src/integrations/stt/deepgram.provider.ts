@@ -14,6 +14,7 @@ import { Logger } from '@nestjs/common';
 import WebSocket from 'ws';
 
 import type {
+  SttHealth,
   SttMomentMeta,
   SttProvider,
   SttResultMeta,
@@ -40,6 +41,8 @@ const ENDPOINTING_MS = 400;
  * keep-alive message this often holds the stream open through one.
  */
 const KEEP_ALIVE_MS = 4_000;
+/** Deepgram this close behind the audio sent is on time. */
+const CAUGHT_UP_MS = 1_000;
 
 interface DeepgramWord {
   word?: string;
@@ -127,6 +130,13 @@ class DeepgramSession implements SttSession {
   private open = false;
   private closed = false;
   private keepAlive: NodeJS.Timeout | null = null;
+  /** Audio handed to the socket, the queue sent at open included: Deepgram's count of what it was sent. */
+  private sentBytes = 0;
+  /** How far into that audio Deepgram has reported results, empty ones included, and how far behind it was when it did. */
+  private heardMs: number | null = null;
+  private behindMs: number | null = null;
+  /** Deepgram has once reported within a second of the audio sent: it has worked through what was queued while the socket opened. */
+  private caughtUp = false;
 
   constructor(
     private readonly socket: WebSocket,
@@ -134,7 +144,10 @@ class DeepgramSession implements SttSession {
   ) {
     socket.on('open', () => {
       this.open = true;
-      for (const chunk of this.pending) socket.send(chunk);
+      for (const chunk of this.pending) {
+        socket.send(chunk);
+        this.sentBytes += chunk.length;
+      }
       this.pending.length = 0;
       this.keepAlive = setInterval(() => {
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'KeepAlive' }));
@@ -185,6 +198,13 @@ class DeepgramSession implements SttSession {
       return;
     }
 
+    // How far Deepgram has got: every result says which stretch of the audio it is about, an empty one too.
+    if (isCount(message.start) && isCount(message.duration)) {
+      this.heardMs = ms(message.start + message.duration);
+      this.behindMs = this.sentBytes / 8 - this.heardMs;
+      if (this.behindMs <= CAUGHT_UP_MS) this.caughtUp = true;
+    }
+
     const alternative = message.channel?.alternatives?.[0];
     const text = alternative?.transcript?.trim();
     if (!text) return;
@@ -222,8 +242,10 @@ class DeepgramSession implements SttSession {
       else this.droppedBytes += chunk.length;
       return;
     }
-    if (this.socket.readyState === WebSocket.OPEN) this.socket.send(chunk);
-    else this.droppedBytes += chunk.length;
+    if (this.socket.readyState === WebSocket.OPEN) {
+      this.socket.send(chunk);
+      this.sentBytes += chunk.length;
+    } else this.droppedBytes += chunk.length;
   }
 
   /** Audio given and never sent. Deepgram counts its positions from what it was sent: with any of it missing, they are short of the call's. */
@@ -242,9 +264,20 @@ class DeepgramSession implements SttSession {
     if (this.socket.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ type: 'Finalize' }));
   }
 
-  /** Bytes sent on the socket and not yet handed to the network: the `ws` library's `bufferedAmount`. */
-  backlog(): number {
-    return this.socket.bufferedAmount + this.pending.reduce((sum, chunk) => sum + chunk.length, 0);
+  /**
+   * How the connection is keeping up. What is queued while the socket opens
+   * is not a backlog: it is sent the instant it opens. Nor is Deepgram behind
+   * while it works through that queue, which on real calls took up to 15 s:
+   * nothing is judged until it has once been on time (`ready`).
+   */
+  health(): SttHealth {
+    return {
+      backlogBytes: this.open ? this.socket.bufferedAmount : null,
+      sentMs: this.sentBytes / 8,
+      heardMs: this.heardMs,
+      behindMs: this.behindMs,
+      ready: this.open && this.pending.length === 0 && this.caughtUp,
+    };
   }
 
   async finish(): Promise<void> {

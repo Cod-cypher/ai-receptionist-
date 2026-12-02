@@ -101,6 +101,23 @@ describe('our own turn ends (AI_REALTIME_ENDPOINT=own)', () => {
       expect(heard.map((line) => line.text)).toHaveLength(1);
     });
 
+    it(`g) answers "No, no, no." to the read-back with what came after it, when its own reply was dropped (151e1a32 turns 20-21) (seed ${seed})`, async () => {
+      // The turn ends in the pause after "No, no, no." (Smart Turn takes it for whole), its reply is dropped as the caller
+      // goes on, and the turn after it must be answered with both: never the call closed as unconfirmed.
+      const no = sayInParts(['No, no, no.', { text: 'My name is Mike, not Ali.', pause: 450, calls: save({ customerName: 'Mike' }) }]);
+      const played = scenario('no-to-the-read-back', [SERVICE, PLACE, CIVIC, ALI, A_2016, THIS_NUMBER, no, RIGHT]);
+      const call = await runSimulatedCall(played, { seed, ...OWN });
+      expect(broken(call, played)).toBe('');
+      expect(call.finalContext.values).toMatchObject({ customerName: 'Mike' });
+      expect(call.model.filter((entry) => entry.name === 'requestResponse' && (entry.data as { reason?: string }).reason === 'unconfirmed-goodbye')).toEqual([]);
+      // Where the two parts were two turns, the note for the second quotes the first with it.
+      const parts = call.turns.filter((made) => made.parts.some((part) => part.text === 'No, no, no.' || part.text === 'My name is Mike, not Ali.'));
+      if (parts.length === 2) {
+        const notes = call.model.filter((entry) => entry.name === 'addNote').map((entry) => (entry.data as { text: string }).text);
+        expect(notes.some((text) => text.includes('No, no, no.') && text.includes('Mike'))).toBe(true);
+      }
+    });
+
     it(`f) goes on when the live transcriber stalls mid-call: connects again, and the call still completes (seed ${seed})`, async () => {
       const call = await runSimulatedCall(PLAIN_TOW, { seed, endpoint: 'own', providerMeta: true, liveWords: { stallAtMs: 12_000 } });
       expect(broken(call, PLAIN_TOW)).toBe('');

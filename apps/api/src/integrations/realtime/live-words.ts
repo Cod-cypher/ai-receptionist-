@@ -21,7 +21,7 @@
 import { Logger } from '@nestjs/common';
 
 import { DeepgramSttProvider } from '../stt/deepgram.provider';
-import type { SttProvider, SttResultMeta, SttSession, SttWord } from '../stt/stt-provider.interface';
+import type { SttHealth, SttProvider, SttResultMeta, SttSession, SttWord } from '../stt/stt-provider.interface';
 
 /** The transcriber that listens beside the realtime session, when one is set up. */
 export const REALTIME_LIVE_WORDS = Symbol('REALTIME_LIVE_WORDS');
@@ -32,10 +32,16 @@ export type LiveWordsSetting = 'off' | 'deepgram';
 const EARLY_FRAMES = 250;
 /** Caller audio is 8 kHz mu-law: 8 bytes a millisecond. */
 const BYTES_PER_MS = 8;
-/** New connections tried for a transcriber that stalls, before it is given up for the call. */
-const RECONNECTS_MAX = 2;
+/** New connections tried at once for a transcriber that stalls; after these, one every RETRY_LATER_MS. It is never given up for the call. */
+const RECONNECTS_SOON = 2;
+/** While a new connection has not caught up, another is tried this long after it: soon for the first two, then every 20 s. */
+const RETRY_SOON_MS = 5_000;
+const RETRY_LATER_MS = 20_000;
 /** A result this close behind the audio sent is on time. */
 const ON_TIME_MS = 1_000;
+/** The stall rule (AI_REALTIME_ENDPOINT=own): the transcriber more than 3 s behind the audio sent, or more than 2 s of it queued in the socket. */
+export const STALL_BEHIND_MS = 3_000;
+export const STALL_BACKLOG_BYTES = 16_000;
 
 /** Whether a text carries on from a running text before it: it begins with the same word. A transcriber revises the end of a stretch as it goes, and seldom its first word. */
 function carriesOn(before: string, next: string): boolean {
@@ -287,18 +293,40 @@ export class LiveWords {
     if (!this.closed && !this.failed) this.session?.finalize?.();
   }
 
-  /** For the journal, once a second: what is waiting to be sent, what has been sent, and how far into it the transcriber has placed results (its own count). */
-  health(): { backlogBytes: number | null; sentMs: number; heardMs: number; stalled: boolean; reconnects: number } {
-    return { backlogBytes: this.session?.backlog?.() ?? null, sentMs: this.sentMs, heardMs: this.heardMs, stalled: this.stalledSince !== null, reconnects: this.reconnects };
+  /** For the journal, once a second: how the connection is keeping up (`SttHealth`), and whether it is taken to have stalled. */
+  health(): SttHealth & { stalled: boolean; reconnects: number } {
+    const told = this.session?.health?.();
+    return { ...(told ?? { backlogBytes: null, sentMs: this.sentMs, heardMs: null, behindMs: null, ready: false }), stalled: this.stalledSince !== null, reconnects: this.reconnects };
   }
 
+  /**
+   * The stall rule: the connection is ready to be judged (open, its start-up
+   * queue sent, and once on time since), and the transcriber reported itself
+   * more than 3 s behind the audio sent, or more than 2 s of audio is
+   * waiting in the socket.
+   */
+  get stallSeen(): boolean {
+    const told = this.session?.health?.();
+    if (!told?.ready || this.closed || this.failed) return false;
+    return (told.behindMs ?? 0) > STALL_BEHIND_MS || (told.backlogBytes ?? 0) > STALL_BACKLOG_BYTES;
+  }
+
+  /** Taken to have stalled, and the connection opened in its place has not caught up: time for another. */
+  get retryDue(): boolean {
+    if (this.stalledSince === null || this.closed || this.failed) return false;
+    return Date.now() - this.lastReconnectAt >= (this.reconnects < RECONNECTS_SOON ? RETRY_SOON_MS : RETRY_LATER_MS);
+  }
+
+  /** When a connection was last opened in place of one that stalled. */
+  private lastReconnectAt = 0;
+
   /** The last result placed in the call's audio: where its words lie. Null when none has a place. */
-  latestPlaced(): { fromMs: number; toMs: number; text: string } | null {
+  latestPlaced(): { fromMs: number; toMs: number; text: string; final: boolean } | null {
     const last = this.placed.reduce<Placed | null>((latest, result) => (latest === null || result.at >= latest.at ? result : latest), null);
     if (!last || !this.positioned) return null;
     return last.words && last.words.length > 0
-      ? { fromMs: last.words[0]!.startMs, toMs: last.words.at(-1)!.endMs, text: last.text }
-      : { fromMs: last.startMs, toMs: last.endMs, text: last.text };
+      ? { fromMs: last.words[0]!.startMs, toMs: last.words.at(-1)!.endMs, text: last.text, final: last.final }
+      : { fromMs: last.startMs, toMs: last.endMs, text: last.text, final: last.final };
   }
 
   /**
@@ -319,16 +347,13 @@ export class LiveWords {
    * Gives the stalled connection up and opens another, which is sent the
    * caller's last frames first (`recent`, with where each begins in the
    * call's audio): what they said as it stalled is heard again. Its count of
-   * audio begins at the first of them. False once two have been tried: the
-   * transcriber is then given up for the call.
+   * audio begins at the first of them. It is never given up for the call:
+   * after the first two, the shell tries again every 20 s (`retryDue`).
    */
   reconnect(recent: ReadonlyArray<{ frame: Buffer; atMs: number }>): boolean {
     if (this.closed || this.failed) return false;
-    if (this.reconnects >= RECONNECTS_MAX) {
-      this.fail(`it stalled again after ${RECONNECTS_MAX} new connections`);
-      return false;
-    }
     this.reconnects += 1;
+    this.lastReconnectAt = Date.now();
     this.generation += 1;
     this.session?.close();
     this.session = null;

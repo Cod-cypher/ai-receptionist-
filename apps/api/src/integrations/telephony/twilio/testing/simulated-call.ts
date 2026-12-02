@@ -2454,6 +2454,7 @@ class LiveTranscriber implements SttProvider {
           return;
         }
         this.opened = true;
+        const session = this.sessions;
         resolve({
           write: () => {
             this.frames += 1;
@@ -2462,7 +2463,14 @@ class LiveTranscriber implements SttProvider {
           finalize: () => {
             this.finalized += 1;
           },
-          backlog: () => 0,
+          // On time, until the first connection stalls: then what is sent to it backs up in its socket, as on a real
+          // call that stalled (073065aa), and nothing it was sent is reported on.
+          health: () => {
+            const stallAt = this.behaviour.stallAtMs;
+            const stalledFor = stallAt !== undefined && session === 1 ? Math.max(0, Date.now() - SIMULATION_EPOCH - stallAt) : 0;
+            const sentMs = this.frames * FRAME_MS;
+            return { backlogBytes: stalledFor * 8, sentMs, heardMs: sentMs - stalledFor, behindMs: stalledFor, ready: true };
+          },
           close: () => this.close(),
         });
       });

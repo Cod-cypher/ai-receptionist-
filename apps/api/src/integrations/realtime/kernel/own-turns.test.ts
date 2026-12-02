@@ -17,7 +17,8 @@ function run(events: OwnTurnsEvent[], start: OwnTurnsState = initialOwnTurns()):
 /** Windows from `fromMs` for `ms`, each with probability `p` and peak `db`. */
 function windows(fromMs: number, ms: number, p: number, db = -20, extra: Partial<Extract<OwnTurnsEvent, { type: 'window' }>> = {}): OwnTurnsEvent[] {
   const out: OwnTurnsEvent[] = [];
-  for (let end = fromMs + 32; end <= fromMs + ms; end += 32) out.push({ type: 'window', endMs: end, probability: p, playing: false, gaugeVoiced: true, peakDb: db, action: 'ASK_VEHICLE', ...extra });
+  // The gauge hears voice where Silero hears speech, unless told otherwise.
+  for (let end = fromMs + 32; end <= fromMs + ms; end += 32) out.push({ type: 'window', endMs: end, probability: p, playing: false, gaugeVoiced: p >= 0.5, peakDb: db, action: 'ASK_VEHICLE', ...extra });
   return out;
 }
 const of = <T extends OwnTurnsEffect['type']>(effects: OwnTurnsEffect[], type: T) => effects.filter((effect): effect is Extract<OwnTurnsEffect, { type: T }> => effect.type === type);
@@ -93,10 +94,69 @@ describe('our own turns', () => {
     expect(of(effects, 'end')).toEqual([]);
   });
 
-  it('says the live transcriber has stalled after a second of strong voice with no word, once', () => {
-    const { effects } = run([...windows(0, 1_100, 0.95), ...windows(1_100, 500, 0.95)]);
-    expect(of(effects, 'stalled')).toHaveLength(1);
-    const heard = run([...windows(0, 600, 0.95), { type: 'words', fromMs: 0, toMs: 500, atMs: 600 }, ...windows(600, 800, 0.95)]);
-    expect(of(heard.effects, 'stalled')).toEqual([]);
+  it('ends a short complete line at 500 ms though Smart Turn calls it unfinished ("Hello", 151e1a32 turn 1)', () => {
+    const asked = run([...windows(0, 320, 0.95), ...windows(320, 128, 0.02)]);
+    const said = run([{ type: 'answer', id: 1, probability: 0.21, complete: false, atMs: 570 }, { type: 'words', fromMs: 40, toMs: 300, atMs: 700, short: true }, ...windows(448, 600, 0.02)], asked.state);
+    // 500 ms after the last speech (320): the window that ends at 832, not the 1 s ceiling at 1,344.
+    expect(of(said.effects, 'end')[0]).toMatchObject({ atMs: 832, endedBy: 'short line' });
+    // Words that are no short line leave it to the ceiling.
+    const longer = run([{ type: 'answer', id: 1, probability: 0.21, complete: false, atMs: 570 }, { type: 'words', fromMs: 40, toMs: 300, atMs: 700 }, ...windows(448, 1_000, 0.02)], asked.state);
+    expect(of(longer.effects, 'end')[0]).toMatchObject({ endedBy: 'ceiling' });
+  });
+});
+
+/**
+ * Turns 18 and 20 of a real call (151e1a32), as Silero and the gauge heard
+ * them up to the moment the turn was ended: each window's probability, and
+ * the gauge's frames, X for voice. Both were quiet for some 300 ms when the
+ * turn ended, and the caller went on 100 to 160 ms after: Smart Turn ended
+ * them in a pause, and the line was not loud. The loudness rule keeps those
+ * ends where they were; it moves only an end over a line still loud.
+ */
+const TURN_18 = {
+  firstWindowEnd: -868,
+  probabilities: [1, 0.99, 0.99, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0.98, 0.86, 0.35, 0.06, 0.02, 0.04, 0.05, 0.02, 0.07, 0.1],
+  gauge: '....XXXXX.XXXXXXXXXXXXXXXX....................',
+  answer: { atMs: 0, probability: 0.95 },
+};
+const TURN_20 = {
+  firstWindowEnd: -892,
+  probabilities: [1, 0.99, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0.94, 0.33, 0.05, 0.05, 0.03, 0.05, 0.02, 0.0, 0.0],
+  gauge: 'XXXXXXXXXXXXXXXXXXXXXXXXXXXX.................',
+  answer: { atMs: 0, probability: 0.86 },
+};
+
+/** A real turn's windows, placed at `base`, with each one's gauge voice from the frames under it (frame k begins at -900 + 20k). */
+function realTurn(turn: typeof TURN_18, base: number, gauge = turn.gauge): OwnTurnsEvent[] {
+  return turn.probabilities.map((probability, i) => {
+    const end = turn.firstWindowEnd + i * 32;
+    const gaugeVoiced = [...gauge].some((mark, k) => mark === 'X' && -900 + 20 * k < end && -900 + 20 * k + 20 > end - 32);
+    return { type: 'window', endMs: base + end, probability, playing: false, gaugeVoiced, peakDb: -20, action: 'AWAIT_CONFIRMATION' };
+  });
+}
+
+describe('never ending a turn while the line is loud', () => {
+  for (const [name, turn] of [['18', TURN_18], ['20', TURN_20]] as const) {
+    it(`ends turn ${name} of 151e1a32 where it ended: Silero and the gauge had both been quiet 250 ms`, () => {
+      const base = 10_000;
+      const heard = run([...realTurn(turn, base).filter((event) => event.type === 'window' && event.endMs <= base), { type: 'answer', id: 1, probability: turn.answer.probability, complete: true, atMs: base + turn.answer.atMs }]);
+      expect(of(heard.effects, 'end')).toEqual([expect.objectContaining({ atMs: base, endedBy: 'smart turn' })]);
+    });
+  }
+
+  it('waits for the gauge to be quiet 250 ms before Smart Turn ends a turn (turn 18, the line still loud)', () => {
+    const base = 10_000;
+    // The same windows, with the gauge hearing voice until 100 ms before the answer.
+    const loud = realTurn(TURN_18, base, `${'X'.repeat(40)}${'.'.repeat(5)}`).filter((event) => event.type === 'window' && event.endMs <= base);
+    const heard = run([...loud, { type: 'answer', id: 1, probability: 0.95, complete: true, atMs: base }, ...windows(base + 4, 400, 0.02, -20, { gaugeVoiced: false, action: 'AWAIT_CONFIRMATION' })]);
+    const end = of(heard.effects, 'end')[0]!;
+    expect(end.atMs).toBeGreaterThanOrEqual(base - 100 + 250);
+    expect(end.endedBy).toBe('smart turn');
+  });
+
+  it('holds a ceiling while the line is loud, and no more than 2 s past it', () => {
+    const steady = run([...windows(0, 320, 0.95), ...windows(320, 4_000, 0.02, -20, { gaugeVoiced: true })]);
+    const end = of(steady.effects, 'end')[0]!;
+    expect(end.atMs).toBeGreaterThanOrEqual(320 + CEILING_MS.default + 2_000);
   });
 });

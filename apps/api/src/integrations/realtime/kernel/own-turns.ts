@@ -40,9 +40,20 @@
  * after the ask is not waited for: the ceiling stands. Never before the turn
  * has opened: a turn that opens late (its word came late) ends as it opens.
  *
- * A STALL. A strong-voice window that no word has arrived for since: one
- * second of them and the live transcriber is taken to have stalled. Said once
- * until a word comes again.
+ * NEVER WHILE THE LINE IS LOUD. Smart Turn's complete ends a turn only once
+ * the gauge too has heard no voice for 250 ms (LOUD_QUIET_MS): Silero can
+ * call a stretch quiet that the line is still loud in. A ceiling waits for the
+ * same, up to LOUD_DEFER_MAX_MS past it, so a line with a steady sound on it
+ * still has its turns ended.
+ *
+ * SHORT COMPLETE LINES. Settled words that are a line check, a yes, a no or a
+ * backchannel ("Hello", "Yes.", "No, no.", "Okay") end the turn 500 ms after
+ * the last speech (SHORT_LINE_END_MS), whatever Smart Turn says of them: it
+ * took "Hello" for unfinished on a real call (151e1a32), and the caller
+ * waited for the 1 s ceiling.
+ *
+ * Stalls of the live transcriber are not this machine's: the shell judges
+ * them from the transcriber's own account of how far it has got.
  */
 
 /** The four Silero windows of quiet at which Smart Turn is asked (variant g). */
@@ -59,8 +70,14 @@ export const SPEECH_STOPPED_QUIET_MS = 300;
 export const SPEECH_STARTED_MS = 96;
 /** A word this much later than the sound it is placed in has come from a stalled transcriber, and opens nothing. */
 export const WORD_LATE_MS = 2_000;
-/** Strong voice with no word arriving, after which the live transcriber is taken to have stalled. */
-export const STALL_STRONG_MS = 1_000;
+/** The gauge's quiet a turn's end waits for. */
+export const LOUD_QUIET_MS = 250;
+/** How far past its planned end a turn waits for the line to go quiet. */
+export const LOUD_DEFER_MAX_MS = 2_000;
+/** Where settled words are a short complete line, the turn ends this long after the last speech. */
+export const SHORT_LINE_END_MS = 500;
+/** A short complete line is the turn's last words when no speech came more than this after them. */
+const SHORT_LINE_SLACK_MS = 300;
 
 export const SILERO_WINDOW_MS = 32;
 const SPEECH = 0.5;
@@ -81,7 +98,7 @@ export function ceilingFor(action: string | null): number {
 }
 
 export type OpenedBy = 'words' | 'strong voice';
-export type EndedBy = 'smart turn' | 'ceiling';
+export type EndedBy = 'smart turn' | 'ceiling' | 'short line';
 
 export type OwnTurnsEvent =
   | {
@@ -98,7 +115,8 @@ export type OwnTurnsEvent =
       /** The question on the table. */
       action: string | null;
     }
-  | { type: 'words'; fromMs: number; toMs: number; atMs: number }
+  /** `short`: they are settled, and a line check, a yes, a no or a backchannel. */
+  | { type: 'words'; fromMs: number; toMs: number; atMs: number; short?: boolean }
   | { type: 'answer'; id: number; probability: number; complete: boolean; atMs: number };
 
 export type OwnTurnsEffect =
@@ -108,8 +126,7 @@ export type OwnTurnsEffect =
   | { type: 'open'; atMs: number; fromMs: number; by: OpenedBy }
   /** Ask Smart Turn about the caller's audio from `fromMs` to `atMs`. */
   | { type: 'ask'; id: number; fromMs: number; atMs: number }
-  | { type: 'end'; atMs: number; fromMs: number; lastSpeechMs: number; openedBy: OpenedBy; endedBy: EndedBy; probability: number | null; ceilingMs: number }
-  | { type: 'stalled'; atMs: number; strongMs: number };
+  | { type: 'end'; atMs: number; fromMs: number; lastSpeechMs: number; openedBy: OpenedBy; endedBy: EndedBy; probability: number | null; ceilingMs: number };
 
 interface Segment {
   startMs: number;
@@ -155,9 +172,10 @@ export interface OwnTurnsState {
   readonly speaking: boolean;
   readonly stretchFromMs: number | null;
   readonly stretchSpeechMs: number;
-  // For a stall.
-  readonly strongSinceWordMs: number;
-  readonly stallSaid: boolean;
+  /** The end of the last window the gauge heard voice in. */
+  readonly lastLoudMs: number | null;
+  /** Where settled words of a short complete line end, in the turn gathering. */
+  readonly shortToMs: number | null;
 }
 
 export function initialOwnTurns(): OwnTurnsState {
@@ -181,8 +199,8 @@ export function initialOwnTurns(): OwnTurnsState {
     speaking: false,
     stretchFromMs: null,
     stretchSpeechMs: 0,
-    strongSinceWordMs: 0,
-    stallSaid: false,
+    lastLoudMs: null,
+    shortToMs: null,
   };
 }
 
@@ -224,15 +242,9 @@ function window(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurns
   const speech = event.probability >= SPEECH && (!event.playing || event.gaugeVoiced);
   const quiet = !speech && (event.probability < QUIET || event.probability >= SPEECH);
 
-  // A stall: strong-sounding voice, and no word since.
-  const levelDb = callerLevel(draft);
-  if (speech && event.probability >= STRONG.meanAtLeast && event.peakDb >= (levelDb === null ? STRONG.floorDb : levelDb - STRONG.withinDb)) {
-    draft.strongSinceWordMs += SILERO_WINDOW_MS;
-    if (draft.strongSinceWordMs >= STALL_STRONG_MS && !draft.stallSaid) {
-      draft.stallSaid = true;
-      effects.push({ type: 'stalled', atMs: at, strongMs: draft.strongSinceWordMs });
-    }
-  }
+  // The line loud with the caller. While the receptionist plays, the gauge also hears its own voice coming back: that
+  // counts only where Silero does not call the window quiet.
+  if (event.gaugeVoiced && (!event.playing || event.probability >= QUIET)) draft.lastLoudMs = at;
 
   if (speech) {
     draft.pending = null;
@@ -292,7 +304,7 @@ function segmentOver(draft: Draft, effects: OwnTurnsEffect[], at: number): void 
   draft.asked = { id: draft.asks, atMs: at, lastSpeechMs, answered: false };
   effects.push({ type: 'ask', id: draft.asks, fromMs: draft.bufferFromMs, atMs: at });
   const ceilingMs = ceilingFor(draft.action);
-  const plan: EndPlan = { endMs: lastSpeechMs + ceilingMs, lastSpeechMs, endedBy: 'ceiling', probability: null, ceilingMs };
+  const plan: EndPlan = shortened(draft, { endMs: lastSpeechMs + ceilingMs, lastSpeechMs, endedBy: 'ceiling', probability: null, ceilingMs }, at);
   if (draft.open) {
     draft.pending = { ...plan, endMs: Math.max(plan.endMs, draft.open.atMs) };
     draft.unopened = null;
@@ -300,6 +312,13 @@ function segmentOver(draft: Draft, effects: OwnTurnsEffect[], at: number): void 
     draft.pending = null;
     draft.unopened = plan;
   }
+}
+
+/** A plan that settled words of a short complete line, with no speech after them, bring forward to SHORT_LINE_END_MS. */
+function shortened(draft: Draft, plan: EndPlan, at: number): EndPlan {
+  if (draft.shortToMs === null || plan.lastSpeechMs > draft.shortToMs + SHORT_LINE_SLACK_MS) return plan;
+  const endMs = Math.max(plan.lastSpeechMs + SHORT_LINE_END_MS, at);
+  return endMs < plan.endMs ? { ...plan, endMs, endedBy: 'short line' } : plan;
 }
 
 function levelFrom(draft: Draft, segment: Segment): void {
@@ -318,8 +337,7 @@ function words(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurnsE
   // Of a turn already ended, or so late the transcriber has stalled: it opens nothing.
   if (midOf(event) < draft.bufferFromMs) return;
   if (event.atMs - event.toMs > WORD_LATE_MS) return;
-  draft.strongSinceWordMs = 0;
-  draft.stallSaid = false;
+  if (event.short) draft.shortToMs = Math.max(draft.shortToMs ?? 0, event.toMs);
   // A word in the segment last asked about: it was the caller, and their level is learned from it.
   const last = draft.lastSegment;
   if (last && midOf(event) >= last.startMs - PLACE_SLACK_MS && midOf(event) <= last.lastSpeechMs + PLACE_SLACK_MS) levelFrom(draft, last);
@@ -341,6 +359,8 @@ function words(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurnsE
     draft.pending = { ...draft.pending, endMs: Math.max(draft.wordsToMs + draft.pending.ceilingMs, event.atMs), lastSpeechMs: draft.wordsToMs };
   }
   if (draft.lastSpeechMs !== null || draft.segment !== null) draft.words = [...draft.words, { fromMs: event.fromMs, toMs: event.toMs, atMs: event.atMs }].slice(-40);
+  if (event.short && draft.pending) draft.pending = shortened(draft, draft.pending, event.atMs);
+  else if (event.short && draft.unopened) draft.unopened = shortened(draft, draft.unopened, event.atMs);
   settle(draft, effects, event.atMs);
 }
 
@@ -353,7 +373,8 @@ function answer(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurns
   if (!plan || plan.lastSpeechMs !== asked.lastSpeechMs) return;
   const withAnswer = { ...plan, probability: event.probability };
   if (event.complete && event.atMs - asked.atMs <= SMART_TURN_WAIT_MS) {
-    const endMs = Math.max(event.atMs, asked.lastSpeechMs + SMART_TURN_END_QUIET_MS);
+    // Quiet by Silero and by the gauge both.
+    const endMs = Math.max(event.atMs, asked.lastSpeechMs + SMART_TURN_END_QUIET_MS, (draft.lastLoudMs ?? -Infinity) + LOUD_QUIET_MS);
     if (endMs < plan.endMs) {
       withAnswer.endMs = draft.open ? Math.max(endMs, draft.open.atMs) : endMs;
       withAnswer.endedBy = 'smart turn';
@@ -369,6 +390,8 @@ function settle(draft: Draft, effects: OwnTurnsEffect[], at: number): void {
   const plan = draft.pending;
   const open = draft.open;
   if (!plan || !open || plan.endMs > at) return;
+  // Not while the line is loud: the gauge has heard voice in the last 250 ms. Waited for so long, and no longer.
+  if (draft.lastLoudMs !== null && at - draft.lastLoudMs < LOUD_QUIET_MS && at - plan.endMs < LOUD_DEFER_MAX_MS) return;
   if (draft.speaking) effects.push({ type: 'speech.stopped', atMs: at, durationMs: (draft.lastSpeechMs ?? at) - (draft.stretchFromMs ?? at) });
   effects.push({
     type: 'end',
@@ -395,6 +418,7 @@ function settle(draft: Draft, effects: OwnTurnsEffect[], at: number): void {
   draft.speaking = false;
   draft.stretchFromMs = null;
   draft.stretchSpeechMs = 0;
+  draft.shortToMs = null;
 }
 
 /** The candidate turn is open: its audio is the model's. */
