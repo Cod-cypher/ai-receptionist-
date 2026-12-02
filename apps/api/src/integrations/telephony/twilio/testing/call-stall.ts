@@ -64,14 +64,52 @@ export function placings(entries: readonly JournalEntry[]): Placing[] {
   return out;
 }
 
-/** The times the rule fires: each time Deepgram goes from within the bounds to past one of them. */
-export function stallsFired(placed: readonly Placing[]): Placing[] {
+/** Deepgram this close behind the audio sent has worked through what was queued while its connection opened. */
+export const CAUGHT_UP_MS = 1_000;
+
+/**
+ * The times the rule fires: each time Deepgram goes from within the bounds
+ * to past one of them. Nothing is judged on a connection until it has
+ * caught up once (`CAUGHT_UP_MS`): what is queued while it opens is sent
+ * the instant it opens, and Deepgram works through it for some seconds
+ * after (2 to 3.5 s behind at the start of real calls, and on time by 15 s).
+ * A connection opened again starts over. The health entries' own figure of
+ * how far behind is not used: it counts only results with words, and runs
+ * behind through every silence.
+ */
+export function stallsFired(placed: readonly Placing[], openings: readonly number[] = []): Placing[] {
   const fired: Placing[] = [];
   let stalled = false;
+  let caughtUp = false;
+  let opening = 0;
   for (const placing of placed) {
-    const over = placing.behindMs > STALL_BEHIND_MS || (placing.backlogBytes ?? 0) > STALL_BACKLOG_BYTES;
+    while (opening < openings.length && openings[opening]! <= placing.atMs) {
+      opening += 1;
+      caughtUp = false;
+    }
+    // A speech onset says where speech began, which Deepgram can say some time after: not how far it has got.
+    if (placing.what === 'onSpeechStarted') continue;
+    if (placing.what !== 'health' && placing.behindMs <= CAUGHT_UP_MS) caughtUp = true;
+    if (!caughtUp) continue;
+    const behind = placing.what === 'health' ? 0 : placing.behindMs;
+    const over = behind > STALL_BEHIND_MS || (placing.backlogBytes ?? 0) > STALL_BACKLOG_BYTES;
     if (over && !stalled) fired.push(placing);
     stalled = over;
   }
   return fired;
+}
+
+/** Where each connection after the first was opened, in the caller's audio. */
+export function openingsOf(entries: readonly JournalEntry[]): number[] {
+  const out: number[] = [];
+  let callerBytes = 0;
+  let first = true;
+  for (const entry of entries) {
+    if (entry.dir === 'in' && entry.source === 'twilio' && entry.name === 'media') callerBytes += num(record(entry.data).bytes) ?? 0;
+    if (entry.dir === 'in' && entry.source === 'stt' && entry.name === 'opened') {
+      if (!first) out.push(callerBytes / 8);
+      first = false;
+    }
+  }
+  return out;
 }

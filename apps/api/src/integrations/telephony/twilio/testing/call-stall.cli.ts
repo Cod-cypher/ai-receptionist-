@@ -10,7 +10,7 @@ import { basename, join, resolve } from 'node:path';
 
 import '../../../../database/load-env';
 import { parseJournal } from '../../../realtime/journal/call-journal';
-import { STALL_BACKLOG_BYTES, STALL_BEHIND_MS, placings, stallsFired } from './call-stall';
+import { STALL_BACKLOG_BYTES, STALL_BEHIND_MS, openingsOf, placings, stallsFired } from './call-stall';
 
 const where = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
 const places = where.length > 0 ? where : process.env.CALL_JOURNAL_DIR ? [process.env.CALL_JOURNAL_DIR] : [];
@@ -24,10 +24,11 @@ const files = places.flatMap((place) => {
 console.log(`\nA stall: Deepgram more than ${STALL_BEHIND_MS} ms behind the audio sent to it, or more than ${STALL_BACKLOG_BYTES} bytes waiting. Judged at each place a journal gives Deepgram.\n`);
 let withDeepgram = 0;
 for (const file of files.sort()) {
-  const placed = placings(parseJournal(readFileSync(file, 'utf8')).entries);
+  const entries = parseJournal(readFileSync(file, 'utf8')).entries;
+  const placed = placings(entries);
   if (placed.length === 0) continue;
   withDeepgram += 1;
-  const fired = stallsFired(placed);
+  const fired = stallsFired(placed, openingsOf(entries));
   const worst = Math.max(...placed.map((placing) => placing.behindMs));
   console.log(
     `  ${basename(file).slice(0, 8)}  ${String(placed.length).padStart(4)} places  worst ${(worst / 1000).toFixed(2).padStart(6)} s behind  fires ${fired.length}${fired.length > 0 ? `: ${fired.map((placing) => `at ${(placing.atMs / 1000).toFixed(1)} s (${placing.what}, ${(placing.behindMs / 1000).toFixed(1)} s behind)`).join('; ')}` : ''}`,
