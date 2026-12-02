@@ -1532,6 +1532,7 @@ function guardrailStopped(draft: Draft, effects: ReplyEffect[], at: number, self
   if (selfTalk && attempt <= 2) request(draft, effects, at, goodbye ? 'selfTalkRecoveryGoodbye' : 'selfTalkRecovery');
   else if (attempt === 1) request(draft, effects, at, goodbye ? 'guardrailRecoveryGoodbye' : 'guardrailRecovery');
   else request(draft, effects, at, goodbye ? 'guardrailFallbackGoodbye' : 'guardrailFallback');
+  if (!goodbye) coverReplacement(draft, effects, at);
 }
 
 function redirect(draft: Draft, effects: ReplyEffect[], at: number, ref: number | undefined): void {
@@ -1547,6 +1548,20 @@ function redirect(draft: Draft, effects: ReplyEffect[], at: number, ref: number 
     return;
   }
   request(draft, effects, at, 'redirect', given);
+  coverReplacement(draft, effects, at);
+}
+
+/**
+ * A reply was stopped and another asked for in its place: the caller is
+ * still waiting, and a filler covers the new one if it is slow to come, as
+ * for any reply. Left to the stall clock, started only now, it reached them
+ * just after 5 s of silence (fuzz seed 682, a slow model).
+ */
+function coverReplacement(draft: Draft, effects: ReplyEffect[], at: number): void {
+  if (draft.closed || draft.filler !== null) return;
+  // The stopped reply's audio went out, which ended the wait it was covering; the caller heard none of it, and is waiting again.
+  draft.turnEndedAt ??= at;
+  armFiller(draft, effects, at, FILLER_AFTER_REQUEST_MS);
 }
 
 function judged(draft: Draft, effects: ReplyEffect[], event: Extract<ReplyEvent, { type: 'judged' }>): void {

@@ -2134,6 +2134,14 @@ class Gateway {
     } else {
       this.respond(`guardrail-fallback${suffix}`);
     }
+    if (!this.ending) this.coverReplacement();
+  }
+
+  /** A reply stopped and another asked for in its place: a filler covers the wait for it, as for any reply. */
+  private coverReplacement(): void {
+    if (this.closed || this.fillerTimer) return;
+    this.turnEndedAt ??= this.now;
+    this.armFiller(1_200);
   }
 
   /** checkRequiredAction, once the question is stopped. */
@@ -2147,6 +2155,7 @@ class Gateway {
       return;
     }
     this.request('redirect', { ref });
+    this.coverReplacement();
   }
 
   checkIdle(): void {

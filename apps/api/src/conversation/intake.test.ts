@@ -416,6 +416,14 @@ describe('confirmations need the caller, not the model', () => {
     expect(buildLeadNotes(done.context)).toContain('read back, but the caller did not confirm');
   });
 
+  it('never ends the call on a turn whose words say no to the read-back: the no gets its reply (151e1a32 turn 21)', () => {
+    let { context } = run(fresh(), [everything, 1], [{ kind: 'update', slots: {}, callerIdConfirmed: true }, 2]);
+    for (const turn of [3, 4, 5, 6]) context = run(context, [{ kind: 'state' }, turn]).context;
+    const no = applyIntake(context, { kind: 'state' }, CONFIG, { defaultRegionPrefix: '+1', emergencyNumber: '911', callerTurn: 7, callerSaid: 'No, no, no.' });
+    expect(no.ended).toBe(false);
+    expect(has(no.effects, 'CREATE_LEAD')).toBe(false);
+  });
+
   it('refuses to complete while details are missing', () => {
     const { last, effects } = run(fresh(), { kind: 'update', slots: { customerName: 'Mike' } }, { kind: 'complete', callerConfirmed: true });
     expect(last.output.success).toBe(false);

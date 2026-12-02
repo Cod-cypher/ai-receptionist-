@@ -1159,7 +1159,9 @@ function run(
       // The read-back has been asked about on turn after turn without a yes.
       // A fifth "were those details right?" is not going to get one: the
       // details go to the towing team as unconfirmed, and the call ends.
-      if (confirmationOverdue(ctx, turn)) return finishCall(ctx, 'The caller did not confirm the details after they were read back.');
+      // Never on a turn whose words say no or correct a detail: a "no" to the read-back always gets its reply.
+      const saidNo = [options.callerSaid, options.callerSaidOther].some((said) => said !== undefined && readYesNo(said) === 'no');
+      if (confirmationOverdue(ctx, turn) && !saidNo) return finishCall(ctx, 'The caller did not confirm the details after they were read back.');
       // The caller's words on this turn, where the gateway has them: read
       // before the plan is made, so that the reply is chosen from a state
       // that has their answer in it. Read after it, "I don't know" was
