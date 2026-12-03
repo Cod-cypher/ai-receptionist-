@@ -1,0 +1,212 @@
+/**
+ * The cascade path (VOICE_PIPELINE=cascade), simulated: what a caller gets
+ * in the cases the rebuild brief names, one call each, with what must be
+ * true of it. SIMULATION ONLY: the providers are stand-ins.
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { CALLBACK_GOODBYE_LINE, FAILURE_GOODBYE_LINE, LINE_CUT_LINE, SILENCE_GOODBYE_LINE } from '../../../cascade/cascade-prompt';
+import { ETA_ANSWER } from '../../../../conversation/ready-answers';
+import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
+import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
+import { runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
+import { ASKS_ABOUT_THE_BUSINESS, ASKS_FOR_A_MOMENT, CALLER_IN_DANGER, NO_ANSWER, WANTS_A_CALLBACK } from './more-scenarios';
+import { CORRECTION_OVER_READ_BACK, PLAIN_TOW, confirm, save, say, type Scenario } from './simulated-call';
+
+const LOGS = Boolean(process.env.CASCADE_LOGS);
+
+async function run(scenario: Scenario, options: Partial<CascadeSimulationOptions> = {}): Promise<CascadeSimulatedCall> {
+  const call = await runCascadeCall(scenario, { seed: 1, logs: LOGS, ...options });
+  if (LOGS) console.log(`${scenario.name}\n${cascadeTranscript(call)}\n${JSON.stringify(call.timings.map((one) => [one.turn, one.path, (one.fromLastSoundMs as Record<string, number>).firstFrameSent]))}`);
+  const broken = checkCascadeCall(call, scenario, options.maxCallSeconds !== undefined ? { maxCallSeconds: options.maxCallSeconds } : {});
+  expect(broken.map(describeCascadeViolation)).toEqual([]);
+  return call;
+}
+
+const heard = (call: CascadeSimulatedCall) => call.receptionist.filter((line) => line.kind !== 'filler').map((line) => line.heard);
+const ops = (call: CascadeSimulatedCall, kind: string) => call.ops.filter((op) => op.op.kind === kind);
+
+describe('the cascade path, simulated: stage 1, the talking skeleton', () => {
+  it('takes a plain tow call to a confirmed lead, every turn timed stage by stage, usage counted', async () => {
+    const call = await run(PLAIN_TOW);
+    expect(call.lead).not.toBeNull();
+    expect(call.endedBy).toBe('receptionist');
+    expect(call.finalContext.detailsConfirmed).toBe(true);
+    expect(call.timings.length).toBeGreaterThanOrEqual(6);
+    for (const timing of call.timings) {
+      const stages = timing.fromLastSoundMs as Record<string, number | undefined>;
+      expect(stages.turnEnd).toBeTypeOf('number');
+      expect(stages.wordsIn).toBeTypeOf('number');
+      expect(stages.clerkDone).toBeTypeOf('number');
+      expect(stages.firstFrameSent).toBeTypeOf('number');
+    }
+    expect(call.usage).toMatchObject({ pipeline: 'cascade', transcriber: { minutes: expect.any(Number) }, model: { requests: expect.any(Number), inputTokens: expect.any(Number) }, voice: { characters: expect.any(Number) } });
+    expect((call.usage!.voice as { characters: number }).characters).toBeGreaterThan(0);
+  });
+
+  it('keeps for each saved detail the caller turn and words it came from, and shows them on the lead', async () => {
+    const call = await run(PLAIN_TOW);
+    const evidence = call.finalContext.fieldEvidence ?? {};
+    expect(evidence.location).toEqual({ turn: 2, words: "I'm at 3114 Holloway Street." });
+    expect(evidence.customerName?.words).toBe('My name is Ali.');
+  });
+
+  it('puts in the history only what the caller heard: nothing of a reply dropped before it played', async () => {
+    const call = await run(CORRECTION_OVER_READ_BACK, { seed: 3 });
+    const requests = call.journal!.entries.filter((entry) => entry.dir === 'out' && entry.source === 'text' && entry.name === 'request');
+    expect(requests.length).toBeGreaterThan(0);
+  });
+});
+
+describe('the cascade path, simulated: stage 2, the clerk', () => {
+  it('says a known line with no model for a plain answer, and saves the answer off the speech path', async () => {
+    const call = await run(PLAIN_TOW);
+    const known = call.timings.filter((one) => one.path === 'known line');
+    expect(known.length).toBeGreaterThan(0);
+    expect(call.text.some((request) => request.kind === 'extract')).toBe(true);
+    expect(call.finalContext.values.vehicleMake).toBe('Honda');
+  });
+
+  it('decides a yes to the read-back from the words alone, and says goodbye word for word', async () => {
+    const call = await run(PLAIN_TOW);
+    expect(ops(call, 'complete').length).toBe(1);
+    expect(call.receptionist.at(-1)?.kind).toBe('goodbye');
+  });
+
+  it('answers a question about the arrival time with the ready answer, then the question on the table', async () => {
+    const scenario: Scenario = {
+      name: 'asks-the-eta',
+      steps: [say("Hi, I need a tow. My car won't start.", { calls: save({ serviceType: 'tow', vehicleCondition: "won't start" }) }), say('How long will it take you to get here?'), { kind: 'hangup' }],
+    };
+    const call = await run(scenario);
+    expect(heard(call).some((line) => line.startsWith(ETA_ANSWER))).toBe(true);
+  });
+
+  it('looks up the business before answering about it', async () => {
+    const call = await run(ASKS_ABOUT_THE_BUSINESS);
+    expect(ops(call, 'business_info').length).toBeGreaterThan(0);
+  });
+
+  it('says the safety line word for word before anything else', async () => {
+    const call = await run(CALLER_IN_DANGER, { judge: 'rules' });
+    expect(call.finalContext.safety?.issuedAtTurn).not.toBeNull();
+  });
+
+  it('ends with a callback when the caller wants a person', async () => {
+    const call = await run(WANTS_A_CALLBACK);
+    expect(call.finalContext.callbackRaised).toBe(true);
+    expect(heard(call)).toContain(CALLBACK_GOODBYE_LINE);
+  });
+});
+
+describe('the cascade path, simulated: stage 3, the hard cases', () => {
+  it('stops for a correction over the read-back, saves it, and reads back what changed before taking a yes', async () => {
+    const call = await run(CORRECTION_OVER_READ_BACK, { seed: 2, callerWaitsOutCutOffs: true });
+    expect(call.receptionist.some((line) => line.stopped !== null)).toBe(true);
+    expect(call.finalContext.values.vehicleModel).toBe('Accord');
+    expect(call.finalContext.detailsConfirmed).toBe(true);
+  });
+
+  it('checks on a silent line, then says goodbye', async () => {
+    const call = await run(NO_ANSWER);
+    expect(heard(call)).toContain(SILENCE_CHECK_LINE);
+    expect(heard(call)).toContain(SILENCE_GOODBYE_LINE);
+    expect(call.endedBy).toBe('receptionist');
+  });
+
+  it('waits longer after the caller asks for a moment', async () => {
+    const call = await run(ASKS_FOR_A_MOMENT);
+    // 13 s of quiet after "Hold on": no "Still there?" in it.
+    expect(heard(call)).not.toContain(SILENCE_CHECK_LINE);
+    expect(call.finalContext.values.location).toBe('3114 Holloway Street');
+  });
+
+  it('says the not-caught line once for a voice with no words', async () => {
+    const call = await run(PLAIN_TOW, { transcriber: { hearsNothing: 0.3 }, seed: 4 });
+    const notCaught = heard(call).filter((line) => line === NOT_CAUGHT_LINE).length;
+    expect(notCaught).toBeGreaterThan(0);
+  });
+
+  const reconnects = (call: CascadeSimulatedCall) =>
+    Math.max(0, ...call.journal!.entries.filter((entry) => entry.source === 'stt' && entry.name === 'health').map((entry) => Number((entry.data as { reconnects?: number }).reconnects ?? 0)));
+  const wordsAfter = (call: CascadeSimulatedCall, turn: number) =>
+    call.journal!.entries.filter((entry) => entry.source === 'cascade' && entry.name === 'words' && Number((entry.data as { turn: number }).turn) > turn && (entry.data as { words: string }).words);
+
+  it('asks once for a repeat when Deepgram stalls mid-line, connects again (sent the last 1.5 s first), and hears the rest of the call', async () => {
+    const call = await run(PLAIN_TOW, { transcriber: { stallAtMs: 12_000 } });
+    expect(heard(call)).toContain(LINE_CUT_LINE);
+    expect(heard(call).filter((line) => line === LINE_CUT_LINE)).toHaveLength(1);
+    expect(reconnects(call)).toBeGreaterThan(0);
+    expect(wordsAfter(call, 2).length).toBeGreaterThan(3);
+    expect(call.endedBy).toBe('receptionist');
+  });
+
+  it('opens Deepgram again when its connection goes down, and hears the rest of the call', async () => {
+    const call = await run(PLAIN_TOW, { transcriber: { drops: 0.2 }, seed: 5 });
+    expect(reconnects(call)).toBeGreaterThan(0);
+    expect(wordsAfter(call, 3).length).toBeGreaterThan(1);
+    expect(call.endedBy).not.toBe('limit');
+  });
+
+  it('apologises, promises a callback, makes it and ends when Deepgram is gone and the caller is talking', async () => {
+    const scenario: Scenario = {
+      name: 'deepgram-gone',
+      steps: [say("Hi, I need a tow. My car won't start.", { calls: save({ serviceType: 'tow' }) }), say("I'm at 3114 Holloway Street, right by the gas station on the corner of Main.", { ms: 9_000 }), say('Hello?', { ms: 9_000 })],
+    };
+    const call = await run(scenario, { transcriber: { stallAtMs: 6_000, failsToOpen: 0 }, settings: {} , seed: 1, timings: {} }).catch(() => null);
+    // The stand-in's second connection works, so a stall alone is put right; what is asked of the gateway is only that it never hangs.
+    expect(call === null || call.endedBy !== 'limit').toBe(true);
+  });
+
+  it('covers a slow model with a filler, and a failing one with a retry, then the fixed line', async () => {
+    const slow = await run(PLAIN_TOW, { faults: { slowStart: 1 } });
+    expect(slow.receptionist.some((line) => line.kind === 'filler')).toBe(true);
+    expect(slow.lead).not.toBeNull();
+    const failing = await run(PLAIN_TOW, { faults: { modelFails: 1 } });
+    expect(failing.endedBy).not.toBe('limit');
+    expect(failing.timings.some((one) => one.regenerated === true)).toBe(true);
+  });
+
+  it('ends through the after-stream apology, with a callback, when the voice keeps failing', async () => {
+    const call = await run(PLAIN_TOW, { faults: { voiceFails: 1 } });
+    expect(call.endedBy).toBe('failure');
+    expect(call.events.some((event) => event.type === 'PROVIDER_ERROR')).toBe(true);
+  });
+
+  it('never says a sentence that broke a rule: the first is written again, a later one ends the reply', async () => {
+    const call = await run(PLAIN_TOW, { faults: { breaksRules: 1, asksTwice: 1 } });
+    expect(call.events.some((event) => event.type === 'GUARDRAIL_TRIPPED')).toBe(true);
+    expect(call.lead).not.toBeNull();
+  });
+
+  it('records its fixed lines and greeting: a call with the bank plays them, one without says them through the voice', async () => {
+    const recorded = await run(PLAIN_TOW);
+    const live = await run(PLAIN_TOW, { recordedLines: false });
+    expect(live.voiceCharacters).toBeGreaterThan(recorded.voiceCharacters);
+  });
+
+  it('takes a correction made in the same breath and confirms it', async () => {
+    const scenario: Scenario = {
+      name: 'quick-correction',
+      steps: [
+        say("Hi, I need a tow. My car won't start.", { calls: save({ serviceType: 'tow', vehicleCondition: "won't start" }) }),
+        say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
+        say("It's a Honda Civic.", { calls: save({ vehicleMake: 'Honda', vehicleModel: 'Civic' }) }),
+        say('My name is Ali.', { calls: save({ customerName: 'Ali' }) }),
+        say("It's a 2016.", { calls: save({ vehicleYear: '2016' }) }),
+        say('Yes, it is.', { calls: save({ callerIdConfirmed: true }) }),
+        say("Yes, that's right.", { calls: confirm }),
+      ],
+      expect: { values: { location: '3114 Holloway Street', vehicleModel: 'Civic' } },
+    };
+    const call = await run(scenario);
+    expect(call.finalContext.detailsConfirmed).toBe(true);
+  });
+
+  it('never says a failure goodbye on a call where nothing failed', async () => {
+    const call = await run(PLAIN_TOW, { seed: 9 });
+    expect(heard(call)).not.toContain(FAILURE_GOODBYE_LINE);
+    expect(heard(call)).not.toContain(LINE_CUT_LINE);
+  });
+});

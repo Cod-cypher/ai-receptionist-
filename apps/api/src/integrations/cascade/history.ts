@@ -25,7 +25,14 @@ export class CascadeHistory {
 
   /** The caller's words on a turn. An empty turn (nothing made out) is kept as such, so the model sees it was there. */
   caller(words: string): void {
-    this.entries.push({ role: 'user', content: words.trim() || '(nothing could be made out)' });
+    const content = words.trim() || '(nothing could be made out)';
+    // Words that carry on from the caller's last entry (read again from an earlier turn whose reply they never heard): that entry, grown.
+    const last = this.entries.at(-1);
+    if (last?.role === 'user' && last.content && content.startsWith(last.content) && last.content !== '(nothing could be made out)') {
+      last.content = content;
+      return;
+    }
+    this.entries.push({ role: 'user', content });
     this.trim();
   }
 

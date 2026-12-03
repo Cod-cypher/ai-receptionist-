@@ -90,8 +90,12 @@ async function bootstrap(): Promise<void> {
     app.get(RealtimeVoiceGateway).attach(app.getHttpServer());
     void warmUpRealtimeLines(app, logger);
   } else if (process.env.VOICE_PIPELINE === 'cascade') {
-    // Records its fixed lines in the new voice itself, once, as it attaches.
-    app.get(CascadeVoiceGateway).attach(app.getHttpServer());
+    // Records its fixed lines in the new voice itself, once, as it attaches; then every business's greeting.
+    const cascade = app.get(CascadeVoiceGateway);
+    cascade.attach(app.getHttpServer());
+    void listGreetings(app.get(BusinessConfigService))
+      .then((greetings) => cascade.makeLines(greetings))
+      .catch((error: unknown) => logger.warn(`Greeting recording failed: ${reasonOf(error)}. The voice will say the greetings live.`));
   }
   logger.log(`Listening on port ${port}`);
 

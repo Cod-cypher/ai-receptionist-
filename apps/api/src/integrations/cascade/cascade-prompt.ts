@@ -138,6 +138,7 @@ export function turnNote(state: IntakeSnapshot, extras: TurnNoteExtras): string 
   const needed = state.needed ?? [];
   if (needed.length > 0) lines.push(`STILL NEEDED, in order: ${needed.map((need) => `${need.topic}${need.asked > 0 ? ` (asked ${need.asked})` : ''}`).join('; ')}`);
   lines.push('', `NEXT: ${state.ask}`);
+  if (state.ifAnswered) lines.push(`If what they just said answers that, save it and ask next, like: "${state.ifAnswered.sample}"`);
   if (needed.length > 1) lines.push('If another thing on the list follows better from what they just said, ask that instead. Never ask for something asked twice already.');
   const settled = state.doNotAsk.filter((topic) => !needed.some((need) => need.topic === topic));
   if (settled.length > 0) lines.push(`DO NOT ASK ABOUT: ${settled.join(', ')}`);

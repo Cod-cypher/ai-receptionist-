@@ -1939,7 +1939,7 @@ export interface TwilioSent {
  *   arrives several times faster than it plays, so a long one left over a
  *   hundred timers armed, and the fake clock looks at every one each frame.
  */
-class TwilioLine extends PlaybackSocket {
+export class TwilioLine extends PlaybackSocket {
   readonly sent: TwilioSent[] = [];
   /** When audio last reached Twilio. */
   lastMediaAt: number | null = null;
@@ -2071,22 +2071,35 @@ export interface CallerLogEntry {
   text?: string;
 }
 
-const FRAME_MS = 20;
+export const FRAME_MS = 20;
 /** A frame of sound at full level, and one of digital silence, as μ-law: what the gateway's gauge calls voiced and not. */
 const LOUD = Buffer.alloc(160, 0x00);
 const QUIET = Buffer.alloc(160, 0xff);
 const mediaMessage = (frame: Buffer) => Buffer.from(JSON.stringify({ event: 'media', media: { payload: frame.toString('base64') } }));
-const LOUD_MESSAGE = mediaMessage(LOUD);
-const QUIET_MESSAGE = mediaMessage(QUIET);
+export const LOUD_MESSAGE = mediaMessage(LOUD);
+export const QUIET_MESSAGE = mediaMessage(QUIET);
 /** A breath: faint sound, far below a voice. */
 const BREATH = Buffer.alloc(160, 0x70);
-const BREATH_MESSAGE = mediaMessage(BREATH);
+export const BREATH_MESSAGE = mediaMessage(BREATH);
+
+/**
+ * What the caller knows of the receptionist's side: the scripted realtime
+ * model (`ScriptedModel`), or the cascade simulator's stand-in for it.
+ */
+export interface CallerView {
+  partEnded(part: HeardPart): void;
+  stageAt(stage: Exclude<Stage, 'heard'>, since: number): number | null;
+  firstAudioSince(since: number): number | null;
+  saidAheadSince(since: number): number | null;
+  readonly busy: boolean;
+  readonly saving: boolean;
+}
 
 /**
  * The caller: says the scenario's lines one after another, each when its
  * step says to, by what they can hear of the receptionist.
  */
-class ScriptedCaller {
+export class ScriptedCaller {
   readonly log: CallerLogEntry[] = [];
 
   private index = 0;
@@ -2112,7 +2125,7 @@ class ScriptedCaller {
   constructor(
     private readonly steps: readonly CallerStep[],
     private readonly line: TwilioLine,
-    private readonly model: () => ScriptedModel | null,
+    private readonly model: () => CallerView | null,
     private readonly timings: Timings,
     private readonly rng: Seeded,
     private readonly epoch: number,
@@ -2349,7 +2362,7 @@ class ScriptedCaller {
 }
 
 /** Short recorded lines, as the filler bank holds them: one clip per line, a rotation per call. */
-function fakeFillers(rng: Seeded, lengthMs: Range): { next(kind?: FillerKind): Filler | null; forCall(): FillerPicker } {
+export function fakeFillers(rng: Seeded, lengthMs: Range): { next(kind?: FillerKind): Filler | null; forCall(): FillerPicker } {
   const clips = new Map<string, Filler>();
   const clip = (text: string): Filler => {
     let filler = clips.get(text);
@@ -2424,7 +2437,7 @@ export const MEASURED_TRANSCRIBER: LiveTranscription = { ...STEADY_TRANSCRIBER, 
  * the line settled, which is also its final transcript. A sound the turn
  * detector makes nothing of is transcribed all the same, as on a real call.
  */
-class LiveTranscriber implements SttProvider {
+export class LiveTranscriber implements SttProvider {
   readonly name = 'simulated';
   /** Frames of caller audio it was given once open. */
   frames = 0;
@@ -2442,7 +2455,7 @@ class LiveTranscriber implements SttProvider {
    * heard in it, when its quiet will have lasted long enough to settle it,
    * and whether it has been settled.
    */
-  private open_: { parts: Array<{ text: string; confidence: number; beganAt: number; endedAt: number }>; endpointAt: number; settle: ReturnType<typeof setTimeout> | null; settled: boolean } | null = null;
+  private open_: { parts: Array<{ text: string; confidence: number; beganAt: number; endedAt: number }>; endpointAt: number; settle: ReturnType<typeof setTimeout> | null; settled: boolean; fire?: () => void } | null = null;
 
   constructor(
     private readonly timings: Timings,
@@ -2451,14 +2464,28 @@ class LiveTranscriber implements SttProvider {
     private readonly errors: string[],
     /** Whether each result comes with what Deepgram says beside its text (`SttResultMeta`). Off unless asked for. */
     private readonly withMeta = false,
+    /**
+     * As the cascade path's Deepgram is (off for the realtime path's calls, which stay as they were):
+     * it says when its socket opens (`onOpen`), and a connection opened again (after a stall, or after
+     * one that went down) hears again what was said in the audio it is sent first, the last 1.5 s.
+     */
+    private readonly cascade = false,
   ) {
     this.extra = rng.fork('extra');
+    this.finalizeRng = rng.fork('finalize');
   }
+
+  /** How long a Finalize takes to come back settled (`cascade`): a generator of its own. */
+  private readonly finalizeRng: Seeded;
 
   /** Connections opened, the first included: only the first stalls (`stallAtMs`). */
   private sessions = 0;
   /** Times the gateway asked it to settle what it holds at once. */
   finalized = 0;
+  /** When the gateway asked it to settle, on the call's clock: each is a turn the gateway ended. */
+  readonly finalizedAt: number[] = [];
+  /** What the caller began to say lately, and when: for a connection opened again (`cascade`). */
+  private readonly recent: Array<{ step: HeardPart; ms: number; at: number }> = [];
 
   open(options: SttSessionOptions): Promise<SttSession> {
     this.sessions += 1;
@@ -2466,6 +2493,11 @@ class LiveTranscriber implements SttProvider {
       // Opened again in place of one that stalled: its count of audio starts again with what it is sent.
       this.opened = false;
       this.frames = 0;
+      if (this.cascade) {
+        // A new connection: what happened to the one before is not this one's.
+        this.over = false;
+        this.open_ = null;
+      }
     }
     this.callbacks = options.callbacks;
     const fails = this.rng.chance(this.behaviour.failsToOpen);
@@ -2480,13 +2512,24 @@ class LiveTranscriber implements SttProvider {
         }
         this.opened = true;
         const session = this.sessions;
+        if (this.cascade) {
+          this.callbacks?.onOpen?.({ openedAt: Date.now() });
+          if (session > 1) {
+            // What was said in the last 1.5 s, sent to it first: heard again, where it was said.
+            const now = Date.now();
+            for (const said of this.recent.filter((one) => one.at + one.ms >= now - 1_500)) this.hear(said.step, Math.max(FRAME_MS, said.at + said.ms - now), said.at);
+          }
+        }
         resolve({
+          ...(this.cascade ? { reportsOpen: true } : {}),
           write: () => {
             this.frames += 1;
           },
           finish: async () => undefined,
           finalize: () => {
             this.finalized += 1;
+            this.finalizedAt.push(Date.now());
+            this.finalizeNow();
           },
           // On time, until the first connection stalls: then what is sent to it backs up in its socket, as on a real
           // call that stalled (073065aa), and nothing it was sent is reported on.
@@ -2502,8 +2545,16 @@ class LiveTranscriber implements SttProvider {
     });
   }
 
-  /** The caller begins a line, or one part of a line said in parts, that takes `ms` to say. */
-  hear(step: HeardPart, ms: number): void {
+  /**
+   * The caller begins a line, or one part of a line said in parts, that takes `ms` to say.
+   * `began`: heard again by a connection opened since, from audio said then (`cascade`).
+   */
+  hear(step: HeardPart, ms: number, began?: number): void {
+    if (this.cascade && began === undefined) {
+      const now = Date.now();
+      this.recent.push({ step, ms, at: now });
+      while (this.recent.length > 0 && this.recent[0]!.at + this.recent[0]!.ms < now - 5_000) this.recent.shift();
+    }
     const b = this.behaviour;
     // Drawn for every line, whatever comes of it, so one line's fate does not move the next one's.
     const nothing = this.rng.chance(b.hearsNothing);
@@ -2518,7 +2569,7 @@ class LiveTranscriber implements SttProvider {
 
     const text = step.liveTranscript !== undefined ? step.liveTranscript : step.transcript !== undefined ? step.transcript : step.text;
     if (this.timings.sttEndpointMs > 0) {
-      this.hearStretch(step, ms, text && !nothing ? text : null, { interimIn, settleIn, never });
+      this.hearStretch(step, ms, text && !nothing ? text : null, { interimIn, settleIn, never }, began);
       return;
     }
     if (!text || nothing) return;
@@ -2550,7 +2601,7 @@ class LiveTranscriber implements SttProvider {
    * detector ended a turn: the two listen to the same sound and cut it by
    * rules of their own.
    */
-  private hearStretch(step: HeardPart, ms: number, text: string | null, drawn: { interimIn: number; settleIn: number; never: boolean }): void {
+  private hearStretch(step: HeardPart, ms: number, text: string | null, drawn: { interimIn: number; settleIn: number; never: boolean }, began?: number): void {
     const b = this.behaviour;
     const notFinal = this.extra.chance(b.noSpeechFinal);
     const stale = this.extra.chance(b.staleInterim);
@@ -2573,7 +2624,7 @@ class LiveTranscriber implements SttProvider {
     }
     const before = stretch.parts.map((part) => part.text).join(' ');
     stretch.endpointAt = endsAt + this.timings.sttEndpointMs;
-    if (text) stretch.parts.push({ text, confidence: step.liveConfidence ?? 0.98, beganAt: now, endedAt: endsAt });
+    if (text) stretch.parts.push({ text, confidence: step.liveConfidence ?? 0.98, beganAt: began ?? now, endedAt: endsAt });
     const mine = stretch;
 
     if (text) {
@@ -2589,7 +2640,8 @@ class LiveTranscriber implements SttProvider {
     }
     if (drawn.never || mine.parts.length === 0) return;
     const settleAt = this.onceOpen(ms + this.timings.sttEndpointMs + drawn.settleIn);
-    mine.settle = this.later(settleAt, () => {
+    const fire = (): void => {
+      if (mine.settled) return;
       mine.settle = null;
       mine.settled = true;
       const whole = mine.parts.map((part) => part.text).join(' ');
@@ -2603,7 +2655,21 @@ class LiveTranscriber implements SttProvider {
       // The same settled text again, and a running text that comes after its stretch was settled.
       if (twice) this.later(againIn, settle);
       if (stale) this.later(againIn, () => this.report('onInterimTranscript', whole.split(/\s+/).slice(0, -1).join(' ') || whole, undefined, this.meta(mine, false, false)));
-    });
+    };
+    mine.settle = this.later(settleAt, fire);
+    mine.fire = fire;
+  }
+
+  /** The cascade path's Finalize: what the open stretch holds is settled a round trip from now, if it would be later. */
+  private finalizeNow(): void {
+    const stretch = this.open_;
+    if (!this.cascade || !stretch || stretch.settled || !stretch.fire || !stretch.settle) return;
+    // Deepgram settles only the audio it has been sent: words still being said are not in it.
+    if (stretch.parts.some((part) => part.endedAt > Date.now())) return;
+    const at = Date.now() + this.finalizeRng.in({ min: 250, max: 450 });
+    clearTimeout(stretch.settle);
+    this.timers.delete(stretch.settle);
+    stretch.settle = this.later(this.onceOpen(at - Date.now()), stretch.fire);
   }
 
   /**
@@ -2705,7 +2771,7 @@ class LiveTranscriber implements SttProvider {
  * stretch they said ends as a sentence does ("I don't know." yes, "I'm at
  * 5532" no), and answers `answerMs` later.
  */
-class SimulatedTurnModels {
+export class SimulatedTurnModels {
   constructor(
     private readonly saidInFull: (atMs: number) => boolean,
     private readonly answerMs: number,
@@ -2908,15 +2974,15 @@ export interface SimulatedCall {
 export const SIMULATION_EPOCH = Date.UTC(2026, 0, 5, 15, 0, 0);
 
 /** How long the clock runs on after the call has ended, so that anything left armed fires and is seen. */
-const TAIL_MS = 30_000;
-const DEFAULT_LIMIT_MS = 300_000;
-const ALL_LOG_LEVELS = ['log', 'error', 'warn', 'debug', 'verbose', 'fatal'] as const;
+export const TAIL_MS = 30_000;
+export const DEFAULT_LIMIT_MS = 300_000;
+export const ALL_LOG_LEVELS = ['log', 'error', 'warn', 'debug', 'verbose', 'fatal'] as const;
 
 /** Lets every promise that is ready run: promises only, since every timer in a simulated call is a fake one. */
-const drained = () => new Promise<void>((resolve) => setImmediate(resolve));
+export const drained = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 /** The times at which timers are due, soonest first: a heap of numbers. */
-class DueTimes {
+export class DueTimes {
   private readonly heap: number[] = [];
 
   add(time: number): void {
@@ -3212,7 +3278,7 @@ export async function runSimulatedCall(scenario: Scenario, options: SimulationOp
 }
 
 /** The receptionist's lines, in the order the gateway settled them. */
-function receptionistLines(events: InMemoryCallSession['events']): ReceptionistLine[] {
+export function receptionistLines(events: InMemoryCallSession['events']): ReceptionistLine[] {
   const lines: ReceptionistLine[] = [];
   for (const event of events) {
     if (event.type !== 'AI_RESPONSE') continue;

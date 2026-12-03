@@ -399,6 +399,24 @@ export class LiveWords {
     return true;
   }
 
+  /** Its connection has failed or closed by itself, and it was not closed for the call. */
+  get down(): boolean {
+    return this.failed && !this.closed;
+  }
+
+  /**
+   * A connection that failed or went down, opened again (`reconnect`), sent
+   * `recent` first. Its words are taken again once they come on time. Only
+   * the cascade path calls it: it has no other transcriber. The realtime
+   * path has the session's own transcript, and never revives one.
+   */
+  revive(recent: ReadonlyArray<{ frame: Buffer; atMs: number }>): boolean {
+    if (this.closed || !this.failed) return false;
+    this.failed = false;
+    this.stalled();
+    return this.reconnect(recent);
+  }
+
   /**
    * Where in the call's audio the frames kept while the connection opens
    * lie, or null when none is kept (or none says where it lies). Read by the

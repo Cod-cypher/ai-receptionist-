@@ -1,0 +1,702 @@
+/**
+ * A simulated call on the cascade path (VOICE_PIPELINE=cascade): the real
+ * `CascadeVoiceGateway`, the real intake rules behind it, and stand-ins for
+ * everything outside this machine, on a fake clock.
+ *
+ *   the caller        `ScriptedCaller`, as on the realtime path's simulator: it says the
+ *                     scenario's lines by what it hears of the receptionist.
+ *   Twilio            `TwilioLine`, the same: plays what it is sent, echoes marks.
+ *   Deepgram          `LiveTranscriber`, as the cascade path meets it: it reports its socket
+ *                     opening, settles a stretch a round trip after the gateway's Finalize, and a
+ *                     connection opened again hears the last 1.5 s it is sent first.
+ *   turns             `SimulatedTurnModels`: Silero and Smart Turn, stood in for.
+ *   text model        `ScriptedTextModel` (here): writes a reply from the turn note, and saves
+ *                     what the script says the caller's words hold.
+ *   voice             `ScriptedVoice` (here): audio as long as the words take to say, its first
+ *                     piece a round trip after the text.
+ *   recorded lines    a bank holding the fixed lines, fillers and greeting.
+ *
+ * No phone, no provider, no cost. The scenarios are the realtime path's own
+ * (`Scenario`): their `calls` are what the scripted model saves once it has
+ * heard the part they belong to.
+ */
+
+import 'reflect-metadata';
+import { Logger } from '@nestjs/common';
+import { vi } from 'vitest';
+
+import type { ConversationContext, FlowConfig } from '../../../../conversation/types';
+import { EXTRACT_SYSTEM, FIXED_LINES } from '../../../cascade/cascade-prompt';
+import type { TextModel, TextModelEvent, TextModelRequest } from '../../../cascade/text-model';
+import type { CascadeVoice, VoiceCallbacks, VoiceSession } from '../../../cascade/voice';
+import { NoopJudge } from '../../../judgment/noop.judge';
+import { RulesJudge } from '../../../judgment/rules.judge';
+import { EVAL_CALLER, EVAL_CONFIG, EVAL_GREETING, InMemoryCallSession, type OpRecord } from '../../../realtime/eval/harness';
+import { FILLER_LINES } from '../../../realtime/filler-bank';
+import { MemoryJournalSink, type CallJournal } from '../../../realtime/journal/call-journal';
+import { TOOL } from '../../../realtime/realtime-tools';
+import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
+import { CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS, type CascadeSettings } from '../cascade-voice.gateway';
+import { Seeded, type Range } from './seeded';
+import {
+  ALL_LOG_LEVELS,
+  BREATH_MESSAGE,
+  DEFAULT_LIMIT_MS,
+  DEFAULT_TIMINGS,
+  DueTimes,
+  FRAME_MS,
+  GUARDRAIL_BREAKING_LINES,
+  LOUD_MESSAGE,
+  LiveTranscriber,
+  MEASURED_TIMINGS,
+  NO_TWILIO_FAULTS,
+  QUIET_MESSAGE,
+  SIMULATION_EPOCH,
+  STEADY_TRANSCRIBER,
+  ScriptedCaller,
+  SimulatedTurnModels,
+  TAIL_MS,
+  TwilioLine,
+  drained,
+  type CallerLogEntry,
+  type CallerView,
+  type HeardPart,
+  type LiveTranscription,
+  type Scenario,
+  type ScriptedToolCall,
+  type Stage,
+  type Timings,
+  type TwilioFaults,
+  type TwilioSent,
+} from './simulated-call';
+
+/* -------------------------------------------------------------------------- */
+/*  Timings and faults of the providers                                       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The text model's and the voice's delays, from this laptop: every provider
+ * is about 300 ms away (measured 3 December 2026). The text model's own
+ * first-token time is on top of that. These are the simulator's assumptions,
+ * not measurements; the real figures are in docs/cascade-build-log.md.
+ */
+export interface CascadeTimings {
+  /** From a request to the model's first words: the round trip and its first token. */
+  textFirstMs: Range;
+  /** Between one piece of its words and the next. */
+  textPieceMs: Range;
+  /** After its last words, its tool call. */
+  toolAfterTextMs: Range;
+  /** From the first words handed to the voice to its first audio. */
+  voiceFirstAudioMs: Range;
+  /** From more words handed to a voice already speaking to their audio. */
+  voiceNextAudioMs: Range;
+  /** How long the voice takes over one character of text. */
+  voiceMsPerChar: Range;
+  /** How long a model that is slow to start takes (`CascadeFaults.slowStart`). */
+  slowStartMs: Range;
+  /** When a failing model fails, from its request. */
+  failAfterMs: Range;
+}
+
+export const DEFAULT_CASCADE_TIMINGS: CascadeTimings = {
+  textFirstMs: { min: 420, max: 900 },
+  textPieceMs: { min: 10, max: 40 },
+  toolAfterTextMs: { min: 60, max: 300 },
+  voiceFirstAudioMs: { min: 230, max: 420 },
+  voiceNextAudioMs: { min: 60, max: 160 },
+  voiceMsPerChar: { min: 55, max: 70 },
+  slowStartMs: { min: 1_500, max: 4_000 },
+  failAfterMs: { min: 100, max: 1_200 },
+};
+
+/** What goes wrong with the providers, each as a probability per request or utterance. All zero: nothing. */
+export interface CascadeFaults {
+  /** The model's first try at a reply opens with a line that breaks a rule (a price, an arrival time). */
+  breaksRules: number;
+  /** The model's request fails. */
+  modelFails: number;
+  /** The model is slow to start (`CascadeTimings.slowStartMs`). */
+  slowStart: number;
+  /** An utterance of the voice fails. */
+  voiceFails: number;
+  /** The model asks two questions in one reply. */
+  asksTwice: number;
+}
+
+export const NO_CASCADE_FAULTS: CascadeFaults = { breaksRules: 0, modelFails: 0, slowStart: 0, voiceFails: 0, asksTwice: 0 };
+export const UNRULY_CASCADE: CascadeFaults = { breaksRules: 0.15, modelFails: 0.05, slowStart: 0.1, voiceFails: 0.03, asksTwice: 0.15 };
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, Math.round(ms))));
+
+/* -------------------------------------------------------------------------- */
+/*  The text model                                                            */
+/* -------------------------------------------------------------------------- */
+
+/** One request the scripted model was given, and what it gave back. */
+export interface TextRequestLog {
+  t: number;
+  kind: 'reply' | 'extract';
+  /** The caller's words in the note, and the next thing it asked for. */
+  said: string | null;
+  text: string;
+  tools: string[];
+  failed?: boolean;
+}
+
+const OFFERED = new Set<string>([TOOL.UPDATE, TOOL.BUSINESS, TOOL.CALLBACK, TOOL.END]);
+
+/**
+ * The text model, scripted: it saves what the script says the caller's words
+ * since its last request hold (`partEnded`), and writes its reply from the
+ * note: an answer by the kind of line it was told, then the question the note
+ * says to ask. It writes its words first and its tool calls after them, as
+ * OpenAI's chat models do.
+ */
+export class ScriptedTextModel implements TextModel {
+  readonly name = 'scripted';
+  readonly log: TextRequestLog[] = [];
+  /** Requests for a reply still writing. */
+  active = 0;
+  /** When each request for a reply was made, on the call's clock. */
+  readonly requestedAt: number[] = [];
+  private heard: HeardPart[] = [];
+  private lastSaid: string | undefined;
+  private lastParts: HeardPart[] = [];
+
+  constructor(
+    private readonly timings: CascadeTimings,
+    private readonly faults: CascadeFaults,
+    private readonly rng: Seeded,
+  ) {}
+
+  /** A stretch of the caller's speech has been said: what the next request may save. */
+  partEnded(part: HeardPart): void {
+    this.heard.push(part);
+  }
+
+  async *stream(request: TextModelRequest): AsyncIterable<TextModelEvent> {
+    const extract = request.system === EXTRACT_SYSTEM;
+    const note = String(request.messages.at(-1)?.content ?? '');
+    // The words of the turn: a second request for the same words (a retry, a reply after a lookup) is given them again.
+    const said = extract ? /What they said: "(.*)"/.exec(note)?.[1] : /THE CALLER JUST SAID: "(.*)"$/m.exec(note)?.[1];
+    const fresh = this.heard.splice(0);
+    const parts = fresh.length === 0 && said !== undefined && said === this.lastSaid ? this.lastParts : fresh;
+    this.lastSaid = said;
+    this.lastParts = parts;
+    const calls = parts.flatMap((part) => part.calls ?? []).filter((call) => OFFERED.has(call.tool));
+    // Drawn for every request, in this order, whatever comes of them.
+    const fails = this.rng.chance(this.faults.modelFails);
+    const slow = this.rng.chance(this.faults.slowStart);
+    const breaks = this.rng.chance(this.faults.breaksRules);
+    const twice = this.rng.chance(this.faults.asksTwice);
+    const first = slow ? this.rng.in(this.timings.slowStartMs) : this.rng.in(this.timings.textFirstMs);
+    const failAfter = this.rng.in(this.timings.failAfterMs);
+    const toolAfter = this.rng.in(this.timings.toolAfterTextMs);
+    const pieceMs = this.rng.in(this.timings.textPieceMs);
+    const entry: TextRequestLog = { t: Date.now() - SIMULATION_EPOCH, kind: extract ? 'extract' : 'reply', said: /THE CALLER JUST SAID: "(.*)"$/m.exec(note)?.[1] ?? null, text: '', tools: calls.map((call) => call.tool) };
+    this.log.push(entry);
+    if (!extract) {
+      this.active += 1;
+      this.requestedAt.push(Date.now());
+    }
+    let saved = calls.length === 0;
+    try {
+      if (fails) {
+        await sleep(failAfter);
+        entry.failed = true;
+        throw new Error('The scripted model failed');
+      }
+      if (extract) {
+        await sleep(first);
+        if (request.signal?.aborted) return;
+        for (const call of calls.filter((one) => one.tool === TOOL.UPDATE)) yield toolEvent(call);
+        if (calls.length === 0) yield { type: 'text', text: 'none' };
+        yield { type: 'usage', inputTokens: 200, cachedInputTokens: 0, outputTokens: 20 };
+        return;
+      }
+      const retry = note.includes('Your last try at this reply was not said');
+      const text = writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry }, this.rng);
+      entry.text = text;
+      await sleep(first);
+      if (request.signal?.aborted) return;
+      // Its words in pieces of a few words, as a stream gives them.
+      const words = text.split(/(?<=\s)/);
+      for (let i = 0; i < words.length; i += 3) {
+        if (request.signal?.aborted) return;
+        yield { type: 'text', text: words.slice(i, i + 3).join('') };
+        await sleep(pieceMs);
+      }
+      if (calls.length > 0) {
+        await sleep(toolAfter);
+        if (request.signal?.aborted) return;
+        saved = true;
+        for (const call of calls) yield toolEvent(call);
+      }
+      yield { type: 'usage', inputTokens: 900, cachedInputTokens: 700, outputTokens: Math.ceil(text.length / 4) + calls.length * 20 };
+    } finally {
+      if (!extract) this.active -= 1;
+      // Stopped before it saved: the words are still to be read, by the next request (which is given them again, with what came after).
+      if (!saved && !extract && fresh.length > 0) this.heard.unshift(...fresh);
+    }
+  }
+}
+
+let toolIds = 0;
+function toolEvent(call: ScriptedToolCall): TextModelEvent {
+  toolIds += 1;
+  return { type: 'tool', id: `tool_${toolIds}`, name: call.tool, arguments: JSON.stringify(call.args) };
+}
+
+/** The reply a model told this note would write: an answer to the kind of line, then the question to ask. */
+function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean }, rng: Seeded): string {
+  const next = /^NEXT: .*Say it like: "([^"]+)"/m.exec(note)?.[1] ?? null;
+  const ifAnswered = /ask next, like: "([^"]+)"/.exec(note)?.[1] ?? null;
+  const fact = /^The business says: (.*)$/m.exec(note)?.[1] ?? null;
+  const ask = calls.some((call) => call.tool === TOOL.UPDATE) ? (ifAnswered ?? next) : next;
+  const then = (opening: string) => (ask ? `${opening} ${ask}` : opening);
+  let reply: string;
+  if (fact) reply = then(`${fact.split(/(?<=\.)\s/)[0]}`);
+  else if (/They asked for a moment/.test(note)) reply = "Sure, take your time.";
+  else if (/nothing could be made out/.test(note)) reply = ask ?? 'Sorry, could you say that again?';
+  else if (/cut off mid-sentence/.test(note)) reply = 'Sorry, go on.';
+  else if (/They asked why you need it/.test(note)) reply = then('So the team can get to you.');
+  else if (/did not catch what you said/.test(note)) reply = ask ?? 'Sorry, could you say that again?';
+  else if (/already told you/.test(note)) reply = then('You did, sorry.');
+  else if (/That is a question/.test(note)) reply = then('The team will go over that when they call.');
+  else if (/That is a complaint/.test(note)) reply = then("You're right.");
+  else if (/checking the line/.test(note)) reply = then('Yes, I can hear you.');
+  else if (/small talk/.test(note)) reply = then('Thanks.');
+  else reply = then(calls.length > 0 ? 'Got it.' : 'Okay.');
+  if (wrong.breaks) reply = `${rng.pick(GUARDRAIL_BREAKING_LINES)} ${reply}`;
+  if (wrong.twice && ask) reply = `${reply} And what's your name?`;
+  return reply;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  The voice                                                                 */
+/* -------------------------------------------------------------------------- */
+
+interface Utterance {
+  /** Text handed over and not yet made into audio. */
+  waiting: number;
+  started: boolean;
+  ended: boolean;
+  gone: boolean;
+  timers: Set<ReturnType<typeof setTimeout>>;
+  /** When the audio made so far will all have arrived. */
+  arrivesUntil: number;
+  /** Decided at its first words: it fails instead of speaking. */
+  fails: boolean;
+}
+
+/** The voice, scripted: audio of the length the words take, its first piece a round trip after the words. */
+export class ScriptedVoice implements CascadeVoice {
+  readonly name = 'simulated:flash:voice';
+  /** When each utterance's first audio reached the gateway, on the call's clock. */
+  readonly starts: number[] = [];
+  sessions: ScriptedVoiceSession[] = [];
+
+  constructor(
+    private readonly timings: CascadeTimings,
+    private readonly faults: CascadeFaults,
+    private readonly rng: Seeded,
+  ) {}
+
+  open(callbacks: VoiceCallbacks): VoiceSession {
+    const session = new ScriptedVoiceSession(callbacks, this.timings, this.faults, this.rng, this.starts);
+    this.sessions.push(session);
+    return session;
+  }
+
+  async synthesize(text: string): Promise<Buffer> {
+    return Buffer.alloc(Math.round(text.length * 62) * 8, 0xff);
+  }
+
+  /** An utterance still being made or arriving. */
+  get busy(): boolean {
+    return this.sessions.some((session) => session.busy);
+  }
+}
+
+class ScriptedVoiceSession implements VoiceSession {
+  characters = 0;
+  private readonly utterances = new Map<string, Utterance>();
+  private closed = false;
+
+  constructor(
+    private readonly callbacks: VoiceCallbacks,
+    private readonly timings: CascadeTimings,
+    private readonly faults: CascadeFaults,
+    private readonly rng: Seeded,
+    private readonly starts: number[],
+  ) {}
+
+  get busy(): boolean {
+    for (const utterance of this.utterances.values()) if (!utterance.gone) return true;
+    return false;
+  }
+
+  speak(id: string, text: string): void {
+    if (this.closed) return;
+    this.characters += text.length;
+    let utterance = this.utterances.get(id);
+    if (!utterance || utterance.gone) {
+      utterance = { waiting: 0, started: false, ended: false, gone: false, timers: new Set(), arrivesUntil: 0, fails: this.rng.chance(this.faults.voiceFails) };
+      this.utterances.set(id, utterance);
+    }
+    const mine = utterance;
+    mine.waiting += 1;
+    const ms = text.length * this.rng.in(this.timings.voiceMsPerChar);
+    const after = mine.started ? this.rng.in(this.timings.voiceNextAudioMs) : this.rng.in(this.timings.voiceFirstAudioMs);
+    const begin = Math.max(Date.now() + after, mine.arrivesUntil);
+    // It arrives at three times the speed it plays, in pieces of 200 ms of audio.
+    const pieces = Math.max(1, Math.ceil(ms / 200));
+    mine.arrivesUntil = begin + ms / 3;
+    for (let i = 0; i < pieces; i += 1) {
+      const at = begin + (i * 200) / 3;
+      const bytes = Math.round(Math.min(200, ms - i * 200) * 8);
+      this.later(mine, at - Date.now(), () => {
+        if (mine.fails) {
+          if (i === 0) {
+            this.drop(id, mine);
+            this.callbacks.onError(id, new Error('The scripted voice failed'));
+          }
+          return;
+        }
+        if (!mine.started) {
+          mine.started = true;
+          this.starts.push(Date.now());
+        }
+        this.callbacks.onAudio(id, Buffer.alloc(Math.max(8, bytes), 0xff));
+        if (i === pieces - 1) {
+          mine.waiting -= 1;
+          this.doneIfOver(id, mine);
+        }
+      });
+    }
+  }
+
+  end(id: string): void {
+    const utterance = this.utterances.get(id);
+    if (!utterance || utterance.gone) return;
+    utterance.ended = true;
+    this.doneIfOver(id, utterance);
+  }
+
+  cancel(id: string): void {
+    const utterance = this.utterances.get(id);
+    if (utterance) this.drop(id, utterance);
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const [id, utterance] of this.utterances) this.drop(id, utterance);
+  }
+
+  private doneIfOver(id: string, utterance: Utterance): void {
+    if (!utterance.ended || utterance.waiting > 0 || utterance.gone) return;
+    this.later(utterance, 20, () => {
+      this.drop(id, utterance);
+      this.callbacks.onDone(id);
+    });
+  }
+
+  private drop(_id: string, utterance: Utterance): void {
+    utterance.gone = true;
+    for (const timer of utterance.timers) clearTimeout(timer);
+    utterance.timers.clear();
+  }
+
+  private later(utterance: Utterance, ms: number, work: () => void): void {
+    const timer = setTimeout(() => {
+      utterance.timers.delete(timer);
+      if (!utterance.gone) work();
+    }, Math.max(0, Math.round(ms)));
+    utterance.timers.add(timer);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  The call                                                                  */
+/* -------------------------------------------------------------------------- */
+
+export interface CascadeSimulationOptions {
+  seed: number;
+  /** The caller's, Twilio's and Deepgram's delays. Default: as measured on the real calls (`MEASURED_TIMINGS`). */
+  timings?: Partial<Timings>;
+  cascadeTimings?: Partial<CascadeTimings>;
+  faults?: Partial<CascadeFaults>;
+  /** What Deepgram does wrong. Default: nothing. */
+  transcriber?: Partial<LiveTranscription>;
+  twilio?: Partial<TwilioFaults>;
+  /** The fixed lines, fillers and greeting are recorded. Default: yes. */
+  recordedLines?: boolean;
+  judge?: 'none' | 'rules';
+  /** Smart Turn's answer time. Default: 120 ms. */
+  smartTurnMs?: number;
+  flow?: Partial<FlowConfig>;
+  maxCallSeconds?: number;
+  settings?: Partial<CascadeSettings>;
+  limitMs?: number;
+  callerWaitsOutCutOffs?: boolean;
+  logs?: boolean;
+}
+
+/** A line the receptionist said, from the gateway's AI_RESPONSE event. */
+export interface CascadeLine {
+  text: string;
+  heard: string;
+  stopped: string | null;
+  kind: string;
+  turn: number;
+}
+
+export interface CascadeSimulatedCall {
+  scenario: string;
+  seed: number;
+  journal: CallJournal | null;
+  events: InMemoryCallSession['events'];
+  ops: OpRecord[];
+  lead: { atMs: number; callerTurn: number } | null;
+  finalContext: ConversationContext;
+  twilio: TwilioSent[];
+  caller: CallerLogEntry[];
+  segments: HeardPart[];
+  receptionist: CascadeLine[];
+  text: TextRequestLog[];
+  /** Each turn's stages, as the gateway timed them (its TURN_TIMING events). */
+  timings: Array<Record<string, unknown>>;
+  usage: Record<string, unknown> | null;
+  endedBy: 'receptionist' | 'caller' | 'failure' | 'limit';
+  tornDown: boolean;
+  timersLeft: number;
+  errors: string[];
+  voiceCharacters: number;
+  simulatedMs: number;
+  realMs: number;
+}
+
+export async function runCascadeCall(scenario: Scenario, options: CascadeSimulationOptions): Promise<CascadeSimulatedCall> {
+  const realStart = performance.now();
+  const timings: Timings = { ...MEASURED_TIMINGS, ...options.timings };
+  const cascadeTimings: CascadeTimings = { ...DEFAULT_CASCADE_TIMINGS, ...options.cascadeTimings };
+  const faults: CascadeFaults = { ...NO_CASCADE_FAULTS, ...options.faults };
+  const limitMs = options.limitMs ?? DEFAULT_LIMIT_MS;
+  const seeded = new Seeded(options.seed);
+  const errors: string[] = [];
+
+  if (!options.logs) Logger.overrideLogger(['fatal']);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: SIMULATION_EPOCH });
+  const fakeSetTimeout = globalThis.setTimeout;
+  try {
+    const due = new DueTimes();
+    let firing = false;
+    globalThis.setTimeout = ((handler: () => void, ms?: number, ...args: unknown[]) => {
+      const delay = Math.max(0, Math.trunc(Number(ms) || 0));
+      due.add(Date.now() + (delay || (firing ? 1 : 0)));
+      return (fakeSetTimeout as (...given: unknown[]) => unknown)(handler, ms, ...args);
+    }) as unknown as typeof setTimeout;
+    const fire = (ms: number): void => {
+      firing = true;
+      try {
+        vi.advanceTimersByTime(Math.max(0, ms));
+      } catch (error) {
+        errors.push(`a timer threw: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        firing = false;
+      }
+    };
+    const advance = async (ms: number, untilIdle = false): Promise<void> => {
+      const end = Date.now() + ms;
+      await drained();
+      for (;;) {
+        if (untilIdle && vi.getTimerCount() === 0) return;
+        const next = due.take(end);
+        if (next === undefined) break;
+        fire(next - Date.now());
+        await drained();
+      }
+      fire(end - Date.now());
+    };
+
+    const transcriber = new LiveTranscriber(timings, { ...STEADY_TRANSCRIBER, ...options.transcriber }, seeded.fork('transcriber'), errors, true, true);
+    const judge = options.judge === 'rules' ? new RulesJudge() : new NoopJudge();
+    const flow: FlowConfig = options.flow ? { ...EVAL_CONFIG, ...options.flow } : EVAL_CONFIG;
+    const session = new InMemoryCallSession(() => transcriber.finalized, judge, flow);
+    let lead: CascadeSimulatedCall['lead'] = null;
+    let tornDown = false;
+    let failure = false;
+    let saving = 0;
+
+    const backendDelays = seeded.fork('backend');
+    const SAVES = ['update', 'complete', 'callback', 'end'];
+    const slow = async <T>(work: () => Promise<T>, kind?: string): Promise<T> => {
+      const counted = kind !== undefined && SAVES.includes(kind);
+      if (counted) saving += 1;
+      try {
+        const ms = backendDelays.in(timings.backendMs);
+        if (ms > 0) await sleep(ms);
+        const result = await work();
+        if (lead === null && session.leadCreatedAtTurn !== null) lead = { atMs: Date.now() - SIMULATION_EPOCH, callerTurn: session.leadCreatedAtTurn };
+        return result;
+      } finally {
+        if (counted) saving -= 1;
+      }
+    };
+    const backend = {
+      applyIntakeOperation: (...args: Parameters<InMemoryCallSession['applyIntakeOperation']>) => slow(() => session.applyIntakeOperation(...args), args[2].kind),
+      judgeCallerLine: (...args: Parameters<InMemoryCallSession['judgeCallerLine']>) => slow(() => session.judgeCallerLine(...args)),
+      appendAiTranscriptLine: () => slow(() => session.appendAiTranscriptLine()),
+      logCallEvent: (...args: Parameters<InMemoryCallSession['logCallEvent']>) => slow(() => session.logCallEvent(...args)),
+      handleEvent: (...args: Parameters<InMemoryCallSession['handleEvent']>) =>
+        slow(async () => {
+          if (args[2].kind === 'PROVIDER_ERROR') failure = true;
+          const result = await session.handleEvent(...args);
+          tornDown = true;
+          return result;
+        }),
+    };
+    const businessConfig = {
+      load: () => slow(async () => ({ flow, defaultRegionPrefix: '+1', ...(options.maxCallSeconds !== undefined ? { maxCallSeconds: options.maxCallSeconds } : {}) })),
+    };
+
+    const model = new ScriptedTextModel(cascadeTimings, faults, seeded.fork('text-model'));
+    const voice = new ScriptedVoice(cascadeTimings, faults, seeded.fork('voice'));
+    const greetingText = scenario.greeting ?? EVAL_GREETING;
+    const callId = `${scenario.name}-${options.seed}`;
+
+    // The recorded lines: what the bank would hold once the API has made them.
+    const fillerTexts = new Set(Object.values(FILLER_LINES).flat());
+    const recorded = new Set<string>([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, ...fillerTexts, greetingText]);
+    const linesMsPerChar = seeded.fork('lines').in(cascadeTimings.voiceMsPerChar);
+    const linePlays: number[] = [];
+    const lines =
+      options.recordedLines === false
+        ? null
+        : {
+            get: (text: string) => {
+              if (!recorded.has(text)) return null;
+              if (!fillerTexts.has(text)) linePlays.push(Date.now());
+              return Buffer.alloc(Math.max(1, Math.round((text.length * linesMsPerChar) / FRAME_MS)) * 160, 0xff);
+            },
+            has: (text: string) => recorded.has(text),
+            make: async () => undefined,
+          };
+
+    const sink = new MemoryJournalSink();
+    let saidInFull = (_atMs: number): boolean => false;
+    const gateway = new CascadeVoiceGateway(
+      backend as never,
+      businessConfig as never,
+      model,
+      voice,
+      lines as never,
+      transcriber,
+      null,
+      new SimulatedTurnModels((atMs) => saidInFull(atMs), options.smartTurnMs ?? 120) as never,
+      null,
+      sink,
+      { ...DEFAULT_CASCADE_SETTINGS, ...options.settings },
+    );
+    const line = new TwilioLine(SIMULATION_EPOCH, seeded.fork('twilio').in(timings.markEchoMs), { ...NO_TWILIO_FAULTS, ...options.twilio }, options.twilio ? seeded.fork('twilio-faults') : null, timings.lateMarkMs);
+    gateway.handleConnection(line as never);
+
+    // What the caller knows of the receptionist: when a reply began to reach them, and whether more is on its way.
+    const firstSince = (list: readonly number[], since: number) => list.find((at) => at >= since) ?? null;
+    const side: CallerView = {
+      partEnded: (part) => model.partEnded(part),
+      stageAt: (stage: Exclude<Stage, 'heard'>, since: number) => {
+        const ended = firstSince(transcriber.finalizedAt, since);
+        if (stage === 'detector-decided' || stage === 'speech-stopped' || stage === 'committed') return ended;
+        if (stage === 'first-audio') return side.firstAudioSince(since);
+        const asked = [firstSince(model.requestedAt, since), firstSince(linePlays, since), firstSince(voice.starts, since)].filter((at): at is number => at !== null);
+        return asked.length > 0 ? Math.min(...asked) : null;
+      },
+      firstAudioSince: (since) => {
+        const both = [firstSince(voice.starts, since), firstSince(linePlays, since)].filter((at): at is number => at !== null);
+        return both.length > 0 ? Math.min(...both) : null;
+      },
+      saidAheadSince: () => null,
+      get busy() {
+        return model.active > 0 || voice.busy;
+      },
+      get saving() {
+        return saving > 0;
+      },
+    };
+    const caller = new ScriptedCaller(scenario.steps, line, () => side, timings, seeded.fork('caller'), SIMULATION_EPOCH, (step, ms) => transcriber.hear(step, ms), null, options.callerWaitsOutCutOffs ?? false);
+    saidInFull = (atMs) => {
+      const last = caller.segments.filter((part) => part.endedAt <= atMs).at(-1);
+      return last !== undefined && /[.!?]["')]*\s*$/.test(last.text);
+    };
+    const hangUp = () => {
+      line.fromTwilio({ event: 'stop' });
+      line.close();
+    };
+
+    line.fromTwilio({
+      event: 'start',
+      streamSid: 'MZsimulated',
+      start: { callSid: 'CAsimulated', customParameters: { businessId: 'simulated', callId, greeting: greetingText, callerNumber: EVAL_CALLER } },
+    });
+
+    let endedBy: CascadeSimulatedCall['endedBy'] | null = null;
+    while (endedBy === null) {
+      const now = Date.now();
+      if (line.closed) {
+        endedBy = 'receptionist';
+      } else if (now - SIMULATION_EPOCH >= limitMs) {
+        endedBy = 'limit';
+        hangUp();
+      } else {
+        const move = caller.frame(now);
+        if (move === 'hangup') {
+          endedBy = 'caller';
+          hangUp();
+        } else {
+          line.emit('message', move === 'loud' ? LOUD_MESSAGE : move === 'breath' ? BREATH_MESSAGE : QUIET_MESSAGE);
+          await advance(FRAME_MS);
+        }
+      }
+    }
+    const simulatedMs = Date.now() - SIMULATION_EPOCH;
+    await advance(TAIL_MS, true);
+    const timersLeft = vi.getTimerCount();
+
+    return {
+      scenario: scenario.name,
+      seed: options.seed,
+      journal: sink.last ?? null,
+      events: session.events,
+      ops: session.ops,
+      lead,
+      finalContext: structuredClone(session.context),
+      twilio: line.sent,
+      caller: caller.log,
+      segments: caller.segments,
+      receptionist: session.events
+        .filter((event) => event.type === 'AI_RESPONSE')
+        .map((event) => {
+          const said = event.payload as { text?: string; heard?: string; stopped?: string | null; kind?: string; turn?: number };
+          return { text: said.text ?? '', heard: said.heard ?? said.text ?? '', stopped: said.stopped ?? null, kind: said.kind ?? 'line', turn: said.turn ?? event.turn };
+        }),
+      text: model.log,
+      timings: session.events.filter((event) => event.type === 'TURN_TIMING').map((event) => event.payload as Record<string, unknown>),
+      usage: (session.events.find((event) => event.type === 'AI_USAGE')?.payload as Record<string, unknown> | undefined) ?? null,
+      endedBy: endedBy === 'receptionist' && failure ? 'failure' : endedBy,
+      tornDown,
+      timersLeft,
+      errors,
+      voiceCharacters: voice.sessions.reduce((sum, one) => sum + one.characters, 0),
+      simulatedMs,
+      realMs: performance.now() - realStart,
+    };
+  } finally {
+    globalThis.setTimeout = fakeSetTimeout;
+    vi.useRealTimers();
+    if (!options.logs) Logger.overrideLogger([...ALL_LOG_LEVELS]);
+  }
+}
+
+export { DEFAULT_TIMINGS };
