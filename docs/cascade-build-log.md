@@ -255,3 +255,120 @@ model sometimes says details back itself ("You said you need a tow on Saint Mich
 prompt forbids it; on 7a0baa79 one model reply after the read-back still asked "Does that sound right?".
 
 Spend: Deepgram about 17 minutes of audio, OpenAI about 200,000 input tokens. Well under one US dollar in all.
+
+---
+
+## Speed and OpenRouter brief (4 December 2026)
+
+Commits `788ad6b` (voice through OpenRouter), `7b876a4` (questions counted when heard), `e4b63f3` (speaking split
+from saving, early reply, acknowledgement, known follow-ups, no summaries), `549a2b1` (start-up test), `38c6fb4`
+(reply-only measurement), `c79b46c` (text models through OpenRouter as a setting), `a9f6859` (voice samples),
+`4876b02` (replay tool), `f8b28ea` (extraction saves every detail), and this log.
+
+**Decisions**
+
+- **A. Two model calls a model-written turn.** The reply model (`CASCADE_REPLY_MODEL`, default gpt-5.4-nano)
+  gets a shorter prompt (`cascadeReplyPrompt`), no tools, the note in its reply-only form, and is streamed. The
+  extract model (`CASCADE_EXTRACT_MODEL`, default gpt-5.4-mini) gets the caller's words, what the receptionist
+  had just said, and tools only (`update`, `callback`, `end`): no prose. Callback and ending moved to the
+  extraction, so the reply never decides them. A first sentence that is not a question is said at once; a
+  question waits for the extraction at most 300 ms past the moment it is ready, and fully when one thing or
+  none is left to ask (then a wrong question is the read-back said twice). A question is dropped while the
+  read-back awaits its answer, and when the extraction makes the read-back due.
+- **The business lookup tool was removed.** The business's facts are in the reply prompt; the lookup cost a
+  second round trip on the turns where it was called.
+- **B. The reply starts at our turn end** on the words so far (`EarlyReply`). It follows the words: when
+  they change it restarts ("the words grew"); kept when the settled words match after normalising. Noise,
+  empty words and a bare yes or no do not start one.
+- **C. A recorded acknowledgement** ("Got it." / "Okay.") plays as soon as the words are in, on a model-written
+  turn whose words are a detail; never two turns running, never for a question or a complaint. It plays as a
+  filler (not in the history); the note says it was heard, and a reply sentence that only acknowledges is
+  not said after it.
+- **D. Known follow-ups added:** a plain service answer gets the location question; a location the rules
+  call complete by a rule (not by default) is saved by the clerk itself (`judge: false`) and the next
+  question follows; a yes to the callback number in a few words ("Yeah, that's the best number") gets the
+  read-back. The extraction still reads the line beside them.
+- **E. d16a64b4's number asked four times:** two counted asks plus two uncounted repeats
+  (`talkedOfSomethingElse`, which let a repeat go uncounted when the caller spoke of something else). Fixed
+  by G. Test: `NUMBER_DODGED` in the simulator (asked about time, apologising, "hurry up"): at most two
+  number questions, then the read-back. It fails without the fix.
+- **F. A model sentence that restates saved details is not said** (`summary-check.ts`): three kinds of
+  saved detail named, or two with summing-up words ("so you…", "I've got…", "to confirm…"). The service
+  counts only beside two others ("a tow for the Corolla" is a question, not a summary).
+- **G. A question is counted when it is heard**, by the topics in the words the caller heard
+  (`question_heard`), and only for asks, the number check and clarifications. With that on, the uncounted
+  repeats are off.
+- **H. `app-startup.test.ts`** builds the API and starts it on all four pipelines with placeholder keys; it
+  fails on a type-only import of an injected service (checked).
+- **I–K, M. Voice through OpenRouter** (`openrouter-voice.ts`, `CASCADE_VOICE_PROVIDER=openrouter`, the
+  default): `POST /api/v1/audio/speech` with `response_format: pcm`, one request a sentence, started
+  together and played strictly in order; barge-in aborts every request in flight. PCM is 24 kHz 16-bit mono
+  (the response says so), so the existing 24 kHz to 8 kHz mu-law converter serves; anything else is refused.
+  A ping every 20 s keeps the connection warm. The API needs no ElevenLabs key on this provider.
+- **Text models through OpenRouter** (`CASCADE_TEXT_MODEL=openrouter`, not the default): added because the
+  OpenAI account ran out of credit on 4 December 2026. Model names get their maker ("openai/gpt-5.4-nano");
+  reasoning is set to none for every model there, as Claude Haiku 5.5 otherwise thought, unseen, and spent
+  the whole reply on it.
+- The simulator's stall test moved to 12.4 s: with the early reply, the old moment fell before any words.
+- **The extraction saves every detail, whatever was asked** (`f8b28ea`). The first replays on real providers
+  saved one detail in fourteen turns on d16a64b4, and no lead was made on any of the three calls: the extract
+  model answered "none" to any line that did not answer the question just asked ("Michael." after "Who am I
+  speaking with?" included), and never took "not moving" as what is wrong. The prompt now says to save every
+  detail, that the problem in their words is the condition, and gives examples. Each extraction's outcome is
+  journalled.
+
+**Measured (real providers, 4 December 2026)**
+
+Reply call alone (A, `measure-text-models.ts --reply`, 20 caller lines, first sentence):
+
+| Route | Median | p90 | Ignored the note | Asked the wrong thing |
+|---|---|---|---|---|
+| gpt-5.4-nano, OpenAI direct | 912 ms | 1,666 ms | 2 | 0 |
+| gpt-5.4-nano through OpenRouter | 687 ms | 812 ms | 1 | 0 |
+| Claude Haiku 5.5 through OpenRouter | 826 ms | 990 ms | 0 | 1 |
+
+The two ignored notes were a question asked when the caller said "hold on" and when they said goodbye. The
+direct run was the last before the OpenAI account ran out of credit; its p90 includes one 4.5 s reply.
+
+Voice through OpenRouter (N, `measure-voices.ts`, 20 sentences, warm connection, voice sarah):
+
+| Model | First audio median / p90 | Whole sentence median / p90 | Cost |
+|---|---|---|---|
+| eleven-flash-v2.5 | 606 / 640 ms | 647 / 737 ms | $0.040 per 1,000 characters |
+| eleven-flash-v2 | 696 / 753 ms | 715 / 787 ms | $0.040 |
+| eleven-turbo-v2.5 | 688 / 838 ms | 707 / 864 ms | $0.040 |
+
+OpenRouter sends each sentence nearly whole: first audio is close to the whole sentence's time.
+
+Recorded calls replayed (P: real Deepgram, Silero and Smart Turn, gpt-5.4-nano replies and gpt-5.4-mini
+reads through OpenRouter, the real Sarah voice, the takes recorded by the API). Median from the caller's last
+sound to the first audio:
+
+| Call | Now | Before this brief (300 ms stand-in voice) | Old path on the real call |
+|---|---|---|---|
+| 073065aa | 2,025 ms | 2,271 ms | 2,251 ms |
+| d16a64b4 | 2,193 ms | 2,469 ms | 1,644 ms |
+| 7a0baa79 | 2,192 ms | 2,286 ms | 1,981 ms |
+
+All 38 turns: median 2,192 ms, p90 3,561 ms. By path (D): model-written 31 of 40 turns (first sound median
+2,006 ms), known line 3 (1,481 ms), goodbye 3 (1,437 ms), fixed line 1, nothing said 2. On model-written
+turns: our turn end 384 ms, Deepgram's settled words 713 ms, the model's first words 626 ms after the clerk
+(1.1–1.3 s before A), the voice's first audio 615 ms after the sentence. Early reply (B) kept on 21 of 31
+model turns: first words 581 ms after the clerk against 741 ms when not kept. Acknowledgement (C) on 5 turns,
+heard 680 ms after the last sound (the model's reply on those turns came about 1.3 s later). The slowest
+turn (8.3 s, 7a0baa79 turn 6) was the network: the model took 7 s for one sentence and Deepgram fell 5 s
+behind in the same seconds.
+
+Details saved now match the old path on all three calls (7a0baa79: "1 73rd Street", the old path "173rd
+Street"; d16a64b4: "Toyota" filled in for "Pizza Corolla", marked inferred), each was read back and
+confirmed, and a lead was made on all three.
+
+**Still wrong on the replays:** after a read-back the reply model asks things of its own ("Is the car in a
+safe spot…?", "Are there any lights on the dash?"); one model-written check of a single detail ("Did I get
+your vehicle as a Corolla?"); a refused question costs a second model call (0.6–1 s). The caller's recorded
+answers fit the old receptionist's questions, not these, so some turns are not a fair test.
+
+**What stays model-written:** questions and complaints, small talk, line checks, unfinished lines, asks for
+time, why-questions, corrections, a detail with a question, a location the rules do not positively call
+complete, answers with several details, vehicles and conditions the plain-answer rules do not catch, and
+anything during the read-back other than a bare yes or no.
