@@ -1,0 +1,221 @@
+/**
+ * What the cascade pipeline's text model is told (VOICE_PIPELINE=cascade).
+ *
+ * The model only writes the words of a reply, and may call a tool in the
+ * same reply. It does not hear the caller: it reads what Deepgram wrote and a
+ * note of the call's state, both from the gateway. It does not speak either:
+ * every sentence it writes is checked before the voice says it. So nothing
+ * here is about audio, about what it heard, about how it sounds, or about a
+ * reply that must either speak or save.
+ *
+ * The instructions (`cascadeSystemPrompt`) are the same on every turn of a
+ * call, so a provider's prompt cache can keep them. Everything that changes
+ * is in the last user message: the state note and the caller's words
+ * (`turnMessage`).
+ */
+
+import type { BusinessFacts } from '@towai/shared';
+
+import type { IntakeSnapshot } from '../../conversation/intake';
+import { type NextAction } from '../../conversation/next-action';
+import { REASON_FOR, reasonFor } from '../realtime/action-note';
+import {
+  asksToHearAgain,
+  asksWhy,
+  classifyCallerWords,
+  completeAnswer,
+  isBackchannel,
+  nameIn,
+  readYesNo,
+  saysAskedAlready,
+  type CallerWordsKind,
+} from '../realtime/caller-words';
+import { REALTIME_TOOLS, TOOL } from '../realtime/realtime-tools';
+import type { ToolSpec } from './text-model';
+
+/** The tools the model may call in a reply: never forced to call one. */
+const OFFERED = [TOOL.UPDATE, TOOL.BUSINESS, TOOL.CALLBACK, TOOL.END] as const;
+
+/** What each tool is for, said for a model that writes a reply and may save in the same breath. */
+const PURPOSE: Record<(typeof OFFERED)[number], string> = {
+  [TOOL.UPDATE]:
+    "Save details of the job the caller has just given, in their words. Only what they said, never a guess (mark anything you filled in yourself in inferredFields). Call it in the same reply as the words you say. Don't call it when they gave no detail: small talk, a question, a complaint, a thank-you.",
+  [TOOL.BUSINESS]: 'Look up the business before answering any question about it (hours, areas, services, prices, contact). Your reply is said after the answer comes back.',
+  [TOOL.CALLBACK]: 'Arrange for someone from the towing team to call the caller back: when they ask for a person, or want something you cannot do on this call.',
+  [TOOL.END]: 'The caller clearly wants to finish the call. What was collected is kept and passed on.',
+};
+
+export const CASCADE_TOOLS: readonly ToolSpec[] = OFFERED.map((name) => {
+  const tool = REALTIME_TOOLS.find((one) => one.name === name)!;
+  return { name, description: PURPOSE[name], parameters: tool.parameters as Record<string, unknown> };
+});
+
+/** The instructions for the background read of a turn answered with a known line (`EXTRACT_SYSTEM`): the same on every call. */
+export const EXTRACT_SYSTEM = [
+  'You read one line a caller said to a towing company, and the question they were answering.',
+  `If the line gives any detail of the job, call ${TOOL.UPDATE} with exactly those details, in the caller's words. Mark anything you filled in yourself in inferredFields.`,
+  'If it gives none, reply with the single word: none.',
+].join('\n');
+
+/**
+ * The instructions, the same on every turn of a call. The business's own
+ * facts are in them, as the call starts: they do not change while it goes on.
+ */
+export function cascadeSystemPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 'services' | 'businessHoursText'>): string {
+  const areas = facts.serviceAreas.length > 0 ? facts.serviceAreas.join(', ') : 'not listed';
+  const services = facts.services.length > 0 ? facts.services.join(', ') : 'towing and roadside help';
+  return [
+    `You are the receptionist at ${facts.name}, a towing company, taking a call on the phone. Your words are read aloud to the caller.`,
+    '',
+    'YOUR JOB',
+    "Take down what the towing team needs to send help: what help they need, where the vehicle is, the vehicle, what is wrong with it, whether it can move, the caller's name and the best number to call back on. The note with each turn says what is still needed and what to ask next.",
+    '',
+    'HOW TO REPLY',
+    '- One or two short sentences. Plain spoken English, no lists, no symbols, no stage directions.',
+    '- If they said something that needs an answer (a question, a complaint, small talk), answer it first in a few words, then ask the next thing.',
+    '- Ask one question per reply, about one thing.',
+    '- When they give details, save them with update_call_information in the same reply, and go on to the next thing.',
+    '- Never say a detail back unless the note tells you to. The read-back is done for you.',
+    "- Never promise a price, an arrival time, that a truck is free or on its way, or anything the business hasn't said. Say the team will call them about it.",
+    "- Never say sorry more than once in a call. When they complain, own it in a few words (\"You're right.\") and carry on.",
+    '- If they ask why you need something, give the reason first, in a few words, then ask.',
+    "- If you couldn't make out what they said, ask the next thing in a few plain words. Don't guess at a detail.",
+    '',
+    'THE BUSINESS',
+    `Services: ${services}. Areas served: ${areas}.${facts.businessHoursText ? ` Hours: ${facts.businessHoursText}.` : ''}`,
+  ].join('\n');
+}
+
+/** The line the note's ask says to put it with (`Say it like: "…"`), or null when it has none. */
+export function sampleOf(ask: string): string | null {
+  return /Say it like: "([^"]+)"/.exec(ask)?.[1] ?? null;
+}
+
+/** How each kind of caller line is to be met, for the note. */
+const RULE: Partial<Record<CallerWordsKind, string>> = {
+  question: 'That is a question. Answer it in one sentence (never make up a live fact: say the team will tell them), then ask the next thing.',
+  complaint: "That is a complaint. Own it in a few words (\"You're right.\", \"Fair enough.\"), then ask the next thing. Don't explain.",
+  line_check: 'They are checking the line. Say you can hear them, then ask the next thing.',
+  small_talk: 'That is small talk. Answer like a person in a few words, then ask the next thing.',
+  unfinished: 'They were cut off mid-sentence. Ask them to go on, and nothing else.',
+  asking_for_time: "They asked for a moment. Say that's fine, and ask nothing.",
+  backchannel: 'That is only an acknowledgement, unless it answers your last question. Ask the next thing.',
+};
+
+export interface TurnNoteExtras {
+  /** What the caller said: the words the reply is to. Empty when none were made out. */
+  words: string;
+  /** Saves of the last turn the clerk refused, and why: the model is told, so it asks again rather than carrying on as if saved. */
+  refused?: ReadonlyArray<{ field: string; reason: string }>;
+  /** A reply of the last turn the caller never heard (dropped before it played): never to be claimed as said. */
+  unheard?: string;
+  /** Said with the first attempt refused: why the last attempt at this reply was not said. */
+  retryBecause?: string;
+}
+
+/**
+ * The note for one turn: the state of the call, the next thing to do, what
+ * the caller just said and how to meet it. It goes in the last user message,
+ * so the instructions before it stay the same.
+ */
+export function turnNote(state: IntakeSnapshot, extras: TurnNoteExtras): string {
+  const lines: string[] = ['CALL STATE'];
+  const c = state.collected;
+  const saved: string[] = [];
+  if (c.serviceType) saved.push(`Service: ${c.serviceType}`);
+  if (c.location) saved.push(`Location: ${c.location}`);
+  const vehicle = [state.vehicleYear, c.vehicleMake, c.vehicleModel, c.vehicleType].filter(Boolean).join(' ');
+  if (vehicle) saved.push(`Vehicle: ${vehicle}`);
+  if (c.vehicleCondition) saved.push(`Problem: ${c.vehicleCondition}`);
+  if (c.vehicleMovable !== undefined) saved.push(`Can move: ${c.vehicleMovable ? 'yes' : 'no'}`);
+  if (c.customerName) saved.push(`Name: ${c.customerName}`);
+  if (c.customerPhone) saved.push(`Callback number: ${state.phoneConfirmed ? 'confirmed' : 'the number they are calling from, not confirmed yet'}`);
+  lines.push(...(saved.length > 0 ? saved.map((line) => `- ${line}`) : ['- nothing saved yet']));
+  if (extras.refused?.length) {
+    for (const refusal of extras.refused) lines.push(`Not saved last turn (${refusal.field}): ${refusal.reason}`);
+  }
+  if (extras.unheard) lines.push(`The caller did not hear your last reply ("${extras.unheard}"). Never say you answered them.`);
+  const needed = state.needed ?? [];
+  if (needed.length > 0) lines.push(`STILL NEEDED, in order: ${needed.map((need) => `${need.topic}${need.asked > 0 ? ` (asked ${need.asked})` : ''}`).join('; ')}`);
+  lines.push('', `NEXT: ${state.ask}`);
+  if (needed.length > 1) lines.push('If another thing on the list follows better from what they just said, ask that instead. Never ask for something asked twice already.');
+  const settled = state.doNotAsk.filter((topic) => !needed.some((need) => need.topic === topic));
+  if (settled.length > 0) lines.push(`DO NOT ASK ABOUT: ${settled.join(', ')}`);
+  if (state.callerSaid && state.callerSaid.text !== extras.words) lines.push(`Still unanswered from earlier, the caller said: "${state.callerSaid.text}". Answer it first.`);
+  if (state.acknowledgeUrgency) lines.push('They are in an urgent situation: acknowledge it briefly, once.');
+  lines.push('');
+  const words = extras.words.trim();
+  if (!words) {
+    lines.push("THE CALLER'S LAST TURN: nothing could be made out. Don't guess at a detail: ask the next thing in a few plain words.");
+  } else {
+    lines.push(`THE CALLER JUST SAID: "${words}"`);
+    const kind = classifyCallerWords(words);
+    const why = (kind === 'question' || kind === 'complaint') && asksWhy(words) ? reasonFor(words, state.nextAction) : undefined;
+    if (why) lines.push(`They asked why you need it. Start with the reason in your own words (it's ${why}), then ask.`);
+    else if (kind === 'question' && asksToHearAgain(words)) lines.push('They did not catch what you said. Ask the next thing again in plain, short words, and nothing else.');
+    else if ((kind === 'question' || kind === 'complaint') && saysAskedAlready(words)) lines.push('They say they already told you. Say what you have, in a few words, and ask the next thing still needed.');
+    else if (RULE[kind]) lines.push(RULE[kind]!);
+    else lines.push(`If it gives details of the job, save them with ${TOOL.UPDATE} in this reply. Then ask the next thing.`);
+  }
+  if (extras.retryBecause) lines.push('', `Your last try at this reply was not said: it ${extras.retryBecause}. Write it again without that.`);
+  return lines.join('\n');
+}
+
+/** Topics whose reason a caller is given when they ask why (`REASON_FOR`), kept here so the prompt and the clerk agree. */
+export const TOPIC_REASONS = REASON_FOR;
+
+/**
+ * A plain, complete answer to the question pending and nothing more (brief,
+ * decision 5): the line known to follow it can be said at once, without the
+ * model. Short (eight words at most), a whole answer by the word lists
+ * (`completeAnswer`), and nothing else in it: no question, no complaint, no
+ * second sentence of something else.
+ */
+export function plainAnswer(action: NextAction | string, words: string): boolean {
+  const line = words.trim();
+  if (!line || line.includes('?') || line.split(/\s+/).length > 8) return false;
+  const kind = classifyCallerWords(line);
+  if (kind !== 'detail' && !(kind === 'backchannel' && readYesNo(line) !== null)) return false;
+  if (/[.!]\s+\S/.test(line.replace(/\b(?:Mr|Mrs|Ms|Dr|St)\.\s/g, ''))) return false;
+  return completeAnswer(action, line);
+}
+
+/** A short acknowledgement to open a known line with: thanks by name for a name, "Okay." for a no, else "Got it.". */
+export function ackFor(action: string, words: string): string {
+  if (action === 'ASK_CUSTOMER_NAME') {
+    const first = nameIn(words)?.split(/\s+/)[0];
+    if (first) return `Thanks, ${first}.`;
+  }
+  if (readYesNo(words) === 'no') return 'Okay.';
+  return isBackchannel(words) ? 'Okay.' : 'Got it.';
+}
+
+// ---- Lines said word for word, never by the model ----------------------------
+
+/** Said when the caller has gone quiet through the check-ins, and the call ends. */
+export const SILENCE_GOODBYE_LINE = "I haven't heard anything, so I'll let you go. The towing team will give you a call. Goodbye.";
+/** Said when the read-back was never confirmed and the call ends. */
+export const UNCONFIRMED_GOODBYE_LINE = "I've passed your details to the towing team, and they'll call you to confirm them. Goodbye.";
+/** Said when the call has run too long. */
+export const TURN_LIMIT_GOODBYE_LINE = "I've got what the team needs, and they'll give you a call. Goodbye.";
+/** Said when the call cannot go on (the model or the transcriber has failed for good). */
+export const FAILURE_GOODBYE_LINE = "Sorry, I'm having trouble on my end. The towing team will call you back on this number shortly. Goodbye.";
+/** Said when the caller wants to end the call (`end_call`) or asked for a callback. */
+export const CALLBACK_GOODBYE_LINE = "Okay. Someone from the towing team will call you back shortly. Goodbye.";
+/** Said once, when the caller spoke and the transcriber made out nothing because it was not there. */
+export const LINE_CUT_LINE = 'Sorry, the line cut out for a second. Could you say that again?';
+/** Said to a bare no to the read-back. */
+export const READ_BACK_NO_LINE = 'Okay. What should I change?';
+/** Said in place of a first sentence that failed its check twice: the question on the table follows it. */
+export const FALLBACK_OPENING = 'Okay.';
+
+/** Every line above that is always the same words: made once in the call's voice and kept (`LineBank`). */
+export const FIXED_LINES: readonly string[] = [
+  SILENCE_GOODBYE_LINE,
+  UNCONFIRMED_GOODBYE_LINE,
+  TURN_LIMIT_GOODBYE_LINE,
+  FAILURE_GOODBYE_LINE,
+  CALLBACK_GOODBYE_LINE,
+  LINE_CUT_LINE,
+  READ_BACK_NO_LINE,
+];

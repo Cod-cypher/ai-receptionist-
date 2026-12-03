@@ -1,0 +1,141 @@
+/**
+ * The cascade pipeline's text model on OpenAI's Chat Completions API.
+ *
+ * One streamed request per caller turn. The reply's text is passed on piece
+ * by piece as it arrives, so speech can start on the first clause; a tool
+ * call is passed on only once whole, because its arguments are JSON and a
+ * half-written object is of no use to anyone.
+ */
+
+import OpenAI from 'openai';
+
+import type {
+  TextModel,
+  TextModelEvent,
+  TextModelRequest,
+  ToolSpec,
+} from './text-model';
+
+export interface OpenAiTextModelOptions {
+  apiKey: string;
+  model: string;
+  /** An OpenAI-compatible gateway; the wire format is the same. */
+  baseURL?: string;
+  /** A ready client, so tests can hand in a fake and make no network calls. */
+  client?: OpenAI;
+}
+
+/** A tool call as its pieces arrive: the first delta for an index carries the id and name, later ones more of the arguments. */
+interface PendingToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export class OpenAiTextModel implements TextModel {
+  readonly name: string;
+
+  private readonly client: OpenAI;
+  private readonly model: string;
+
+  constructor(options: OpenAiTextModelOptions) {
+    this.client =
+      options.client ??
+      new OpenAI({
+        apiKey: options.apiKey,
+        ...(options.baseURL ? { baseURL: options.baseURL } : {}),
+      });
+    this.model = options.model;
+    this.name = `openai:${options.model}`;
+  }
+
+  async *stream(request: TextModelRequest): AsyncIterable<TextModelEvent> {
+    const { signal } = request;
+    if (signal?.aborted) return;
+
+    const pending = new Map<number, PendingToolCall>();
+    let toolsSent = false;
+
+    // Tool calls are kept by the index OpenAI gives them, and handed on in
+    // that order once the model says it is done, or the stream ends.
+    function* flushToolCalls(): Generator<TextModelEvent> {
+      if (toolsSent) return;
+      toolsSent = true;
+      const indexes = [...pending.keys()].sort((a, b) => a - b);
+      for (const index of indexes) {
+        const call = pending.get(index)!;
+        yield { type: 'tool', id: call.id, name: call.name, arguments: call.arguments };
+      }
+    }
+
+    try {
+      const stream = await this.client.chat.completions.create(
+        {
+          model: this.model,
+          // max_completion_tokens, not max_tokens: OpenAI has deprecated
+          // max_tokens, and its reasoning models (o-series, gpt-5) refuse it,
+          // while every current chat model, gpt-4.1-mini included, takes this
+          // one. A switch of model is then a setting and nothing more.
+          max_completion_tokens: request.maxTokens,
+          stream: true,
+          // The usage comes in one last chunk with no choices in it.
+          stream_options: { include_usage: true },
+          messages: [
+            { role: 'system', content: request.system },
+            ...request.messages.map((message) => ({ ...message })),
+          ],
+          // An empty tools list is refused by the API, so it is left out.
+          ...(request.tools.length > 0 ? { tools: request.tools.map(toOpenAiTool) } : {}),
+        },
+        { signal },
+      );
+
+      for await (const chunk of stream) {
+        if (signal?.aborted) return;
+
+        const choice = chunk.choices[0];
+        const delta = choice?.delta;
+        if (delta?.content) yield { type: 'text', text: delta.content };
+
+        for (const part of delta?.tool_calls ?? []) {
+          const call = pending.get(part.index) ?? { id: '', name: '', arguments: '' };
+          if (part.id) call.id = part.id;
+          if (part.function?.name) call.name += part.function.name;
+          if (part.function?.arguments) call.arguments += part.function.arguments;
+          pending.set(part.index, call);
+        }
+
+        // The model is done: its tool calls are whole, and need not wait the
+        // extra chunk the usage comes in.
+        if (choice?.finish_reason) yield* flushToolCalls();
+
+        if (chunk.usage) {
+          yield {
+            type: 'usage',
+            inputTokens: chunk.usage.prompt_tokens,
+            cachedInputTokens: chunk.usage.prompt_tokens_details?.cached_tokens ?? 0,
+            outputTokens: chunk.usage.completion_tokens,
+          };
+        }
+      }
+
+      yield* flushToolCalls();
+    } catch (error) {
+      // An abort surfaces from the SDK as an error; the caller asked for it,
+      // so the stream just ends. Anything else is a failed request.
+      if (signal?.aborted) return;
+      throw error;
+    }
+  }
+}
+
+function toOpenAiTool(tool: ToolSpec): OpenAI.Chat.ChatCompletionTool {
+  return {
+    type: 'function',
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    },
+  };
+}
