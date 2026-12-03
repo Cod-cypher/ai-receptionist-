@@ -61,7 +61,7 @@ import {
 import { CascadeHistory } from '../../cascade/history';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
-import { CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent } from '../../cascade/text-model';
+import { CASCADE_EXTRACT_MODEL, CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent } from '../../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice, type VoiceSession } from '../../cascade/voice';
 import { classifyCallerWords, isAskingForTime, isBackchannel, isNoise, readYesNo } from '../../realtime/caller-words';
 import { CallerAudio } from '../../realtime/journal/caller-audio';
@@ -375,6 +375,8 @@ export class CascadeVoiceGateway {
   private server: WebSocketServer | null = null;
   private readonly services: Collaborators;
   private readonly settings: CascadeSettings;
+  /** The model that reads the details from the caller's words: tools only, off the speech path. */
+  private readonly extractModel: TextModel;
 
   constructor(
     callSession: CallSessionService,
@@ -388,15 +390,17 @@ export class CascadeVoiceGateway {
     @Optional() @Inject(StreamGate) gate?: Pick<StreamGate, 'admit'> | null,
     @Optional() @Inject(CALL_JOURNAL_SINK) private readonly journalSink?: JournalSink | null,
     @Optional() @Inject(CASCADE_SETTINGS) settings?: Partial<CascadeSettings> | null,
+    @Optional() @Inject(CASCADE_EXTRACT_MODEL) extractModel?: TextModel | null,
   ) {
     this.services = { callSession, businessConfig, ...(gate ? { gate } : {}) };
+    this.extractModel = extractModel ?? model;
     this.settings = { ...DEFAULT_CASCADE_SETTINGS, ...(settings ?? {}) };
   }
 
   attach(httpServer: import('node:http').Server): void {
     this.server = new WebSocketServer({ server: httpServer, path: CASCADE_STREAM_PATH, maxPayload: STREAM_MAX_PAYLOAD_BYTES });
     this.server.on('connection', (socket, request) => this.handleConnection(socket, request));
-    this.logger.log(`Cascade voice gateway listening on ${CASCADE_STREAM_PATH}: ${this.model.name}, ${this.voice.name}`);
+    this.logger.log(`Cascade voice gateway listening on ${CASCADE_STREAM_PATH}: replies ${this.model.name}, details ${this.extractModel.name}, voice ${this.voice.name}`);
     // The fixed lines and fillers, made once in this voice and kept: a call that starts before they are made speaks them live.
     void this.makeLines([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, ...new Set(Object.values(FILLER_LINES).flat())]);
   }
@@ -1156,7 +1160,7 @@ export class CascadeVoiceGateway {
     call.journal?.output('text', 'request', { turn: turn.turn, kind: 'extract' });
     const run = async () => {
       call.usage.modelRequests += 1;
-      for await (const event of this.model.stream(request)) {
+      for await (const event of this.extractModel.stream(request)) {
         this.counted(call, event);
         if (event.type === 'tool') await this.toolCall(call, turn, event, words);
       }

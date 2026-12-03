@@ -5,8 +5,10 @@
  * setting (CASCADE_TEXT_MODEL).
  */
 
-/** The text model the cascade pipeline uses (`TextModel`). */
+/** The text model that writes what the cascade pipeline says (`TextModel`): fast, given no tools. */
 export const CASCADE_TEXT_MODEL = Symbol('CASCADE_TEXT_MODEL');
+/** The text model that reads the details from the caller's words (`TextModel`): reliable, tools only, no prose. */
+export const CASCADE_EXTRACT_MODEL = Symbol('CASCADE_EXTRACT_MODEL');
 
 /** One entry of the conversation as the model is given it. */
 export type ChatMessage =

@@ -19,10 +19,12 @@ import { CALL_JOURNAL_SINK } from '../realtime/journal/call-journal';
 import { createJournalSink } from '../realtime/journal/file-sink';
 import { RealtimeVoiceGateway } from './twilio/realtime-voice.gateway';
 import { CASCADE_LINE_BANK, CASCADE_SETTINGS, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from './twilio/cascade-voice.gateway';
-import { CASCADE_TEXT_MODEL } from '../cascade/text-model';
+import { CASCADE_EXTRACT_MODEL, CASCADE_TEXT_MODEL, type TextModel } from '../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice } from '../cascade/voice';
-import { createTextModel, readTextModelProvider } from '../cascade/text-model.factory';
+import { createCascadeModels, readTextModelProvider } from '../cascade/text-model.factory';
 import { ElevenLabsVoice } from '../cascade/elevenlabs-voice';
+import { OpenRouterVoice } from '../cascade/openrouter-voice';
+
 import { LineBank, lineVoiceOf } from '../cascade/line-bank';
 import {
   OpenAiRealtimeConversation,
@@ -37,6 +39,9 @@ import {
 import { BusinessesModule } from '../../modules/businesses/businesses.module';
 import { SttModule } from '../stt/stt.module';
 import { TtsModule } from '../tts/tts.module';
+
+/** Both text models of the cascade path, built together (`createCascadeModels`). */
+const CASCADE_MODELS = Symbol('CASCADE_MODELS');
 
 /**
  * AI_REALTIME_SPEED as OpenAI accepts it, 0.25 to 1.5, or undefined for its
@@ -162,31 +167,45 @@ function realtimeSpeed(value: unknown): number | undefined {
     // The cascade pipeline's text model, voice and recorded lines: null on every
     // other pipeline, so nothing is built or checked for calls that never use them.
     {
-      provide: CASCADE_TEXT_MODEL,
+      // Both models of the cascade path, built once: the reply model and the extract model are read from it.
+      provide: CASCADE_MODELS,
       inject: [ConfigService],
       useFactory: (config: ConfigService) => {
         if (config.get<string>('VOICE_PIPELINE') !== 'cascade') return null;
-        const model = createTextModel({
+        const models = createCascadeModels({
           provider: readTextModelProvider(config.get<string>('CASCADE_TEXT_MODEL')),
           openaiApiKey: config.get<string>('OPENAI_API_KEY'),
           anthropicApiKey: config.get<string>('ANTHROPIC_API_KEY'),
+          replyModel: config.get<string>('CASCADE_REPLY_MODEL'),
+          extractModel: config.get<string>('CASCADE_EXTRACT_MODEL'),
           openaiModel: config.get<string>('CASCADE_OPENAI_MODEL'),
           anthropicModel: config.get<string>('CASCADE_ANTHROPIC_MODEL'),
         });
-        new Logger('TelephonyModule').log(`Cascade replies are written by ${model.name}.`);
-        return model;
+        new Logger('TelephonyModule').log(`Cascade replies are written by ${models.reply.name}; details are read by ${models.extract.name}.`);
+        return models;
       },
     },
+    { provide: CASCADE_TEXT_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { reply: TextModel } | null) => models?.reply ?? null },
+    { provide: CASCADE_EXTRACT_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { extract: TextModel } | null) => models?.extract ?? null },
     {
       provide: CASCADE_VOICE,
       inject: [ConfigService],
       useFactory: (config: ConfigService) => {
         if (config.get<string>('VOICE_PIPELINE') !== 'cascade') return null;
-        return new ElevenLabsVoice({
-          apiKey: config.get<string>('ELEVENLABS_API_KEY') ?? '',
-          voiceId: config.get<string>('ELEVENLABS_VOICE_ID') ?? '',
-          model: config.get<string>('ELEVENLABS_MODEL') || undefined,
+        if (config.get<string>('CASCADE_VOICE_PROVIDER') === 'elevenlabs') {
+          return new ElevenLabsVoice({
+            apiKey: config.get<string>('ELEVENLABS_API_KEY') ?? '',
+            voiceId: config.get<string>('ELEVENLABS_VOICE_ID') ?? '',
+            model: config.get<string>('ELEVENLABS_MODEL') || undefined,
+          });
+        }
+        const voice = new OpenRouterVoice({
+          apiKey: config.get<string>('OPENROUTER_API_KEY') ?? '',
+          model: config.get<string>('CASCADE_VOICE_MODEL') || undefined,
+          voice: config.get<string>('CASCADE_VOICE_ID') || undefined,
         });
+        new Logger('TelephonyModule').log(`Cascade voice: ${voice.name}.`);
+        return voice;
       },
     },
     {

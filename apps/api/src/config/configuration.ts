@@ -69,8 +69,20 @@ const EnvSchema = z
     CASCADE_TEXT_MODEL: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openai', 'anthropic']).default('openai')),
     CASCADE_OPENAI_MODEL: optional(trimmedString),
     CASCADE_ANTHROPIC_MODEL: optional(trimmedString),
+    /**
+     * VOICE_PIPELINE=cascade: the model that writes the words said (fast, no tools) and the one that reads
+     * the details from them (reliable, tools only). Defaults: gpt-5.4-nano and gpt-5.4-mini on OpenAI.
+     */
+    CASCADE_REPLY_MODEL: optional(trimmedString),
+    CASCADE_EXTRACT_MODEL: optional(trimmedString),
     /** VOICE_PIPELINE=cascade: the ElevenLabs model the voice speaks with (eleven_flash_v2_5 when unset). */
     ELEVENLABS_MODEL: optional(trimmedString),
+    /** VOICE_PIPELINE=cascade: who carries the voice. openrouter: ElevenLabs' models through OpenRouter, with OPENROUTER_API_KEY. */
+    CASCADE_VOICE_PROVIDER: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openrouter', 'elevenlabs']).default('openrouter')),
+    /** CASCADE_VOICE_PROVIDER=openrouter: the speech model (elevenlabs/eleven-flash-v2.5 when unset) and voice (sarah when unset). */
+    CASCADE_VOICE_MODEL: optional(trimmedString),
+    CASCADE_VOICE_ID: optional(trimmedString),
+    OPENROUTER_API_KEY: optional(trimmedString),
     TWILIO_ACCOUNT_SID: optional(trimmedString),
     TWILIO_AUTH_TOKEN: optional(trimmedString),
     TWILIO_VALIDATE_SIGNATURE: z
@@ -299,8 +311,12 @@ const EnvSchema = z
     if (env.VOICE_PIPELINE === 'cascade') {
       const needed: Array<[keyof typeof env, string]> = [
         ['DEEPGRAM_API_KEY', 'Deepgram is the only transcriber'],
-        ['ELEVENLABS_API_KEY', 'ElevenLabs is the voice'],
-        ['ELEVENLABS_VOICE_ID', 'ElevenLabs needs a voice'],
+        ...(env.CASCADE_VOICE_PROVIDER === 'elevenlabs'
+          ? ([
+              ['ELEVENLABS_API_KEY', 'CASCADE_VOICE_PROVIDER=elevenlabs is the voice'],
+              ['ELEVENLABS_VOICE_ID', 'ElevenLabs needs a voice'],
+            ] as Array<[keyof typeof env, string]>)
+          : ([['OPENROUTER_API_KEY', 'CASCADE_VOICE_PROVIDER=openrouter carries the voice']] as Array<[keyof typeof env, string]>)),
         [env.CASCADE_TEXT_MODEL === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY', `CASCADE_TEXT_MODEL=${env.CASCADE_TEXT_MODEL} writes the replies`],
       ];
       for (const [key, why] of needed) {

@@ -10,6 +10,10 @@ import type { TextModel, TextModelProvider } from './text-model';
 /** Measured 3 December 2026 (docs/cascade-build-log.md): of the OpenAI models, the one that saves right most often, at a first sentence in under a second. */
 export const DEFAULT_OPENAI_TEXT_MODEL = 'gpt-5.4-mini';
 export const DEFAULT_ANTHROPIC_TEXT_MODEL = 'claude-haiku-5-5';
+/** The words said: the fastest first sentence measured on 3 December 2026 (701 ms median), with no tools to get wrong. */
+export const DEFAULT_REPLY_MODEL = 'gpt-5.4-nano';
+/** The details read: the model that saved right most often (18 of 20), off the speech path. */
+export const DEFAULT_EXTRACT_MODEL = DEFAULT_OPENAI_TEXT_MODEL;
 
 export interface CreateTextModelOptions {
   provider: TextModelProvider;
@@ -40,6 +44,32 @@ export function createTextModel(options: CreateTextModelOptions): TextModel {
     apiKey: options.openaiApiKey,
     model: options.openaiModel || DEFAULT_OPENAI_TEXT_MODEL,
   });
+}
+
+export interface CascadeModelSettings {
+  provider: TextModelProvider;
+  openaiApiKey?: string;
+  anthropicApiKey?: string;
+  /** CASCADE_REPLY_MODEL. */
+  replyModel?: string;
+  /** CASCADE_EXTRACT_MODEL; CASCADE_OPENAI_MODEL / CASCADE_ANTHROPIC_MODEL before it, which named the one model of the first build. */
+  extractModel?: string;
+  openaiModel?: string;
+  anthropicModel?: string;
+}
+
+/**
+ * The two models of the cascade path, on the chosen provider: one writes
+ * what is said (no tools), the other reads the details (tools only). On
+ * Anthropic both default to its one fast model.
+ */
+export function createCascadeModels(settings: CascadeModelSettings): { reply: TextModel; extract: TextModel } {
+  const anthropic = settings.provider === 'anthropic';
+  const reply = settings.replyModel || (anthropic ? DEFAULT_ANTHROPIC_TEXT_MODEL : DEFAULT_REPLY_MODEL);
+  const extract = settings.extractModel || (anthropic ? settings.anthropicModel : settings.openaiModel) || (anthropic ? DEFAULT_ANTHROPIC_TEXT_MODEL : DEFAULT_EXTRACT_MODEL);
+  const make = (model: string) =>
+    createTextModel({ provider: settings.provider, openaiApiKey: settings.openaiApiKey, anthropicApiKey: settings.anthropicApiKey, ...(anthropic ? { anthropicModel: model } : { openaiModel: model }) });
+  return { reply: make(reply), extract: make(extract) };
 }
 
 /** Reads CASCADE_TEXT_MODEL. Unset means openai; a value that names neither provider is an error, not a silent default. */
