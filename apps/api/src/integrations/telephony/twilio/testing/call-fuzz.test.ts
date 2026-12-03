@@ -556,6 +556,13 @@ describe('faults the fuzzer found', () => {
     expect(breaks(call, ['after-teardown'])).toBe('');
   });
 
+  it('gives up a save asked for after a reply that never begins, and answers the turns after it (seed 680)', async () => {
+    // The harsh model never began the save asked for after "And your name?": the save stayed pending, every turn
+    // after it waited on it, and the caller heard only "One moment." every five seconds to the end of the call.
+    const { violations } = await run(680);
+    expect(violations.filter((violation) => violation.rule === 'dead-air').map(describeViolation).join('\n')).toBe('');
+  });
+
   it('covers the wait for a reply that has started and is saying nothing', async () => {
     // The model takes four seconds over a save. The recorded "Alright." was
     // played as the tool call began, and after it the caller heard nothing
@@ -1070,7 +1077,9 @@ describe('the schedule fuzzer', () => {
 
   it.skipIf(ONE_SEED === null)('holds every rule on the one seed asked for', async () => {
     const seed = ONE_SEED!;
-    const { call, violations: fresh, open, problems, callBroken: freshCall, callOpen } = await run(seed);
+    // CALL_FUZZ_OWN=1: the seed as the own-turn-ends run plays it.
+    const own = process.env.CALL_FUZZ_OWN === '1';
+    const { call, violations: fresh, open, problems, callBroken: freshCall, callOpen } = await run(seed, own ? { endpoint: 'own', providerMeta: true } : undefined);
     // Asked for by number, a seed shows everything it breaks, the known faults too.
     const violations = [...fresh, ...open].sort((a, b) => a.at - b.at);
     const callBroken = [...freshCall, ...callOpen.map(({ broken }) => broken)];

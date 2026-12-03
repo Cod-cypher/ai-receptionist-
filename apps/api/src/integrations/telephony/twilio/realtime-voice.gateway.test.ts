@@ -40,6 +40,7 @@ import {
   SILENCE_GOODBYE_INSTRUCTIONS,
   UNCONFIRMED_GOODBYE_INSTRUCTIONS,
   buildActionNote,
+  unheardLine,
   buildReceptionistInstructions,
   confirmedGoodbyeLine,
   exactLineInstructions,
@@ -463,7 +464,8 @@ describe('the backend decides what comes next', () => {
       'biz-1',
       'call-1',
       { kind: 'update', slots: {}, callerIdConfirmed: true },
-      { callerTurn: 2 },
+      // The first turn's words have not come: a save the call's words do not bear out is kept as not clearly heard.
+      { callerTurn: 2, callerWordsMissing: true },
     );
     expect(model.submitToolResults).toHaveBeenCalledWith([{ callId: 'fc1', output: { ok: true } }], undefined, expect.objectContaining({ reason: 'tool-results' }));
   });
@@ -1749,6 +1751,37 @@ describe('barge-in', () => {
     await settle();
     expect(callSession.applyIntakeOperation).toHaveBeenCalledWith('biz-1', 'call-1', { kind: 'state' }, { callerTurn: 2 });
     expect(model.requestResponse.mock.calls.map(([request]) => request?.reason)).toEqual(['caller-turn']);
+  });
+
+  it('takes a reply the caller heard none of out of the model\'s conversation, and tells the next note they never heard it (f2024525 turns 3 and 7)', async () => {
+    // "It's going fine, thanks for asking. Is it a tow" was dropped unheard and
+    // left in the model's history; asked "Why didn't you answer me the first
+    // time?", it said "I did answer earlier."
+    await greeted();
+    await callerTurn('c1', MIKE);
+    model.callbacks.onResponseStarted('r1', true, 'caller-turn', model.lastRequest()?.tag);
+    model.callbacks.onSpokenText('a1', "It's going fine, thanks for asking. Is it a tow");
+    // Their words come before any of it has played, and want a reply of their own: it is given up.
+    model.addNote.mockClear();
+    model.callbacks.onCallerTranscript('c1', 'How is your day going?');
+    await settle();
+    expect(model.cancelResponse).toHaveBeenCalled();
+    expect(model.forget).not.toHaveBeenCalled();
+    const notes = model.addNote.mock.calls.map(([text]) => text);
+    expect(notes.some((note) => note.includes(unheardLine("It's going fine, thanks for asking. Is it a tow")))).toBe(true);
+
+    model.callbacks.onAudio('a1', Buffer.alloc(800, 0xff));
+    model.callbacks.onResponseDone({ id: 'r1', status: 'cancelled', toolCalls: [] });
+    await settle();
+    // Deleted, not cut: none of it was heard.
+    expect(model.forget).toHaveBeenCalledWith('a1');
+    expect(model.truncate).not.toHaveBeenCalledWith('a1', expect.anything());
+
+    // Told once: the note after that has no such line.
+    model.addNote.mockClear();
+    await callerTurn('c3', MIKE);
+    await settle();
+    expect(model.addNote.mock.calls.map(([text]) => text).some((note) => note.includes('did NOT hear'))).toBe(false);
   });
 
   describe('a turn finished over a reply that had not reached the caller, and had nothing to send them yet', () => {
@@ -7311,7 +7344,7 @@ describe('every answer is spoken to first and saved after (real calls 18120637, 
     expect(reasons()).toEqual(['speak-first', 'save-after']);
   });
 
-  it('does the same before the caller\'s words are here: the reply goes by what the model heard', async () => {
+  it('does the same before the caller\'s words are here, and saves the words that came while it spoke', async () => {
     connect({ wordsWaitMs: 0, speakFirst: true });
     await greeted();
     model.requestResponse.mockClear();
@@ -7322,11 +7355,61 @@ describe('every answer is spoken to first and saved after (real calls 18120637, 
     expect(reasons()).toEqual(['speak-first']);
     expect(model.lastRequest()).toEqual(expect.objectContaining({ toolChoice: 'none' }));
     expect(rightNow()).toBe(speakThenSaveInstructions(state.output.state, undefined, false));
+    model.callbacks.onCallerTranscript('c1', "I'm at 3114 Holloway Street.");
     model.say('a1', "Okay. What's the make and model?");
     socket.play();
     await settle();
     expect(reasons()).toEqual(['speak-first', 'save-after']);
-    expect(rightNow()).toBe(saveAfterInstructions(''));
+    expect(rightNow()).toBe(saveAfterInstructions("I'm at 3114 Holloway Street."));
+  });
+
+  describe('asks for no save after a turn with nothing in it to save (real calls 151e1a32, 6cbdb924, f2024525)', () => {
+    it('not when the turn was heard and had no words (f2024525 turn 4: its only transcript was the prompt, which is dropped)', async () => {
+      connect({ wordsWaitMs: 0, speakFirst: true });
+      await greeted();
+      model.requestResponse.mockClear();
+      nextStateIs({}, backend({}));
+      await callerTurn('c1');
+      expect(reasons()).toEqual(['speak-first']);
+      model.callbacks.onCallerTranscript('c1', 'The speaker is talking in English.');
+      model.say('a1', 'Is it a tow you need, or something else?');
+      socket.play();
+      await settle();
+      // Asked to save with nothing to save, the model saved a tow.
+      expect(reasons()).toEqual(['speak-first']);
+    });
+
+    it('not when the words that came while it spoke are thanks (6cbdb924 turn 1: "Thank you")', async () => {
+      connect({ wordsWaitMs: 0, speakFirst: true });
+      await greeted();
+      model.requestResponse.mockClear();
+      nextStateIs({}, backend({}));
+      await callerTurn('c1');
+      expect(reasons()).toEqual(['speak-first']);
+      model.callbacks.onCallerTranscript('c1', 'Thank you');
+      model.say('a1', 'Sure. What can I help you with?');
+      socket.play();
+      await settle();
+      expect(reasons()).toEqual(['speak-first']);
+    });
+
+    it.each([
+      ['a noise (151e1a32 turn 6)', 'Oh'],
+      ['small talk (f2024525 turn 3)', 'How is your day going?'],
+      ['a complaint (f2024525 turn 7)', "Don't need to be so rushy rushy."],
+      ['a complaint (f2024525 turn 8)', 'Goddamn, straight to the business.'],
+      ['a question turned back (f2024525 turn 12)', 'You tell me'],
+    ])('not for %s, known before the reply', async (_what, said) => {
+      await begin();
+      await says('c1', said, backend({ serviceType: 'tow' }));
+      vi.advanceTimersByTime(UNFINISHED_WAIT_MS);
+      await settle();
+      expect(reasons()).not.toContain('speak-first');
+      model.say('a1', 'Where are you right now?');
+      socket.play();
+      await settle();
+      expect(reasons()).not.toContain('save-after');
+    });
   });
 
   it.each([

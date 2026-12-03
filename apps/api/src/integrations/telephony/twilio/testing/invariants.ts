@@ -146,6 +146,17 @@ const isIn = (entry: JournalEntry, source: string, name?: string) =>
 const isOut = (entry: JournalEntry, target: string, name?: string) =>
   entry.dir === 'out' && entry.source === target && (name === undefined || entry.name === name);
 
+/**
+ * Where each caller turn begins, for the rules. OpenAI's `model onCallerTurn`
+ * (its acknowledgement of the turn committed), except on a call whose turns
+ * the gateway ends itself: there the turn begins at its own commit (`model
+ * commit`), and the acknowledgement comes after (`ownCommitted` in the gateway).
+ */
+function turnStarts(entries: readonly JournalEntry[]): (entry: JournalEntry) => boolean {
+  const own = entries.some((entry) => isOut(entry, 'model', 'commit'));
+  return own ? (entry) => isOut(entry, 'model', 'commit') : (entry) => isIn(entry, 'model', 'onCallerTurn');
+}
+
 /** Replies that end the call are asked for with a reason ending in "goodbye". */
 const isGoodbye = (reason: string | undefined) => Boolean(reason?.endsWith('goodbye'));
 
@@ -480,10 +491,11 @@ export const noDeadAir: Rule = (entries, options = {}) => {
   const over = (entry: JournalEntry) =>
     (reading.ending !== null && entry.seq >= reading.ending.seq) || (reading.teardown !== null && entry.seq >= reading.teardown.seq);
   const trailAt = new Map(reading.trail.map((event) => [event.entry.seq, event]));
+  const isTurn = turnStarts(entries);
 
   for (let i = 0; i < entries.length; i += 1) {
     const turn = entries[i]!;
-    if (!isIn(turn, 'model', 'onCallerTurn') || over(turn)) continue;
+    if (!isTurn(turn) || over(turn)) continue;
     let deadline = turn.t + bound;
     let since = turn;
     let speaking = false;
@@ -501,7 +513,7 @@ export const noDeadAir: Rule = (entries, options = {}) => {
         );
         break;
       }
-      if (over(entry) || isOut(entry, 'twilio', 'close') || isIn(entry, 'model', 'onCallerTurn')) break;
+      if (over(entry) || isOut(entry, 'twilio', 'close') || isTurn(entry)) break;
 
       if (isIn(entry, 'model', 'onResponseStarted')) {
         // A reply said early, taken now as this turn's reply: the caller has been hearing their answer.
@@ -812,7 +824,7 @@ export const transcriptInSpeakingOrder: Rule = (entries, options = {}) => {
   const reading = read(entries);
   const found: Violation[] = [];
 
-  const turns = entries.filter((entry) => isIn(entry, 'model', 'onCallerTurn'));
+  const turns = entries.filter(turnStarts(entries));
   /** Where each caller item was first named, and what each was transcribed as. */
   const callerNamed = new Map<string, JournalEntry>();
   const transcripts: Array<{ itemId: string; text: string; used: boolean }> = [];
@@ -1243,12 +1255,18 @@ export const fillerNotAheadOfReply: Rule = (entries, options = {}) => {
   const answering = new Map<string, string>();
   /** The latest input, leaving out the filler bank's answer: what the gateway is acting on. */
   let cause: JournalEntry | null = null;
+  const isTurn = turnStarts(entries);
 
   for (const entry of entries) {
+    // Our own commit begins the turn where the gateway ends turns itself.
+    if (entry.dir === 'out' && isTurn(entry)) {
+      asked = new Map();
+      continue;
+    }
     if (entry.dir === 'in') {
       if (!isIn(entry, 'result', 'fillers.next')) cause = entry;
       const data = fields(entry.data);
-      if (isIn(entry, 'model', 'onCallerTurn')) asked = new Map();
+      if (isTurn(entry)) asked = new Map();
       else if (isIn(entry, 'model', 'onResponseStarted')) {
         const id = text(data.responseId);
         const tag = text(data.tag);
@@ -1404,8 +1422,9 @@ export const callerLinesAccountedFor: Rule = (entries, options = {}) => {
   }
 
   let turn = 0;
+  const isTurn = turnStarts(entries);
   for (const entry of entries) {
-    if (!isIn(entry, 'model', 'onCallerTurn')) continue;
+    if (!isTurn(entry)) continue;
     turn += 1;
     if (entry.seq > teardown.seq) break;
     const written = lines.get(turn) ?? [];
@@ -1631,6 +1650,7 @@ export const quietLineNotLeftAlone: Rule = (entries, options = {}) => {
       requestOf(entry) !== null ||
       speechStarted(entry) ||
       speechStopped(entry) ||
+      isOut(entry, 'model', 'commit') ||
       (isIn(entry, 'model') && ['onCallerTurn', 'onResponseStarted', 'onResponseDone', 'onAudio'].includes(entry.name));
     if (alive) since = entry;
   }

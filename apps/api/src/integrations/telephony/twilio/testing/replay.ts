@@ -482,6 +482,8 @@ class Replay {
     // if it can take one. The journal does not say whether the recorded one
     // could, except by having been told.
     const takesMessages = entries.some((entry) => entry.dir === 'out' && entry.source === 'model' && entry.name === 'addAssistantMessage');
+    // The same for taking an unheard reply out of the conversation: a call recorded before it could, never did.
+    const forgets = entries.some((entry) => entry.dir === 'out' && entry.source === 'model' && entry.name === 'forget');
     const fillers = { next: (): Filler | null => this.answerAtOnce('fillers.next') };
     this.gateway = new ReplayGateway(
       {
@@ -495,7 +497,7 @@ class Replay {
       { load: () => this.answer('businessConfig.load') } as unknown as BusinessConfigService,
       ({ callbacks, manualTurns }) => {
         this.model = callbacks;
-        return conversation(takesMessages, manualTurns ?? false);
+        return conversation(takesMessages, manualTurns ?? false, forgets);
       },
       settings.fillers ? { ...fillers, forCall: () => fillers } : undefined,
       settings.judge ? { judgeOverlap: () => this.answer('judge.judgeOverlap') } : undefined,
@@ -890,6 +892,8 @@ class Replay {
           return meta ? to.onSpeechStopped?.(data.durationMs as number, meta as CallerSpeechTiming) : to.onSpeechStopped?.(data.durationMs as number);
         case 'onCallerTurn':
           return to.onCallerTurn(data.itemId as string);
+        case 'onCommitFailed':
+          return to.onCommitFailed?.(data.reason as string);
         case 'onCallerTranscript':
           return meta
             ? to.onCallerTranscript(data.itemId as string, (data.text ?? null) as string, meta as unknown as CallerTranscriptMeta)
@@ -975,7 +979,7 @@ class Replay {
 }
 
 /** The model's end: takes whatever is asked of it and does nothing. What the model did is in the journal. */
-function conversation(takesMessages: boolean, manualTurns: boolean): RealtimeConversation {
+function conversation(takesMessages: boolean, manualTurns: boolean, forgets: boolean): RealtimeConversation {
   const nothing = () => undefined;
   return {
     appendAudio: nothing,
@@ -986,6 +990,7 @@ function conversation(takesMessages: boolean, manualTurns: boolean): RealtimeCon
     ...(takesMessages ? { addAssistantMessage: nothing } : {}),
     cancelResponse: nothing,
     truncate: nothing,
+    ...(forgets ? { forget: nothing } : {}),
     close: nothing,
   };
 }

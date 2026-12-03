@@ -45,6 +45,45 @@ describe('our own turn ends (AI_REALTIME_ENDPOINT=own)', () => {
     expect(timings(call).every((timing) => timing.own !== undefined)).toBe(true);
   });
 
+  describe('the turn begins at our own commit, not at OpenAI\'s acknowledgement of it', () => {
+    const outs = (call: SimulatedCall, source: string, name: string): JournalEntry[] =>
+      (call.journal?.entries ?? []).filter((entry) => entry.dir === 'out' && entry.source === source && entry.name === name);
+    const states = (call: SimulatedCall) =>
+      outs(call, 'call', 'callSession.applyIntakeOperation').filter((entry) => ((entry.data as { args?: { op?: { kind?: string } } }).args?.op?.kind ?? '') === 'state');
+
+    it('reads each turn\'s state before the acknowledgement comes (151e1a32: it came a median 311 ms after the commit)', async () => {
+      // The acknowledgement as late as it was on that call.
+      const call = await runSimulatedCall(PLAIN_TOW, { seed: 1, ...OWN, timings: { ...MEASURED_TIMINGS, commitMs: { min: 250, max: 400 } } });
+      expect(broken(call, PLAIN_TOW)).toBe('');
+      const commits = outs(call, 'model', 'commit');
+      const acks = inputs(call, 'model', 'onCallerTurn');
+      expect(acks).toHaveLength(commits.length);
+      // Each turn's state is read, and its reply asked for, before its acknowledgement comes.
+      const requests = outs(call, 'model', 'requestResponse');
+      commits.forEach((commit, i) => {
+        const state = states(call).find((entry) => entry.seq > commit.seq);
+        const request = requests.find((entry) => entry.seq > commit.seq);
+        expect(state!.seq, `turn ${i + 1}`).toBeLessThan(acks[i]!.seq);
+        expect(request!.seq, `turn ${i + 1}`).toBeLessThan(acks[i]!.seq);
+      });
+      expect(call.lead).not.toBeNull();
+    });
+
+    it.each([1, 2, 3])('goes on when an acknowledgement never comes: the live words stand in (seed %i)', async (seed) => {
+      const call = await runSimulatedCall(PLAIN_TOW, { seed, ...OWN, misbehaviour: { lostAck: 0.5 } });
+      expect(broken(call, PLAIN_TOW)).toBe('');
+      expect(inputs(call, 'model', 'onCallerTurn').length).toBeLessThan(outs(call, 'model', 'commit').length);
+      expect(call.lead).not.toBeNull();
+    });
+
+    it.each([1, 2, 3])('goes on when OpenAI refuses a commit: the live words stand in (seed %i)', async (seed) => {
+      const call = await runSimulatedCall(PLAIN_TOW, { seed, ...OWN, misbehaviour: { refusedCommit: 0.3 } });
+      expect(broken(call, PLAIN_TOW)).toBe('');
+      expect(inputs(call, 'model', 'onCommitFailed').length).toBeGreaterThan(0);
+      expect(call.tornDown).toBe(true);
+    });
+  });
+
   for (const seed of [1, 2, 3]) {
     it(`a) answers a "Yes." of 224 ms, opened on strong voice alone (seed ${seed})`, async () => {
       const played = scenario('short-yes', [SERVICE, PLACE, CIVIC, ALI, A_2016, say('Yes.', { ms: 224, calls: save({ callerIdConfirmed: true }) }), RIGHT]);
@@ -66,7 +105,9 @@ describe('our own turn ends (AI_REALTIME_ENDPOINT=own)', () => {
       expect(call.turns).toHaveLength(7);
       const asked = call.ops.filter((op) => (op as { op?: { kind?: string } }).op?.kind === 'state').length;
       const without = await runSimulatedCall(scenario('no-breath', [SERVICE, PLACE, CIVIC, ALI, A_2016, THIS_NUMBER, RIGHT]), { seed, ...OWN });
-      expect(asked).toBe(without.ops.filter((op) => (op as { op?: { kind?: string } }).op?.kind === 'state').length);
+      // No state read of its own. Not one more than the call without it: a turn's state is read a second time
+      // when its words come after the first read (`readHeldWords`), which depends on the timings of each call.
+      expect(asked).toBeLessThanOrEqual(without.ops.filter((op) => (op as { op?: { kind?: string } }).op?.kind === 'state').length);
       expect(call.lead).not.toBeNull();
     });
 

@@ -299,6 +299,14 @@ export function createToolExecutor(deps: {
   callerSaid?: () => string | undefined;
   /** The other transcript of that turn, where two were made and they differ. */
   callerSaidOther?: () => string | undefined;
+  /** The caller's turn has been transcribed and has no words in it (`IntakeOptions.callerSaidNothing`). */
+  callerSaidNothing?: () => boolean;
+  /** `callerSaid` is a running text the live transcriber may still change (`IntakeOptions.callerSaidInterim`). */
+  callerSaidInterim?: () => boolean;
+  /** Some turn of the call has no words known (`IntakeOptions.callerWordsMissing`). */
+  callerWordsMissing?: () => boolean;
+  /** Every reading of every caller turn on the call so far (`IntakeOptions.callerWordsSoFar`). */
+  callerWordsSoFar?: () => readonly string[];
   /**
    * What two transcripts of the caller's latest turn disagree on, when they
    * do: which of the details being saved neither bears out for the other
@@ -319,10 +327,18 @@ export function createToolExecutor(deps: {
     }
     const callerSaid = op.kind === 'update' ? deps.callerSaid?.() : undefined;
     const callerSaidOther = op.kind === 'update' ? deps.callerSaidOther?.() : undefined;
+    const callerSaidNothing = op.kind === 'update' && !callerSaid && deps.callerSaidNothing?.() === true;
+    const callerSaidInterim = op.kind === 'update' && Boolean(callerSaid) && deps.callerSaidInterim?.() === true;
+    const callerWordsMissing = op.kind === 'update' && deps.callerWordsMissing?.() === true;
+    const callerWordsSoFar = op.kind === 'update' ? (deps.callerWordsSoFar?.() ?? []) : [];
     return deps.callSession.applyIntakeOperation(deps.businessId, deps.callId, heldToTheHearing(op, deps.disputed), {
       callerTurn: deps.callerTurn?.(),
       ...(callerSaid ? { callerSaid } : {}),
       ...(callerSaidOther ? { callerSaidOther } : {}),
+      ...(callerSaidNothing ? { callerSaidNothing } : {}),
+      ...(callerSaidInterim ? { callerSaidInterim } : {}),
+      ...(callerWordsMissing ? { callerWordsMissing } : {}),
+      ...(callerWordsSoFar.length > 0 ? { callerWordsSoFar } : {}),
     });
   };
 }

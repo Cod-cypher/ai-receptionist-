@@ -58,6 +58,7 @@ export class FakeConversation implements RealtimeConversation {
   readonly addAssistantMessage = vi.fn<(text: string) => void>();
   readonly cancelResponse = vi.fn();
   readonly truncate = vi.fn();
+  readonly forget = vi.fn();
   readonly close = vi.fn();
   private responses = 0;
   private predictions = 0;

@@ -78,8 +78,42 @@ export interface CallerTranscriptMeta {
   error?: string;
 }
 
+/** The start of the id each commit of ours is sent with (`onCommitFailed`). */
+const COMMIT_EVENT = 'commit-';
+/** Where in the messages held for a session not yet ready a commit was asked for: sent there, after the audio held. */
+const COMMIT_HERE = '\u0000commit';
+
 /** Told to the transcriber of the caller's turns, beside `language: 'en'`. */
 export const ENGLISH_ONLY_TRANSCRIPTION = 'The speaker is talking in English. Write only English words.';
+
+/** The words of a text, for comparing a transcript with the prompt: no case, no punctuation. */
+function plainWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}' ]+/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/**
+ * Whether a transcript of a caller's turn is the transcriber's own prompt
+ * written out, whole or in part: three words or more of it, in its order,
+ * and nothing else. Given a sound with no words in it, the transcriber writes
+ * what it was told: "The speaker is talking in English." came back as a
+ * caller's line three times on real calls (151e1a32 turns 3 and 23, f2024525
+ * turn 4), and was answered as one, and saved from. Such a transcript is a
+ * turn with no words.
+ */
+export function writesThePrompt(text: string | null | undefined, prompt: string = ENGLISH_ONLY_TRANSCRIPTION): boolean {
+  if (!text) return false;
+  const said = plainWords(text);
+  const told = plainWords(prompt);
+  if (said.length < 3) return false;
+  for (let from = 0; from + said.length <= told.length; from++) {
+    if (said.every((word, i) => told[from + i] === word)) return true;
+  }
+  return false;
+}
 
 /**
  * Words a caller to a towing company says that a transcriber gets wrong:
@@ -120,6 +154,12 @@ export interface RealtimeConversationCallbacks {
   onSpeechStopped?: (durationMs: number, heard?: CallerSpeechTiming) => void;
   /** A caller turn ended and was added to the conversation; its text follows later. */
   onCallerTurn: (itemId: string) => void;
+  /**
+   * OpenAI refused a commit of ours (`manualTurns`): the caller's turn is not
+   * in its conversation, and no `onCallerTurn` will come for it. Left out,
+   * the refusal is reported as any other error is.
+   */
+  onCommitFailed?: (reason: string) => void;
   /** The transcription of a caller turn, or null if it failed. `meta`: what else OpenAI said of it, for the record. */
   onCallerTranscript: (itemId: string, text: string | null, meta?: CallerTranscriptMeta) => void;
   /**
@@ -326,6 +366,14 @@ export interface RealtimeConversation {
   cancelPrediction?(tag: string): void;
   /** Tells the model how much of an assistant message the caller actually heard. */
   truncate(itemId: string, audioEndMs: number): void;
+  /**
+   * Takes an assistant message the caller heard none of out of the
+   * conversation (`conversation.item.delete`). A reply dropped unheard stays
+   * in the model's history otherwise, as said: on a real call (f2024525) it
+   * then told a caller who asked why they had not been answered "I did answer
+   * earlier". Left out by a conversation that cannot.
+   */
+  forget?(itemId: string): void;
   close(): void;
 }
 
@@ -721,15 +769,22 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
           this.ready = true;
           if (this.readyTimer) clearTimeout(this.readyTimer);
           this.readyTimer = null;
-          for (const message of this.outbox) this.socket.send(message);
+          // A commit asked for before now is sent where it was asked, after the audio held for it: whatever was
+          // asked for after it (the reply to the turn, with our own turn ends) comes after the turn is in.
+          let audioSent = false;
+          for (const message of this.outbox) {
+            if (message !== COMMIT_HERE) {
+              this.socket.send(message);
+              continue;
+            }
+            if (!audioSent) this.flushEarlyAudio();
+            audioSent = true;
+            this.socket.send(JSON.stringify(this.commitEvent()));
+          }
           this.outbox.length = 0;
           // After the outbox, so a greeting added as already said comes
           // before anything the caller said over it.
-          this.flushEarlyAudio();
-          if (this.commitWhenReady) {
-            this.commitWhenReady = false;
-            this.send({ type: 'input_audio_buffer.commit' });
-          }
+          if (!audioSent) this.flushEarlyAudio();
         }
         break;
 
@@ -895,6 +950,11 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
         }
         // A note that was already gone: nothing was lost by failing to remove it.
         if (event.error?.event_id?.startsWith('del-')) break;
+        // A commit refused ("buffer too small", "buffer empty"): the turn is not in the conversation.
+        if (event.error?.event_id?.startsWith(COMMIT_EVENT) && callbacks.onCommitFailed) {
+          callbacks.onCommitFailed(`${event.error?.message ?? 'no reason given'}${code ? ` (${code})` : ''}`);
+          break;
+        }
         const refused = event.error?.event_id ? this.saidLines.get(event.error.event_id) : undefined;
         if (refused !== undefined) {
           // The greeting was played either way; the model is told in a note
@@ -976,16 +1036,20 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
 
   commit(): void {
     if (this.closed) return;
-    // Audio held for a session not yet ready is appended once it is, after the outbox: the commit waits behind it.
+    // Audio held for a session not yet ready is appended once it is: the commit waits behind it, in its place.
     if (!this.ready) {
-      this.commitWhenReady = true;
+      this.outbox.push(COMMIT_HERE);
       return;
     }
-    this.send({ type: 'input_audio_buffer.commit' });
+    this.send(this.commitEvent());
   }
 
-  /** A commit asked for before the session was ready: sent after the audio held for it. */
-  private commitWhenReady = false;
+  /** How many commits have been sent: each is named, so that OpenAI refusing one is known for that (`onCommitFailed`). */
+  private commits = 0;
+
+  private commitEvent(): Record<string, unknown> {
+    return { type: 'input_audio_buffer.commit', event_id: `${COMMIT_EVENT}${++this.commits}` };
+  }
 
   /**
    * Keeps the latest audio, up to the cap: what is appended at ready then
@@ -1102,6 +1166,11 @@ export class OpenAiRealtimeConversation implements RealtimeConversation {
       content_index: 0,
       audio_end_ms: Math.max(0, Math.round(audioEndMs)),
     });
+  }
+
+  forget(itemId: string): void {
+    // Named as a removal: an item already gone is no error worth reporting.
+    this.send({ type: 'conversation.item.delete', event_id: `del-${itemId}`, item_id: itemId });
   }
 
   close(): void {

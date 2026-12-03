@@ -589,7 +589,23 @@ export type ReplyEvent =
    * asked for as. `greeting`: it was the greeting, and there is one to say
    * again. `detail`: why it failed, when it did.
    */
-  | { type: 'response.done'; at: number; responseId: string; status: string; toolCalls: number; kind: RequestKind | null; greeting: boolean; detail: string }
+  | {
+      type: 'response.done';
+      at: number;
+      responseId: string;
+      status: string;
+      toolCalls: number;
+      kind: RequestKind | null;
+      greeting: boolean;
+      detail: string;
+      /**
+       * Whether the turn's words, as they are when this response is done, hold
+       * anything to save. False only for the reply that spoke first on a turn
+       * with no words or nothing in them to save: then no save is asked for
+       * after it. Left out, a save is asked for as before.
+       */
+      saves?: boolean;
+    }
   /** Every tool of the response has been run. `ended`: one of them ended the call. */
   | { type: 'tools.done'; at: number; ended: boolean }
   /** Running the tools threw. */
@@ -942,9 +958,22 @@ function armFiller(draft: Draft, effects: ReplyEffect[], at: number, after: numb
 }
 
 /** The stall clock has run out. */
-function replyStalled(draft: Draft, effects: ReplyEffect[]): void {
+function replyStalled(draft: Draft, effects: ReplyEffect[], at: number): void {
   draft.stall = false;
   if (draft.closed) return;
+  // The save asked for after a reply that spoke first has not begun: it is given up, as one that saved nothing is
+  // (`responseDone`). Left waiting, every turn after it waited on it too, and none was answered (fuzz seed 680).
+  if (draft.savePending && !draft.responding && !draft.toolsRunning) {
+    draft.savePending = false;
+    draft.spokenFirst = null;
+    if (draft.turnDuringTools && !draft.ending) {
+      draft.turnDuringTools = false;
+      // The caller has waited the stall clock out: they hear the line that covers it as the turn's reply is asked for.
+      effects.push({ type: 'filler.play', stalled: true });
+      startTurn(draft, effects, at, { reason: 'callerTurn', overlap: false });
+      return;
+    }
+  }
   if (!draft.stallCounts || !draft.owed) {
     // It came to nothing, with nothing asked for in its place: the quiet is
     // the caller's from here.
@@ -1071,7 +1100,8 @@ function responseDone(draft: Draft, effects: ReplyEffect[], event: Extract<Reply
   // answer is saved now, in a reply of its own.
   const first = draft.spokenFirst;
   if (first && first.responseId === responseId) {
-    if (draft.ending || first.turn !== draft.callerTurn) {
+    // Nothing to save on the turn: no save is asked for, and the reply is done as any other is.
+    if (draft.ending || first.turn !== draft.callerTurn || event.saves === false) {
       draft.spokenFirst = null;
     } else {
       draft.savePending = true;
@@ -1640,7 +1670,7 @@ function timerFired(draft: Draft, effects: ReplyEffect[], event: Extract<ReplyEv
   switch (event.name) {
     case 'stall':
       // Only a timer that is running goes off.
-      if (draft.stall) replyStalled(draft, effects);
+      if (draft.stall) replyStalled(draft, effects, event.at);
       return;
     case 'retry':
       retryDue(draft, effects, event.at);

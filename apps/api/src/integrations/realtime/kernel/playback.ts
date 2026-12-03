@@ -1073,6 +1073,19 @@ export function heardOf(state: PlaybackState, responseId: string): string {
     .join(' ');
 }
 
+/**
+ * The model's own items of a reply, with how much of each the caller heard,
+ * in ms. Read by the gateway when a reply dropped unheard is done, to take
+ * out of the model's conversation what the caller never heard
+ * (`forgetUnheard`). Recordings are not in the model's conversation, and are
+ * left out.
+ */
+export function modelItemsOf(state: PlaybackState, responseId: string): Array<{ id: string; heardMs: number }> {
+  return itemsUnder(state, responseId)
+    .filter((item) => !item.synthetic && item.responseId === responseId)
+    .map((item) => ({ id: item.id, heardMs: item.bytesPlayed / BYTES_PER_MS }));
+}
+
 /** Every word a reply produced, heard or not. Read by the gateway's stopStrayQuestion (`question`). */
 export function wordsOf(state: PlaybackState, responseId: string): string {
   return itemsUnder(state, responseId)

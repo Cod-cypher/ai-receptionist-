@@ -15,8 +15,23 @@ import {
   responseCreateEvent,
   transcriptionSettings,
   TRANSCRIPTION_KEYWORDS,
+  writesThePrompt,
   type RealtimeConversationOptions,
 } from './openai-realtime-conversation';
+
+describe('a transcript that is the transcriber writing out its own prompt (real calls 151e1a32, f2024525)', () => {
+  it.each([
+    'The speaker is talking in English.',
+    'the speaker is talking in english',
+    'Write only English words.',
+    'The speaker is talking in English. Write only English words.',
+    'talking in English.',
+  ])('is "%s"', (text) => expect(writesThePrompt(text)).toBe(true));
+
+  it.each(["I'm talking in English.", 'English.', 'The speaker is broken.', 'My car is in English Street.', 'Only words.'])('is not "%s"', (text) =>
+    expect(writesThePrompt(text)).toBe(false),
+  );
+});
 import { REALTIME_TOOLS } from './realtime-tools';
 
 /** A stand-in for the `ws` socket to OpenAI: records what is sent, and plays server events back. */
@@ -285,6 +300,33 @@ describe('caller audio before the session is ready', () => {
     expect(audio).toEqual(
       Buffer.concat([Buffer.alloc(3_000, 1), Buffer.alloc(7_000, 2), Buffer.alloc(7_000, 3), Buffer.alloc(7_000, 4)]),
     );
+  });
+
+  it('sends a commit asked for before ready where it was asked: after the audio held for it, before the reply asked for after it', () => {
+    // With our own turn ends the reply is asked for at our commit, before OpenAI acknowledges it.
+    const { conversation, socket } = startSession({ manualTurns: true });
+    socket.open();
+    conversation.appendAudio(Buffer.alloc(160, 1));
+    conversation.commit!();
+    conversation.requestResponse({ reason: 'caller-turn' });
+    socket.receive({ type: 'session.updated' });
+    expect(socket.sent.map((event) => event.type)).toEqual(['session.update', 'input_audio_buffer.append', 'input_audio_buffer.commit', 'response.create']);
+    expect(socket.sentOf('input_audio_buffer.commit')[0]).toEqual({ type: 'input_audio_buffer.commit', event_id: 'commit-1' });
+    // Once ready, straight through, each named.
+    conversation.commit!();
+    expect(socket.sentOf('input_audio_buffer.commit').at(-1)).toEqual({ type: 'input_audio_buffer.commit', event_id: 'commit-2' });
+  });
+
+  it('reports a commit OpenAI refuses as that, not as any error', () => {
+    const onCommitFailed = vi.fn();
+    const { conversation, socket, callbacks } = startSession({ manualTurns: true });
+    (callbacks as Record<string, unknown>).onCommitFailed = onCommitFailed;
+    socket.open();
+    socket.receive({ type: 'session.updated' });
+    conversation.commit!();
+    socket.receive({ type: 'error', error: { code: 'input_audio_buffer_commit_empty', message: 'buffer too small', event_id: 'commit-1' } });
+    expect(onCommitFailed).toHaveBeenCalledWith('buffer too small (input_audio_buffer_commit_empty)');
+    expect(callbacks.onError).not.toHaveBeenCalled();
   });
 
   it('appends nothing at ready when the caller sent none, and nothing after the session is closed', () => {

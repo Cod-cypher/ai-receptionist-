@@ -387,6 +387,14 @@ export interface Misbehaviour {
   duplicateTranscript: number;
   /** A caller turn's transcript never comes at all: neither words nor a failure. */
   missingTranscript: number;
+  /**
+   * With our own turn ends: a commit of the gateway's is taken into the
+   * conversation, and its acknowledgement never comes, nor its transcript.
+   * Drawn only when asked for, so that every other call draws as before.
+   */
+  lostAck?: number;
+  /** With our own turn ends: the session refuses a commit of the gateway's (`onCommitFailed`); the turn is not in the conversation. */
+  refusedCommit?: number;
 }
 
 export const OBEDIENT: Misbehaviour = {
@@ -1330,7 +1338,7 @@ export class ScriptedModel implements RealtimeConversation {
 
   cancelPrediction(tag: string): void {
     this.record('gateway', 'cancelPrediction', { tag });
-    for (const timer of this.predicting.get(tag) ?? []) this.forget(timer);
+    for (const timer of this.predicting.get(tag) ?? []) this.unset(timer);
     this.predicting.delete(tag);
   }
 
@@ -1353,6 +1361,10 @@ export class ScriptedModel implements RealtimeConversation {
 
   truncate(itemId: string, audioEndMs: number): void {
     this.record('gateway', 'truncate', { itemId, audioEndMs });
+  }
+
+  forget(itemId: string): void {
+    this.record('gateway', 'forget', { itemId });
   }
 
   close(): void {
@@ -1518,7 +1530,7 @@ export class ScriptedModel implements RealtimeConversation {
 
   /** Nothing more of this reply arrives. */
   private drop(live: LiveResponse): void {
-    for (const timer of live.timers) this.forget(timer);
+    for (const timer of live.timers) this.unset(timer);
     live.timers.length = 0;
   }
 
@@ -1563,7 +1575,7 @@ export class ScriptedModel implements RealtimeConversation {
     if (this.closed || this.activeResponseId) return;
     const lost = this.awaitingRequest ? this.awaitingPayload : null;
     if (this.awaitingTimer) {
-      this.forget(this.awaitingTimer);
+      this.unset(this.awaitingTimer);
       this.awaitingTimer = null;
     }
     this.begin(this.brain.decide({ toolChoice: 'none' }, true), {}, false);
@@ -1616,7 +1628,7 @@ export class ScriptedModel implements RealtimeConversation {
       this.sounding = true;
       // They went on: the turn is not over.
       if (this.silenceTimer) {
-        this.forget(this.silenceTimer);
+        this.unset(this.silenceTimer);
         this.silenceTimer = null;
       }
       if (!this.speaking && !this.onsetTimer) {
@@ -1640,7 +1652,7 @@ export class ScriptedModel implements RealtimeConversation {
       });
     } else if (this.onsetTimer) {
       // Over before the detector made anything of it: no speech, no turn, and its words were never heard.
-      this.forget(this.onsetTimer);
+      this.unset(this.onsetTimer);
       this.onsetTimer = null;
       this.stretchBeganAt = null;
       this.stretch = [];
@@ -1665,7 +1677,8 @@ export class ScriptedModel implements RealtimeConversation {
       lastSoundAt: lines.at(-1)?.endedAt ?? this.lastSoundAt - this.epoch,
       decidedAt: now - this.epoch,
       stoppedAt: now - this.epoch,
-      committedAt: null,
+      // The gateway takes the turn as its own commit goes out, not when the session acknowledges it.
+      committedAt: now - this.epoch,
       transcriptAt: null,
       transcript: null,
       requestedAt: null,
@@ -1673,7 +1686,18 @@ export class ScriptedModel implements RealtimeConversation {
       firstAudioDueAt: null,
     };
     this.turns.push(turn);
-    this.later(this.rng.in(this.timings.commitMs), () => this.commitTurn(lines, turn));
+    // Counted as the gateway counts it: at the commit, acknowledged or not.
+    this.callerTurns += 1;
+    const m = this.misbehaviour;
+    if ((m.refusedCommit ?? 0) > 0 && this.providers.chance(m.refusedCommit!)) {
+      this.later(this.rng.in(this.timings.commitMs), () => this.emit('onCommitFailed', 'Error committing input audio buffer: buffer too small (input_audio_buffer_commit_empty)'));
+      return;
+    }
+    // The session takes its messages in order: a reply asked for after the commit, before it is acknowledged,
+    // is made with the turn in the conversation. The acknowledgement comes after the session's own delay.
+    this.brain.heard(lines);
+    if ((m.lostAck ?? 0) > 0 && this.providers.chance(m.lostAck!)) return;
+    this.later(this.rng.in(this.timings.commitMs), () => this.commitTurn(lines, turn, true));
   }
 
   /** Where a moment of the call lies in the audio the session has been sent, in milliseconds of that audio: its own clock. */
@@ -1736,12 +1760,13 @@ export class ScriptedModel implements RealtimeConversation {
   }
 
   /** The turn is in the conversation; its transcript follows. */
-  private commitTurn(lines: HeardPart[], turn: SimulatedTurn): void {
+  private commitTurn(lines: HeardPart[], turn: SimulatedTurn, heard = false): void {
     const itemId = `item_${this.idPrefix}c${++this.callerItems}`;
-    this.callerTurns += 1;
+    // A turn the gateway committed itself was counted as it did (`commit`).
+    if (!heard) this.callerTurns += 1;
     turn.item = itemId;
-    turn.committedAt = Date.now() - this.epoch;
-    this.brain.heard(lines);
+    turn.committedAt ??= Date.now() - this.epoch;
+    if (!heard) this.brain.heard(lines);
     const m = this.misbehaviour;
     const early = this.more.chance(m.transcriptBeforeTurn);
     if (this.more.chance(m.sessionError)) {
@@ -1857,7 +1882,7 @@ export class ScriptedModel implements RealtimeConversation {
     return timer;
   }
 
-  private forget(timer: ReturnType<typeof setTimeout>): void {
+  private unset(timer: ReturnType<typeof setTimeout>): void {
     clearTimeout(timer);
     this.timers.delete(timer);
   }
