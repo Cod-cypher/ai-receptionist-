@@ -54,6 +54,8 @@ export interface TextModel {
    * it, or could not be reached): what was streamed before then stands.
    */
   stream(request: TextModelRequest): AsyncIterable<TextModelEvent>;
+  /** Opens the connection to the provider ahead of the first request, for next to nothing. Optional. */
+  warm?(): Promise<void>;
 }
 
 /** Which provider the cascade pipeline's text model is (CASCADE_TEXT_MODEL). */

@@ -52,6 +52,11 @@ export class OpenAiTextModel implements TextModel {
     this.name = `openai:${options.model}`;
   }
 
+  /** One request of a single token: the connection, and the provider's side of it, are ready when the caller first speaks. */
+  async warm(): Promise<void> {
+    await this.client.chat.completions.create({ model: this.model, max_completion_tokens: 16, ...(reasoningOff(this.model) as Record<string, never>), messages: [{ role: 'user', content: 'Say ok.' }] });
+  }
+
   async *stream(request: TextModelRequest): AsyncIterable<TextModelEvent> {
     const { signal } = request;
     if (signal?.aborted) return;
