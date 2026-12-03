@@ -50,12 +50,48 @@ export const CASCADE_TOOLS: readonly ToolSpec[] = OFFERED.map((name) => {
   return { name, description: PURPOSE[name], parameters: tool.parameters as Record<string, unknown> };
 });
 
-/** The instructions for the background read of a turn answered with a known line (`EXTRACT_SYSTEM`): the same on every call. */
+/**
+ * The instructions for the read of a caller's line beside the reply (brief A: speaking split from saving), and of a
+ * line answered with a known line; the same on every call. It writes no words for the caller: it only calls tools,
+ * or says "none".
+ */
 export const EXTRACT_SYSTEM = [
   'You read one line a caller said to a towing company, and the question they were answering.',
   `If the line gives any detail of the job, call ${TOOL.UPDATE} with exactly those details, in the caller's words. Mark anything you filled in yourself in inferredFields.`,
-  'If it gives none, reply with the single word: none.',
+  `If they ask for a person, or to be called back, call ${TOOL.CALLBACK}. If they clearly want to end the call, call ${TOOL.END}.`,
+  'Never save a guess, a detail they did not say in this line, or an empty value. If the line gives nothing, reply with the single word: none.',
 ].join('\n');
+
+/** The tools of that read: saves, a callback, the end of the call. No business lookup: the reply model has the business's facts. */
+export const EXTRACT_TOOLS: readonly ToolSpec[] = CASCADE_TOOLS.filter((tool) => tool.name === TOOL.UPDATE || tool.name === TOOL.CALLBACK || tool.name === TOOL.END);
+
+/** The acknowledgements played from the recordings as soon as a detail is in, ahead of the model's reply (brief C), in turn. */
+export const ACK_LINES: readonly string[] = ['Got it.', 'Okay.'];
+
+/**
+ * The instructions for the model that writes what is said (brief A), with no tools: shorter than
+ * `cascadeSystemPrompt`, and the same on every turn of a call, so a provider's prompt cache can keep them.
+ * The details are read from the caller's words by another model, beside this one.
+ */
+export function cascadeReplyPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 'services' | 'businessHoursText'>): string {
+  const areas = facts.serviceAreas.length > 0 ? facts.serviceAreas.join(', ') : 'not listed';
+  const services = facts.services.length > 0 ? facts.services.join(', ') : 'towing and roadside help';
+  return [
+    `You are the receptionist at ${facts.name}, a towing company, on the phone. Your words are read aloud to the caller.`,
+    'You take down what the towing team needs. Saving is done for you: never mention it. The note with each turn says what to ask next.',
+    '',
+    'HOW TO REPLY',
+    '- One or two short sentences. Plain spoken English, no lists, no symbols.',
+    '- If they said something that needs an answer (a question, a complaint, small talk), answer it first in a few words, then ask the next thing.',
+    '- Ask one question, about one thing.',
+    '- Never say their details back to them, and never sum up what you have. The read-back is done for you.',
+    "- Never promise a price, an arrival time, that a truck is free or on its way, or anything the business hasn't said. Say the team will call them about it.",
+    "- Never say sorry more than once in a call. When they complain, own it in a few words (\"You're right.\") and carry on.",
+    '- If they ask why you need something, give the reason first, in a few words, then ask.',
+    '',
+    `THE BUSINESS: services ${services}; areas served ${areas}.${facts.businessHoursText ? ` Hours: ${facts.businessHoursText}.` : ''}`,
+  ].join('\n');
+}
 
 /**
  * The instructions, the same on every turn of a call. The business's own
@@ -112,6 +148,10 @@ export interface TurnNoteExtras {
   unheard?: string;
   /** Said with the first attempt refused: why the last attempt at this reply was not said. */
   retryBecause?: string;
+  /** For the reply model, which has no tools (brief A): nothing is said about saving. */
+  replyOnly?: boolean;
+  /** An acknowledgement the caller has already heard on this turn (brief C): the reply goes straight on. */
+  acked?: string;
 }
 
 /**
@@ -139,7 +179,7 @@ export function turnNote(state: IntakeSnapshot, extras: TurnNoteExtras): string 
   const needed = state.needed ?? [];
   if (needed.length > 0) lines.push(`STILL NEEDED, in order: ${needed.map((need) => `${need.topic}${need.asked > 0 ? ` (asked ${need.asked})` : ''}`).join('; ')}`);
   lines.push('', `NEXT: ${state.ask}`);
-  if (state.ifAnswered) lines.push(`If what they just said answers that, save it and ask next, like: "${state.ifAnswered.sample}"`);
+  if (state.ifAnswered) lines.push(`If what they just said answers that, ${extras.replyOnly ? '' : 'save it and '}ask next, like: "${state.ifAnswered.sample}"`);
   if (needed.length > 1) lines.push('If another thing on the list follows better from what they just said, ask that instead. Never ask for something asked twice already.');
   const settled = state.doNotAsk.filter((topic) => !needed.some((need) => need.topic === topic));
   if (settled.length > 0) lines.push(`DO NOT ASK ABOUT: ${settled.join(', ')}`);
@@ -155,10 +195,11 @@ export function turnNote(state: IntakeSnapshot, extras: TurnNoteExtras): string 
     const why = (kind === 'question' || kind === 'complaint') && asksWhy(words) ? reasonFor(words, state.nextAction) : undefined;
     if (why) lines.push(`They asked why you need it. Start with the reason in your own words (it's ${why}), then ask.`);
     else if (kind === 'question' && asksToHearAgain(words)) lines.push('They did not catch what you said. Ask the next thing again in plain, short words, and nothing else.');
-    else if ((kind === 'question' || kind === 'complaint') && saysAskedAlready(words)) lines.push('They say they already told you. Say what you have, in a few words, and ask the next thing still needed.');
+    else if ((kind === 'question' || kind === 'complaint') && saysAskedAlready(words)) lines.push("They say they already told you. Say you have it, in a few words, without listing it back, and ask the next thing still needed.");
     else if (RULE[kind]) lines.push(RULE[kind]!);
-    else lines.push(`If it gives details of the job, save them with ${TOOL.UPDATE} in this reply. Then ask the next thing.`);
+    else lines.push(extras.replyOnly ? 'If it gives details of the job, ask the next thing.' : `If it gives details of the job, save them with ${TOOL.UPDATE} in this reply. Then ask the next thing.`);
   }
+  if (extras.acked) lines.push(`They have just heard you say "${extras.acked}". Don't acknowledge again: go straight on.`);
   if (extras.retryBecause) lines.push('', `Your last try at this reply was not said: it ${extras.retryBecause}. Write it again without that.`);
   return lines.join('\n');
 }

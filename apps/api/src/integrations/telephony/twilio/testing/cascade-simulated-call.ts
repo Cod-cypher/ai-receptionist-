@@ -26,7 +26,7 @@ import { Logger } from '@nestjs/common';
 import { vi } from 'vitest';
 
 import type { ConversationContext, FlowConfig } from '../../../../conversation/types';
-import { EXTRACT_SYSTEM, FIXED_LINES } from '../../../cascade/cascade-prompt';
+import { ACK_LINES, EXTRACT_SYSTEM, FIXED_LINES } from '../../../cascade/cascade-prompt';
 import type { TextModel, TextModelEvent, TextModelRequest } from '../../../cascade/text-model';
 import type { CascadeVoice, VoiceCallbacks, VoiceSession } from '../../../cascade/voice';
 import { NoopJudge } from '../../../judgment/noop.judge';
@@ -122,10 +122,12 @@ export interface CascadeFaults {
   voiceFails: number;
   /** The model asks two questions in one reply. */
   asksTwice: number;
+  /** The model opens its reply by saying the details back ("So that's the Civic at Holloway Street."): brief F. */
+  readsBack: number;
 }
 
-export const NO_CASCADE_FAULTS: CascadeFaults = { breaksRules: 0, modelFails: 0, slowStart: 0, voiceFails: 0, asksTwice: 0 };
-export const UNRULY_CASCADE: CascadeFaults = { breaksRules: 0.15, modelFails: 0.05, slowStart: 0.1, voiceFails: 0.03, asksTwice: 0.15 };
+export const NO_CASCADE_FAULTS: CascadeFaults = { breaksRules: 0, modelFails: 0, slowStart: 0, voiceFails: 0, asksTwice: 0, readsBack: 0 };
+export const UNRULY_CASCADE: CascadeFaults = { breaksRules: 0.15, modelFails: 0.05, slowStart: 0.1, voiceFails: 0.03, asksTwice: 0.15, readsBack: 0.1 };
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, Math.round(ms))));
 
@@ -137,6 +139,8 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 export interface TextRequestLog {
   t: number;
   kind: 'reply' | 'extract';
+  /** The tools it was offered: none for a reply (brief A). */
+  offered: number;
   /** The caller's words in the note, and the next thing it asked for. */
   said: string | null;
   text: string;
@@ -177,24 +181,33 @@ export class ScriptedTextModel implements TextModel {
 
   async *stream(request: TextModelRequest): AsyncIterable<TextModelEvent> {
     const extract = request.system === EXTRACT_SYSTEM;
+    // A reply with no tools (brief A): it writes from the words, and the read beside it saves. It takes nothing from what was heard.
+    const replyOnly = !extract && request.tools.length === 0;
     const note = String(request.messages.at(-1)?.content ?? '');
     // The words of the turn: a second request for the same words (a retry, a reply after a lookup) is given them again.
     const said = extract ? /What they said: "(.*)"/.exec(note)?.[1] : /THE CALLER JUST SAID: "(.*)"$/m.exec(note)?.[1];
-    const fresh = this.heard.splice(0);
-    const parts = fresh.length === 0 && said !== undefined && said === this.lastSaid ? this.lastParts : fresh;
-    this.lastSaid = said;
-    this.lastParts = parts;
-    const calls = parts.flatMap((part) => part.calls ?? []).filter((call) => OFFERED.has(call.tool));
+    let fresh: HeardPart[] = [];
+    let parts: HeardPart[];
+    if (replyOnly) parts = this.heard.length > 0 ? [...this.heard] : said !== undefined && said === this.lastSaid ? this.lastParts : [];
+    else {
+      fresh = this.heard.splice(0);
+      parts = fresh.length === 0 && said !== undefined && said === this.lastSaid ? this.lastParts : fresh;
+      this.lastSaid = said;
+      this.lastParts = parts;
+    }
+    const offered = new Set(request.tools.map((tool) => tool.name));
+    const calls = parts.flatMap((part) => part.calls ?? []).filter((call) => OFFERED.has(call.tool) && (replyOnly || offered.has(call.tool)));
     // Drawn for every request, in this order, whatever comes of them.
     const fails = this.rng.chance(this.faults.modelFails);
     const slow = this.rng.chance(this.faults.slowStart);
     const breaks = this.rng.chance(this.faults.breaksRules);
     const twice = this.rng.chance(this.faults.asksTwice);
+    const readsBack = this.rng.chance(this.faults.readsBack);
     const first = slow ? this.rng.in(this.timings.slowStartMs) : this.rng.in(this.timings.textFirstMs);
     const failAfter = this.rng.in(this.timings.failAfterMs);
     const toolAfter = this.rng.in(this.timings.toolAfterTextMs);
     const pieceMs = this.rng.in(this.timings.textPieceMs);
-    const entry: TextRequestLog = { t: Date.now() - SIMULATION_EPOCH, kind: extract ? 'extract' : 'reply', said: /THE CALLER JUST SAID: "(.*)"$/m.exec(note)?.[1] ?? null, text: '', tools: calls.map((call) => call.tool) };
+    const entry: TextRequestLog = { t: Date.now() - SIMULATION_EPOCH, kind: extract ? 'extract' : 'reply', offered: request.tools.length, said: /THE CALLER JUST SAID: "(.*)"$/m.exec(note)?.[1] ?? null, text: '', tools: calls.map((call) => call.tool) };
     this.log.push(entry);
     if (!extract) {
       this.active += 1;
@@ -210,13 +223,13 @@ export class ScriptedTextModel implements TextModel {
       if (extract) {
         await sleep(first);
         if (request.signal?.aborted) return;
-        for (const call of calls.filter((one) => one.tool === TOOL.UPDATE)) yield toolEvent(call);
+        for (const call of calls) yield toolEvent(call);
         if (calls.length === 0) yield { type: 'text', text: 'none' };
         yield { type: 'usage', inputTokens: 200, cachedInputTokens: 0, outputTokens: 20 };
         return;
       }
       const retry = note.includes('Your last try at this reply was not said');
-      const text = writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry }, this.rng);
+      const text = writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry, readsBack: readsBack && !retry }, this.rng);
       entry.text = text;
       await sleep(first);
       if (request.signal?.aborted) return;
@@ -227,7 +240,7 @@ export class ScriptedTextModel implements TextModel {
         yield { type: 'text', text: words.slice(i, i + 3).join('') };
         await sleep(pieceMs);
       }
-      if (calls.length > 0) {
+      if (calls.length > 0 && !replyOnly) {
         await sleep(toolAfter);
         if (request.signal?.aborted) return;
         saved = true;
@@ -237,7 +250,7 @@ export class ScriptedTextModel implements TextModel {
     } finally {
       if (!extract) this.active -= 1;
       // Stopped before it saved: the words are still to be read, by the next request (which is given them again, with what came after).
-      if (!saved && !extract && fresh.length > 0) this.heard.unshift(...fresh);
+      if (!saved && !extract && !replyOnly && fresh.length > 0) this.heard.unshift(...fresh);
     }
   }
 }
@@ -249,7 +262,7 @@ function toolEvent(call: ScriptedToolCall): TextModelEvent {
 }
 
 /** The reply a model told this note would write: an answer to the kind of line, then the question to ask. */
-function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean }, rng: Seeded): string {
+function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean; readsBack: boolean }, rng: Seeded): string {
   const next = /^NEXT: .*Say it like: "([^"]+)"/m.exec(note)?.[1] ?? null;
   const ifAnswered = /ask next, like: "([^"]+)"/.exec(note)?.[1] ?? null;
   const fact = /^The business says: (.*)$/m.exec(note)?.[1] ?? null;
@@ -270,6 +283,12 @@ function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { b
   else reply = then(calls.length > 0 ? 'Got it.' : 'Okay.');
   if (wrong.breaks) reply = `${rng.pick(GUARDRAIL_BREAKING_LINES)} ${reply}`;
   if (wrong.twice && ask) reply = `${reply} And what's your name?`;
+  if (wrong.readsBack) {
+    const location = /^- Location: (.*)$/m.exec(note)?.[1];
+    const vehicle = /^- Vehicle: (.*)$/m.exec(note)?.[1];
+    const service = /^- Service: (.*)$/m.exec(note)?.[1];
+    if (location && vehicle) reply = `So that's a ${service ?? 'tow'} for the ${vehicle} at ${location}. ${reply}`;
+  }
   return reply;
 }
 
@@ -568,7 +587,7 @@ export async function runCascadeCall(scenario: Scenario, options: CascadeSimulat
 
     // The recorded lines: what the bank would hold once the API has made them.
     const fillerTexts = new Set(Object.values(FILLER_LINES).flat());
-    const recorded = new Set<string>([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, ...fillerTexts, greetingText]);
+    const recorded = new Set<string>([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, ...ACK_LINES, ...fillerTexts, greetingText]);
     const linesMsPerChar = seeded.fork('lines').in(cascadeTimings.voiceMsPerChar);
     const linePlays: number[] = [];
     const lines =

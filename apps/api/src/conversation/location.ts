@@ -107,7 +107,7 @@ export function placeOnly(location: string): string | null {
 const BARE_ROAD = /^(?:the\s+)?(?:highway|interstate|freeway|motorway|expressway|turnpike|beltway|toll ?road|main road|road|street|shoulder|side of the road)[.!]?$/i;
 
 /** What `classifyLocation` says when no rule knows the text. */
-const NO_RULE = 'treated as a specific place';
+export const NO_RULE = 'treated as a specific place';
 
 function roadIn(text: string): string | null {
   return (

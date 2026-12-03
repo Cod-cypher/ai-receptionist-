@@ -13,7 +13,7 @@ import { withoutPlaceholders } from '../cascade-voice.gateway';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
 import { runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { ASKS_ABOUT_THE_BUSINESS, ASKS_FOR_A_MOMENT, CALLER_IN_DANGER, NO_ANSWER, WANTS_A_CALLBACK } from './more-scenarios';
-import { CORRECTION_OVER_READ_BACK, PLAIN_TOW, confirm, save, say, type Scenario } from './simulated-call';
+import { CORRECTION_OVER_READ_BACK, HESITANT_CALLER, PLAIN_TOW, confirm, save, say, type Scenario } from './simulated-call';
 
 const LOGS = Boolean(process.env.CASCADE_LOGS);
 
@@ -91,9 +91,11 @@ describe('the cascade path, simulated: stage 2, the clerk', () => {
     expect(heard(call).some((line) => line.startsWith(ETA_ANSWER))).toBe(true);
   });
 
-  it('looks up the business before answering about it', async () => {
+  it('answers about the business from the facts in its instructions, with no lookup (brief A: the reply model has no tools)', async () => {
     const call = await run(ASKS_ABOUT_THE_BUSINESS);
-    expect(ops(call, 'business_info').length).toBeGreaterThan(0);
+    expect(ops(call, 'business_info')).toEqual([]);
+    expect(call.text.some((request) => request.kind === 'reply')).toBe(true);
+    expect(call.endedBy).not.toBe('limit');
   });
 
   it('says the safety line word for word before anything else', async () => {
@@ -142,7 +144,7 @@ describe('the cascade path, simulated: stage 3, the hard cases', () => {
     call.journal!.entries.filter((entry) => entry.source === 'cascade' && entry.name === 'words' && Number((entry.data as { turn: number }).turn) > turn && (entry.data as { words: string }).words);
 
   it('asks once for a repeat when Deepgram stalls mid-line, connects again (sent the last 1.5 s first), and hears the rest of the call', async () => {
-    const call = await run(PLAIN_TOW, { transcriber: { stallAtMs: 12_000 } });
+    const call = await run(PLAIN_TOW, { transcriber: { stallAtMs: 12_400 } });
     expect(heard(call)).toContain(LINE_CUT_LINE);
     expect(heard(call).filter((line) => line === LINE_CUT_LINE)).toHaveLength(1);
     expect(reconnects(call)).toBeGreaterThan(0);
@@ -254,5 +256,61 @@ describe('the cascade path, simulated: open faults of the replayed calls (Dec 20
     expect(heardAsks.flat()).toEqual(expect.arrayContaining(['location', 'vehicle', 'name', 'callback_number']));
     // Nothing is taken back: nothing was counted that was not heard.
     expect(ops(call, 'ask_unheard')).toEqual([]);
+  });
+});
+
+describe('the cascade path, simulated: speed (Dec 2026 brief A to D)', () => {
+  const journalled = (call: CascadeSimulatedCall, source: string, name: string) => (call.journal?.entries ?? []).filter((entry) => entry.source === source && entry.name === name).map((entry) => entry.data as Record<string, unknown>);
+
+  it('A: writes each reply with no tools and reads the details beside it, with the reliable model', async () => {
+    const call = await run(HESITANT_CALLER);
+    const replies = call.text.filter((request) => request.kind === 'reply');
+    expect(replies.length).toBeGreaterThan(0);
+    expect(replies.every((request) => request.offered === 0)).toBe(true);
+    const requests = journalled(call, 'text', 'request');
+    for (const timing of call.timings.filter((one) => one.path === 'model')) {
+      expect(requests.some((request) => request.kind === 'extract' && request.turn === timing.turn), `turn ${String(timing.turn)} read`).toBe(true);
+    }
+    expect(call.finalContext.values.location).toBeTruthy();
+  });
+
+  it('B: begins the reply at our turn end on the words so far, and keeps it when the settled words are the same', async () => {
+    const call = await run(HESITANT_CALLER);
+    const early = journalled(call, 'cascade', 'early');
+    expect(early.some((one) => one.kept === true)).toBe(true);
+    expect(call.timings.some((one) => one.early === 'kept')).toBe(true);
+  });
+
+  it('B: begins it again when the settled words differ from those it began on', async () => {
+    const call = await run(HESITANT_CALLER, { transcriber: { lateSettle: 1 }, seed: 2 });
+    const early = journalled(call, 'cascade', 'early');
+    expect(early.length).toBeGreaterThan(0);
+    // Whatever was begun on half a line was given up, never said.
+    for (const given of early.filter((one) => one.kept === false && one.why === 'the settled words differ')) expect(String(given.settled).length).toBeGreaterThan(0);
+  });
+
+  it('C: plays a recorded acknowledgement as soon as a detail is in, never two turns running, and tells the model', async () => {
+    const call = await run(HESITANT_CALLER);
+    const acks = journalled(call, 'cascade', 'ack').map((one) => Number(one.turn));
+    expect(acks.length).toBeGreaterThan(0);
+    for (let i = 1; i < acks.length; i += 1) expect(acks[i]! - acks[i - 1]!).toBeGreaterThan(1);
+    // Never for a question or a complaint.
+    const words = new Map(journalled(call, 'cascade', 'words').map((one) => [Number(one.turn), String(one.words)]));
+    for (const turn of acks) expect(words.get(turn) ?? '').not.toMatch(/\?/);
+  });
+
+  it('D: says the location question to a plain service answer, and the next question to a complete address, with no model', async () => {
+    const call = await run(PLAIN_TOW);
+    const paths = call.timings.map((one) => [one.turn, one.path]);
+    expect(paths).toContainEqual([1, 'known line']);
+    expect(paths).toContainEqual([2, 'known line']);
+    expect(call.finalContext.values.location).toBe('3114 Holloway Street');
+    expect(call.finalContext.values.serviceType).toBe('tow');
+  });
+
+  it("F: never says a model sentence that sums up the caller's details; only the read-back does", async () => {
+    const call = await run(PLAIN_TOW, { faults: { readsBack: 1 } });
+    for (const line of heard(call)) expect(line).not.toMatch(/So that's a/);
+    expect(call.finalContext.detailsConfirmed).toBe(true);
   });
 });

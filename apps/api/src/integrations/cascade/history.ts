@@ -81,6 +81,18 @@ export class CascadeHistory {
     return messages;
   }
 
+  /**
+   * The messages a request would be given once the caller's words on this turn are `words`, without keeping
+   * them: for a reply begun at the turn's end, before the words are settled (brief B). Kept or not, the history
+   * is as it was.
+   */
+  messagesIfCaller(words: string, note: string): ChatMessage[] {
+    const copy = new CascadeHistory();
+    copy.entries.push(...this.entries.map((entry) => ({ ...entry })));
+    copy.caller(words);
+    return copy.messagesFor(note);
+  }
+
   private trim(): void {
     while (this.entries.length > KEPT) this.entries.shift();
   }
