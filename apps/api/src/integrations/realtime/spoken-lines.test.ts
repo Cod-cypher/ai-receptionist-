@@ -252,6 +252,10 @@ describe('the read-back', () => {
     ['3114 Holloway Street', 'The Ford 911 at 3114 Holloway Street'],
     // A place whose name only begins with those letters is still "at".
     ['Ontario Street and 5th', 'The Ford 911 at Ontario Street and 5th'],
+    // The real call 151e1a32: "A tow for the Toyota Corolla at I'm in the highway."
+    ["I'm in the highway", 'The Ford 911 on the highway'],
+    ['the highway', 'The Ford 911 on the highway'],
+    ["we're at the Shell on Main Street", 'The Ford 911 at the Shell on Main Street'],
   ])('says where the vehicle is in words that fit the location "%s"', (location, said) => {
     const lines = [
       { label: 'Name', value: 'Michael' },

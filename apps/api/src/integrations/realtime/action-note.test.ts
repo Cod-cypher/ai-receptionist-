@@ -4,6 +4,7 @@ import { describeIntake, type IntakeSnapshot } from '../../conversation/intake';
 import { determineNextAction } from '../../conversation/next-action';
 import { initialContext } from '../../conversation/types';
 import {
+  REASON_FOR,
   SPELL_YOUR_NAME,
   buildActionNote,
   nameSpeakFirstInstructions,
@@ -18,7 +19,7 @@ import {
   spelledNameInstructions,
   type ActionNoteOptions,
 } from './action-note';
-import type { CallerWordsKind } from './caller-words';
+import { readTurn, type CallerWordsKind } from './caller-words';
 import { TOOL } from './realtime-tools';
 import { renderReadBack, renderReadBackRest } from './spoken-lines';
 
@@ -812,6 +813,31 @@ describe("the instructions sent with a reply to the caller's words", () => {
     expect(text).toContain(`The caller just said: "How's your day going?"`);
     expect(text).toContain("That's small talk");
     expect(text).toContain(`The next thing: ${state().ask}`);
+    expect(text.split(/\n/).at(-1)).toContain('Start your reply with your answer');
+  });
+
+  it('give the reason first to a caller who asks why a detail is wanted (real call f2024525, turn 11)', () => {
+    // "Why are you asking me so directly where I am?" was met with "Understood. What's the make and model of the car?".
+    const said = { text: 'Why are you asking me so directly where I am?', kind: 'question' as const };
+    const text = replyInstructions(state(), said)!;
+    expect(text).toContain("They asked why you need it. Start with the reason, in your own words: it's so the driver can find you.");
+    expect(text).not.toContain("That's a question");
+    // For the question on the table, when the words name no detail.
+    expect(replyInstructions({ ...state(), nextAction: 'ASK_CUSTOMER_NAME' }, { text: 'Why do you need that?', kind: 'question' })).toContain("it's so the team can call you back");
+    for (const action of ['ASK_LOCATION', 'ASK_VEHICLE', 'ASK_VEHICLE_CONDITION', 'ASK_VEHICLE_MOVABLE', 'ASK_CUSTOMER_NAME', 'ASK_CALLBACK_NUMBER']) {
+      expect(REASON_FOR[action], action).toBeTruthy();
+    }
+  });
+
+  it('reply to a complaint one of two disagreeing transcripts has, quoting both (real call f2024525, turn 9)', () => {
+    // The other reading alone, as the call had it: "rushy rushy" was of no known kind then.
+    const said = readTurn('Purple monkey.', "Mhmm. It was too confrontational, like, calm down a bit. Don't need to be so rashid rashid.");
+    expect(said.kind).toBe('complaint');
+    const text = replyInstructions(state(), { ...said, text: "Don't need to be so rushy rushy.", other: said.text })!;
+    expect(text).toContain(`The caller just said: "Don't need to be so rushy rushy." (a second transcript has: "Mhmm. It was too confrontational`);
+    expect(text).toContain("That's a complaint. Own it in a few words");
+    expect(text).toContain('The two transcripts disagree');
+    expect(text).toContain(`If what you heard also gave a detail, save it with ${TOOL.UPDATE} first`);
     expect(text.split(/\n/).at(-1)).toContain('Start your reply with your answer');
   });
 

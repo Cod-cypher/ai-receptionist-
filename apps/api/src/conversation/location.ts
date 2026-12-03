@@ -66,6 +66,46 @@ const HEDGE = /\b(?:somewhere|not sure|no idea|don'?t know|i think|roughly)\b/i;
 const PLACE_NAME_ONLY =
   /^(?:(?:i am|i'm|im|we are|we're|it is|it's|my car is|the car is)\s+)?(?:(?:in|at|on|around)\s+)?(?:the\s+)?[a-z.'’-]+(?:\s+[a-z.'’-]+){0,3}[.,!]?$/i;
 
+/** A vehicle as the subject of what is said: "my car", "the truck". */
+const VEHICLE_SUBJECT =
+  /^(?:(?:so|well|yeah|yes|okay|ok|um|uh|and)[,.\s]+)*(?:my|our|the|his|her|their) (?:car|vehicle|truck|van|suv|pickup|jeep|ride)\b(?!['’]?s?\s+(?:stop|wash|dealership|rental|lot|park|shop))/i;
+/** Anything that says where: a figure, or a word that puts something somewhere. */
+const PLACE_CUE = /\d|\b(?:in|on|at|near|by|off|outside|behind|beside|next to|across|close to|past|before|after|between|opposite)\b/i;
+/**
+ * The words a caller puts before a place, with the place still to come: "I'm
+ * in", "we're at", "my car is stuck on", "it's on". Not "near", "by" and the
+ * like, which are part of the place ("near the Walmart").
+ */
+const LEAD_IN =
+  /^(?:(?:so|well|yeah|yes|okay|ok|um|uh|and)[,.\s]+)*(?:(?:i am|i'm|im|we are|we're|they are|they're|it is|it's|its|he is|he's|she is|she's|(?:my|our|the|his|her|their) (?:car|vehicle|truck|van|suv|pickup|jeep|ride)(?: is|'s))(?:\s+|$))(?:(?:stuck|parked|stopped|stranded|broken down|broke down|sitting|located|currently|right|just|still|now|over|out|down)(?:\s+|$))*/i;
+/** "in", "on" or "at" before a place, and nothing else of the kind: "in front of" is the place. */
+const BARE_PREPOSITION = /^(?:in|on|at)\s+(?!front\b)(?=\S)/i;
+
+/**
+ * The place in a location as the model sent it, without the caller's words
+ * around it, or null when it names no place at all.
+ *
+ * On a real call (151e1a32) "my car is stuck" was saved as the location: it
+ * says what is wrong, not where, and the two tries at a better location were
+ * spent on it. Then "I'm in the highway" was saved as it was said, and read
+ * back "at I'm in the highway". Now the first is no location, and the second
+ * is "the highway", which is vague and asked about.
+ */
+export function placeOnly(location: string): string | null {
+  const line = location.trim().replace(/[\s.!?,;:]+$/, '');
+  if (!line) return null;
+  const after = line.replace(VEHICLE_SUBJECT, '');
+  if (after !== line && !PLACE_CUE.test(after) && !LANDMARK.test(after) && !STREET.test(after) && !GENERIC_ROAD.test(after) && !NUMBERED_ROAD.test(after)) return null;
+  const led = line.replace(LEAD_IN, '');
+  // Only after a lead-in: "on I-95" said alone is how the place is said, and is said back so.
+  const place = (led === line ? line : led.replace(BARE_PREPOSITION, '')).trim();
+  // "I'm stuck.": a lead-in and no place after it.
+  return /[\p{L}\p{N}]/u.test(place) ? place : null;
+}
+
+/** A road with nothing on it to find a spot by: "the highway", "freeway". Never precise, whatever the judge makes of it. */
+const BARE_ROAD = /^(?:the\s+)?(?:highway|interstate|freeway|motorway|expressway|turnpike|beltway|toll ?road|main road|road|street|shoulder|side of the road)[.!]?$/i;
+
 /** What `classifyLocation` says when no rule knows the text. */
 const NO_RULE = 'treated as a specific place';
 
@@ -161,6 +201,8 @@ export function assessLocation(ctx: ConversationContext, options: LocationOption
   const text = (ctx.values.location ?? '').trim();
   const judged = ctx.judgments?.location;
   const ruled = classifyLocation(ctx.values.location, options);
+  // "The highway" is never somewhere a driver can find (151e1a32: judged otherwise, the detail was never asked).
+  if (BARE_ROAD.test(text)) return { ...ruled, status: 'partial', reason: 'a road and nothing on it' };
   if (text && judged && judged.text === ctx.values.location) {
     if (judged.confidence >= LOCATION_CONFIDENCE_FLOOR) {
       return { status: judged.status, reason: `judged ${judged.status} (confidence ${judged.confidence.toFixed(2)})`, road: roadIn(text) };

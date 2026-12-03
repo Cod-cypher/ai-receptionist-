@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  asksWhy,
+  isNoise,
+  nothingToSave,
+  whyAbout,
   type CallerWordsKind,
   NEEDS_REPLY,
   type YesNo,
@@ -67,12 +71,18 @@ describe('two transcripts of one caller turn (real call 4dbce454)', () => {
     expect(readTurn('Hey, where are you guys located?', 'Hey. Where are you guys located?')).toEqual({ text: 'Hey, where are you guys located?', kind: 'question' });
   });
 
-  it('does not take one transcript\'s word for it that the caller asked a question', () => {
-    // "A tow.", heard as a question: answered without tools, nothing saved.
+  it('replies to a question or a complaint in either of two transcripts that disagree, with both readings beside it', () => {
+    // 4dbce454: "A tow.", heard as "Artó?" and "At Coke.": the second reads as a place, so the line is a detail, as before.
     expect(classifyCallerWords('Artó?')).toBe('question');
-    const read = readTurn('Artó?', 'At Coke.');
-    expect(read.other).toBe('At Coke.');
-    expect(NEEDS_REPLY).not.toContain(read.kind);
+    expect(readTurn('Artó?', 'At Coke.')).toEqual({ text: 'Artó?', kind: 'detail', other: 'At Coke.' });
+    // A question against a line of no known kind: replied to as a question. The gateway keeps the reply's tools
+    // where the transcripts disagree, so what the model heard can still be saved.
+    expect(readTurn('Purple monkey.', 'How long will it take?')).toEqual({ text: 'How long will it take?', kind: 'question', other: 'Purple monkey.' });
+    // f2024525 turn 9, met with "Where are you right now?".
+    const live = 'Mhmm. It was too confrontational, like, calm down a bit. Don\'t need to be so rashid rashid.';
+    expect(readTurn("Don't need to be so rushy rushy.", live).kind).toBe('complaint');
+    expect(readTurn('Purple monkey.', live)).toEqual({ text: live, kind: 'complaint', other: 'Purple monkey.' });
+    expect(NEEDS_REPLY).toContain('complaint');
   });
 
   it('takes a detail in either transcript for a detail, and keeps both', () => {
@@ -86,6 +96,39 @@ describe('two transcripts of one caller turn (real call 4dbce454)', () => {
   it('keeps a kind both transcripts make of the line, in whatever words', () => {
     expect(readTurn('How long will it take?', 'How long is it going to take?')).toEqual({ text: 'How long will it take?', kind: 'question' });
   });
+});
+
+describe('asksWhy', () => {
+  it.each(['Why are you asking me so directly where I am?', 'Why do you need my name?', "What's that for?", 'Why does it matter?', 'Why do you want to know what car I have?'])(
+    'hears %j as asking why a detail is wanted',
+    (text) => expect(asksWhy(text)).toBe(true),
+  );
+  it.each(["Why didn't you answer me the first time?", 'Why is it taking so long?', 'How long will it take?', 'Where are you guys located?'])('does not hear %j so', (text) =>
+    expect(asksWhy(text)).toBe(false),
+  );
+  it('knows what the question is about from its words', () => {
+    expect(whyAbout('Why are you asking me so directly where I am?')).toBe('ASK_LOCATION');
+    expect(whyAbout('Why do you need my name?')).toBe('ASK_CUSTOMER_NAME');
+    expect(whyAbout("What's that for?")).toBeNull();
+  });
+});
+
+describe('isNoise and nothingToSave (real calls 151e1a32, 6cbdb924, f2024525)', () => {
+  it.each(['Oh', 'Ah.', 'The', 'Um', 'Huh?', ''])('takes %j for a noise', (text) => expect(isNoise(text)).toBe(true));
+  it.each(['Tow.', 'Oh, a tow.', 'Yes.', 'Main Street'])('does not take %j for one', (text) => expect(isNoise(text)).toBe(false));
+  it('finds nothing to save after thanks, small talk, a complaint or a noise, and something after a detail', () => {
+    expect(nothingToSave({ text: 'Thank you', kind: classifyCallerWords('Thank you') }, 'ASK_SERVICE_TYPE')).toBe(true);
+    expect(nothingToSave({ text: 'How is your day going?', kind: classifyCallerWords('How is your day going?') }, 'ASK_SERVICE_TYPE')).toBe(true);
+    expect(nothingToSave({ text: "Don't need to be so rushy rushy.", kind: classifyCallerWords("Don't need to be so rushy rushy.") }, 'ASK_LOCATION')).toBe(true);
+    expect(nothingToSave({ text: 'Oh', kind: classifyCallerWords('Oh') }, 'ASK_SERVICE_TYPE')).toBe(true);
+    expect(nothingToSave({ text: 'My car is stuck.', kind: classifyCallerWords('My car is stuck.') }, 'ASK_SERVICE_TYPE')).toBe(false);
+    // As before: a yes to a question a yes answers, and "I already told you", are saved after.
+    expect(nothingToSave({ text: 'Yeah.', kind: 'backchannel' }, 'CONFIRM_CALLBACK_NUMBER')).toBe(false);
+    expect(nothingToSave({ text: 'I already told you that.', kind: 'complaint' }, 'ASK_LOCATION')).toBe(false);
+  });
+  it.each(["Don't need to be so rushy rushy.", 'Goddamn, straight to the business.', 'You tell me'])('reads %j (f2024525) as a complaint', (text) =>
+    expect(classifyCallerWords(text)).toBe('complaint'),
+  );
 });
 
 describe('saysDoesNotKnow', () => {

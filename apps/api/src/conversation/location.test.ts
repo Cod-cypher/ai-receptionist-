@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CallJudgments } from '../integrations/judgment/judgment.interface';
-import { assessLocation, classifyLocation, refineLocation } from './location';
+import { assessLocation, classifyLocation, placeOnly, refineLocation } from './location';
 import { initialContext } from './types';
 
 const AREAS = ['Dallas', 'Fort Worth', 'Lahore'];
@@ -110,11 +110,42 @@ describe('assessLocation', () => {
     expect(assessLocation(ctx(unknown)).status).toBe('complete');
   });
 
+  it('takes "the highway" alone for vague, whatever the judge says (real call 151e1a32)', () => {
+    expect(assessLocation(ctx('the highway', judged('the highway', 'complete', 0.95))).status).toBe('partial');
+    expect(assessLocation(ctx('Highway', judged('Highway', 'complete', 0.95))).status).toBe('partial');
+    expect(assessLocation(ctx('the highway', judged('the highway', 'complete', 0.95))).road).toBe('the highway');
+  });
+
   it('falls back to the rules with no judgment, and still names the road', () => {
     const assessment = assessLocation(ctx('on I-95 heading north'));
     expect(assessment).toEqual(classifyLocation('on I-95 heading north'));
     expect(assessLocation(ctx('I-95', judged('I-95', 'partial', 0.9))).road).toBe('I-95');
   });
+});
+
+describe('placeOnly: the place, without the words around it', () => {
+  it.each([
+    // The real call 151e1a32, turn 9.
+    ["I'm in the highway", 'the highway'],
+    ["I'm on I-95 near exit 42.", 'I-95 near exit 42'],
+    ["we're at the Shell on Main Street", 'the Shell on Main Street'],
+    ['My car is stuck on Route 9', 'Route 9'],
+    ['The car is parked at 3114 Holloway Street', '3114 Holloway Street'],
+    ["I'm near the Walmart", 'near the Walmart'],
+    ['in front of the Walmart', 'in front of the Walmart'],
+    ['on I-95 near exit 42', 'on I-95 near exit 42'],
+    ['3114 Holloway Street', '3114 Holloway Street'],
+    ['The truck stop on I-20', 'The truck stop on I-20'],
+  ])('"%s" is "%s"', (said, place) => expect(placeOnly(said)).toBe(place));
+
+  it.each([
+    // The real call 151e1a32, turn 7: saved as the location, and the two tries at a better one spent on it.
+    'my car is stuck',
+    'My car is stuck.',
+    'the car broke down',
+    "my car won't start",
+    "I'm stuck",
+  ])('"%s" is no place', (said) => expect(placeOnly(said)).toBeNull());
 });
 
 describe('refineLocation', () => {

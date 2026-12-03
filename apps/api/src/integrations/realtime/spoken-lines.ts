@@ -18,6 +18,7 @@
 import type { RequirementId } from '@towai/shared';
 
 import type { IntakeSnapshot } from '../../conversation/intake';
+import { placeOnly } from '../../conversation/location';
 import type { SummaryLine } from '../../conversation/types';
 import { SERVICE_LABEL } from '../judgment/typesafe-questions';
 
@@ -340,9 +341,12 @@ function spokenVehicle(vehicle: string): string {
  * highway, 92 mile marker on the shoulder") is said as it is: on another real
  * call (a0b7d66e) the read-back said "the Ford 911 is at on the highway".
  */
-function placed(location: string): string {
+function placed(saved: string): string {
+  // Never "at I'm in the highway" (151e1a32): the caller's words around the place are not said back.
+  const location = placeOnly(saved) ?? saved;
   if (/^(?:on|at|in|near|by|outside|inside|behind|beside|next to|in front of|just off|off|past|between|across from|opposite)\b/i.test(location)) return location;
   // A numbered road is a name: "on Highway 75", not "on the Highway 75".
   if (/^(?:highway|freeway|interstate|motorway|expressway|turnpike|route)\s+\d/i.test(location)) return `on ${location}`;
+  if (/^the (?:highway|freeway|interstate|motorway|expressway|turnpike|shoulder|hard shoulder|side of the road)\b/i.test(location)) return `on ${location}`;
   return /^(?:highway|freeway|interstate|motorway|expressway|turnpike|shoulder|hard shoulder)\b/i.test(location) ? `on the ${location}` : `at ${location}`;
 }

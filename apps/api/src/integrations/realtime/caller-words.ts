@@ -113,6 +113,40 @@ export function isHesitation(text: string): boolean {
   return HESITATION.test(text.trim());
 }
 
+/** Sounds and lone small words a transcriber writes for a noise, a breath or a word begun and dropped. */
+const NOISE_WORDS = new Set(['oh', 'ooh', 'ah', 'aw', 'eh', 'huh', 'hm', 'hmm', 'mm', 'uh', 'um', 'ugh', 'ow', 'whoa', 'wow', 'oops', 'the', 'a', 'an']);
+
+/**
+ * "Oh", "Ah", "The": a line with no word in it that could hold a detail or
+ * say anything to reply to. On a real call (151e1a32 turn 6) "Oh" was quoted
+ * to the model, a save was asked for after its reply, and the model saved a
+ * tow the caller never asked for.
+ */
+export function isNoise(text: string): boolean {
+  if (isHesitation(text)) return true;
+  const tokens = normalise(text).toLowerCase().match(WORD);
+  return !tokens || tokens.every((token) => NOISE_WORDS.has(token));
+}
+
+/**
+ * Whether a caller's line has nothing in it for a save made after the reply
+ * to it (the speak-first path's second reply, which must call a tool):
+ * small talk, a check of the line, a question or a complaint, a line cut off,
+ * a request for time, an acknowledgement, a noise. Asked to save after one of
+ * those, the model saves something all the same: a tow after "Oh" (151e1a32)
+ * and after "Thank you" (6cbdb924). Two lines are saved after all, as they
+ * always were: "I already told you" (what they told is in the conversation,
+ * and saved from it), and a "yeah" to a question a yes answers (whether it
+ * moves, this number).
+ */
+export function nothingToSave(words: Pick<TurnReading, 'text' | 'kind'>, action: string | undefined): boolean {
+  const { text, kind } = words;
+  if (!text.trim() || isNoise(text)) return true;
+  if (kind === 'question' || kind === 'complaint') return !saysAskedAlready(text);
+  if (kind === 'backchannel') return !/^(?:ASK_VEHICLE_MOVABLE|CONFIRM_CALLBACK_NUMBER)$/.test(action ?? '');
+  return kind === 'small_talk' || kind === 'line_check' || kind === 'unfinished' || kind === 'asking_for_time';
+}
+
 // ---- Detail cues ------------------------------------------------------------
 //
 // Any one of these makes the line a detail. They lean towards finding a detail:
@@ -237,7 +271,7 @@ const VEHICLE_BY_NAME =
  * back at something already said or at the tow truck ("when will the truck
  * get here?"), so they add nothing.
  */
-const GENERIC_VEHICLE = /(?<!\b(?:the|that|this|your|tow)\s)\b(?:cars?|trucks?|vans?|bikes?)\b/i;
+const GENERIC_VEHICLE = /(?<!\b(?:the|that|this|your|tow|what|which|whose)\s)\b(?:cars?|trucks?|vans?|bikes?)\b/i;
 
 /**
  * The service. Case-sensitive so a business name ("Joe's Towing", "Is this a
@@ -427,6 +461,17 @@ const COMPLAINT = new RegExp(
     '\\bnot helping\\b',
     '\\bsame question\\b',
     '\\brepeating yourself\\b',
+    // Pushed along too fast (f2024525: "Don't need to be so rushy rushy.", "Goddamn, straight to the business.").
+    "\\b(?:don'?t|do not|no) need to (?:be )?(?:so )?(?:rush|push|hurr)\\w*",
+    '\\bso (?:rushy|rushed|pushy|pushed|direct|abrupt|impatient|rude|blunt)\\b',
+    '\\bstraight (?:to|down to) (?:the )?business\\b',
+    '\\b(?:too|so|very) (?:confrontational|aggressive|pushy|rude|blunt)\\b',
+    '(?:^|\\byou (?:need to |should |gotta |have to )?)slow down\\b',
+    "\\bwhat'?s the rush\\b",
+    // Answered with the question turned back (f2024525: "You tell me" to "What's wrong with it?").
+    '^(?:well,? )?you tell me\\b',
+    // f2024525 turn 11: "Yeah, but you don't even know what car I have, what's wrong with it or anything."
+    "\\byou (?:don'?t|do not) (?:even )?know (?:what|which|anything|where|who|how)\\b",
   ].join('|'),
   'i',
 );
@@ -740,6 +785,31 @@ export function saysUnsure(text: string): boolean {
 const ASKED_ALREADY =
   /\bwhat did i (?:(?:just|literally) )*(?:say|tell you)\b(?! wrong)|\bwhy (?:are|do|did|would) you (?:keep )?ask(?:ing|ed)?\b.{0,20}\bagain\b|\bwhy (?:do|did) you (?:keep asking|ask(?: me)? (?:that|this|it)\b)|\bi (?:just|already|literally)(?: just)? (?:told you|said (?:that|it|so)\b|said[\s.!?]*$|answered(?: that| you| it)?[\s.!?]*$)|\bi(?:'ve| have) (?:just |already )(?:told you|said (?:that|it|so)|answered(?: that| you| it)?[\s.!?]*$)|\byou (?:just|already) asked\b|\b(?:the )?same question\b|\bhow many times (?:do|have|must|am|are|did)\b|\bstop asking\b|\bas i said\b|\blike i said\b/i;
 
+/**
+ * "Why do you need my name?", "Why are you asking me so directly where I
+ * am?", "What's that for?": the caller asks why a detail is wanted. Answered
+ * with the reason first (`reasonFor` in action-note.ts). On a real call
+ * (f2024525 turn 11) the second was met with "Understood. What's the make
+ * and model of the car?".
+ */
+const ASKS_WHY =
+  /\bwhy (?:do|does|did|are|would|should|is) (?:you|ya|u|it|that)\b.{0,40}\b(?:need|want|ask|asking|asked|matter|matters|know|for)\b|\bwhy (?:do|does) (?:it|that) matter\b|\bwhat(?:'s| is| do you need| does it matter)\b.{0,20}\b(?:that|it|this) for\b|\bwhat for\b|\bwhy (?:my|the) (?:name|number|location|address|car)\b/i;
+
+export function asksWhy(text: string): boolean {
+  return ASKS_WHY.test(normalise(text));
+}
+
+/** What a why-question is about by its own words, as the action that asks for it; null when it names nothing. */
+export function whyAbout(text: string): string | null {
+  const line = normalise(text).toLowerCase();
+  if (/\b(?:where|location|address|located)\b/.test(line)) return 'ASK_LOCATION';
+  if (/\b(?:name)\b/.test(line)) return 'ASK_CUSTOMER_NAME';
+  if (/\b(?:number|phone)\b/.test(line)) return 'ASK_CALLBACK_NUMBER';
+  if (/\b(?:make|model|year|what car|which car|kind of car|vehicle)\b/.test(line)) return 'ASK_VEHICLE';
+  if (/\b(?:what'?s wrong|problem|move|moves|roll|drive)\b/.test(line)) return 'ASK_VEHICLE_CONDITION';
+  return null;
+}
+
 export function saysAskedAlready(text: string): boolean {
   const line = normalise(text);
   // Not a line that says it again ("I already told you, it's a Civic"): that one is an answer, and is saved.
@@ -851,6 +921,23 @@ export function answersQuestion(action: string, text: string): boolean {
     default:
       return false;
   }
+}
+
+/**
+ * Whether a line the caller spoke can give the backend's word readers a
+ * detail (`readWords` in intake.ts). Not a question or a complaint, unless a
+ * sentence of it that is neither answers the question pending (`action`):
+ * on a real call (f2024525 turn 11) "you don't even know what car I have"
+ * was read as the answer to the vehicle question, and "car" saved. "It's a
+ * Honda. Why do you need it?" still gives its Honda.
+ */
+export function givesDetail(text: string, action: string | undefined): boolean {
+  const kind = classifyCallerWords(text);
+  if (kind !== 'question' && kind !== 'complaint') return true;
+  if (!action) return false;
+  return normalise(text)
+    .split(/(?<=[.!?])\s+/)
+    .some((sentence) => !sentence.includes('?') && !COMPLAINT.test(sentence) && completeAnswer(action, sentence));
 }
 
 /** A house number and then a named road: "5532 Big River Drive", "at 3114 Holloway Street". A number alone, or a road alone, is half of one. */
@@ -1369,7 +1456,7 @@ function tokensOf(text: string): string[] {
 }
 
 /** Whether a transcript has everything a saved value says: each of its words, or, for a number, its digits in a row. */
-function borneOutBy(value: string, reading: string): boolean {
+export function borneOutBy(value: string, reading: string): boolean {
   const digits = value.replace(/\D/g, '');
   // A phone number, however each side wrote it down: its last ten digits, so a country code one side left out is no difference.
   if (digits.length >= 7 && digits.length >= value.replace(/\s/g, '').length - 4) return reading.replace(/\D/g, '').includes(digits.slice(-10));
@@ -1474,5 +1561,9 @@ export function readTurn(text: string, other?: string): TurnReading {
   const second = classifyCallerWords(other);
   if (kind === 'detail' || second === 'detail') return { text, kind: 'detail', other };
   if (kind === second && kind !== 'unknown') return { text, kind };
+  // Either reading a complaint or a question: it is replied to, as one, with both readings beside it. On a real
+  // call (f2024525 turn 9) "Don't need to be so rushy rushy." against "It was too confrontational, like, calm
+  // down a bit." was of no known kind, and met with "Where are you right now?".
+  for (const wants of ['complaint', 'question'] as const) if (kind === wants || second === wants) return { text: kind === wants ? text : other, kind: wants, other: kind === wants ? other : text };
   return { text, kind: 'unknown', other };
 }

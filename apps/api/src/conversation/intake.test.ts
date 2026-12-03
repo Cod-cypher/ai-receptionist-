@@ -4,6 +4,7 @@ import { CallEventType, EMPTY_EXTRACTION, type BusinessFacts } from '@towai/shar
 import type { CallJudgments } from '../integrations/judgment/judgment.interface';
 import { UNCOUNTED_LIMIT, applyIntake, describeIntake, onlyAnAnswer, previewLocation, problemIn, type IntakeOperation } from './intake';
 import { buildLeadNotes } from './lead-notes';
+import { assessLocation } from './location';
 import { MAX_ASKS } from './next-action';
 import { ETA_ANSWER, PRICE_ANSWER } from './ready-answers';
 import { reduce } from './state-machine';
@@ -1538,6 +1539,85 @@ describe('the help the caller needs, from what they described', () => {
     });
   });
 
+  it('saves no location from a line about the vehicle, and the place alone from "I\'m in the highway", which is asked about (real call 151e1a32, turns 7 and 9)', () => {
+    const withTow = applyIntake(fresh(), { kind: 'update', slots: { serviceType: 'tow' } }, CONFIG, { callerTurn: 1 }).context;
+    const stuck = applyIntake(withTow, { kind: 'update', slots: { location: 'my car is stuck', vehicleMovable: false } }, CONFIG, { callerTurn: 2, callerSaid: 'My car is stuck.' });
+    expect(stuck.context.values.location).toBeUndefined();
+    expect(stuck.context.values.vehicleMovable).toBe(false);
+    expect(stuck.output.rejected).toEqual([expect.objectContaining({ field: 'location', reason: expect.stringContaining('says nothing of where they are') })]);
+    expect(state(stuck).nextAction).toBe('ASK_LOCATION');
+    expect(stuck.context.locationDetailAttempts ?? 0).toBe(0);
+
+    const highway = applyIntake(stuck.context, { kind: 'update', slots: { location: "I'm in the highway" } }, CONFIG, { callerTurn: 3, callerSaid: "I'm in the highway." });
+    expect(highway.context.values.location).toBe('the highway');
+    // Someone on a highway is told what to do first, as on the call; the place is still vague, with both its tries left.
+    expect(state(highway).nextAction).toBe('HANDLE_SAFETY');
+    expect(assessLocation(highway.context).status).toBe('partial');
+    expect(highway.context.locationDetailAttempts ?? 0).toBe(0);
+  });
+
+  it('reads no vehicle from a complaint, and a vehicle from an answer with a question after it (real call f2024525, turn 11)', () => {
+    const asked = { ...fresh(), lastPut: { action: 'ASK_VEHICLE', turn: 10 } };
+    const complaint = applyIntake(asked, { kind: 'caller_speech', text: "Yeah, but you don't even know what car I have, what's wrong with it or anything." }, CONFIG, { callerTurn: 11 });
+    expect(complaint.context.values.vehicleType).toBeUndefined();
+    const both = applyIntake(asked, { kind: 'caller_speech', text: "It's an SUV. Why do you need it?" }, CONFIG, { callerTurn: 11 });
+    expect(both.context.values.vehicleType).toBe('SUV');
+    expect(applyIntake(asked, { kind: 'caller_speech', text: "It's a car." }, CONFIG, { callerTurn: 11 }).context.values.vehicleType).toBe('car');
+  });
+
+  describe("a value sent as the caller's words, held to what they said on the call", () => {
+    /** The context after the caller has said each of `lines`, a turn each. */
+    const after = (...lines: string[]) =>
+      lines.reduce((ctx, text, i) => applyIntake(ctx, { kind: 'caller_speech', text }, CONFIG, { callerTurn: i + 1 }).context, fresh());
+    const update = (ctx: ReturnType<typeof fresh>, slots: Record<string, unknown>, options: Record<string, unknown>) =>
+      applyIntake(ctx, { kind: 'update', slots }, CONFIG, { defaultRegionPrefix: '+1', emergencyNumber: '911', ...options });
+
+    it('saves no tow from "Oh" (real call 151e1a32, turn 6)', () => {
+      const saved = update(after('Hello', 'Okay', "How's it going?", 'The'), { serviceType: 'tow' }, { callerTurn: 6, callerSaid: 'Oh' });
+      expect(saved.context.values.serviceType).toBeUndefined();
+      expect(saved.output.rejected).toEqual([expect.objectContaining({ field: 'serviceType', reason: expect.stringContaining('Nothing the caller has said on this call has "tow"') })]);
+      expect(state(saved).nextAction).toBe('ASK_SERVICE_TYPE');
+    });
+
+    it('saves no tow from "Thank you" (real call 6cbdb924, turn 1)', () => {
+      const saved = update(fresh(), { serviceType: 'tow' }, { callerTurn: 1, callerSaid: 'Thank you' });
+      expect(saved.context.values.serviceType).toBeUndefined();
+    });
+
+    it('saves no tow on a turn with no words, by the turns before it (real call f2024525, turn 4)', () => {
+      const before = after('Thanks.', 'How are you doing?', 'How is your day going?');
+      expect(update(before, { serviceType: 'tow' }, { callerTurn: 4, callerSaidNothing: true }).context.values.serviceType).toBeUndefined();
+      // Their words not known yet: nothing to hold it to, and it is kept as sent.
+      expect(update(before, { serviceType: 'tow' }, { callerTurn: 4 }).context.values.serviceType).toBe('tow');
+    });
+
+    it('keeps what their words bear out, on this turn or an earlier one', () => {
+      expect(update(fresh(), { serviceType: 'tow' }, { callerTurn: 1, callerSaid: 'My car is stuck.' }).context.values.serviceType).toBe('tow');
+      expect(update(after('I need a tow.'), { serviceType: 'tow' }, { callerTurn: 2, callerSaid: 'Hello?' }).context.values.serviceType).toBe('tow');
+      expect(update(fresh(), { location: '3114 Holloway Street' }, { callerTurn: 1, callerSaid: "I'm at thirty-one fourteen Holloway St." }).context.values.location).toContain('3114 Holloway');
+      expect(update(fresh(), { location: '3114 Holloway Street' }, { callerTurn: 1, callerSaid: "I'm at 3114 Holloway St." }).context.values.location).toContain('3114 Holloway');
+      expect(update(fresh(), { vehicleCondition: 'will not start' }, { callerTurn: 1, callerSaid: "It won't start." }).context.values.vehicleCondition).toBe('will not start');
+    });
+
+    it('refuses a house number nobody said', () => {
+      const saved = update(fresh(), { location: '5532 Main Street' }, { callerTurn: 1, callerSaid: "I'm on Main Street." });
+      expect(saved.context.values.location).toBeUndefined();
+    });
+
+    it('keeps a name the transcripts do not have as not clearly heard, on the turn that answers the name question', () => {
+      const asked = { ...after('I need a tow.'), lastPut: { action: 'ASK_CUSTOMER_NAME', turn: 1 } };
+      // Real call 579edadd: Trevor, written "It's travel."
+      const heard = update(asked, { customerName: 'Trevor' }, { callerTurn: 2, callerSaid: "It's travel." });
+      expect(heard.context.values.customerName).toBe('Trevor');
+      expect(heard.context.fieldSources?.customerName).toBe('unsure');
+      // Sent on a turn that answers some other question, it is refused.
+      const elsewhere = update({ ...asked, lastPut: { action: 'ASK_LOCATION', turn: 1 } }, { customerName: 'Trevor' }, { callerTurn: 2, callerSaid: 'Thank you' });
+      expect(elsewhere.context.values.customerName).toBeUndefined();
+      // Spelled out, it is borne out.
+      expect(update(asked, { customerName: 'Trevor' }, { callerTurn: 2, callerSaid: 'T-R-E-V-O-R' }).context.fieldSources?.customerName).toBe('stated');
+    });
+  });
+
   it('saves the help from a line the caller spoke, once the judge has read it, if none was saved', () => {
     const text = "It's stuck. It's not moving.";
     const heard = applyIntake(fresh(), { kind: 'caller_speech', text }, CONFIG, { callerTurn: 3 });
@@ -2331,7 +2411,9 @@ describe('a turn two transcripts disagree on', () => {
     expect(payloads(plain.effects, CallEventType.CUSTOMER_SPEECH)).toEqual([{ transcript: 'My name is Jacob.' }]);
     // The name the rules would keep from the words in case nobody saves it is not kept from a disputed line.
     expect(disputed.context.values.customerName).toBeUndefined();
-    expect(JSON.stringify(disputed.context)).not.toContain('Jacob');
+    // Only among the lines the caller said, which a save is held to (`callerLines`), with the other reading.
+    expect(JSON.stringify({ ...disputed.context, callerLines: [] })).not.toContain('Jacob');
+    expect(disputed.context.callerLines).toEqual(['My name is Jacob.', 'My name is Caleb.']);
   });
 
   it('a correction on the next turn is saved as said, and takes the doubt with it', () => {

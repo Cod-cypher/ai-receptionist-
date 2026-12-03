@@ -161,6 +161,13 @@ export interface ConversationContext {
    */
   wordsReadOn?: number;
   /**
+   * Every reading of every line the caller has spoken on this call, as the
+   * lines reached the intake. A value the model saves as said must be borne
+   * out by them (`unfoundedStated` in intake.ts): on real calls a tow was
+   * saved after "Oh" and after "Thank you".
+   */
+  callerLines?: string[];
+  /**
    * Details the caller said they do not know, or are not sure of, when asked
    * for them (`callerUnsure` in intake.ts): not asked for again, and on the
    * lead as "caller unsure".

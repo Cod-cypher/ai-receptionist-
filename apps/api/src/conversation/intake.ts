@@ -42,7 +42,10 @@ import {
 } from '../integrations/judgment/typesafe-questions';
 import {
   asksToHearAgain,
+  borneOutBy,
   classifyCallerWords,
+  comparable,
+  givesDetail,
   nameIn,
   readYesNo,
   saysAskedAlready,
@@ -52,7 +55,7 @@ import {
 } from '../integrations/realtime/caller-words';
 import { resolveFaq } from './faq-resolver';
 import { saysNoVehicle, writesNoVehicle } from './no-vehicle';
-import { refineLocation, type LocationStatus } from './location';
+import { placeOnly, refineLocation, type LocationStatus } from './location';
 import {
   ASKED_ONCE,
   askKeys,
@@ -232,6 +235,29 @@ export interface IntakeOptions {
   callerSaid?: string;
   /** The other transcript of that turn, where two were made and they differ. */
   callerSaidOther?: string;
+  /**
+   * The caller's turn has been transcribed and has no words in it. With no
+   * `callerSaid`, a save is then held to the words of the turns before it
+   * (`unfoundedStated`); without this, their words are not known yet, and
+   * nothing is held to them.
+   */
+  callerSaidNothing?: boolean;
+  /** `callerSaid` is a live transcriber's running text, which it may still change: nothing is held to it. */
+  callerSaidInterim?: boolean;
+  /**
+   * A turn of the call has no words known though the caller may have said
+   * some: its transcript failed, never came, or was in another script, and no
+   * live transcriber had it. A save the call's words do not bear out is then
+   * kept as not clearly heard, not refused (`unfoundedStated`).
+   */
+  callerWordsMissing?: boolean;
+  /**
+   * Every reading the gateway has of every caller turn on the call. A turn's
+   * line reaches the intake when it is written, and one whose reply was
+   * overtaken, or whose transcript was lost, may not have been: its words
+   * still bear out a save.
+   */
+  callerWordsSoFar?: readonly string[];
   emergencyNumber?: string;
   knownAreas?: readonly string[];
   /**
@@ -658,7 +684,9 @@ export function previewLocation(
   defaultRegionPrefix?: string,
 ): string | undefined {
   const { accepted } = validateSlots(op.slots, { defaultRegionPrefix });
-  return accepted.location ? refineLocation(ctx.values.location, accepted.location) : undefined;
+  // The place, without "I'm in" before it; nothing for "my car is stuck", which says where nobody is (`placeOnly`).
+  const place = accepted.location ? placeOnly(accepted.location) : null;
+  return place ? refineLocation(ctx.values.location, place) : undefined;
 }
 
 /** A note that describes the caller, rather than passing on something they said. */
@@ -1010,6 +1038,133 @@ function unfoundedService(
       reason: `The caller said "${line}", which doesn't say what help they need, so nothing was saved for it. Don't fill it in: reply to what they said, and ask.`,
     },
   ];
+}
+
+/** The context with the readings of a caller's line added to the call's lines (`callerLines`), each once. */
+function withCallerLines(ctx: ConversationContext, readings: readonly string[]): ConversationContext {
+  const known = ctx.callerLines ?? [];
+  const added = readings.map((reading) => reading.trim()).filter((reading) => reading && !known.includes(reading));
+  return added.length === 0 ? ctx : { ...ctx, callerLines: [...known, ...added] };
+}
+
+/** The details whose words are the caller's own words, said back as they were said: a name, a make, a model, a number. */
+const SAID_WORD_FOR_WORD: ReadonlySet<SlotKey> = new Set<SlotKey>(['customerName', 'vehicleMake', 'vehicleModel', 'customerPhone']);
+
+/** The question a detail said word for word answers, where the model, which heard the audio, may have it right when the transcripts do not. */
+const ASKED_BY: Partial<Record<SlotKey, readonly string[]>> = {
+  customerName: ['ASK_CUSTOMER_NAME'],
+  vehicleMake: ['ASK_VEHICLE', 'ASK_VEHICLE_DETAIL'],
+  vehicleModel: ['ASK_VEHICLE', 'ASK_VEHICLE_DETAIL'],
+  customerPhone: ['ASK_CALLBACK_NUMBER', 'CONFIRM_CALLBACK_NUMBER'],
+};
+
+/** Words that say nothing of a detail by themselves: a value sharing only these with the caller's words is not borne out by them. */
+const NO_DETAIL_WORDS = new Set([
+  ...['the', 'a', 'an', 'and', 'or', 'but', 'of', 'to', 'at', 'in', 'on', 'by', 'near', 'from', 'with', 'for', 'it', 'its', 'is', 'was', 'be'],
+  ...['i', 'am', 'me', 'my', 'you', 'your', 'we', 'our', 'they', 'this', 'that', 'there', 'here', 'just', 'not', 'no', 'yes', 'ok', 'so'],
+  ...['car', 'vehicle', 'caller', 'customer', 'needs', 'need', 'wants', 'said', 'says'],
+]);
+
+/**
+ * A value the model sent as the caller's own words ("stated": not marked as
+ * its guess, nor as not clearly heard) that nothing the caller said on this
+ * call bears out. On real calls a tow was saved after "Oh" (151e1a32), after
+ * "Thank you" (6cbdb924), and after a turn whose only transcript was the
+ * transcriber's own prompt (f2024525): each time the model was asked to
+ * save, and saved something.
+ *
+ * Held to every reading of every line on the call (`callerLines`), with this
+ * turn's as the gateway has it, and only once this turn's words are known
+ * (`callerSaid`, or `callerSaidNothing`): before then there is nothing to
+ * hold it to, and it is left as it was sent.
+ *
+ *   - The help: borne out by a line that names a kind of help or a problem.
+ *   - A name, a make, a model, a number: every word, or every digit, of it.
+ *     Not borne out on a turn whose words answer the question for it, it is
+ *     kept as not clearly heard and checked in the read-back: the model heard
+ *     the audio, and a transcriber can write "Travel" for Trevor (579edadd).
+ *   - Anything else (where, what is wrong, a note): every number in it, and
+ *     at least one word that says something.
+ *
+ * Refused, it is left out and the model is told why; the detail is still
+ * missing and is asked for.
+ */
+function unfoundedStated(
+  accepted: Partial<SlotValues>,
+  ctx: ConversationContext,
+  sent: Readonly<Record<string, unknown>>,
+  notStated: readonly SlotKey[],
+  turn: number,
+  options: IntakeOptions,
+): { refused: Array<{ field: string; reason: string }>; unsure: SlotKey[] } {
+  const now = [options.callerSaid, options.callerSaidOther].filter((reading): reading is string => Boolean(reading?.trim()));
+  const none = { refused: [], unsure: [] };
+  // A running text may yet become anything: "need a tow." was all a live transcriber had of "My car won't start. I need a tow."
+  if ((now.length === 0 && !options.callerSaidNothing) || options.callerSaidInterim) return none;
+  const lines = [...(ctx.callerLines ?? []), ...(options.callerWordsSoFar ?? []), ...now];
+  // Each line as written and with its numbers in figures: a number said as words ("five five five") is borne out too.
+  const all = lines.map((line) => `${line} \n ${comparable(line).join(' ')}`).join(' \n ');
+  // With each group of figures as written too: `comparable` runs "5522 10" together as one number.
+  const said = new Set(lines.flatMap((line) => [...withNumbersJoined(comparable(line.replace(/['’]/g, ''))), ...(line.match(/\d+/g) ?? [])]));
+  const answering = questionAnswered(ctx, turn)?.action;
+  const refused: Array<{ field: string; reason: string }> = [];
+  const unsure: SlotKey[] = [];
+  for (const key of Object.keys(accepted) as SlotKey[]) {
+    const value = accepted[key];
+    if (typeof value !== 'string' || !value.trim() || notStated.includes(key)) continue;
+    if (String(ctx.values[key] ?? '').toLowerCase() === value.toLowerCase()) continue;
+    // What the model sent, before the backend added anything to it (a place's region).
+    const raw = typeof sent[key] === 'string' ? (sent[key] as string) : value;
+    if (borneOutOnCall(key, raw, lines, all, said, ctx)) continue;
+    // Words of some turn on the call never came (a transcript lost, failed, or in another script): what the model
+    // heard there may be it. Kept, as not clearly heard, and checked with the caller.
+    const answersIt = SAID_WORD_FOR_WORD.has(key) && now.length > 0 && answering !== undefined && ASKED_BY[key]?.includes(answering);
+    if (answersIt || options.callerWordsMissing) {
+      unsure.push(key);
+      continue;
+    }
+    delete accepted[key];
+    refused.push({
+      field: key,
+      reason: `Nothing the caller has said on this call has "${raw}" in it, so it was not saved. Save only what they said. If it is still needed, ask for it.`,
+    });
+  }
+  return { refused, unsure };
+}
+
+/** The words of a line, with every run of numbers side by side also as one number: "thirty-one fourteen" is 3114 too. */
+function withNumbersJoined(tokens: readonly string[]): string[] {
+  const joined: string[] = [...tokens];
+  for (let i = 0; i < tokens.length; i++) {
+    let run = '';
+    for (let j = i; j < Math.min(tokens.length, i + 4) && /^\d+$/.test(tokens[j]!); j++) {
+      run += tokens[j];
+      if (j > i) joined.push(run);
+    }
+  }
+  return joined;
+}
+
+/** Whether the caller's lines bear out a value saved as said (`unfoundedStated`). */
+function borneOutOnCall(key: SlotKey, value: string, lines: readonly string[], all: string, said: ReadonlySet<string>, ctx: ConversationContext): boolean {
+  if (key === 'serviceType') {
+    if (lines.some((line) => borneOutBy(value.replace(/_/g, ' '), line) || NAMES_A_SERVICE.test(line) || IMMOBILE.test(line) || problemIn(line) !== undefined)) return true;
+    const judged = ctx.judgments?.service;
+    return judged !== undefined && judged.service !== 'unclear' && lines.includes(judged.text);
+  }
+  if (key === 'vehicleType') {
+    // A kind of vehicle is often the model's word for a named one ("SUV" for a Jeep Cherokee).
+    return comparable(value).some((token) => said.has(token)) || Boolean(ctx.values.vehicleMake || ctx.values.vehicleModel);
+  }
+  if (SAID_WORD_FOR_WORD.has(key)) {
+    if (borneOutBy(value, all)) return true;
+    // Spelled out ("T-R-E-V-O-R") or given in a sentence: the name the line gives.
+    return key === 'customerName' && lines.some((line) => [spelledName(line), nameIn(line)].some((name) => name !== null && borneOutBy(value, name)));
+  }
+  const tokens = comparable(value.replace(/['’_]/g, ' '));
+  const numbers = tokens.filter((token) => /\d/.test(token));
+  if (numbers.some((number) => !said.has(number))) return false;
+  return tokens.some((token) => (/\d/.test(token) || (token.length > 2 && !NO_DETAIL_WORDS.has(token))) && said.has(token));
 }
 
 /**
@@ -1493,12 +1648,20 @@ function update(
   if (accepted.customerName) accepted.customerName = spelledName(accepted.customerName) ?? accepted.customerName;
   const vehicleYear = yearOfVehicle(accepted, ctx, op.vehicleYear);
   const named = vehicleByName(accepted, ctx);
-  if (accepted.location) accepted.location = previewLocation(ctx, op, options.defaultRegionPrefix);
+  const notAPlace: Array<{ field: string; reason: string }> = [];
+  if (accepted.location) {
+    const place = previewLocation(ctx, op, options.defaultRegionPrefix);
+    if (place) accepted.location = place;
+    else {
+      notAPlace.push({ field: 'location', reason: `"${accepted.location}" says nothing of where they are, so it was not saved as the location. Ask where they are.` });
+      delete accepted.location;
+    }
+  }
   // Before the help is looked at: a remark saved as the condition would stand behind a guessed kind of help.
   const remarks = remarkAsCondition(accepted);
   const guessed = [...remarks, ...unfoundedService(accepted, ctx, op, turn, options.callerSaid)];
   const service = problemAsService(accepted, ctx, options.judgments?.service);
-  const refused = [...placeholders, ...nameAsNote, ...vehicleYear.refused, ...named.refused, ...refuse(accepted), ...guessed, ...service.refused];
+  const refused = [...placeholders, ...nameAsNote, ...vehicleYear.refused, ...named.refused, ...notAPlace, ...refuse(accepted), ...guessed, ...service.refused];
   const movable = movableFromCondition(accepted, ctx);
   const towed = !movable && !op.unsure?.includes('vehicleMovable') && towFromMovability(accepted, ctx, turn);
   const inferred: SlotKey[] = [
@@ -1507,6 +1670,8 @@ function update(
     ...(service.inferred || towed ? (['serviceType'] as const) : []),
     ...(movable ? (['vehicleMovable'] as const) : []),
   ];
+  // What is sent as said, held to what the caller has said on the call.
+  const stated = unfoundedStated(accepted, ctx, op.slots as Readonly<Record<string, unknown>>, [...inferred, ...(op.unsure ?? [])], turn, options);
 
   const merged = mergeSlots(ctx, accepted, rejected, { preferSpecific: true });
   // Where a value did not come from the caller's own words, the trail says so.
@@ -1517,15 +1682,22 @@ function update(
   if (movable) sourceOf.vehicleMovable = `inferred from the condition "${accepted.vehicleCondition ?? ctx.values.vehicleCondition}"`;
   if (towed) sourceOf.serviceType = 'inferred: asked whether it can move or needs to be towed, the caller said it cannot move';
   for (const key of op.unsure ?? []) sourceOf[key] = 'not clearly heard';
+  for (const key of stated.unsure) sourceOf[key] = "not clearly heard: the caller's words on the call do not have it";
   const effects = withSources(merged.effects, sourceOf);
+  for (const { field, reason } of stated.refused) {
+    effects.push(log(CallEventType.FIELD_REJECTED, { field, value: String((op.slots as Record<string, unknown>)[field] ?? ''), reason: "sent as the caller's words, and nothing the caller said on the call has it" }));
+  }
   if (answerAsNote) {
     effects.push(log(CallEventType.FIELD_REJECTED, { field: 'additionalNotes', value: answerAsNote, reason: "only the caller's answer to a question, with nothing to pass on: not kept as a note" }));
   }
   const rejectedOut: Array<{ field: string; reason: string }> = [
     ...rejected.map((r) => ({ field: r.key as string, reason: r.reason })),
     ...refused,
+    ...stated.refused,
   ];
-  let next = withJudgments(merged.context, options.judgments);
+  // The words the gateway had for the turn are the caller's too, a running text among them: the turn's line may
+  // never be written (its transcript lost), and what is held to the call's words later is held to these.
+  let next = withJudgments(withCallerLines(merged.context, [options.callerSaid ?? '', options.callerSaidOther ?? '']), options.judgments);
   const year = withVehicleYear(next, vehicleYear.year, merged.changed.length === 0);
   next = year.context;
   effects.push(...year.effects);
@@ -1535,7 +1707,7 @@ function update(
   const sources: Partial<Record<SlotKey, FieldSource>> = { ...(next.fieldSources ?? {}) };
   for (const key of Object.keys(accepted) as SlotKey[]) {
     if (merged.ignored.includes(key)) continue;
-    if (op.unsure?.includes(key)) sources[key] = 'unsure';
+    if (op.unsure?.includes(key) || stated.unsure.includes(key)) sources[key] = 'unsure';
     else if (inferred.includes(key)) sources[key] = 'inferred';
     // Sent by the model, in the caller's words: a value that was only inferred
     // before has now been said.
@@ -2016,7 +2188,10 @@ function silence(ctx: ConversationContext, config: FlowConfig): Step {
  * nature; what is counted is counted once (`wordsReadOn`).
  */
 function readWords(ctx: ConversationContext, text: string, given: readonly string[], saidOn: number): { context: ConversationContext; effects: Effect[] } {
-  const readings = [...new Set(given)];
+  const all = [...new Set(given)];
+  // A question or a complaint gives no detail unless it also answers the question pending (`givesDetail`).
+  const pending = questionAnswered(ctx, saidOn)?.action;
+  const readings = all.filter((said) => givesDetail(said, pending));
   const firstTo = (read: (ctx: ConversationContext, said: string) => { context: ConversationContext; effects: Effect[] }, from: ConversationContext) => {
     for (const said of readings) {
       const made = read(from, said);
@@ -2030,7 +2205,9 @@ function readWords(ctx: ConversationContext, text: string, given: readonly strin
   const movable = moves.size > 1 ? { context: ctx, effects: [] as Effect[] } : firstTo((c, said) => movableFromSpeech(c, said), ctx);
   const year = firstTo((c, said) => yearFromSpeech(c, said, saidOn), movable.context);
   const kind = firstTo((c, said) => vehicleKindFromSpeech(c, said, saidOn), year.context);
-  const number = callerIdFromWords(kind.context, readings, saidOn);
+  // A yes to the number is read from every reading: it acts only as the answer to the number question, and on
+  // real calls it came wrapped in one ("Are you dumb or what? Obviously.", 7a0baa79; "I said it's this one.", 073065aa).
+  const number = callerIdFromWords(kind.context, all, saidOn);
   let next = firstTo((c, said) => ({ context: nameFromSpeech(c, said, saidOn), effects: [] }), number.context).context;
   next = locationDetailDeclined(next, readings, saidOn);
   // The two that count are run once a turn, and the turn is marked only when one of them counted: a running
@@ -2042,8 +2219,8 @@ function readWords(ctx: ConversationContext, text: string, given: readonly strin
     if (next !== before) next = { ...next, wordsReadOn: saidOn };
   }
   // These two close a question, and closing it twice changes nothing.
-  next = callerUnsure(next, readings, saidOn);
-  next = saidAlready(next, readings, saidOn);
+  next = callerUnsure(next, all, saidOn);
+  next = saidAlready(next, all, saidOn);
   return { context: next, effects: [...movable.effects, ...year.effects, ...kind.effects, ...number.effects] };
 }
 
@@ -2144,7 +2321,7 @@ function callerSpeech(
   const service = notClearlyHeard(next, serviceFromSpeech(next), disputed);
   const readings = [text, heard?.openai, heard?.live].filter((reading): reading is string => Boolean(reading?.trim()));
   const read = readWords(service.context, text, readings, saidOn);
-  next = read.context;
+  next = withCallerLines(read.context, readings);
   const effects = [log(CallEventType.CUSTOMER_SPEECH, { transcript: text, ...(heard ? { heard } : {}) }), ...service.effects, ...read.effects];
 
   if (next.turnCount >= config.maxTurns) {

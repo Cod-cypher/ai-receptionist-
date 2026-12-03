@@ -16,7 +16,7 @@
 
 import type { IntakeSnapshot } from '../../conversation/intake';
 import type { NextActionPlan, Topic } from '../../conversation/next-action';
-import { NEEDS_REPLY, asksToHearAgain, isFirstName, isServiceComplaint, saysAskedAlready, type CallerWordsKind } from './caller-words';
+import { NEEDS_REPLY, asksToHearAgain, asksWhy, isFirstName, isServiceComplaint, saysAskedAlready, whyAbout, type CallerWordsKind } from './caller-words';
 import { TOOL } from './realtime-tools';
 import { renderReadBack, renderReadBackRest } from './spoken-lines';
 
@@ -97,6 +97,13 @@ export interface ActionNoteOptions {
   callerJustSaid?: CallerJustSaid;
   /** The receptionist has said sorry on this call already. It is said once a call at most (`complaintRule`). */
   apologised?: boolean;
+  /**
+   * What a reply of the model's said that the caller never heard: it was
+   * dropped before any of it played, and is out of the model's conversation.
+   * On a real call (f2024525) the model took such a reply for said, and told
+   * a caller who asked why they had not been answered "I did answer earlier."
+   */
+  unheard?: string;
 }
 
 /** The note's line after a recorded ack was played for a silent save. No ack is quoted: the model says what it finds in quotes. */
@@ -268,15 +275,45 @@ function complaintRule(text: string, then: string, apologised: boolean): string 
  * answered, from a state without the answer. With `followUp`, the line to
  * ask once that question is answered, those kinds end with `saveAndAsk`.
  */
-function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: boolean, followUp?: NextQuestion, apologised = false): string {
+/**
+ * Why each detail is asked for, in one line, by the action that asks for it.
+ * Said first when the caller asks why (`asksWhy`): on a real call (f2024525
+ * turn 11) "Why are you asking me so directly where I am?" was met with
+ * "Understood. What's the make and model of the car?".
+ */
+export const REASON_FOR: Readonly<Record<string, string>> = {
+  ASK_SERVICE_TYPE: 'so we send the right kind of help',
+  ASK_LOCATION: 'so the driver can find you',
+  ASK_LOCATION_DETAIL: 'so the driver can find you',
+  ASK_VEHICLE: 'so the right truck is sent',
+  ASK_VEHICLE_DETAIL: 'so the right truck is sent',
+  ASK_VEHICLE_YEAR: 'so the right truck is sent',
+  ASK_VEHICLE_CONDITION: 'so the driver brings the right equipment',
+  ASK_VEHICLE_MOVABLE: 'so the driver brings the right equipment',
+  ASK_CUSTOMER_NAME: 'so the team can call you back',
+  ASK_CALLBACK_NUMBER: 'so the team can call you back',
+  CONFIRM_CALLBACK_NUMBER: 'so the team can call you back',
+};
+
+/** The reason to give a caller who asks why: for what their words name, or else for the question on the table. */
+export function reasonFor(text: string, action: string | undefined): string | undefined {
+  return REASON_FOR[whyAbout(text) ?? ''] ?? (action ? REASON_FOR[action] : undefined);
+}
+
+function callerJustSaidRule(said: CallerJustSaid, then: string, beforeSave: boolean, followUp?: NextQuestion, apologised = false, action?: string): string {
   // Before anything else the line may be: asked again for something they have answered, they are told what is saved.
   if ((said.kind === 'question' || said.kind === 'complaint') && saysAskedAlready(said.text)) return saidAlreadyRule(then);
+  // Asked why a detail is wanted: the reason, first.
+  const reason = (said.kind === 'question' || said.kind === 'complaint') && asksWhy(said.text) ? reasonFor(said.text, action) : undefined;
+  if (reason) return `They asked why you need it. Start with the reason, in your own words: it's ${reason}. Then ${then}. Don't apologise.`;
+  // One of two readings that disagree is a question or a complaint: it is replied to, and what was heard may still be a detail.
+  const disputed = said.other && (said.kind === 'question' || said.kind === 'complaint') ? ` ${TRANSCRIPTS_DISAGREE} If what you heard also gave a detail, ${SAVE_FIRST}.` : '';
   switch (said.kind) {
     case 'question':
       if (asksToHearAgain(said.text)) return SAY_IT_AGAIN;
-      return `That's a question. Answer it in one sentence, then ${then}. ${NEVER_MAKE_UP}`;
+      return `That's a question. Answer it in one sentence, then ${then}. ${NEVER_MAKE_UP}${disputed}`;
     case 'complaint':
-      return complaintRule(said.text, then, apologised);
+      return `${complaintRule(said.text, then, apologised)}${disputed}`;
     case 'line_check':
       return `They're checking the line. Say you can hear them, then ${then}.`;
     case 'small_talk':
@@ -330,8 +367,8 @@ export function replyInstructions(state: IntakeSnapshot, said: CallerJustSaid, a
   if (!NEEDS_REPLY.includes(said.kind)) return null;
   const then = nextThing(state);
   if (then !== 'ask the next thing') return null;
-  if (asksToHearAgain(said.text)) return [`The caller just said: "${said.text}"`, `${SAY_IT_AGAIN} The question: ${state.ask}`].join('\n');
-  const lines = [`The caller just said: "${said.text}"`, callerJustSaidRule(said, then, false, undefined, apologised)];
+  if (asksToHearAgain(said.text)) return [`The caller just said: ${quoteOf(said)}`, `${SAY_IT_AGAIN} The question: ${state.ask}`].join('\n');
+  const lines = [`The caller just said: ${quoteOf(said)}`, callerJustSaidRule(said, then, false, undefined, apologised, state.nextAction)];
   if (said.kind !== 'unfinished') {
     lines.push(`The next thing: ${state.ask}`, 'Start your reply with your answer to what they said. Two short sentences at most.');
   }
@@ -489,7 +526,7 @@ export function remarkInstructions(state: IntakeSnapshot, said: CallerJustSaid):
  * the first note of a turn only: the note after a save asks from a state
  * that has the answer in it.
  */
-function liveRule(options: ActionNoteOptions, then: string, followUp?: NextQuestion): string[] {
+function liveRule(options: ActionNoteOptions, then: string, followUp?: NextQuestion, action?: string): string[] {
   if (options.answered) {
     return [`If they also gave another detail, save it with ${TOOL.UPDATE} first; otherwise ${then} now.`];
   }
@@ -498,7 +535,7 @@ function liveRule(options: ActionNoteOptions, then: string, followUp?: NextQuest
     // the conditional rules the model had to apply to audio it heard.
     return [
       `THE CALLER JUST SAID: ${quoteOf(options.callerJustSaid)}`,
-      callerJustSaidRule(options.callerJustSaid, then, Boolean(options.beforeSave), followUp, Boolean(options.apologised)),
+      callerJustSaidRule(options.callerJustSaid, then, Boolean(options.beforeSave), followUp, Boolean(options.apologised), action),
     ];
   }
   if (options.beforeSave && followUp) {
@@ -641,6 +678,7 @@ export function buildActionNote(state: IntakeSnapshot, options: ActionNoteOption
     );
   }
   if (options.acked) lines.push(ACK_HEARD);
+  if (options.unheard) lines.push(unheardLine(options.unheard));
   if (options.answered) {
     lines.push(`The caller said "${options.answered}", and that answer to your question is saved: don't ask it again.`);
   }
@@ -669,8 +707,13 @@ export function buildActionNote(state: IntakeSnapshot, options: ActionNoteOption
   if (state.callerSaid && state.callerSaid.text !== quoted) lines.push(CALLER_SAID[state.callerSaid.kind](state.callerSaid.text));
   // Named only where a question is what comes next, and only before the save.
   const followUp = options.beforeSave && then === 'ask the next thing' ? nextQuestion(state) : undefined;
-  lines.push(...liveRule(options, then, followUp));
+  lines.push(...liveRule(options, then, followUp, state.nextAction));
   return lines.join('\n');
+}
+
+/** The note's line for a reply the caller never heard (`ActionNoteOptions.unheard`). */
+export function unheardLine(said: string): string {
+  return `The caller did NOT hear your last reply ("${said}"): it was stopped before any of it played. Never say you answered them or said it; if it answered something they asked, answer it now.`;
 }
 
 /** After a reply was stopped for asking about something that has to wait. */
