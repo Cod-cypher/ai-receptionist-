@@ -31,14 +31,14 @@ import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { CallEventType, type BusinessFacts } from '@towai/shared';
 import { WebSocketServer } from 'ws';
 
-import type { CallSessionService } from '../../../call-session/call-session.service';
+import { CallSessionService } from '../../../call-session/call-session.service';
 import type { IntakeOperation, IntakeSnapshot } from '../../../conversation/intake';
 import type { NextActionPlan } from '../../../conversation/next-action';
 import { askedAbout } from '../../../conversation/ready-answers';
 import { ETA_ANSWER, PRICE_ANSWER } from '../../../conversation/ready-answers';
 import { checkReply } from '../../../conversation/guardrails';
 import { checkReplyAgainstAction, questionsIn } from '../../../conversation/response-check';
-import type { BusinessConfigService } from '../../../modules/businesses/business-config.service';
+import { BusinessConfigService } from '../../../modules/businesses/business-config.service';
 import { feedGauge, frameRms, newGauge, type GaugeState } from '../../audio/speech-gauge';
 import {
   CALLBACK_GOODBYE_LINE,
@@ -1161,7 +1161,14 @@ export class CascadeVoiceGateway {
         if (event.type === 'tool') await this.toolCall(call, turn, event, words);
       }
     };
+    // One retry, as for a reply: the known line has been said on the strength of this save (fuzz seed 609: a vehicle lost).
     return run()
+      .catch((error: unknown) => {
+        this.logger.warn(`Call ${call.callId}: the background read of turn ${turn.turn} failed, trying once more: ${describe(error)}`);
+        if (call.closed) return;
+        call.journal?.output('text', 'request', { turn: turn.turn, kind: 'extract again' });
+        return run();
+      })
       .catch((error: unknown) => this.logger.warn(`Call ${call.callId}: the background read of turn ${turn.turn} failed: ${describe(error)}`))
       .finally(() => {
         if (call.extraction) call.extraction = null;
@@ -1266,7 +1273,8 @@ export class CascadeVoiceGateway {
               break;
             }
           }
-          if (failedFirst) break;
+          // Read on to the end all the same: its saves come after its words, and are kept (fuzz seed 293: a correction lost).
+          if (failedFirst) stopped = true;
         } else if (event.type === 'tool') {
           if (event.name === TOOL.BUSINESS) business = event.arguments;
           toolNames.push(event.name);
@@ -1367,6 +1375,9 @@ export class CascadeVoiceGateway {
       turn.times.regenerated = true;
       return this.modelReply(call, turn, words, judged);
     }
+    // What they said may hold a detail or a correction no one has saved: the background read still takes it, and the
+    // next turn waits for it, so a yes that follows cannot confirm what they had just corrected (fuzz seed 293).
+    if (words && !yesOrNo(words)) call.extraction ??= this.extract(call, turn, words, call.state?.nextAction ?? '');
     const line = this.planLine(call);
     if (line) return this.sayText(call, turn, line, 'fixed line');
     await this.operate(call, { kind: 'callback', reason: 'The receptionist could not carry on the call: call them back.' });

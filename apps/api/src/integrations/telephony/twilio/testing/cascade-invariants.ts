@@ -154,6 +154,18 @@ function confirmedDetails(call: CascadeSimulatedCall, scenario: Scenario): Casca
   // A detail Deepgram made nothing of is asked for again ("I didn't catch that"); a scripted caller never says it again,
   // so the lead cannot be held to it.
   if (turnsOf(call).some((made) => made.words === '' && made.parts.some((part) => (part.calls ?? []).length > 0))) return [];
+  // The same for a stretch of a line it made nothing of ("I'm on [Highway 10,] near exit 42"): the clerk rightly refuses a
+  // detail that is not in the words, and the scripted caller never says it again.
+  const lostPart = turnsOf(call).some((made) =>
+    made.words !== null &&
+    made.parts.some((part) => {
+      if (/^\(.*\)$/.test(part.text.trim())) return false;
+      const said = plain(part.text).split(' ').filter(Boolean);
+      const heard = new Set(plain(made.words).split(' '));
+      return said.length > 0 && said.filter((word) => heard.has(word)).length / said.length < 0.5;
+    }),
+  );
+  if (lostPart) return [];
   const values = call.finalContext.values as Record<string, unknown>;
   return Object.entries(scenario.expect.values)
     .filter(([key, wanted]) => plain(values[key]) !== plain(wanted))
