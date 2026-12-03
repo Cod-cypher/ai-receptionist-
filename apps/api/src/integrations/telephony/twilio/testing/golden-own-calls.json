@@ -1,98 +1,98 @@
 {
   "plain-tow | obedient | own | seed 1": {
-    "sha": "4b354c1d11e6c054dc4aecce3cecc243ae6e2f150724f5dc5bdfa22ae84bc005",
-    "entries": 7513
+    "sha": "93144f090717db4cae68eb791fb467ed1472206b337500f44da5e968437c659c",
+    "entries": 7508
   },
   "plain-tow | obedient | own | seed 2": {
-    "sha": "0fe57f3775e26b037cd98f2b8ab3dd709f7dce9a9751b416b58b3b008d8181ce",
-    "entries": 7480
+    "sha": "42e4cba21f39a2b77a79f93bb2dda1fa6164bd775f15605748b9ef4d9a095251",
+    "entries": 7475
   },
   "plain-tow | obedient | own | seed 3": {
-    "sha": "6209c9305ad3ca0422811effe5d2f9d532bf1e0bcc118c264968c47226a2cc49",
+    "sha": "b300e0a0f17e4d407f30da1adf6ef141e8ad2e8a376cba720b8aa13040cd6102",
     "entries": 7684
   },
   "plain-tow | misbehaving | own | seed 1": {
-    "sha": "75f805ade9456e21c5b5e1f91d0d0c4ec3105069c24b0fcd95d74da94c70916e",
-    "entries": 8410
+    "sha": "5e3bcfb427ccf3d74fe93f18fccfcb9344e975683afcf1b65a6c2c563e6df3bc",
+    "entries": 8422
   },
   "plain-tow | misbehaving | own | seed 2": {
-    "sha": "b6beb947952d5e4bfbdd24f469f746f3e5bb9495785de651eac7ccc2b88781c3",
-    "entries": 7979
+    "sha": "a28a792d53c5bfb1f9aa192c1d937bc2572cbe08e4280036ba7491e83f558498",
+    "entries": 7966
   },
   "plain-tow | misbehaving | own | seed 3": {
-    "sha": "151d35e11a2ba58d866fb231811ab1a8bb77cb2acc268232acdb8d135fec4446",
-    "entries": 8916
+    "sha": "22b3285c4b20df8938106bcd11fa14715de3032fc698474692596e881561993d",
+    "entries": 8913
   },
   "correction-over-read-back | obedient | own | seed 1": {
-    "sha": "29b9b289bf97b83eb8bbd563fdddff14d8618c5a1283b3cd88491ffb789e596e",
-    "entries": 9027
+    "sha": "53cd020c3a181cb5727deb9a1c70f9d67a887615b4fb1cdba87cf7cf2741a618",
+    "entries": 9019
   },
   "correction-over-read-back | obedient | own | seed 2": {
-    "sha": "e15ac1d7a565d97ee80038a177c40675dad1b94d11cbc5525e2f4a682d0e21af",
-    "entries": 8943
+    "sha": "1ac794491941b8d332a8eee8ea45b9cf0da57211bac92838c11231e39fc3ace2",
+    "entries": 8936
   },
   "correction-over-read-back | obedient | own | seed 3": {
-    "sha": "b8e277fb392eab9f20d0462633a1d41e3faf1e3f9d3d9d283b84f661ad90fb21",
+    "sha": "b1f4c6560a3fda014247705107786db719fa0e916cdf4577035b17e7b7bb2da8",
     "entries": 9138
   },
   "correction-over-read-back | misbehaving | own | seed 1": {
-    "sha": "b8c39c64cad0b2072b9940019bfee5dee3f4de8b85806d14fa9cc26af845fa01",
-    "entries": 9813
+    "sha": "a6c250d89197690612f481bb93aa0668edbfbd7eede4876cc091f0490ffde95a",
+    "entries": 9810
   },
   "correction-over-read-back | misbehaving | own | seed 2": {
-    "sha": "c334caacc922e61f220dd4323984e757dd3ccd3a7a84dfd81468d763486a1033",
-    "entries": 9532
+    "sha": "721d7d77d1a17e2623b4b0b26e94c91706a803ee8ce1df0d3b4aba4284c9cbc8",
+    "entries": 9530
   },
   "correction-over-read-back | misbehaving | own | seed 3": {
-    "sha": "bd8cd290b01ea3bae7b1e044e5475e531fb0f203a8cf6b48327bde3598cd9b08",
-    "entries": 10406
+    "sha": "1499a8031771419ffd1a1553a7e559ea56d37d68bd9bc27fe23bf356e64193cd",
+    "entries": 10404
   },
   "hesitant-caller | obedient | own | seed 1": {
-    "sha": "cbbd97811c3234a413ff5977bbc4cfcb581897b0f9159e18105168aab2ff6e1e",
-    "entries": 12437
+    "sha": "2dd2356cec2ffca296a5c8dea725ba74d87fbe7a8438c6a8966ac666e0de15dd",
+    "entries": 12367
   },
   "hesitant-caller | obedient | own | seed 2": {
-    "sha": "bbb0cb42b951dce1e9b39197a27caccb589e0aadf59167cb3bbc496f21405564",
-    "entries": 12396
+    "sha": "3edb14d418d5ab213e083568aa81193b1f15ac711db1e9a8e255f8f000237462",
+    "entries": 12370
   },
   "hesitant-caller | obedient | own | seed 3": {
-    "sha": "e75b116ab8e02bd87fcbdae910ee085a96de5d9bf855e43c09323f6aa5f5fcb4",
-    "entries": 12586
+    "sha": "ff41444264ef883b78049c886ecfadeb228c7f134ae27229e8ac4529de9a3f27",
+    "entries": 12581
   },
   "hesitant-caller | misbehaving | own | seed 1": {
-    "sha": "d47cfb04177a0ee9de5c734b51b7ea4b398869d45e89bc8c6889cb35aa8877a1",
-    "entries": 12789
+    "sha": "7c14862cbb46620ce32feed641bb49f7e6f8d5ad593d4fdbb895fbc13cf5c0a7",
+    "entries": 12778
   },
   "hesitant-caller | misbehaving | own | seed 2": {
-    "sha": "f5fcf272b90cd54a92c4bc619f468e311c4f60225344a7cc071e257cc93dfeaf",
-    "entries": 13578
+    "sha": "bb14973fc06c77d06340c3ec0d3a6887a3b280793a0881f3faff7cfff4d8411c",
+    "entries": 13575
   },
   "hesitant-caller | misbehaving | own | seed 3": {
-    "sha": "f29c090db394ade3a045bbdba9b721cff0a0d74f58897e8177f9917dda31535f",
+    "sha": "e3f481bfbac16849e50faf9c9b973b172f01548cb1cc274de04ae29db9414325",
     "entries": 13217
   },
   "hang-up-half-way | obedient | own | seed 1": {
-    "sha": "ecf0822715f9dd3d0f38cdb2f14b76f6a49f968a51910c6e0d0aae99fa58a86a",
-    "entries": 2831
+    "sha": "70aca4ccc6f94b9547f78bdd99ca829ed5e545e74fbd317e4a3c7a0da3ff91b8",
+    "entries": 2823
   },
   "hang-up-half-way | obedient | own | seed 2": {
-    "sha": "c7d7abbd31d04a4f533a88d87e3fe6ab10dfdff01d63fd7bc0b183718c84431e",
+    "sha": "9c2695625d14d1a8c031fa84a50e51eece65dbe658b1afb52e3e455a75bf9cf5",
     "entries": 2881
   },
   "hang-up-half-way | obedient | own | seed 3": {
-    "sha": "f9b9c6956ba25489ad93d3c2de63e082facf3a84d9545ba8fe0c32b669b5d2d7",
+    "sha": "0fff0ec2f94e8f687f9144920c4bceafbe3c53955f674e98ef134499a6c3757f",
     "entries": 2827
   },
   "hang-up-half-way | misbehaving | own | seed 1": {
-    "sha": "602f36f3019a7afcd79677b5142f0850a175c3eb6a8b9ca5a23057a3d533a42c",
-    "entries": 3356
+    "sha": "4f7b3a01a391c1288e7b3bd7dc5b7bcaa3b8f6f70cb14cb43456b82bcee30920",
+    "entries": 3348
   },
   "hang-up-half-way | misbehaving | own | seed 2": {
-    "sha": "8b30dc8dd173284f709c3bb3054d54f6949d45a223eca84d864e6fe7d67c0320",
-    "entries": 3087
+    "sha": "f46afae64726ba6784c23f295fab02cbb1cac0208154c065eed9fc55292940e7",
+    "entries": 3088
   },
   "hang-up-half-way | misbehaving | own | seed 3": {
-    "sha": "0da073168916c15ea08a568bc70fcf6b74f9ee61f0caa46112dbfe3955a0afc3",
-    "entries": 3520
+    "sha": "9a65361d5215e7c8f8caec50e23b527d1e9aceab8d1d71f173246bc58401c114",
+    "entries": 3518
   }
 }
