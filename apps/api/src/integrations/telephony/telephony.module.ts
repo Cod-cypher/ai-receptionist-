@@ -18,6 +18,12 @@ import { REALTIME_TURN_MODELS, TurnModels } from '../realtime/turn-models';
 import { CALL_JOURNAL_SINK } from '../realtime/journal/call-journal';
 import { createJournalSink } from '../realtime/journal/file-sink';
 import { RealtimeVoiceGateway } from './twilio/realtime-voice.gateway';
+import { CASCADE_LINE_BANK, CASCADE_SETTINGS, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from './twilio/cascade-voice.gateway';
+import { CASCADE_TEXT_MODEL } from '../cascade/text-model';
+import { CASCADE_VOICE, type CascadeVoice } from '../cascade/voice';
+import { createTextModel, readTextModelProvider } from '../cascade/text-model.factory';
+import { ElevenLabsVoice } from '../cascade/elevenlabs-voice';
+import { LineBank, lineVoiceOf } from '../cascade/line-bank';
 import {
   OpenAiRealtimeConversation,
   REALTIME_CONVERSATION_FACTORY,
@@ -97,9 +103,11 @@ function realtimeSpeed(value: unknown): number | undefined {
       provide: REALTIME_LIVE_WORDS,
       inject: [ConfigService],
       useFactory: (config: ConfigService) => {
-        if (config.get<string>('VOICE_PIPELINE') !== 'chatgpt') return null;
+        const pipeline = config.get<string>('VOICE_PIPELINE');
+        if (pipeline !== 'chatgpt' && pipeline !== 'cascade') return null;
         const provider = createLiveWordsProvider({
-          setting: config.get<string>('AI_REALTIME_LIVE_WORDS'),
+          // The cascade pipeline hears through Deepgram alone, whatever AI_REALTIME_LIVE_WORDS says.
+          setting: pipeline === 'cascade' ? 'deepgram' : config.get<string>('AI_REALTIME_LIVE_WORDS'),
           deepgramApiKey: config.get<string>('DEEPGRAM_API_KEY'),
           deepgramModel: config.get<string>('DEEPGRAM_MODEL'),
         });
@@ -120,8 +128,11 @@ function realtimeSpeed(value: unknown): number | undefined {
       inject: [ConfigService],
       useFactory: async (config: ConfigService) => {
         // Also when the gateway ends the caller's turns itself (AI_REALTIME_ENDPOINT=own), which runs on them.
-        const wanted = config.get<string>('AI_REALTIME_TURN_MODELS') === 'shadow' || config.get<string>('AI_REALTIME_ENDPOINT') === 'own';
-        if (config.get<string>('VOICE_PIPELINE') !== 'chatgpt' || !wanted) return null;
+        const pipeline = config.get<string>('VOICE_PIPELINE');
+        // The cascade pipeline always ends turns on them.
+        const wanted =
+          pipeline === 'cascade' || config.get<string>('AI_REALTIME_TURN_MODELS') === 'shadow' || config.get<string>('AI_REALTIME_ENDPOINT') === 'own';
+        if ((pipeline !== 'chatgpt' && pipeline !== 'cascade') || !wanted) return null;
         const dir = config.get<string>('TURN_MODELS_DIR');
         return TurnModels.load(dir ? resolve(dir) : undefined, config.get<number>('AI_REALTIME_TURN_MODEL_THREADS', 2));
       },
@@ -132,7 +143,8 @@ function realtimeSpeed(value: unknown): number | undefined {
       provide: CALL_JOURNAL_SINK,
       inject: [ConfigService],
       useFactory: (config: ConfigService) => {
-        if (config.get<string>('VOICE_PIPELINE') !== 'chatgpt') return null;
+        const pipeline = config.get<string>('VOICE_PIPELINE');
+        if (pipeline !== 'chatgpt' && pipeline !== 'cascade') return null;
         const keepDays = config.get<number>('CALL_JOURNAL_KEEP_DAYS', 14);
         const audio = config.get<string>('CALL_JOURNAL_AUDIO') === 'on';
         const sink = createJournalSink(config.get<string>('CALL_JOURNAL_DIR'), keepDays, audio);
@@ -147,6 +159,44 @@ function realtimeSpeed(value: unknown): number | undefined {
         return sink;
       },
     },
+    // The cascade pipeline's text model, voice and recorded lines: null on every
+    // other pipeline, so nothing is built or checked for calls that never use them.
+    {
+      provide: CASCADE_TEXT_MODEL,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => {
+        if (config.get<string>('VOICE_PIPELINE') !== 'cascade') return null;
+        const model = createTextModel({
+          provider: readTextModelProvider(config.get<string>('CASCADE_TEXT_MODEL')),
+          openaiApiKey: config.get<string>('OPENAI_API_KEY'),
+          anthropicApiKey: config.get<string>('ANTHROPIC_API_KEY'),
+          openaiModel: config.get<string>('CASCADE_OPENAI_MODEL'),
+          anthropicModel: config.get<string>('CASCADE_ANTHROPIC_MODEL'),
+        });
+        new Logger('TelephonyModule').log(`Cascade replies are written by ${model.name}.`);
+        return model;
+      },
+    },
+    {
+      provide: CASCADE_VOICE,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => {
+        if (config.get<string>('VOICE_PIPELINE') !== 'cascade') return null;
+        return new ElevenLabsVoice({
+          apiKey: config.get<string>('ELEVENLABS_API_KEY') ?? '',
+          voiceId: config.get<string>('ELEVENLABS_VOICE_ID') ?? '',
+          model: config.get<string>('ELEVENLABS_MODEL') || undefined,
+        });
+      },
+    },
+    {
+      provide: CASCADE_LINE_BANK,
+      inject: [CASCADE_VOICE, ConfigService],
+      useFactory: (voice: CascadeVoice | null, config: ConfigService) =>
+        voice ? new LineBank(voice, createLineStore(config.get<string>('AI_REALTIME_LINES_DIR', './.cache/realtime-lines'), lineVoiceOf(voice.name))) : null,
+    },
+    { provide: CASCADE_SETTINGS, useValue: DEFAULT_CASCADE_SETTINGS },
+    CascadeVoiceGateway,
     {
       provide: REALTIME_CONVERSATION_FACTORY,
       inject: [ConfigService],
@@ -188,6 +238,6 @@ function realtimeSpeed(value: unknown): number | undefined {
       },
     },
   ],
-  exports: [MediaStreamGateway, RealtimeVoiceGateway, RealtimeFillerBank, GreetingBank],
+  exports: [MediaStreamGateway, RealtimeVoiceGateway, CascadeVoiceGateway, RealtimeFillerBank, GreetingBank],
 })
 export class TelephonyModule {}

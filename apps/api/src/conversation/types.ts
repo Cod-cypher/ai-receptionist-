@@ -168,6 +168,12 @@ export interface ConversationContext {
    */
   callerLines?: string[];
   /**
+   * For each saved detail, the caller turn and the words it was saved from:
+   * shown on the lead. Kept only where the pipeline asks for it
+   * (`IntakeOptions.evidence`: VOICE_PIPELINE=cascade).
+   */
+  fieldEvidence?: Partial<Record<import('@towai/shared').SlotKey, { turn: number; words: string }>>;
+  /**
    * Details the caller said they do not know, or are not sure of, when asked
    * for them (`callerUnsure` in intake.ts): not asked for again, and on the
    * lead as "caller unsure".

@@ -62,8 +62,15 @@ const EnvSchema = z
      * gather  — Twilio recognises and speaks; simplest.
      * stream  — separate speech recognition and synthesis over a media stream.
      * chatgpt — one OpenAI realtime model listens, understands and speaks.
+     * cascade — Deepgram hears, the clerk decides, a text model writes, ElevenLabs speaks.
      */
-    VOICE_PIPELINE: z.enum(['gather', 'stream', 'chatgpt']).default('gather'),
+    VOICE_PIPELINE: z.enum(['gather', 'stream', 'chatgpt', 'cascade']).default('gather'),
+    /** VOICE_PIPELINE=cascade: which provider writes the replies, and its model. */
+    CASCADE_TEXT_MODEL: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openai', 'anthropic']).default('openai')),
+    CASCADE_OPENAI_MODEL: optional(trimmedString),
+    CASCADE_ANTHROPIC_MODEL: optional(trimmedString),
+    /** VOICE_PIPELINE=cascade: the ElevenLabs model the voice speaks with (eleven_flash_v2_5 when unset). */
+    ELEVENLABS_MODEL: optional(trimmedString),
     TWILIO_ACCOUNT_SID: optional(trimmedString),
     TWILIO_AUTH_TOKEN: optional(trimmedString),
     TWILIO_VALIDATE_SIGNATURE: z
@@ -288,6 +295,17 @@ const EnvSchema = z
         path: ['DEEPGRAM_API_KEY'],
         message: 'DEEPGRAM_API_KEY is required when AI_REALTIME_LIVE_WORDS=deepgram',
       });
+    }
+    if (env.VOICE_PIPELINE === 'cascade') {
+      const needed: Array<[keyof typeof env, string]> = [
+        ['DEEPGRAM_API_KEY', 'Deepgram is the only transcriber'],
+        ['ELEVENLABS_API_KEY', 'ElevenLabs is the voice'],
+        ['ELEVENLABS_VOICE_ID', 'ElevenLabs needs a voice'],
+        [env.CASCADE_TEXT_MODEL === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY', `CASCADE_TEXT_MODEL=${env.CASCADE_TEXT_MODEL} writes the replies`],
+      ];
+      for (const [key, why] of needed) {
+        if (!env[key]) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `${key} is required when VOICE_PIPELINE=cascade: ${why}` });
+      }
     }
     if (env.VOICE_PIPELINE === 'stream') {
       if (env.AI_TRANSCRIPTION_MODEL) {

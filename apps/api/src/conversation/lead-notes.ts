@@ -74,5 +74,11 @@ export function buildLeadNotes(ctx: ConversationContext): string | null {
   if (ctx.vehicleYear) notes.push(`Vehicle year: ${ctx.vehicleYear}.`);
 
   if (ctx.values.additionalNotes) notes.push(ctx.values.additionalNotes);
+
+  // Where each detail came from: the caller turn and their words (the cascade pipeline keeps these; no other does).
+  for (const [key, heard] of Object.entries(ctx.fieldEvidence ?? {}) as Array<[SlotKey, { turn: number; words: string }]>) {
+    if (ctx.values[key] === undefined) continue;
+    notes.push(`${SLOT_DEFS[key].label} "${show(ctx.values[key])}": caller turn ${heard.turn}, "${heard.words}".`);
+  }
   return notes.length > 0 ? notes.join('\n') : null;
 }

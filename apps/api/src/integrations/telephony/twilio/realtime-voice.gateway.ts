@@ -747,6 +747,9 @@ const ENTERED: Record<JournalInputSource, (name: string) => string> = {
   stt: (name) => `the live transcriber's ${name}`,
   timer: (name) => `the ${name} timer`,
   result: (name) => `the result of ${name}`,
+  // The cascade pipeline's sources: never entered here.
+  text: (name) => `the text model's ${name}`,
+  voice: (name) => `the voice's ${name}`,
 };
 
 /** An event for one of the call's machines, before the gateway has put the time on it. */

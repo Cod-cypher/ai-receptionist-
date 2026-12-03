@@ -116,8 +116,10 @@
 
 export const JOURNAL_VERSION = 1;
 
-export type JournalInputSource = 'twilio' | 'model' | 'stt' | 'timer' | 'result' | 'turns';
-export type JournalOutputTarget = 'twilio' | 'model' | 'call';
+/** `text` and `voice`: the cascade pipeline's text model and voice (VOICE_PIPELINE=cascade). */
+export type JournalInputSource = 'twilio' | 'model' | 'stt' | 'timer' | 'result' | 'turns' | 'text' | 'voice';
+/** `cascade`: the cascade pipeline's own marks (a turn begun, its words, a sentence refused, its timing). */
+export type JournalOutputTarget = 'twilio' | 'model' | 'call' | 'text' | 'voice' | 'cascade';
 
 export interface JournalEntry {
   /** Position in the journal, from 0. Entries with the same `t` happened in this order. */
@@ -156,6 +158,8 @@ export interface JournalSettings {
   turnModels?: 'shadow';
   /** The gateway ended the caller's turns itself (AI_REALTIME_ENDPOINT=own): Silero's windows and Smart Turn's answers are inputs (`turns`). Absent: OpenAI's detector did. */
   endpoint?: 'own';
+  /** The call ran on the cascade pipeline (VOICE_PIPELINE=cascade). Absent: the realtime one. */
+  pipeline?: 'cascade';
 }
 
 export interface JournalHeader {

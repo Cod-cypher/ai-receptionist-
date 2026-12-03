@@ -9,6 +9,7 @@ import { MediaStreamGateway } from './integrations/telephony/twilio/media-stream
 import { RealtimeFillerBank } from './integrations/realtime/filler-bank';
 import { GreetingBank, listGreetings } from './integrations/realtime/greeting-bank';
 import { RealtimeVoiceGateway } from './integrations/telephony/twilio/realtime-voice.gateway';
+import { CascadeVoiceGateway } from './integrations/telephony/twilio/cascade-voice.gateway';
 import { BusinessConfigService } from './modules/businesses/business-config.service';
 
 const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -88,6 +89,9 @@ async function bootstrap(): Promise<void> {
   } else if (process.env.VOICE_PIPELINE === 'chatgpt') {
     app.get(RealtimeVoiceGateway).attach(app.getHttpServer());
     void warmUpRealtimeLines(app, logger);
+  } else if (process.env.VOICE_PIPELINE === 'cascade') {
+    // Records its fixed lines in the new voice itself, once, as it attaches.
+    app.get(CascadeVoiceGateway).attach(app.getHttpServer());
   }
   logger.log(`Listening on port ${port}`);
 

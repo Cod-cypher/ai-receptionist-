@@ -1,0 +1,1697 @@
+/**
+ * The cascade voice pipeline (VOICE_PIPELINE=cascade): three parts that each
+ * do one job, with the clerk in charge.
+ *
+ *   ears    Deepgram, the only transcriber (LiveWords: opened at the voice
+ *           webhook, finalised as each turn ends, its stalls caught).
+ *   turns   our own detector (kernel/own-turns.ts: Silero, Smart Turn, the
+ *           ceilings), and the floor (kernel/floor.ts) for barge-in.
+ *   clerk   the intake (conversation/intake.ts, through CallSessionService):
+ *           it reads the words, keeps the state, decides what is next.
+ *   model   one streamed text call per turn (TextModel): the words of the
+ *           reply, and tool calls if it saves. Never forced to call one.
+ *   voice   ElevenLabs Flash (CascadeVoice): says exactly the text approved.
+ *
+ * One turn: our detector ends it, Deepgram is finalised, its words are
+ * waited for (at most WORDS_WAIT_MS), the clerk reads them and gives the
+ * plan. If the clerk knows the exact line (a fixed line, or the follow-up to
+ * a plain answer), the voice says it with no model; otherwise the model
+ * writes the reply, each sentence is checked (`checkReply`,
+ * `checkReplyAgainstAction`) before the voice says it, and its tool calls go
+ * to the clerk as they come. Playback, marks and clears are the playback
+ * machine's (kernel/playback.ts), as on the realtime path.
+ *
+ * The realtime path (realtime-voice.gateway.ts) is untouched and stays the
+ * fallback. This gateway shares its machines and its journal, not its code.
+ */
+
+import type { IncomingMessage } from 'node:http';
+
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { CallEventType, type BusinessFacts } from '@towai/shared';
+import { WebSocketServer } from 'ws';
+
+import type { CallSessionService } from '../../../call-session/call-session.service';
+import type { IntakeOperation, IntakeSnapshot } from '../../../conversation/intake';
+import type { NextActionPlan } from '../../../conversation/next-action';
+import { askedAbout } from '../../../conversation/ready-answers';
+import { ETA_ANSWER, PRICE_ANSWER } from '../../../conversation/ready-answers';
+import { checkReply } from '../../../conversation/guardrails';
+import { checkReplyAgainstAction, questionsIn } from '../../../conversation/response-check';
+import type { BusinessConfigService } from '../../../modules/businesses/business-config.service';
+import { frameRms } from '../../audio/speech-gauge';
+import {
+  CALLBACK_GOODBYE_LINE,
+  CASCADE_TOOLS,
+  EXTRACT_SYSTEM,
+  FAILURE_GOODBYE_LINE,
+  FALLBACK_OPENING,
+  FIXED_LINES,
+  LINE_CUT_LINE,
+  READ_BACK_NO_LINE,
+  SILENCE_GOODBYE_LINE,
+  TURN_LIMIT_GOODBYE_LINE,
+  UNCONFIRMED_GOODBYE_LINE,
+  ackFor,
+  cascadeSystemPrompt,
+  plainAnswer,
+  sampleOf,
+  turnNote,
+} from '../../cascade/cascade-prompt';
+import { CascadeHistory } from '../../cascade/history';
+import { LineBank } from '../../cascade/line-bank';
+import { SentenceCutter } from '../../cascade/sentences';
+import { CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent } from '../../cascade/text-model';
+import { CASCADE_VOICE, type CascadeVoice, type VoiceSession } from '../../cascade/voice';
+import { classifyCallerWords, isAskingForTime, isBackchannel, isNoise, readYesNo } from '../../realtime/caller-words';
+import { CallerAudio } from '../../realtime/journal/caller-audio';
+import { CALL_JOURNAL_SINK, CallJournal, type JournalInputSource, type JournalSink } from '../../realtime/journal/call-journal';
+import {
+  isCallerSpeaking,
+  isCallerTalking,
+  isHeld,
+  isSounding,
+  holdPhase,
+  lastSoundAt,
+  overlapKeys,
+  overlapsWaiting,
+  spokeOverSilence,
+  step as floorStep,
+  initialFloor,
+  type FloorEffect,
+  type FloorEvent,
+  type FloorState,
+  type FloorTimer,
+  type StoppedReply,
+} from '../../realtime/kernel/floor';
+import { SILERO_WINDOW_MS, initialOwnTurns, stepOwnTurns, type OwnTurnsEffect, type OwnTurnsEvent, type OwnTurnsState } from '../../realtime/kernel/own-turns';
+import {
+  BYTES_PER_MS,
+  bytesToMs,
+  heardPortion,
+  initialPlayback,
+  isPlaying,
+  itemOf,
+  step as playbackStep,
+  type PlaybackEffect,
+  type PlaybackEvent,
+  type PlaybackState,
+  type ReplySettledEffect,
+  type StopReason,
+} from '../../realtime/kernel/playback';
+import { LiveWords, REALTIME_LIVE_WORDS, STALL_BACKLOG_BYTES, backlogStart } from '../../realtime/live-words';
+import { FILLER_LINES, type FillerKind } from '../../realtime/filler-bank';
+import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE, confirmedGoodbyeLine, renderReadBack } from '../../realtime/spoken-lines';
+import { STT_PREOPENER, type SttPreopener } from '../../realtime/stt-preopen';
+import { REALTIME_TURN_MODELS, SPEECH_PROBABILITY, type OwnTurnModels, type TurnModelsProvider } from '../../realtime/turn-models';
+import { TOOL, toIntakeOperation } from '../../realtime/realtime-tools';
+import type { SttProvider, SttSessionCallbacks } from '../../stt/stt-provider.interface';
+import type { MediaSocket } from './media-stream.gateway';
+import { StreamGate } from './stream-gate';
+
+/** Where Twilio's media stream for a cascade call connects. */
+export const CASCADE_STREAM_PATH = '/api/telephony/twilio/cascade';
+/** The lines the cascade path makes once in its voice and keeps (`LineBank`). */
+export const CASCADE_LINE_BANK = Symbol('CASCADE_LINE_BANK');
+/** Settings of the cascade path not given by the providers (`CascadeSettings`). */
+export const CASCADE_SETTINGS = Symbol('CASCADE_SETTINGS');
+
+export interface CascadeSettings {
+  /** How long a turn's reply waits for Deepgram's settled words after the turn ends. */
+  wordsWaitMs: number;
+  /** The same while Deepgram has stalled: it is being reconnected, and may yet answer. */
+  stalledWordsWaitMs: number;
+  /** How long a turn waits for the background read of the turn before it (brief: 1.5 s). */
+  extractWaitMs: number;
+  /** The most tokens a reply may run to. */
+  maxReplyTokens: number;
+}
+
+export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160 };
+
+/** No caller audio for this long, with nothing playing or on its way: "Still there?" (as on the realtime path). */
+const NO_INPUT_MS = 7_000;
+/** The same after the caller asked for a moment. */
+const PATIENT_NO_INPUT_MS = 25_000;
+/** A filler covers the wait for a reply this long after the turn ended. */
+const FILLER_AFTER_MS = 1_100;
+/** Nothing heard of a reply this long after the turn ended: a stall line, and the reply is waited for again. */
+const REPLY_STALL_MS = 5_000;
+/** Stall lines before the call is given up as a failure. */
+const REPLY_STALL_LIMIT = 3;
+/** The goodbye is heard out, or the line is closed this long after it was begun. */
+const GOODBYE_LIMIT_MS = 20_000;
+/** A stream that does not say which call it is closes after this long. */
+const STREAM_START_TIMEOUT_MS = 10_000;
+/** What Twilio sends at once, at most. */
+const STREAM_MAX_PAYLOAD_BYTES = 64 * 1024;
+/** Our detector ends turns: a sound over a reply that went on longer than this was talked over (as with AI_REALTIME_ENDPOINT=own). */
+const OWN_TALKED_OVER_MS = 700;
+/** The caller's recent frames kept: for Silero, and for a new transcriber connection. */
+const FRAMES_KEPT = 500;
+/** What a new transcriber connection is sent first, from the audio just before it. */
+const STALL_REPLAY_MS = 1_500;
+/** How often the transcriber's health is looked at, and journalled. */
+const STT_HEALTH_MS = 1_000;
+/** Deepgram stalled this long and still not back: the call cannot hear, and ends with a callback. */
+const STALL_GIVE_UP_MS = 8_000;
+/** A turn with this much voice and no words was someone speaking, not a noise. */
+const UNHEARD_SPEECH_VOICED_MS = 500;
+/** Speech windows of Silero's kept, for where to start a new transcriber connection. */
+const SPEECH_ENDS_KEPT_MS = 15_000;
+
+type Collaborators = {
+  callSession: Pick<CallSessionService, 'applyIntakeOperation' | 'logCallEvent' | 'appendAiTranscriptLine' | 'handleEvent' | 'judgeCallerLine'>;
+  businessConfig: Pick<BusinessConfigService, 'load'>;
+  gate?: Pick<StreamGate, 'admit'>;
+};
+
+type OperationResult = Awaited<ReturnType<CallSessionService['applyIntakeOperation']>>;
+
+/** One caller turn, as our detector ended it. */
+interface Turn {
+  turn: number;
+  key: string;
+  /** Where it began and its last speech ended, in the call's audio (ms). */
+  fromMs: number;
+  lastSpeechMs: number;
+  /** When it ended, and the caller's last sound, on the clock. */
+  endedAt: number;
+  lastSoundAt: number;
+  times: StageTimes;
+}
+
+/** When each stage of a turn was done, on the clock: turn end, words in, clerk done, model's first text, first sentence approved, voice's first audio, first frame sent. */
+interface StageTimes {
+  wordsAt?: number;
+  clerkAt?: number;
+  modelFirstTextAt?: number;
+  firstApprovedAt?: number;
+  voiceFirstAudioAt?: number;
+  firstFrameAt?: number;
+  path?: 'model' | 'known line' | 'fixed line' | 'not caught' | 'none' | 'goodbye';
+  regenerated?: boolean;
+  fallback?: boolean;
+  extractWaitMs?: number;
+  words?: string;
+}
+
+/** One thing the receptionist says: a reply of the model's, a line, the greeting, a goodbye. */
+interface Reply {
+  id: string;
+  /** The caller turn it answers; 0 for none. */
+  turn: number;
+  kind: 'model' | 'line' | 'greeting' | 'goodbye' | 'filler';
+  /** What has been approved and handed to the voice so far. */
+  text: string;
+  /** The model is still writing it, or the voice still making it. */
+  busy: boolean;
+  abort: AbortController;
+  /** No more text will come for it. */
+  ended: boolean;
+  /** Said from the bank of recordings: the playback item it is. */
+  itemKey?: string;
+  times?: StageTimes;
+  /** Retries of the voice left: one. */
+  voiceRetries: number;
+}
+
+class CascadeCall {
+  streamSid: string | null = null;
+  callSid: string | null = null;
+  businessId: string | null = null;
+  callId: string | null = null;
+  greeting: string | null = null;
+  closed = false;
+  /** A goodbye is being said: the call ends once it is heard. */
+  ending = false;
+  failure: string | null = null;
+  journal: CallJournal | null = null;
+  services: Collaborators;
+  callerAudio: CallerAudio | null = null;
+  sentAudio: CallerAudio | null = null;
+
+  playback: PlaybackState = initialPlayback();
+  floor: FloorState = initialFloor();
+  own: OwnTurnsState = initialOwnTurns();
+  readonly audio = new Map<string, Array<{ from: number; data: Buffer }>>();
+  readonly floorTimers = new Map<FloorTimer, NodeJS.Timeout>();
+
+  liveWords: LiveWords | null = null;
+  ownModels: OwnTurnModels | null = null;
+  readonly frames: Array<{ atMs: number; frame: Buffer; voiced: boolean; db: number; playing: boolean }> = [];
+  callerAudioMs = 0;
+  speechEnds: number[] = [];
+  sileroHeard = false;
+
+  voice: VoiceSession | null = null;
+  readonly history = new CascadeHistory();
+  system = '';
+  facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 'services' | 'businessHoursText'> | null = null;
+
+  turnCount = 0;
+  /** The turn whose reply is being worked out or said; a newer one makes the work of the older go nowhere. */
+  current: Turn | null = null;
+  readonly turns = new Map<string, Turn>();
+  reply: Reply | null = null;
+  readonly replies = new Map<string, Reply>();
+  /** Recordings played, by playback item, to the reply they are. */
+  readonly recordings = new Map<string, string>();
+  replyCount = 0;
+  /** The plan and state the clerk gave last. */
+  state: IntakeSnapshot | null = null;
+  plan: NextActionPlan | null = null;
+  /** The background read of a turn answered with a known line, still running. */
+  extraction: Promise<void> | null = null;
+  /** Saves of the last turn the clerk refused, for the next note. */
+  refused: Array<{ field: string; reason: string }> = [];
+  /** What a reply dropped before it played had said, for the next note. */
+  unheard = '';
+  /** The caller's words on the latest turn: a request for a moment waits longer in the quiet. */
+  lastWords = '';
+  pricingAllowed = false;
+  /** The not-caught line was said for the last turn: the next with no words is not asked about again. */
+  notCaughtSaid = false;
+  /** The line-cut line was said in the present stall. */
+  lineCutSaid = false;
+  /** The backend's operations, one at a time, in order. */
+  queue: Promise<unknown> = Promise.resolve();
+
+  silenceTimer: NodeJS.Timeout | null = null;
+  fillerTimer: NodeJS.Timeout | null = null;
+  stallTimer: NodeJS.Timeout | null = null;
+  stalls = 0;
+  limitTimer: NodeJS.Timeout | null = null;
+  startTimer: NodeJS.Timeout | null = null;
+  goodbyeTimer: NodeJS.Timeout | null = null;
+  healthTimer: NodeJS.Timeout | null = null;
+  /** When Deepgram was last seen stalled, while it still is. */
+  stalledSince: number | null = null;
+  fillerCursor: Record<FillerKind, number> = { turn: 0, question: 0, detail: 0, stall: 0 };
+
+  usage = { modelRequests: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
+  readonly timings: Array<Record<string, unknown>> = [];
+
+  constructor(
+    readonly socket: MediaSocket,
+    services: Collaborators,
+  ) {
+    this.services = services;
+  }
+}
+
+/** A step of a machine, for a call. */
+type Timeless<E> = E extends unknown ? Omit<E, 'at'> : never;
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function median(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
+}
+
+/** Settled words that say all a caller will say: a check of the line, a yes, a no, an acknowledgement. */
+function isShortCompleteLine(text: string): boolean {
+  const kind = classifyCallerWords(text);
+  if (kind === 'line_check' || kind === 'backchannel') return true;
+  return readYesNo(text) !== null && text.trim().split(/\s+/).length <= 4;
+}
+
+/** The words the clerk saves with no model, and the call's yes or no to a question it asked. */
+function yesOrNo(words: string): 'yes' | 'no' | null {
+  const answer = readYesNo(words);
+  if (answer !== 'yes' && answer !== 'no') return null;
+  // Bare: a yes or a no and nothing more ("Yes.", "No, that's it."), not a yes with a correction after it.
+  return words.trim().split(/\s+/).length <= 4 ? answer : null;
+}
+
+@Injectable()
+export class CascadeVoiceGateway {
+  private readonly logger = new Logger('CascadeVoice');
+  private server: WebSocketServer | null = null;
+  private readonly services: Collaborators;
+  private readonly settings: CascadeSettings;
+
+  constructor(
+    callSession: CallSessionService,
+    businessConfig: BusinessConfigService,
+    @Inject(CASCADE_TEXT_MODEL) private readonly model: TextModel,
+    @Inject(CASCADE_VOICE) private readonly voice: CascadeVoice,
+    @Optional() @Inject(CASCADE_LINE_BANK) private readonly lines?: LineBank | null,
+    @Optional() @Inject(REALTIME_LIVE_WORDS) private readonly transcriber?: SttProvider | null,
+    @Optional() @Inject(STT_PREOPENER) private readonly preopener?: SttPreopener | null,
+    @Optional() @Inject(REALTIME_TURN_MODELS) private readonly turnModels?: TurnModelsProvider | null,
+    @Optional() @Inject(StreamGate) gate?: Pick<StreamGate, 'admit'> | null,
+    @Optional() @Inject(CALL_JOURNAL_SINK) private readonly journalSink?: JournalSink | null,
+    @Optional() @Inject(CASCADE_SETTINGS) settings?: Partial<CascadeSettings> | null,
+  ) {
+    this.services = { callSession, businessConfig, ...(gate ? { gate } : {}) };
+    this.settings = { ...DEFAULT_CASCADE_SETTINGS, ...(settings ?? {}) };
+  }
+
+  attach(httpServer: import('node:http').Server): void {
+    this.server = new WebSocketServer({ server: httpServer, path: CASCADE_STREAM_PATH, maxPayload: STREAM_MAX_PAYLOAD_BYTES });
+    this.server.on('connection', (socket, request) => this.handleConnection(socket, request));
+    this.logger.log(`Cascade voice gateway listening on ${CASCADE_STREAM_PATH}: ${this.model.name}, ${this.voice.name}`);
+    // The fixed lines and fillers, made once in this voice and kept: a call that starts before they are made speaks them live.
+    void this.lines?.make([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, ...new Set(Object.values(FILLER_LINES).flat())]);
+  }
+
+  handleConnection(socket: MediaSocket, _request?: IncomingMessage): void {
+    const call = new CascadeCall(socket, this.services);
+    if (this.journalSink) {
+      const journal = new CallJournal({ wordsWaitMs: this.settings.wordsWaitMs, speakFirst: false, liveWords: Boolean(this.transcriber), fillers: Boolean(this.lines), gate: Boolean(this.services.gate), greetings: Boolean(this.lines), judge: true, endpoint: 'own', pipeline: 'cascade' }, () => Date.now());
+      call.journal = journal;
+      if (this.journalSink.keepsAudio) {
+        call.callerAudio = new CallerAudio();
+        call.sentAudio = new CallerAudio();
+      }
+      call.services = this.journalled(journal, this.services);
+    }
+    call.startTimer = this.timer(call, 'start', STREAM_START_TIMEOUT_MS, () => {
+      call.startTimer = null;
+      if (!call.callId && !call.closed) this.hangUp(call);
+    });
+    socket.on('message', (raw: Buffer) => this.protect(call, 'a message', () => this.handleMessage(call, raw.toString())));
+    socket.on('close', () => this.enter(call, 'twilio', 'close', undefined, () => this.teardown(call)));
+    socket.on('error', (error: Error) => this.enter(call, 'twilio', 'error', { message: error.message }, () => this.abandon(call, 'the socket', error)));
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  The door: every input is journalled and handled behind one boundary     */
+  /* ------------------------------------------------------------------------ */
+
+  private journalled(journal: CallJournal, direct: Collaborators): Collaborators {
+    const watched = <T>(name: string, args: unknown, work: () => Promise<T>): Promise<T> => {
+      let own: Promise<T> | undefined;
+      journal
+        .call(name, args, () => {
+          own = work();
+          return Promise.resolve(own);
+        })
+        .catch(() => undefined);
+      return own as Promise<T>;
+    };
+    const { callSession, businessConfig, gate } = direct;
+    return {
+      callSession: {
+        applyIntakeOperation: (...a) => watched('callSession.applyIntakeOperation', { op: a[2], meta: a[3] }, () => callSession.applyIntakeOperation(...a)),
+        logCallEvent: (...a) => watched('callSession.logCallEvent', { type: a[2], payload: a[3] }, () => callSession.logCallEvent(...a)),
+        appendAiTranscriptLine: (...a) => watched('callSession.appendAiTranscriptLine', { text: a[2] }, () => callSession.appendAiTranscriptLine(...a)),
+        handleEvent: (...a) => watched('callSession.handleEvent', { input: a[2], options: a[3] }, () => callSession.handleEvent(...a)),
+        judgeCallerLine: (...a) => watched('callSession.judgeCallerLine', { text: a[2] }, () => callSession.judgeCallerLine(...a)),
+      },
+      businessConfig: { load: (...a) => watched('businessConfig.load', {}, () => businessConfig.load(...a)) },
+      ...(gate ? { gate: { admit: (...a) => watched('gate.admit', { callSid: a[0].callSid }, () => gate.admit(...a)) } } : {}),
+    };
+  }
+
+  private enter(call: CascadeCall, source: JournalInputSource, name: string, data: unknown, work: () => void | Promise<unknown>): void {
+    try {
+      call.journal?.input(source, name, data ?? {});
+      const pending = work();
+      if (pending) pending.catch((error: unknown) => this.broke(call, `${source} ${name}`, error));
+    } catch (error) {
+      this.broke(call, `${source} ${name}`, error);
+    }
+  }
+
+  private protect(call: CascadeCall, what: string, work: () => void | Promise<unknown>): void {
+    try {
+      const pending = work();
+      if (pending) pending.catch((error: unknown) => this.broke(call, what, error));
+    } catch (error) {
+      this.broke(call, what, error);
+    }
+  }
+
+  private timer(call: CascadeCall, name: string, ms: number, fired: () => void | Promise<unknown>): NodeJS.Timeout {
+    return setTimeout(() => this.enter(call, 'timer', name, undefined, fired), ms);
+  }
+
+  /** Something threw in the handling of this call: it ends as a technical failure (a callback, and the apology after the stream). */
+  private broke(call: CascadeCall, what: string, error: unknown): void {
+    if (call.callId && !call.closed && !call.ending && !call.failure) {
+      this.fail(call, `${what} failed (${describe(error)})`);
+      return;
+    }
+    this.abandon(call, what, error);
+  }
+
+  private abandon(call: CascadeCall, what: string, error: unknown): void {
+    this.logger.error(`Call ${call.callId ?? '(not started)'}: ${what} failed, closing the stream: ${describe(error)}`);
+    if (call.socket.readyState === call.socket.OPEN) this.hangUp(call);
+    else void this.teardown(call).catch(() => undefined);
+  }
+
+  /** The call cannot go on: the backend is told (it raises a callback), and the stream is closed; Twilio's after-stream apology follows. */
+  private fail(call: CascadeCall, why: string): void {
+    if (call.closed || call.failure) return;
+    call.failure = why;
+    this.logger.error(`Call ${call.callId}: ${why}; ending the call.`);
+    this.enqueue(call, () => this.logEvent(call, CallEventType.PROVIDER_ERROR, { provider: 'cascade', stage: 'fatal', message: why })).finally(() => this.hangUp(call));
+  }
+
+  private enqueue<T>(call: CascadeCall, work: () => Promise<T>): Promise<T> {
+    const next = call.queue.then(work, work);
+    call.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  private logEvent(call: CascadeCall, type: CallEventType, payload: Record<string, unknown>): Promise<void> {
+    if (!call.businessId || !call.callId) return Promise.resolve();
+    return call.services.callSession.logCallEvent(call.businessId, call.callId, type, payload).catch((error: unknown) => this.logger.warn(`Call ${call.callId}: could not log ${type}: ${describe(error)}`));
+  }
+
+  /** One operation on the call's intake, in order with the others. Null when it failed: the call goes on. */
+  private operate(call: CascadeCall, op: IntakeOperation, meta: Record<string, unknown> = {}): Promise<OperationResult | null> {
+    if (!call.businessId || !call.callId) return Promise.resolve(null);
+    const { businessId, callId } = call;
+    return this.enqueue(call, () => call.services.callSession.applyIntakeOperation(businessId, callId, op, { callerTurn: call.turnCount, evidence: true, ...meta })).then(
+      (result) => {
+        const state = result?.output.state as IntakeSnapshot | undefined;
+        if (state) call.state = state;
+        if (result?.plan) call.plan = result.plan;
+        return result;
+      },
+      (error: unknown) => {
+        this.logger.warn(`Call ${call.callId}: the intake could not take ${op.kind}: ${describe(error)}`);
+        return null;
+      },
+    );
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Twilio                                                                  */
+  /* ------------------------------------------------------------------------ */
+
+  private handleMessage(call: CascadeCall, raw: string): void | Promise<void> {
+    let message: { event?: string; streamSid?: string; start?: { callSid?: string; customParameters?: Record<string, string> }; media?: { payload?: string }; mark?: { name?: string } };
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    switch (message.event) {
+      case 'start': {
+        const { token: _token, ...customParameters } = message.start?.customParameters ?? {};
+        call.journal?.input('twilio', 'start', { streamSid: message.streamSid ?? null, callSid: message.start?.callSid ?? null, customParameters });
+        return this.start(call, message);
+      }
+      case 'media': {
+        const payload = message.media?.payload;
+        if (typeof payload !== 'string' || !payload) return;
+        const frame = Buffer.from(payload, 'base64');
+        const rms = frameRms(frame);
+        call.journal?.input('twilio', 'media', { bytes: frame.length, rms });
+        call.callerAudio?.push(frame);
+        const atMs = call.callerAudioMs;
+        call.callerAudioMs += frame.length / BYTES_PER_MS;
+        this.hear(call, frame, atMs, rms);
+        return;
+      }
+      case 'mark':
+        call.journal?.input('twilio', 'mark', { name: message.mark?.name ?? null });
+        if (message.mark?.name) this.toPlayback(call, { type: 'mark.echoed', name: message.mark.name });
+        return;
+      case 'stop':
+        call.journal?.input('twilio', 'stop', {});
+        return this.teardown(call);
+      default:
+        return;
+    }
+  }
+
+  private async start(call: CascadeCall, message: { streamSid?: string; start?: { callSid?: string; customParameters?: Record<string, string> } }): Promise<void> {
+    if (call.callId) return;
+    call.streamSid = message.streamSid ?? null;
+    call.callSid = message.start?.callSid ?? null;
+    const params = message.start?.customParameters ?? {};
+    let businessId = params['businessId'] ?? null;
+    let callId = params['callId'] ?? null;
+    let greeting = params['greeting'] ?? null;
+    const gate = call.services.gate;
+    if (gate) {
+      const verdict = await gate.admit({ businessId: businessId ?? undefined, callId: callId ?? undefined, callSid: call.callSid ?? undefined, token: params['token'] });
+      if (!verdict.ok) {
+        this.logger.warn(`Refused a stream for call ${callId ?? '?'}: ${verdict.reason}.`);
+        this.hangUp(call);
+        return;
+      }
+      ({ businessId, callId, greeting } = verdict.call);
+    }
+    if (!businessId || !callId || call.closed) {
+      this.hangUp(call);
+      return;
+    }
+    call.businessId = businessId;
+    call.callId = callId;
+    call.greeting = greeting;
+    call.journal?.identify(businessId, callId);
+    if (call.startTimer) clearTimeout(call.startTimer);
+    call.startTimer = null;
+
+    // The voice first: its socket opens while the rest is set up, and the greeting goes out on it.
+    call.voice = this.voice.open({
+      onAudio: (id, audio) => this.enter(call, 'voice', 'audio', { id, bytes: audio.length }, () => this.voiceAudio(call, id, audio)),
+      onDone: (id) => this.enter(call, 'voice', 'done', { id }, () => this.voiceDone(call, id)),
+      onError: (id, error) => this.enter(call, 'voice', 'error', { id, message: error.message }, () => this.voiceFailed(call, id, error)),
+    });
+    if (this.transcriber) {
+      const provider = this.preopener ? this.preopener.forCall(call.callSid) : this.transcriber;
+      call.liveWords = new LiveWords(this.fromTranscriber(call, provider), { label: callId, onWords: () => this.wordsCame(call) });
+      this.armHealth(call);
+    }
+    call.ownModels = this.turnModels?.forOwnCall?.() ?? null;
+    if (greeting) this.sayLine(call, greeting, 'greeting', 0);
+
+    const config = (await call.services.businessConfig.load(businessId)) as { flow?: { facts?: BusinessFacts }; maxCallSeconds?: number };
+    const facts = config.flow?.facts;
+    call.facts = facts ? { name: facts.name, serviceAreas: facts.serviceAreas ?? [], services: facts.services ?? [], businessHoursText: facts.businessHoursText ?? null } : { name: 'the towing company', serviceAreas: [], services: [], businessHoursText: null };
+    call.system = cascadeSystemPrompt(call.facts);
+    if (typeof config.maxCallSeconds === 'number' && config.maxCallSeconds > 0) {
+      call.limitTimer = this.timer(call, 'limit', config.maxCallSeconds * 1000, () => this.goodbye(call, TURN_LIMIT_GOODBYE_LINE));
+    }
+    // The plan before the caller has said anything: what the first reply asks for if they say nothing of use.
+    await this.operate(call, { kind: 'state' }, { callerTurn: 0 });
+  }
+
+  /** One frame of the caller's audio: to the transcriber, the floor, and our detector. */
+  private hear(call: CascadeCall, frame: Buffer, atMs: number, rms: number): void {
+    call.liveWords?.write(frame, atMs);
+    const playing = isPlaying(call.playback);
+    this.stepFloor(call, { type: 'frame', at: Date.now(), rms, ms: frame.length / BYTES_PER_MS, playing });
+    // The floor's gauge, which has just heard this frame, says whether it was voice.
+    const voiced = isSounding(call.floor);
+    const db = rms > 0 ? 20 * Math.log10(rms / 32_768) : -90;
+    call.frames.push({ atMs, frame, voiced, db, playing });
+    if (call.frames.length > FRAMES_KEPT) call.frames.shift();
+    call.ownModels?.frame(frame, atMs, (windows) => {
+      for (const window of windows) {
+        this.enter(call, 'turns', 'window', { endMs: window.endMs, p: window.probability }, () => this.sileroWindow(call, window.endMs, window.probability));
+      }
+    });
+  }
+
+  private send(call: CascadeCall, message: Record<string, unknown>): void {
+    if (call.socket.readyState !== call.socket.OPEN) return;
+    call.socket.send(JSON.stringify(message));
+  }
+
+  private hangUp(call: CascadeCall): void {
+    call.journal?.output('twilio', 'close', {});
+    call.socket.close();
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  The ears: Deepgram, and our detector                                    */
+  /* ------------------------------------------------------------------------ */
+
+  /** The transcriber as LiveWords is given it: every report journalled, the socket's real opening included. */
+  private fromTranscriber(call: CascadeCall, provider: SttProvider): SttProvider {
+    const enter = (name: string, data: unknown, work: () => void) => this.enter(call, 'stt', name, data, work);
+    return {
+      name: provider.name,
+      open: (options) => {
+        const to = options.callbacks;
+        const withMeta = (data: Record<string, unknown>, meta: object | undefined) => (meta && Object.keys(meta).length > 0 ? { ...data, meta } : data);
+        const callbacks: SttSessionCallbacks = {
+          onSpeechStarted: (meta) => enter('onSpeechStarted', meta ? withMeta({}, meta) : undefined, () => to.onSpeechStarted?.()),
+          onInterimTranscript: (text, meta) => enter('onInterimTranscript', withMeta({ text }, meta), () => to.onInterimTranscript?.(text, meta)),
+          onSettledSegment: (text, meta) => enter('onSettledSegment', withMeta({ text }, meta), () => to.onSettledSegment?.(text, meta)),
+          onFinalTranscript: (text, confidence, meta) => enter('onFinalTranscript', withMeta({ text, confidence }, meta), () => to.onFinalTranscript(text, confidence, meta)),
+          onUtteranceEnd: (meta) => enter('onUtteranceEnd', meta ? withMeta({}, meta) : undefined, () => to.onUtteranceEnd?.()),
+          onError: (error) => enter('onError', { message: describe(error) }, () => to.onError(error)),
+          onClose: () => enter('onClose', undefined, () => to.onClose?.()),
+          onOpen: (opened) => {
+            const span = call.liveWords?.queuedSpan() ?? null;
+            const keepFromMs = opened.keepFromMs ?? (span && call.sileroHeard ? backlogStart(span, call.speechEnds, SILERO_WINDOW_MS) : undefined);
+            const data = { openedMsAgo: Math.max(0, Date.now() - opened.openedAt), ...(span ? { queuedFromMs: span.fromMs, queuedToMs: span.toMs } : {}), ...(keepFromMs !== undefined ? { keepFromMs } : {}) };
+            enter('socketOpen', data, () => to.onOpen?.({ openedAt: opened.openedAt, ...(keepFromMs !== undefined ? { keepFromMs } : {}) }));
+          },
+        };
+        const opening = provider.open({ ...options, callbacks });
+        const journal = call.journal;
+        if (journal) opening.then(() => void journal.input('stt', 'opened', {}), (error: unknown) => void journal.input('stt', 'openFailed', { message: describe(error) }));
+        return opening;
+      },
+    };
+  }
+
+  private sileroWindow(call: CascadeCall, endMs: number, probability: number): void {
+    if (call.closed) return;
+    call.sileroHeard = true;
+    if (probability >= SPEECH_PROBABILITY) {
+      call.speechEnds.push(endMs);
+      while (call.speechEnds.length > 0 && endMs - call.speechEnds[0]! > SPEECH_ENDS_KEPT_MS) call.speechEnds.shift();
+    }
+    const from = endMs - SILERO_WINDOW_MS;
+    const under = call.frames.filter((kept) => kept.atMs + kept.frame.length / BYTES_PER_MS > from && kept.atMs < endMs);
+    this.toOwn(call, {
+      type: 'window',
+      endMs,
+      probability,
+      playing: under.some((kept) => kept.playing),
+      gaugeVoiced: under.some((kept) => kept.voiced),
+      peakDb: under.length > 0 ? Math.max(...under.map((kept) => kept.db)) : -90,
+      action: call.plan?.action ?? null,
+    });
+  }
+
+  /** Deepgram has new words: they may open a turn, end one sooner, or be what a turn's reply waits for. */
+  private wordsCame(call: CascadeCall): void {
+    const live = call.liveWords;
+    if (!live || call.closed) return;
+    const placed = live.latestPlaced();
+    const at = call.callerAudioMs;
+    const short = Boolean(placed?.final && isShortCompleteLine(placed.text));
+    this.toOwn(call, { type: 'words', fromMs: placed?.fromMs ?? at - 600, toMs: placed?.toMs ?? at - 300, atMs: at, ...(short ? { short } : {}) });
+    for (const waiter of [...this.wordWaiters.get(call) ?? []]) waiter();
+    if (overlapsWaiting(call.floor)) this.overlapCheck(call, false);
+  }
+
+  private readonly wordWaiters = new WeakMap<CascadeCall, Set<() => void>>();
+
+  private toOwn(call: CascadeCall, event: OwnTurnsEvent): void {
+    if (call.closed) return;
+    const next = stepOwnTurns(call.own, event);
+    call.own = next.state;
+    for (const effect of next.effects) this.afterOwn(call, effect);
+  }
+
+  private afterOwn(call: CascadeCall, effect: OwnTurnsEffect): void {
+    switch (effect.type) {
+      case 'speech.started':
+        call.journal?.input('turns', 'speechStarted', { atMs: effect.atMs });
+        this.clearSilence(call);
+        this.toFloor(call, { type: 'speech.started', playing: isPlaying(call.playback), responding: Boolean(call.reply?.busy) });
+        return;
+      case 'speech.stopped':
+        call.journal?.input('turns', 'speechStopped', { durationMs: effect.durationMs });
+        this.toFloor(call, { type: 'speech.stopped', durationMs: effect.durationMs, talkedOverMs: OWN_TALKED_OVER_MS });
+        return;
+      case 'open':
+        return;
+      case 'ask': {
+        const models = call.ownModels;
+        if (!models) return;
+        const { id } = effect;
+        models.ask(effect.fromMs, effect.atMs).then(
+          (result) =>
+            this.enter(call, 'turns', 'smartTurn', { id, probability: result.probability, complete: result.complete, ms: Math.round(result.featuresMs + result.inferenceMs) }, () =>
+              this.toOwn(call, { type: 'answer', id, probability: result.probability, complete: result.complete, atMs: call.callerAudioMs }),
+            ),
+          (error: unknown) => this.enter(call, 'turns', 'smartTurnFailed', { id, message: describe(error) }, () => undefined),
+        );
+        return;
+      }
+      case 'end':
+        this.turnEnded(call, effect);
+        return;
+    }
+  }
+
+  /** Our detector has ended the caller's turn: Deepgram is asked to settle what it holds, and the floor decides what the turn is. */
+  private turnEnded(call: CascadeCall, effect: Extract<OwnTurnsEffect, { type: 'end' }>): void {
+    if (call.closed || !call.callId) return;
+    call.turnCount += 1;
+    const key = `t${call.turnCount}`;
+    const now = Date.now();
+    const turn: Turn = {
+      turn: call.turnCount,
+      key,
+      fromMs: effect.fromMs,
+      lastSpeechMs: effect.lastSpeechMs,
+      endedAt: now,
+      lastSoundAt: now - Math.max(0, effect.atMs - effect.lastSpeechMs),
+      times: {},
+    };
+    call.turns.set(key, turn);
+    call.journal?.output('cascade', 'turn', { turn: turn.turn, key, fromMs: effect.fromMs, lastSpeechMs: effect.lastSpeechMs, endedBy: effect.endedBy, openedBy: effect.openedBy });
+    call.liveWords?.finalize();
+    this.toFloor(call, { type: 'caller.turn', key }, now);
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  The floor                                                               */
+  /* ------------------------------------------------------------------------ */
+
+  private toFloor(call: CascadeCall, event: Timeless<FloorEvent>, at = Date.now()): void {
+    this.stepFloor(call, { ...event, at } as FloorEvent);
+  }
+
+  private stepFloor(call: CascadeCall, event: FloorEvent): void {
+    const { state, effects } = floorStep(call.floor, event);
+    call.floor = state;
+    for (const effect of effects) this.afterFloor(call, effect);
+  }
+
+  private afterFloor(call: CascadeCall, effect: FloorEffect): void {
+    switch (effect.type) {
+      case 'quiet.clear':
+        this.clearSilence(call);
+        return;
+      case 'timer.arm': {
+        const { name } = effect;
+        call.floorTimers.set(
+          name,
+          this.timer(call, name, effect.ms, () => {
+            call.floorTimers.delete(name);
+            this.toFloor(call, { type: 'timer.fired', name });
+          }),
+        );
+        return;
+      }
+      case 'timer.clear': {
+        const timer = call.floorTimers.get(effect.name);
+        if (timer) clearTimeout(timer);
+        call.floorTimers.delete(effect.name);
+        return;
+      }
+      case 'playback.pause':
+        this.toPlayback(call, { type: 'pause' });
+        return;
+      case 'playback.resume': {
+        const resumed = this.toPlayback(call, { type: 'resume', ...this.awaited(call), lastSoundAt: effect.lastSoundAt });
+        const resumedMs = resumed.find((done): done is Extract<PlaybackEffect, { type: 'resume.done' }> => done.type === 'resume.done')?.resumedMs ?? 0;
+        this.toFloor(call, { type: 'resume.done', resumedMs });
+        return;
+      }
+      case 'playback.stop': {
+        const stopped = this.stopSpeaking(call, 'interrupted').map((item): StoppedReply => {
+          const reply = item.responseId ? call.replies.get(item.responseId) : undefined;
+          const action = reply && reply.kind === 'model' && reply.turn === call.turnCount ? call.plan?.action : undefined;
+          return {
+            text: item.text,
+            bytesPlayed: item.bytesPlayed,
+            bytesReceived: item.bytesReceived,
+            readBack: reply?.kind === 'line' && /Did I get all that right\?$/.test(item.text),
+            ...(action ? { ask: { action, turn: reply!.turn } } : {}),
+          };
+        });
+        this.toFloor(call, { type: 'stop.done', stopped });
+        return;
+      }
+      case 'trail':
+        void this.logEvent(call, effect.event, effect.payload);
+        return;
+      case 'operation':
+        void this.operate(call, effect.op);
+        return;
+      case 'ask.unheard':
+        void this.operate(call, { kind: 'ask_unheard', action: effect.action } as IntakeOperation, { callerTurn: effect.turn });
+        return;
+      case 'idle.check':
+        this.checkIdle(call);
+        return;
+      case 'turn.measured':
+        return;
+      case 'settle.due':
+        this.toFloor(call, { type: 'settle' });
+        return;
+      case 'overlap.due':
+        this.overlapCheck(call, effect.waited);
+        return;
+      case 'overlap.heard':
+        this.overlapHeard(call, effect.keys);
+        return;
+      case 'turn.start': {
+        const turn = call.turns.get(effect.key);
+        if (turn) this.protect(call, 'a turn', () => this.runTurn(call, turn));
+        return;
+      }
+    }
+  }
+
+  /** What the floor needs to know before it hands on turns said over a reply that carried on. */
+  private overlapCheck(call: CascadeCall, waited: boolean): void {
+    const keys = overlapKeys(call.floor);
+    const wordsKnown = keys.every((key) => {
+      const turn = call.turns.get(key);
+      return turn ? this.wordsOf(call, turn).final : true;
+    });
+    this.toFloor(call, { type: 'overlap.check', waited, playing: isPlaying(call.playback), responding: Boolean(call.reply?.busy), toolsRunning: false, wordsKnown });
+  }
+
+  /** Turns said over a reply that carried on, now heard out: a sound of listening needs nothing; anything else is a turn. */
+  private overlapHeard(call: CascadeCall, keys: readonly string[]): void {
+    const turns = keys.map((key) => call.turns.get(key)).filter((turn): turn is Turn => Boolean(turn));
+    const last = turns.at(-1);
+    if (!last) return;
+    const words = turns.map((turn) => this.wordsOf(call, turn).text).filter(Boolean).join(' ').trim();
+    if (!words || isBackchannel(words) || isNoise(words)) {
+      call.journal?.output('cascade', 'overlap', { keys, words, answered: false });
+      this.checkIdle(call);
+      return;
+    }
+    call.journal?.output('cascade', 'overlap', { keys, words, answered: true });
+    this.protect(call, 'a turn', () => this.runTurn(call, last, words));
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  One turn                                                                */
+  /* ------------------------------------------------------------------------ */
+
+  /** The caller's words on a turn, as Deepgram has placed them in the audio, and whether they are settled. */
+  private wordsOf(call: CascadeCall, turn: Turn): { text: string; final: boolean } {
+    const live = call.liveWords;
+    if (!live) return { text: '', final: true };
+    const placed = live.between(turn.fromMs - 200, turn.lastSpeechMs + 300);
+    if (placed) return { text: placed.text.trim(), final: placed.final };
+    return { text: '', final: false };
+  }
+
+  /** Waits for a turn's settled words, at most `ms`: what there is by then. */
+  private async waitForWords(call: CascadeCall, turn: Turn, ms: number): Promise<string> {
+    const words = this.wordsOf(call, turn);
+    if (words.final && words.text) return words.text;
+    await new Promise<void>((resolve) => {
+      let waiters = this.wordWaiters.get(call);
+      if (!waiters) this.wordWaiters.set(call, (waiters = new Set()));
+      const done = () => {
+        clearTimeout(timer);
+        waiters!.delete(check);
+        resolve();
+      };
+      const check = () => {
+        const now = this.wordsOf(call, turn);
+        if ((now.final && now.text) || call.closed) done();
+      };
+      const timer = setTimeout(done, ms);
+      waiters.add(check);
+    });
+    return this.wordsOf(call, turn).text;
+  }
+
+  /** The turn now being answered: a newer one has taken its place when this returns false. */
+  private still(call: CascadeCall, turn: Turn): boolean {
+    return call.current === turn && !call.closed && !call.ending;
+  }
+
+  /**
+   * One caller turn: words, the clerk, then a line the clerk knows or one
+   * model call, each sentence checked before the voice says it.
+   * `given`: the words, when they are known already (a turn said over a reply).
+   */
+  private async runTurn(call: CascadeCall, turn: Turn, given?: string): Promise<void> {
+    if (call.closed || call.ending) return;
+    call.current = turn;
+    this.clearSilence(call);
+    // A reply still being worked out, none of which has played, answers less than the caller has now said: it is dropped.
+    this.dropUnheard(call);
+    this.armFiller(call, turn);
+
+    const stalled = Boolean(call.liveWords?.isStalled);
+    const words = given ?? (await this.waitForWords(call, turn, stalled ? this.settings.stalledWordsWaitMs : this.settings.wordsWaitMs));
+    turn.times.wordsAt = Date.now();
+    turn.times.words = words;
+    if (!this.still(call, turn)) return;
+    call.journal?.output('cascade', 'words', { turn: turn.turn, words, final: this.wordsOf(call, turn).final });
+
+    if (!words) {
+      await this.noWords(call, turn);
+      return;
+    }
+    call.notCaughtSaid = false;
+    call.lineCutSaid = false;
+    call.lastWords = words;
+    call.history.caller(words);
+
+    // The background read of the turn before, if any: what it saves is in the state this turn is planned from.
+    if (call.extraction) {
+      const began = Date.now();
+      await Promise.race([call.extraction, new Promise((resolve) => setTimeout(resolve, this.settings.extractWaitMs))]);
+      turn.times.extractWaitMs = Date.now() - began;
+    }
+    // The caller's line, and the clerk's reading of it: the plan for this turn.
+    void this.operate(call, { kind: 'caller_speech', text: words }, { callerTurn: turn.turn });
+    const read = await this.operate(call, { kind: 'state' }, { callerTurn: turn.turn, callerSaid: words });
+    turn.times.clerkAt = Date.now();
+    if (!this.still(call, turn)) return;
+    // The judge reads the line beside the turn; its verdict is used if it is back before the reply is approved.
+    const judged = this.judge(call, words);
+    if (!read || read.ended) {
+      if (read?.ended) await this.endingAfter(call, turn, read);
+      return;
+    }
+    await this.answer(call, turn, words, judged, read);
+  }
+
+  /** The judge's reading of a line, folded into the call's state when it comes. Resolves with whether it now needs the safety line. */
+  private judge(call: CascadeCall, words: string): Promise<boolean> {
+    if (!call.businessId || !call.callId) return Promise.resolve(false);
+    const { businessId, callId } = call;
+    return call.services.callSession
+      .judgeCallerLine(businessId, callId, words)
+      .then(async (op) => {
+        if (!op || call.closed) return false;
+        await this.operate(call, op);
+        return call.plan?.action === 'HANDLE_SAFETY';
+      })
+      .catch(() => false);
+  }
+
+  /** What to say to a turn whose words are known and read. */
+  private async answer(call: CascadeCall, turn: Turn, words: string, judged: Promise<boolean>, read: OperationResult): Promise<void> {
+    const state = call.state!;
+    const action = state.nextAction;
+
+    // Lines the clerk says itself, from the words alone.
+    if (action === 'HANDLE_SAFETY') return this.sayPlan(call, turn, 'fixed line');
+    if (action === 'CONFIRM_DETAILS' && state.readBack) {
+      // The last detail came in this turn's words (the clerk's readers took it): the read-back, word for word.
+      if (state.tookFromWords?.length) return this.sayPlan(call, turn, 'fixed line');
+    }
+    if (action === 'AWAIT_CONFIRMATION' || action === 'CONFIRM_DETAILS') {
+      const answer = yesOrNo(words);
+      if (answer === 'yes' && action === 'AWAIT_CONFIRMATION') {
+        const done = await this.operate(call, { kind: 'complete', callerConfirmed: true }, { callerTurn: turn.turn, callerSaid: words });
+        turn.times.clerkAt = Date.now();
+        if (!this.still(call, turn)) return;
+        if (done?.ended) return this.goodbye(call, confirmedGoodbyeLine(call.state ?? undefined), turn);
+        return this.sayPlan(call, turn, 'fixed line');
+      }
+      if (answer === 'no' && action === 'AWAIT_CONFIRMATION') return this.sayText(call, turn, READ_BACK_NO_LINE, 'fixed line');
+    }
+    if (action === 'CONFIRM_CALLBACK_NUMBER') {
+      const answer = yesOrNo(words);
+      if (answer) {
+        const saved = await this.operate(call, { kind: 'update', slots: {}, callerIdConfirmed: answer === 'yes' }, { callerTurn: turn.turn, callerSaid: words });
+        turn.times.clerkAt = Date.now();
+        if (!this.still(call, turn)) return;
+        if (saved?.ended) return this.endingAfter(call, turn, saved);
+        return this.sayPlan(call, turn, 'fixed line');
+      }
+    }
+    // A question about the arrival time or the price, and nothing else: the ready answer, then the question on the table.
+    const asked = askedAbout(words);
+    if (asked.length > 0 && classifyCallerWords(words) === 'question' && words.split(/\s+/).length <= 12) {
+      const answer = asked.map((about) => (about === 'eta' ? ETA_ANSWER : PRICE_ANSWER)).join(' ');
+      const next = sampleOf(state.ask);
+      return this.sayText(call, turn, next ? `${answer} ${next}` : answer, 'fixed line');
+    }
+    // A plain, complete answer to the question pending: its follow-up is known, and said now; the answer is saved beside it.
+    if (state.ifAnswered && plainAnswer(action, words) && !read.output.tookFromWords) {
+      const line = `${ackFor(action, words)} ${state.ifAnswered.sample}`;
+      call.extraction = this.extract(call, turn, words, action);
+      return this.sayText(call, turn, line, 'known line');
+    }
+    await this.modelReply(call, turn, words, judged);
+  }
+
+  /** The plan's own line, said word for word: the read-back, the safety advice, or the question with its sample line. */
+  private sayPlan(call: CascadeCall, turn: Turn, path: StageTimes['path']): void {
+    const line = this.planLine(call);
+    if (line) this.sayText(call, turn, line, path);
+  }
+
+  /** The words the clerk's plan is said with, when it has them word for word. */
+  private planLine(call: CascadeCall): string | null {
+    const state = call.state;
+    if (!state) return null;
+    if ((state.nextAction === 'CONFIRM_DETAILS' || state.nextAction === 'AWAIT_CONFIRMATION') && state.readBack) return renderReadBack(state.readBack);
+    if (state.nextAction === 'CLOSE') return confirmedGoodbyeLine(state);
+    return sampleOf(state.ask);
+  }
+
+  /** The call has ended at the clerk (the turn limit, a callback, a request completed): the goodbye that fits. */
+  private endingAfter(call: CascadeCall, turn: Turn, result: OperationResult): Promise<void> | void {
+    const outcome = (result as { outcome?: string | null }).outcome;
+    if (outcome === 'lead_created') return this.goodbye(call, confirmedGoodbyeLine(call.state ?? undefined), turn);
+    if (outcome === 'callback_created') return this.goodbye(call, CALLBACK_GOODBYE_LINE, turn);
+    return this.goodbye(call, call.state?.nextAction === 'AWAIT_CONFIRMATION' ? UNCONFIRMED_GOODBYE_LINE : TURN_LIMIT_GOODBYE_LINE, turn);
+  }
+
+  /**
+   * A turn with no words. Voice enough to have been someone speaking: the
+   * not-caught line once (or, while Deepgram is stalled, the line-cut line
+   * once). Otherwise a noise, and nothing is said.
+   */
+  private async noWords(call: CascadeCall, turn: Turn): Promise<void> {
+    const voicedMs = turn.lastSpeechMs - turn.fromMs;
+    const stalled = Boolean(call.liveWords?.isStalled) || !call.liveWords?.listening;
+    turn.times.path = 'none';
+    if (voicedMs < UNHEARD_SPEECH_VOICED_MS) {
+      call.journal?.output('cascade', 'noise', { turn: turn.turn, voicedMs });
+      this.clearFiller(call);
+      this.checkIdle(call);
+      return;
+    }
+    if (stalled) {
+      if (call.stalledSince !== null && Date.now() - call.stalledSince >= STALL_GIVE_UP_MS) return this.cannotHear(call);
+      if (!call.lineCutSaid) {
+        call.lineCutSaid = true;
+        return this.sayText(call, turn, LINE_CUT_LINE, 'not caught');
+      }
+      this.checkIdle(call);
+      return;
+    }
+    if (!call.notCaughtSaid) {
+      call.notCaughtSaid = true;
+      return this.sayText(call, turn, NOT_CAUGHT_LINE, 'not caught');
+    }
+    // A second turn running with no words: the question on the table, plainly.
+    call.notCaughtSaid = false;
+    this.sayPlan(call, turn, 'fixed line');
+  }
+
+  /** Deepgram is down, or stalled past waiting: the call cannot hear, so it ends with a callback. */
+  private async cannotHear(call: CascadeCall): Promise<void> {
+    if (call.ending) return;
+    this.logger.warn(`Call ${call.callId}: the transcriber is not back after ${STALL_GIVE_UP_MS} ms; ending the call with a callback`);
+    await this.operate(call, { kind: 'callback', reason: 'The line could not be heard (the transcriber failed): call them back.' });
+    await this.goodbye(call, FAILURE_GOODBYE_LINE);
+  }
+
+  /**
+   * The background read of a turn answered with a known line: one small model
+   * call off the speech path, whose save goes to the clerk with the turn's
+   * words, as any other. The next turn waits for it, at most 1.5 s.
+   */
+  private extract(call: CascadeCall, turn: Turn, words: string, action: string): Promise<void> {
+    const request = {
+      system: EXTRACT_SYSTEM,
+      messages: [{ role: 'user' as const, content: `The question they were answering: ${action}.\nWhat they said: "${words}"` }],
+      tools: CASCADE_TOOLS.filter((tool) => tool.name === TOOL.UPDATE),
+      maxTokens: 120,
+    };
+    call.journal?.output('text', 'request', { turn: turn.turn, kind: 'extract' });
+    const run = async () => {
+      call.usage.modelRequests += 1;
+      for await (const event of this.model.stream(request)) {
+        this.counted(call, event);
+        if (event.type === 'tool') await this.toolCall(call, turn, event, words);
+      }
+    };
+    return run()
+      .catch((error: unknown) => this.logger.warn(`Call ${call.callId}: the background read of turn ${turn.turn} failed: ${describe(error)}`))
+      .finally(() => {
+        if (call.extraction) call.extraction = null;
+      });
+  }
+
+  private counted(call: CascadeCall, event: TextModelEvent): void {
+    if (event.type !== 'usage') return;
+    call.usage.inputTokens += event.inputTokens;
+    call.usage.cachedInputTokens += event.cachedInputTokens;
+    call.usage.outputTokens += event.outputTokens;
+  }
+
+  /** A tool call of the model's, done by the clerk with the turn's words. */
+  private async toolCall(call: CascadeCall, turn: Turn, event: Extract<TextModelEvent, { type: 'tool' }>, words: string): Promise<OperationResult | null> {
+    call.journal?.input('text', 'tool', { name: event.name, arguments: event.arguments });
+    const op = toIntakeOperation(event.name, event.arguments);
+    if (!op) return null;
+    const result = await this.operate(call, op, { callerTurn: turn.turn, callerSaid: words });
+    const rejected = (result?.output.rejected as Array<{ field: string; reason: string }> | undefined) ?? [];
+    if (rejected.length > 0) call.refused.push(...rejected);
+    if (event.name === TOOL.BUSINESS && typeof result?.output.fact === 'string' && result.output.fact.startsWith('Pricing')) call.pricingAllowed = true;
+    return result;
+  }
+
+  /**
+   * The reply the model writes. Each sentence is checked before the voice
+   * says it: a first sentence that fails is written once more, then the
+   * question on the table is said in its place; a later one ends the reply.
+   * Its tool calls go to the clerk as they come. A reply that asked nothing,
+   * with a question still to put, is followed by the plan's own line.
+   */
+  private async modelReply(call: CascadeCall, turn: Turn, words: string, judged: Promise<boolean>, retryBecause?: string, fact?: string): Promise<void> {
+    const state = call.state!;
+    const plan = call.plan;
+    const note = turnNote(state, { words, refused: call.refused, ...(call.unheard ? { unheard: call.unheard } : {}), ...(retryBecause ? { retryBecause } : {}) }) + (fact ? `\n\nThe business says: ${fact}\nAnswer them with that.` : '');
+    call.refused = [];
+    call.unheard = '';
+    const reply = this.newReply(call, 'model', turn.turn);
+    reply.times = turn.times;
+    turn.times.path = 'model';
+    let safety = false;
+    void judged.then((needsSafety) => {
+      // The judge found danger before a word was approved: the safety line is said in place of this reply.
+      if (needsSafety && !reply.text && reply.busy && !reply.abort.signal.aborted) {
+        safety = true;
+        reply.abort.abort();
+      }
+    });
+    const cutter = new SentenceCutter();
+    const tools: Array<Promise<OperationResult | null>> = [];
+    let business: string | null = null;
+    let failedFirst: string | null = null;
+    let stopped = false;
+    call.usage.modelRequests += 1;
+    call.journal?.output('text', 'request', { turn: turn.turn, kind: retryBecause ? 'again' : fact ? 'with business fact' : 'reply', reply: reply.id });
+
+    const take = (sentence: string): boolean => {
+      // Checked alone and with what went before: a later sentence may make a second question.
+      const guard = checkReply(sentence, { allowPricing: call.pricingAllowed });
+      const violations = guard.ok ? [] : guard.violations.filter((violation) => violation.code !== 'too_long');
+      const deviation = plan ? checkReplyAgainstAction(`${reply.text} ${sentence}`.trim(), plan).deviation : null;
+      const asking = questionsIn(sentence).length > 0 && questionsIn(reply.text).length > 0;
+      if (violations.length === 0 && !deviation && !asking) {
+        if (!reply.text) turn.times.firstApprovedAt ??= Date.now();
+        this.speak(call, reply, sentence);
+        return true;
+      }
+      const why = violations[0]?.detail ?? (deviation ? `asked about ${deviation.asked}, which is settled or must wait` : 'asked a second question');
+      call.journal?.output('cascade', 'refused', { reply: reply.id, sentence, why });
+      void this.logEvent(call, CallEventType.GUARDRAIL_TRIPPED, { pipeline: 'cascade', sentence, why, first: !reply.text });
+      if (!reply.text) failedFirst = why;
+      return false;
+    };
+
+    try {
+      for await (const event of this.model.stream({ system: call.system, messages: call.history.messagesFor(note), tools: [...CASCADE_TOOLS], maxTokens: this.settings.maxReplyTokens, signal: reply.abort.signal })) {
+        this.counted(call, event);
+        if (event.type === 'text') {
+          if (turn.times.modelFirstTextAt === undefined) {
+            turn.times.modelFirstTextAt = Date.now();
+            call.journal?.input('text', 'first', { reply: reply.id });
+          }
+          if (stopped) continue;
+          for (const sentence of cutter.push(event.text, !reply.text)) {
+            if (!take(sentence)) {
+              stopped = true;
+              break;
+            }
+          }
+          if (failedFirst) break;
+        } else if (event.type === 'tool') {
+          if (event.name === TOOL.BUSINESS) business = event.arguments;
+          tools.push(this.toolCall(call, turn, event, words));
+        }
+      }
+      if (!stopped && !failedFirst) {
+        const rest = cutter.flush();
+        if (rest) take(rest);
+      }
+    } catch (error) {
+      if (!reply.abort.signal.aborted) {
+        this.endReply(call, reply);
+        return this.modelFailed(call, turn, words, judged, error);
+      }
+    }
+    call.journal?.input('text', 'done', { reply: reply.id, text: reply.text });
+    const results = await Promise.all(tools);
+    if (!this.still(call, turn)) {
+      this.endReply(call, reply);
+      return;
+    }
+    if (safety) {
+      this.endReply(call, reply);
+      return this.sayPlan(call, turn, 'fixed line');
+    }
+    // A first sentence that failed its check: written once more, then the question on the table in its place.
+    if (failedFirst && !reply.text) {
+      this.endReply(call, reply);
+      if (!retryBecause) {
+        turn.times.regenerated = true;
+        return this.modelReply(call, turn, words, judged, failedFirst);
+      }
+      turn.times.fallback = true;
+      const line = this.planLine(call);
+      return this.sayText(call, turn, line ? `${FALLBACK_OPENING} ${line}` : FALLBACK_OPENING, 'model');
+    }
+    const ended = results.find((result) => result?.ended);
+    if (ended) {
+      this.endReply(call, reply);
+      return this.endingAfter(call, turn, ended);
+    }
+    // The model looked something up about the business: its answer is said from what came back, in one more call.
+    const looked = results.map((result) => result?.output.fact).find((one): one is string => typeof one === 'string');
+    if (business !== null && looked && !reply.text) {
+      this.endReply(call, reply);
+      return this.modelReply(call, turn, words, judged, undefined, looked);
+    }
+    // Nothing asked, and a question still to put: the plan's own line after the reply (a save with no question, or no words at all).
+    const plain = this.planLine(call);
+    const action = call.state?.nextAction ?? '';
+    if (plain && !questionsIn(reply.text).length && /^(?:ASK_|CONFIRM_|AWAIT_|HANDLE_SAFETY)/.test(action) && !/^(?:Okay|Sure)[.,]? take your time\.?$/i.test(reply.text)) {
+      if (!(classifyCallerWords(words) === 'asking_for_time')) this.speak(call, reply, plain);
+    }
+    this.endReply(call, reply);
+  }
+
+  /** The model failed: one retry, then the question on the table in fixed words; if that is all there is, the call ends with a callback. */
+  private async modelFailed(call: CascadeCall, turn: Turn, words: string, judged: Promise<boolean>, error: unknown): Promise<void> {
+    this.logger.warn(`Call ${call.callId}: the text model failed on turn ${turn.turn}: ${describe(error)}`);
+    void this.logEvent(call, CallEventType.PROVIDER_ERROR, { provider: this.model.name, stage: 'reply', message: describe(error) });
+    if (!turn.times.regenerated) {
+      turn.times.regenerated = true;
+      return this.modelReply(call, turn, words, judged);
+    }
+    const line = this.planLine(call);
+    if (line) return this.sayText(call, turn, line, 'fixed line');
+    await this.operate(call, { kind: 'callback', reason: 'The receptionist could not carry on the call: call them back.' });
+    return this.goodbye(call, FAILURE_GOODBYE_LINE);
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Saying things                                                           */
+  /* ------------------------------------------------------------------------ */
+
+  private newReply(call: CascadeCall, kind: Reply['kind'], turn: number): Reply {
+    call.replyCount += 1;
+    const reply: Reply = { id: `r${call.replyCount}`, turn, kind, text: '', busy: true, abort: new AbortController(), ended: false, voiceRetries: 1 };
+    call.replies.set(reply.id, reply);
+    if (kind !== 'filler') call.reply = reply;
+    call.history.replyBegun(reply.id);
+    return reply;
+  }
+
+  /** A sentence approved: to the voice, and the reply's words so far to the ledger. */
+  private speak(call: CascadeCall, reply: Reply, sentence: string): void {
+    if (reply.abort.signal.aborted || call.closed) return;
+    reply.text = reply.text ? `${reply.text} ${sentence}` : sentence;
+    call.journal?.output('voice', 'speak', { id: reply.id, text: sentence });
+    call.voice?.speak(reply.id, sentence);
+    this.toPlayback(call, { type: 'words.received', key: reply.id, responseId: reply.id, text: reply.text });
+  }
+
+  /** No more text for a reply: the voice finishes it. A reply that said nothing leaves no trace. */
+  private endReply(call: CascadeCall, reply: Reply): void {
+    if (reply.ended) return;
+    reply.ended = true;
+    if (!reply.text || reply.abort.signal.aborted) {
+      if (reply.text) call.voice?.cancel(reply.id);
+      reply.busy = false;
+      call.history.heard(reply.id, '');
+      call.replies.delete(reply.id);
+      if (call.reply === reply) call.reply = null;
+      this.checkIdle(call);
+      return;
+    }
+    call.voice?.end(reply.id);
+  }
+
+  /** A whole line said for a turn: from the bank of recordings when it is there, else by the voice. */
+  private sayText(call: CascadeCall, turn: Turn, text: string, path: StageTimes['path']): void {
+    if (!this.still(call, turn) && !(path === 'goodbye')) return;
+    turn.times.path ??= path;
+    turn.times.firstApprovedAt ??= Date.now();
+    this.sayLine(call, text, 'line', turn.turn, turn.times);
+  }
+
+  private sayLine(call: CascadeCall, text: string, kind: Reply['kind'], turn: number, times?: StageTimes): Reply {
+    const reply = this.newReply(call, kind, turn);
+    if (times) reply.times = times;
+    const recorded = this.lines?.get(text) ?? null;
+    if (recorded) {
+      reply.text = text;
+      reply.ended = true;
+      const effects = this.toPlayback(call, { type: 'recording.played', kind: kind === 'greeting' ? 'greeting' : 'filler', text, bytes: recorded.length, line: kind }, recorded);
+      const opened = effects.find((effect): effect is Extract<PlaybackEffect, { type: 'reply.expected' }> => effect.type === 'reply.expected');
+      if (opened) {
+        reply.itemKey = opened.key;
+        call.recordings.set(opened.key, reply.id);
+      }
+      if (times) times.voiceFirstAudioAt ??= Date.now();
+      reply.busy = false;
+      return reply;
+    }
+    this.speak(call, reply, text);
+    this.endReply(call, reply);
+    return reply;
+  }
+
+  /** The goodbye: said, heard out, and the line closed. Anything still being said is given up first. */
+  private async goodbye(call: CascadeCall, line: string, turn?: Turn): Promise<void> {
+    if (call.ending || call.closed) return;
+    call.ending = true;
+    this.clearSilence(call);
+    this.clearFiller(call);
+    if (call.reply && call.reply.kind !== 'goodbye') {
+      call.reply.abort.abort();
+      if (!itemOf(call.playback, call.reply.id)?.bytesPlayed) this.toPlayback(call, { type: 'response.dropped', responseId: call.reply.id });
+    }
+    if (turn) turn.times.path ??= 'goodbye';
+    this.sayLine(call, line, 'goodbye', turn?.turn ?? call.turnCount, turn?.times);
+    call.goodbyeTimer = this.timer(call, 'goodbye', GOODBYE_LIMIT_MS, () => this.hangUp(call));
+  }
+
+  /** A filler from the bank: never over the caller, never over a reply, never one that is not recorded. */
+  private playFiller(call: CascadeCall, kind: FillerKind): void {
+    if (call.closed || call.ending || isPlaying(call.playback) || isCallerSpeaking(call.floor) || isHeld(call.floor)) return;
+    const lines = FILLER_LINES[kind];
+    const text = lines[call.fillerCursor[kind]++ % lines.length]!;
+    const recorded = this.lines?.get(text);
+    if (!recorded) return;
+    const effects = this.toPlayback(call, { type: 'recording.played', kind: 'filler', text, bytes: recorded.length }, recorded);
+    call.journal?.output('cascade', 'filler', { kind, text });
+    void effects;
+  }
+
+  private armFiller(call: CascadeCall, turn: Turn): void {
+    this.clearFiller(call);
+    const kind: FillerKind = 'turn';
+    call.fillerTimer = this.timer(call, 'filler', FILLER_AFTER_MS, () => {
+      call.fillerTimer = null;
+      if (call.current === turn && turn.times.voiceFirstAudioAt === undefined) this.playFiller(call, kind);
+    });
+    call.stalls = 0;
+    this.armStall(call, turn);
+  }
+
+  /** Nothing of the reply heard well after the turn ended: a stall line; past the limit, the call is given up. */
+  private armStall(call: CascadeCall, turn: Turn): void {
+    if (call.stallTimer) clearTimeout(call.stallTimer);
+    call.stallTimer = this.timer(call, 'stall', REPLY_STALL_MS, () => {
+      call.stallTimer = null;
+      if (call.current !== turn || turn.times.voiceFirstAudioAt !== undefined || call.closed || call.ending) return;
+      if (!call.reply?.busy && !call.extraction) return;
+      call.stalls += 1;
+      if (call.stalls >= REPLY_STALL_LIMIT) {
+        this.fail(call, `no reply ${(REPLY_STALL_MS * call.stalls) / 1000}s after the turn`);
+        return;
+      }
+      this.playFiller(call, 'stall');
+      this.armStall(call, turn);
+    });
+  }
+
+  private clearFiller(call: CascadeCall): void {
+    if (call.fillerTimer) clearTimeout(call.fillerTimer);
+    call.fillerTimer = null;
+    if (call.stallTimer) clearTimeout(call.stallTimer);
+    call.stallTimer = null;
+  }
+
+  /** The reply on its way that the caller has heard none of is given up: a newer turn is being answered. */
+  private dropUnheard(call: CascadeCall): void {
+    const reply = call.reply;
+    if (!reply || reply.kind === 'goodbye' || reply.kind === 'greeting') return;
+    const item = itemOf(call.playback, reply.itemKey ?? reply.id);
+    if (item && item.bytesPlayed > 0) return;
+    if (reply.text) call.unheard = reply.text;
+    reply.abort.abort();
+    call.voice?.cancel(reply.id);
+    reply.busy = false;
+    this.toPlayback(call, { type: 'response.dropped', responseId: reply.id });
+    call.history.heard(reply.id, '');
+    if (call.reply === reply) call.reply = null;
+  }
+
+  /** Stops everything not yet heard: the model, the voice, and Twilio's buffer. What was stopped comes back, settled. */
+  private stopSpeaking(call: CascadeCall, reason: StopReason): ReplySettledEffect[] {
+    const reply = call.reply;
+    if (reply && reply.busy) {
+      reply.abort.abort();
+      call.voice?.cancel(reply.id);
+    }
+    const effects = this.toPlayback(call, { type: 'stop', reason });
+    return effects.filter((effect): effect is ReplySettledEffect => effect.type === 'reply.settled');
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  The voice, and playback                                                 */
+  /* ------------------------------------------------------------------------ */
+
+  private voiceAudio(call: CascadeCall, id: string, audio: Buffer): void {
+    const reply = call.replies.get(id);
+    if (!reply || call.closed) return;
+    if (reply.times) reply.times.voiceFirstAudioAt ??= Date.now();
+    // A reply that begins while the caller is talking: the floor watches it from its first instant.
+    const talkingNow = isCallerTalking(call.floor) || isSounding(call.floor);
+    if (((talkingNow && (!isHeld(call.floor) || holdPhase(call.floor) === 'watching')) || (!talkingNow && isCallerSpeaking(call.floor) && holdPhase(call.floor) === null)) && (itemOf(call.playback, id)?.bytesReceived ?? 0) === 0) {
+      this.toFloor(call, { type: 'reply.begins' });
+    }
+    this.toPlayback(call, { type: 'audio.received', key: id, responseId: id, bytes: audio.length, open: Boolean(call.streamSid) && call.socket.readyState === call.socket.OPEN, ...this.awaited(call) }, audio);
+  }
+
+  private voiceDone(call: CascadeCall, id: string): void {
+    const reply = call.replies.get(id);
+    if (reply) reply.busy = false;
+    this.toPlayback(call, { type: 'response.done', responseId: id });
+    if (reply && !itemOf(call.playback, id) && !reply.itemKey) {
+      // Nothing of it ever came: it leaves no trace.
+      call.history.heard(id, '');
+      call.replies.delete(id);
+      if (call.reply === reply) call.reply = null;
+      this.checkIdle(call);
+    }
+  }
+
+  /** The voice failed an utterance: once more, then the call ends through the after-stream apology, with a callback. */
+  private voiceFailed(call: CascadeCall, id: string, error: Error): void {
+    const reply = call.replies.get(id);
+    if (!reply || call.closed) return;
+    this.logger.warn(`Call ${call.callId}: the voice failed on ${id}: ${error.message}`);
+    if (reply.voiceRetries > 0 && reply.text && !itemOf(call.playback, id)?.bytesReceived) {
+      reply.voiceRetries -= 1;
+      call.voice?.speak(id, reply.text);
+      if (reply.ended) call.voice?.end(id);
+      return;
+    }
+    this.fail(call, `the voice failed (${error.message})`);
+  }
+
+  /** What playback needs to know of the turn waiting for its reply. */
+  private awaited(call: CascadeCall): { turnEndedAt: number | null; lastSoundAt: number | null; replies: readonly string[] } {
+    const turn = call.current;
+    const reply = call.reply;
+    const waiting = turn && turn.times.voiceFirstAudioAt === undefined;
+    return { turnEndedAt: waiting ? turn.endedAt : null, lastSoundAt: waiting ? turn.lastSoundAt : lastSoundAt(call.floor), replies: reply && turn && reply.turn === turn.turn ? [reply.id] : [] };
+  }
+
+  private toPlayback(call: CascadeCall, event: Timeless<PlaybackEvent>, arriving?: Buffer): PlaybackEffect[] {
+    const { state, effects } = playbackStep(call.playback, { ...event, at: Date.now() } as PlaybackEvent);
+    call.playback = state;
+    for (const effect of effects) this.afterPlayback(call, effect, arriving);
+    return effects;
+  }
+
+  private afterPlayback(call: CascadeCall, effect: PlaybackEffect, arriving: Buffer | undefined): void {
+    switch (effect.type) {
+      case 'audio.keep': {
+        if (!arriving) return;
+        const pieces = call.audio.get(effect.key);
+        if (pieces) pieces.push({ from: effect.from, data: arriving });
+        else call.audio.set(effect.key, [{ from: effect.from, data: arriving }]);
+        return;
+      }
+      case 'audio.send': {
+        if (spokeOverSilence(call.floor) && itemOf(call.playback, effect.key)?.synthetic === false) this.toFloor(call, { type: 'reply.sent' });
+        const frame = this.audioOf(call, effect.key, effect.from, effect.to);
+        const replyId = call.recordings.get(effect.key) ?? effect.key;
+        const reply = call.replies.get(replyId);
+        if (reply?.times && effect.from === 0) reply.times.firstFrameAt ??= Date.now();
+        call.journal?.output('twilio', 'media', { item: effect.key, bytes: frame.length });
+        call.sentAudio?.push(frame);
+        this.send(call, { event: 'media', streamSid: call.streamSid, media: { payload: frame.toString('base64') } });
+        return;
+      }
+      case 'mark.send':
+        call.journal?.output('twilio', 'mark', { name: effect.name });
+        this.send(call, { event: 'mark', streamSid: call.streamSid, mark: { name: effect.name } });
+        return;
+      case 'audio.clear':
+        if (!call.streamSid) return;
+        call.journal?.output('twilio', 'clear', {});
+        this.send(call, { event: 'clear', streamSid: call.streamSid });
+        return;
+      case 'rewind.due':
+        this.toPlayback(call, { type: 'rewind' });
+        return;
+      case 'audio.forget':
+        call.audio.delete(effect.key);
+        return;
+      case 'timing.replyReached':
+        this.clearFiller(call);
+        if (effect.afterLastSoundMs !== undefined) this.toFloor(call, { type: 'wait.over' });
+        return;
+      case 'reply.settled':
+        this.settled(call, effect);
+        return;
+      case 'idle.check':
+        this.checkIdle(call);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private audioOf(call: CascadeCall, key: string, from: number, to: number): Buffer {
+    const pieces = call.audio.get(key);
+    let last = pieces?.[pieces.length - 1];
+    if (pieces && last && pieces.length > 1 && from < last.from) {
+      last = { from: pieces[0]!.from, data: Buffer.concat(pieces.map((piece) => piece.data)) };
+      call.audio.set(key, [last]);
+    }
+    if (!last) return Buffer.alloc(0);
+    return last.data.subarray(from - last.from, to - last.from);
+  }
+
+  /** Something the receptionist said is final: what the caller heard of it goes to the history and the transcript. */
+  private settled(call: CascadeCall, item: ReplySettledEffect): void {
+    const replyId = call.recordings.get(item.key) ?? item.key;
+    call.recordings.delete(item.key);
+    const reply = call.replies.get(replyId);
+    const heard = item.stopped ? heardPortion(item.text, item.bytesPlayed, item.bytesReceived) : item.text;
+    if (reply) {
+      call.history.heard(reply.id, reply.kind === 'filler' ? '' : heard);
+      call.replies.delete(replyId);
+      if (call.reply === reply) call.reply = null;
+      if (item.stopped === 'stale' && reply.text) call.unheard ||= reply.text;
+    }
+    if (heard && call.businessId && call.callId) {
+      const text = item.stopped && item.stopped !== 'stale' ? `${heard} [interrupted]` : heard;
+      const { businessId, callId } = call;
+      void this.enqueue(call, () => call.services.callSession.appendAiTranscriptLine(businessId, callId, text)).catch(() => undefined);
+      void this.logEvent(call, CallEventType.AI_RESPONSE, { text: item.text, heard, stopped: item.stopped, heardMs: item.heardMs, audioMs: item.audioMs, kind: reply?.kind ?? 'filler', turn: reply?.turn ?? call.turnCount, pipeline: 'cascade' });
+    }
+    if (reply?.times && reply.turn > 0) this.recordTiming(call, reply);
+    if (reply?.kind === 'goodbye') {
+      this.hangUp(call);
+      return;
+    }
+    this.checkIdle(call);
+  }
+
+  /** A turn's stages, once its first reply has settled: journalled, and kept for the call's medians. */
+  private recordTiming(call: CascadeCall, reply: Reply): void {
+    const turn = [...call.turns.values()].find((one) => one.turn === reply.turn);
+    if (!turn || (turn.times as { recorded?: boolean }).recorded) return;
+    (turn.times as { recorded?: boolean }).recorded = true;
+    const from = turn.lastSoundAt;
+    const since = (at: number | undefined) => (at === undefined ? undefined : Math.max(0, at - from));
+    const t = turn.times;
+    const payload = {
+      turn: turn.turn,
+      pipeline: 'cascade',
+      path: t.path,
+      fromLastSoundMs: {
+        turnEnd: since(turn.endedAt),
+        wordsIn: since(t.wordsAt),
+        clerkDone: since(t.clerkAt),
+        modelFirstText: since(t.modelFirstTextAt),
+        firstSentenceApproved: since(t.firstApprovedAt),
+        voiceFirstAudio: since(t.voiceFirstAudioAt),
+        firstFrameSent: since(t.firstFrameAt),
+      },
+      ...(t.extractWaitMs !== undefined ? { extractWaitMs: t.extractWaitMs } : {}),
+      ...(t.regenerated ? { regenerated: true } : {}),
+      ...(t.fallback ? { fallback: true } : {}),
+      words: t.words ?? '',
+    };
+    call.timings.push(payload);
+    call.journal?.output('cascade', 'timing', payload);
+    void this.logEvent(call, CallEventType.TURN_TIMING, payload);
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Quiet, health and the end                                               */
+  /* ------------------------------------------------------------------------ */
+
+  /** Nothing playing, nothing on its way, the caller quiet: the wait for them is timed. */
+  private checkIdle(call: CascadeCall): void {
+    if (call.closed || call.ending) return;
+    if (overlapsWaiting(call.floor)) this.overlapCheck(call, false);
+    if (isPlaying(call.playback) || call.reply?.busy || isCallerSpeaking(call.floor) || isHeld(call.floor) || call.silenceTimer) return;
+    const patient = isAskingForTime(call.lastWords);
+    call.silenceTimer = this.timer(call, 'silence', patient ? PATIENT_NO_INPUT_MS : NO_INPUT_MS, () => this.silence(call));
+  }
+
+  private clearSilence(call: CascadeCall): void {
+    if (call.silenceTimer) clearTimeout(call.silenceTimer);
+    call.silenceTimer = null;
+  }
+
+  /** The caller has said nothing for a while: "Still there?", until the clerk says the call is over. */
+  private async silence(call: CascadeCall): Promise<void> {
+    call.silenceTimer = null;
+    if (call.closed || call.ending || isPlaying(call.playback) || call.reply?.busy) return;
+    call.lastWords = '';
+    const result = await this.operate(call, { kind: 'silence' });
+    if (call.closed || call.ending) return;
+    if (result?.ended) return this.goodbye(call, SILENCE_GOODBYE_LINE);
+    this.sayLine(call, SILENCE_CHECK_LINE, 'line', call.turnCount);
+  }
+
+  /** Once a second: Deepgram's health, journalled; a stall caught and a new connection opened; a transcriber gone for good ends the call. */
+  private armHealth(call: CascadeCall): void {
+    call.healthTimer = this.timer(call, 'sttHealth', STT_HEALTH_MS, () => {
+      call.healthTimer = null;
+      const live = call.liveWords;
+      if (call.closed || !live) return;
+      const health = live.health();
+      call.journal?.input('stt', 'health', { ...health, callerMs: call.callerAudioMs });
+      if (!live.isStalled && live.stallSeen) this.reconnect(call, health.backlogBytes !== null && health.backlogBytes > STALL_BACKLOG_BYTES ? 'backlog' : 'behind');
+      else if (live.retryDue) this.reconnect(call, 'not caught up');
+      if (live.isStalled || !live.listening) call.stalledSince ??= Date.now();
+      else {
+        call.stalledSince = null;
+        call.lineCutSaid = false;
+      }
+      // Stalled past waiting while the caller is speaking to us: we cannot hear them.
+      if (call.stalledSince !== null && Date.now() - call.stalledSince >= STALL_GIVE_UP_MS && isCallerSpeaking(call.floor)) void this.cannotHear(call);
+      this.armHealth(call);
+    });
+  }
+
+  private reconnect(call: CascadeCall, why: string): void {
+    const live = call.liveWords;
+    if (!live || call.closed) return;
+    live.stalled();
+    const recent = call.frames.filter((kept) => kept.atMs >= call.callerAudioMs - STALL_REPLAY_MS).map((kept) => ({ frame: kept.frame, atMs: kept.atMs }));
+    live.reconnect(recent);
+    this.logger.warn(`Call ${call.callId}: the transcriber has stalled (${why}); connecting again (${live.reconnects})`);
+  }
+
+  private async teardown(call: CascadeCall): Promise<void> {
+    if (call.closed) return;
+    call.closed = true;
+    for (const timer of [call.silenceTimer, call.fillerTimer, call.stallTimer, call.limitTimer, call.startTimer, call.goodbyeTimer, call.healthTimer]) if (timer) clearTimeout(timer);
+    for (const timer of call.floorTimers.values()) clearTimeout(timer);
+    call.floorTimers.clear();
+    this.stepFloor(call, { type: 'teardown', at: Date.now() });
+    call.reply?.abort.abort();
+    this.toPlayback(call, { type: 'teardown' });
+    const characters = call.voice?.characters ?? 0;
+    call.voice?.close();
+    call.liveWords?.close();
+    call.ownModels?.close();
+    try {
+      if (call.businessId && call.callId) {
+        const { businessId, callId } = call;
+        const replyAfter = call.timings.map((one) => (one.fromLastSoundMs as Record<string, number | undefined>).firstFrameSent).filter((ms): ms is number => typeof ms === 'number');
+        await this.logEvent(call, CallEventType.AI_USAGE, {
+          pipeline: 'cascade',
+          transcriber: { name: this.transcriber?.name ?? null, minutes: Math.round((call.callerAudioMs / 60_000) * 100) / 100 },
+          model: { name: this.model.name, requests: call.usage.modelRequests, inputTokens: call.usage.inputTokens, cachedInputTokens: call.usage.cachedInputTokens, outputTokens: call.usage.outputTokens },
+          voice: { name: this.voice.name, characters },
+          callerTurns: call.turnCount,
+          ...(median(replyAfter) !== null ? { lastSoundToFirstFrameMs: { median: median(replyAfter), count: replyAfter.length } } : {}),
+        });
+        const input = call.failure && !call.ending ? ({ kind: 'PROVIDER_ERROR', message: call.failure } as const) : ({ kind: 'HANGUP' } as const);
+        await this.enqueue(call, () => call.services.callSession.handleEvent(businessId, callId, input, { phrase: false, trace: { endedBy: call.failure ? 'failure' : call.ending ? 'receptionist' : 'caller hung up', pipeline: 'cascade' } } as never));
+      }
+    } finally {
+      this.handOver(call);
+    }
+  }
+
+  private handOver(call: CascadeCall): void {
+    const journal = call.journal;
+    if (!journal || !this.journalSink) return;
+    try {
+      const audio = call.callerAudio;
+      const sent = call.sentAudio;
+      call.callerAudio = null;
+      call.sentAudio = null;
+      const written = this.journalSink.write(journal, audio && audio.bytes > 0 ? audio.mulaw() : undefined, sent && sent.bytes > 0 ? sent.mulaw() : undefined);
+      if (written) written.catch((error: unknown) => this.logger.error(`Call ${call.callId}: its journal could not be kept: ${describe(error)}`));
+    } catch (error) {
+      this.logger.error(`Call ${call.callId}: its journal could not be kept: ${describe(error)}`);
+    }
+  }
+
+  /** For tests and the simulator: the calls' recorded turn timings. */
+  static timingsOf(call: unknown): Array<Record<string, unknown>> {
+    return (call as CascadeCall).timings;
+  }
+}
+
+export { bytesToMs };

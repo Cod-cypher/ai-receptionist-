@@ -258,6 +258,8 @@ export interface IntakeOptions {
    * still bear out a save.
    */
   callerWordsSoFar?: readonly string[];
+  /** Keep, for each detail saved, the turn and the words it came from (`ConversationContext.fieldEvidence`), for the lead. */
+  evidence?: boolean;
   emergencyNumber?: string;
   knownAreas?: readonly string[];
   /**
@@ -1714,6 +1716,13 @@ function update(
     else if (merged.changed.includes(key) || sources[key] === 'unsure' || sources[key] === 'inferred') sources[key] = 'stated';
   }
   next = { ...next, fieldSources: sources };
+  // Where each detail came from, for the lead: only where the pipeline asks, so other leads are as they were.
+  const heardWords = (options.callerSaid ?? '').trim();
+  if (options.evidence && heardWords && merged.changed.length > 0) {
+    const evidence = { ...(next.fieldEvidence ?? {}) };
+    for (const key of merged.changed) evidence[key] = { turn, words: heardWords };
+    next = { ...next, fieldEvidence: evidence };
+  }
 
   if (merged.changed.includes('customerPhone') && next.pendingConfirmation?.kind === 'callback_number') {
     next = { ...next, pendingConfirmation: null };

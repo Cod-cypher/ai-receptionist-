@@ -36,6 +36,7 @@ import { BusinessConfigService } from '../../../modules/businesses/business-conf
 import { Public } from '../../../common/decorators/public.decorator';
 import { STT_PREOPENER, type SttPreopener } from '../../realtime/stt-preopen';
 import { REALTIME_STREAM_PATH } from './realtime-voice.gateway';
+import { CASCADE_STREAM_PATH } from './cascade-voice.gateway';
 import { StreamGate } from './stream-gate';
 import { TwilioSignatureGuard } from './twilio-signature.guard';
 import { escapeXml } from './twiml.builder';
@@ -79,7 +80,7 @@ export class TwilioVoiceController {
   private readonly logger = new Logger('TwilioVoice');
   private readonly voice: string;
   private readonly baseUrl: string;
-  private readonly pipeline: 'gather' | 'stream' | 'chatgpt';
+  private readonly pipeline: 'gather' | 'stream' | 'chatgpt' | 'cascade';
 
   constructor(
     private readonly callSession: CallSessionService,
@@ -91,7 +92,7 @@ export class TwilioVoiceController {
   ) {
     this.voice = config.get<string>('TWILIO_TTS_VOICE', 'Polly.Joanna');
     this.baseUrl = config.get<string>('PUBLIC_BASE_URL', 'http://localhost:3000');
-    this.pipeline = config.get<'gather' | 'stream' | 'chatgpt'>('VOICE_PIPELINE', 'gather');
+    this.pipeline = config.get<'gather' | 'stream' | 'chatgpt' | 'cascade'>('VOICE_PIPELINE', 'gather');
   }
 
   /**
@@ -121,7 +122,7 @@ export class TwilioVoiceController {
 
     // The live transcriber's connection is opened now, while the call is set up and Twilio starts its stream:
     // opened as the stream started, it was 2 s and more before it was ready (151e1a32).
-    if (this.pipeline === 'chatgpt') this.sttPreopener?.open(payload.CallSid);
+    if (this.pipeline === 'chatgpt' || this.pipeline === 'cascade') this.sttPreopener?.open(payload.CallSid);
 
     try {
       const result = await this.callSession.startCall({
@@ -131,7 +132,8 @@ export class TwilioVoiceController {
         provider: 'twilio',
         providerCallSid: payload.CallSid,
         // On the chatgpt pipeline the realtime model voices every line itself.
-        phrase: this.pipeline === 'chatgpt' ? false : undefined,
+        // The cascade gateway says its lines exactly, so the greeting is the fixed one it can keep as audio.
+        phrase: this.pipeline === 'chatgpt' || this.pipeline === 'cascade' ? false : undefined,
       });
 
       return this.turnToTwiml(businessId, result, payload.From, payload.CallSid);
@@ -272,9 +274,9 @@ export class TwilioVoiceController {
     // On the stream pipeline the greeting is the last thing this controller
     // says: the WebSocket takes over the conversation from here, and the
     // tenant and call travel to it as stream parameters.
-    if (this.pipeline === 'stream' || this.pipeline === 'chatgpt') {
+    if (this.pipeline === 'stream' || this.pipeline === 'chatgpt' || this.pipeline === 'cascade') {
       const path =
-        this.pipeline === 'chatgpt' ? REALTIME_STREAM_PATH : '/api/telephony/twilio/media';
+        this.pipeline === 'chatgpt' ? REALTIME_STREAM_PATH : this.pipeline === 'cascade' ? CASCADE_STREAM_PATH : '/api/telephony/twilio/media';
       const wsUrl = this.baseUrl.replace(/^http/, 'ws') + path;
       const afterUrl = `${this.baseUrl}/api/telephony/twilio/after-stream?businessId=${businessId}&callId=${result.callId}`;
       // Signed, so that only this call's stream, as Twilio starts it, can
