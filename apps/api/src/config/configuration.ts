@@ -66,7 +66,7 @@ const EnvSchema = z
      */
     VOICE_PIPELINE: z.enum(['gather', 'stream', 'chatgpt', 'cascade']).default('gather'),
     /** VOICE_PIPELINE=cascade: which provider writes the replies, and its model. */
-    CASCADE_TEXT_MODEL: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openai', 'anthropic']).default('openai')),
+    CASCADE_TEXT_MODEL: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openai', 'anthropic', 'openrouter']).default('openai')),
     CASCADE_OPENAI_MODEL: optional(trimmedString),
     CASCADE_ANTHROPIC_MODEL: optional(trimmedString),
     /**
@@ -317,7 +317,7 @@ const EnvSchema = z
               ['ELEVENLABS_VOICE_ID', 'ElevenLabs needs a voice'],
             ] as Array<[keyof typeof env, string]>)
           : ([['OPENROUTER_API_KEY', 'CASCADE_VOICE_PROVIDER=openrouter carries the voice']] as Array<[keyof typeof env, string]>)),
-        [env.CASCADE_TEXT_MODEL === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY', `CASCADE_TEXT_MODEL=${env.CASCADE_TEXT_MODEL} writes the replies`],
+        [env.CASCADE_TEXT_MODEL === 'anthropic' ? 'ANTHROPIC_API_KEY' : env.CASCADE_TEXT_MODEL === 'openrouter' ? 'OPENROUTER_API_KEY' : 'OPENAI_API_KEY', `CASCADE_TEXT_MODEL=${env.CASCADE_TEXT_MODEL} writes the replies`],
       ];
       for (const [key, why] of needed) {
         if (!env[key]) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `${key} is required when VOICE_PIPELINE=cascade: ${why}` });

@@ -61,4 +61,5 @@ export interface TextModel {
 }
 
 /** Which provider the cascade pipeline's text model is (CASCADE_TEXT_MODEL). */
-export type TextModelProvider = 'openai' | 'anthropic';
+/** openrouter: OpenAI's wire format through https://openrouter.ai, with OPENROUTER_API_KEY; models named with their maker. */
+export type TextModelProvider = 'openai' | 'anthropic' | 'openrouter';

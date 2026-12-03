@@ -15,10 +15,13 @@ export const DEFAULT_REPLY_MODEL = 'gpt-5.4-nano';
 /** The details read: the model that saved right most often (18 of 20), off the speech path. */
 export const DEFAULT_EXTRACT_MODEL = DEFAULT_OPENAI_TEXT_MODEL;
 
+export const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+
 export interface CreateTextModelOptions {
   provider: TextModelProvider;
   openaiApiKey?: string;
   anthropicApiKey?: string;
+  openrouterApiKey?: string;
   openaiModel?: string;
   anthropicModel?: string;
 }
@@ -37,6 +40,11 @@ export function createTextModel(options: CreateTextModelOptions): TextModel {
     });
   }
 
+  if (options.provider === 'openrouter') {
+    if (!options.openrouterApiKey) throw new Error('CASCADE_TEXT_MODEL is openrouter, but no OpenRouter API key is set (OPENROUTER_API_KEY).');
+    return new OpenAiTextModel({ apiKey: options.openrouterApiKey, model: routedName(options.openaiModel || DEFAULT_OPENAI_TEXT_MODEL), baseURL: OPENROUTER_BASE_URL });
+  }
+
   if (!options.openaiApiKey) {
     throw new Error('CASCADE_TEXT_MODEL is openai, but no OpenAI API key is set (OPENAI_API_KEY).');
   }
@@ -46,10 +54,19 @@ export function createTextModel(options: CreateTextModelOptions): TextModel {
   });
 }
 
+/** OpenRouter names a model with its maker: "gpt-5.4-nano" is "openai/gpt-5.4-nano", "claude-haiku-5-5" is "anthropic/claude-haiku-5.5". */
+export function routedName(model: string): string {
+  if (model.includes('/')) return model;
+  const claude = /^claude-(.+)-(\d+)-(\d+)$/.exec(model);
+  if (claude) return `anthropic/claude-${claude[1]}-${claude[2]}.${claude[3]}`;
+  return `openai/${model}`;
+}
+
 export interface CascadeModelSettings {
   provider: TextModelProvider;
   openaiApiKey?: string;
   anthropicApiKey?: string;
+  openrouterApiKey?: string;
   /** CASCADE_REPLY_MODEL. */
   replyModel?: string;
   /** CASCADE_EXTRACT_MODEL; CASCADE_OPENAI_MODEL / CASCADE_ANTHROPIC_MODEL before it, which named the one model of the first build. */
@@ -68,7 +85,7 @@ export function createCascadeModels(settings: CascadeModelSettings): { reply: Te
   const reply = settings.replyModel || (anthropic ? DEFAULT_ANTHROPIC_TEXT_MODEL : DEFAULT_REPLY_MODEL);
   const extract = settings.extractModel || (anthropic ? settings.anthropicModel : settings.openaiModel) || (anthropic ? DEFAULT_ANTHROPIC_TEXT_MODEL : DEFAULT_EXTRACT_MODEL);
   const make = (model: string) =>
-    createTextModel({ provider: settings.provider, openaiApiKey: settings.openaiApiKey, anthropicApiKey: settings.anthropicApiKey, ...(anthropic ? { anthropicModel: model } : { openaiModel: model }) });
+    createTextModel({ provider: settings.provider, openaiApiKey: settings.openaiApiKey, anthropicApiKey: settings.anthropicApiKey, openrouterApiKey: settings.openrouterApiKey, ...(anthropic ? { anthropicModel: model } : { openaiModel: model }) });
   return { reply: make(reply), extract: make(extract) };
 }
 
@@ -76,6 +93,6 @@ export function createCascadeModels(settings: CascadeModelSettings): { reply: Te
 export function readTextModelProvider(value: string | undefined): TextModelProvider {
   const normalised = value?.trim().toLowerCase();
   if (!normalised) return 'openai';
-  if (normalised === 'openai' || normalised === 'anthropic') return normalised;
-  throw new Error(`CASCADE_TEXT_MODEL must be "openai" or "anthropic", not "${value}".`);
+  if (normalised === 'openai' || normalised === 'anthropic' || normalised === 'openrouter') return normalised;
+  throw new Error(`CASCADE_TEXT_MODEL must be "openai", "anthropic" or "openrouter", not "${value}".`);
 }

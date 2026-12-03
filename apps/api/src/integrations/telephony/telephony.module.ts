@@ -176,6 +176,7 @@ function realtimeSpeed(value: unknown): number | undefined {
           provider: readTextModelProvider(config.get<string>('CASCADE_TEXT_MODEL')),
           openaiApiKey: config.get<string>('OPENAI_API_KEY'),
           anthropicApiKey: config.get<string>('ANTHROPIC_API_KEY'),
+          openrouterApiKey: config.get<string>('OPENROUTER_API_KEY'),
           replyModel: config.get<string>('CASCADE_REPLY_MODEL'),
           extractModel: config.get<string>('CASCADE_EXTRACT_MODEL'),
           openaiModel: config.get<string>('CASCADE_OPENAI_MODEL'),

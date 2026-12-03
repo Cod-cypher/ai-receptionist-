@@ -310,5 +310,13 @@ describe('createTextModel', () => {
     expect(readTextModelProvider(undefined)).toBe('openai');
     expect(readTextModelProvider(' Anthropic ')).toBe('anthropic');
     expect(() => readTextModelProvider('gemini')).toThrow(/openai.*anthropic/);
+    expect(readTextModelProvider('OpenRouter')).toBe('openrouter');
+  });
+
+  it('reaches OpenRouter with its own key, the model named with its maker', () => {
+    expect(createTextModel({ provider: 'openrouter', openrouterApiKey: 'k', openaiModel: 'gpt-5.4-nano' }).name).toBe('openai:openai/gpt-5.4-nano');
+    expect(createTextModel({ provider: 'openrouter', openrouterApiKey: 'k', openaiModel: 'claude-haiku-5-5' }).name).toBe('openai:anthropic/claude-haiku-5.5');
+    expect(createTextModel({ provider: 'openrouter', openrouterApiKey: 'k', openaiModel: 'anthropic/claude-haiku-5.5' }).name).toBe('openai:anthropic/claude-haiku-5.5');
+    expect(() => createTextModel({ provider: 'openrouter', openaiApiKey: 'k' })).toThrow(/OPENROUTER_API_KEY/);
   });
 });
