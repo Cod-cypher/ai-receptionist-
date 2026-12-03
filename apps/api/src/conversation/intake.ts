@@ -186,6 +186,14 @@ export type IntakeOperation =
    */
   | { kind: 'ask_unheard'; action: string }
   /**
+   * The caller has heard the receptionist ask about these topics (the
+   * questions in what played of a reply): each is counted as one ask, once a
+   * turn. Used with `countAsksWhenHeard`, where planning a question does not
+   * count it (the cascade path: the model may ask something else, or the
+   * reply may never play).
+   */
+  | { kind: 'question_heard'; topics: Topic[] }
+  /**
    * Details saved on the caller's latest turn turned out to rest on a turn
    * two settled transcripts disagree on (the second came after the save).
    * They are kept as not clearly heard from here: checked with the caller
@@ -260,6 +268,13 @@ export interface IntakeOptions {
   callerWordsSoFar?: readonly string[];
   /** Keep, for each detail saved, the turn and the words it came from (`ConversationContext.fieldEvidence`), for the lead. */
   evidence?: boolean;
+  /**
+   * The questions for details (ASK_*, the callback number, a check of an
+   * unclear detail) are counted when the caller hears them (`question_heard`),
+   * not when the plan is delivered. Read-backs and safety advice are counted
+   * as before.
+   */
+  countAsksWhenHeard?: boolean;
   emergencyNumber?: string;
   knownAreas?: readonly string[];
   /**
@@ -399,6 +414,34 @@ export function describeIntake(
   };
 }
 
+/** The asks counted when heard under `countAsksWhenHeard`: questions for a detail, the number, a check of an unclear detail. */
+const COUNTED_WHEN_HEARD = /^(?:ASK_|CONFIRM_CALLBACK_NUMBER$|CLARIFY_FIELD)/;
+
+/**
+ * Questions the caller has heard, by topic, each counted as one ask on this
+ * turn: the plan's own ask when it is about that topic (a check of an unclear
+ * detail is kept by its value), else the ask for the detail of that topic.
+ */
+function heardAsked(ctx: ConversationContext, topics: readonly Topic[], turn: number, planOptions: NextActionOptions): ConversationContext {
+  const plan = determineNextAction(ctx, planOptions);
+  const asked = { ...(ctx.asked ?? {}) };
+  let changed = false;
+  for (const topic of new Set(topics)) {
+    let keys: string[];
+    if (plan.topic === topic) keys = askKeys(plan, ctx.values);
+    else {
+      const id = (Object.keys(TOPIC_OF_REQUIREMENT) as RequirementId[]).find((one) => TOPIC_OF_REQUIREMENT[one] === topic);
+      keys = id ? [askOf(ctx, id)] : [];
+    }
+    for (const key of keys) {
+      if (!COUNTED_WHEN_HEARD.test(key) || asked[key]?.turn === turn) continue;
+      asked[key] = { count: (asked[key]?.count ?? 0) + 1, turn };
+      changed = true;
+    }
+  }
+  return changed ? { ...ctx, asked } : ctx;
+}
+
 /** Asks and read-backs a question asked once can take the place of, within a turn (`issue`). */
 const DISPLACED = /^(?:ASK_(?!VEHICLE$|VEHICLE_DETAIL$|VEHICLE_YEAR$|LOCATION_DETAIL$)|CONFIRM_|AWAIT_)/;
 
@@ -415,7 +458,7 @@ const ASKS_FOR: Readonly<Record<string, RequirementId>> = {
  * Records that the model has been told to do `plan`: the question it is about
  * to ask, so the answer can be checked against it later.
  */
-function issue(original: ConversationContext, plan: NextActionPlan, turn: number, uncounted = false, blind = false): ConversationContext {
+function issue(original: ConversationContext, plan: NextActionPlan, turn: number, uncounted = false, blind = false, heardCounting = false): ConversationContext {
   // What was put, and on the first plan of a new turn what the caller is
   // answering on it: the last plan put before it (`nameFromSpeech`).
   const put = original.lastPut;
@@ -431,6 +474,8 @@ function issue(original: ConversationContext, plan: NextActionPlan, turn: number
   // Every ask is counted, once per caller turn, so that none can go on for ever.
   const asked = { ...(before.asked ?? {}) };
   for (const key of askKeys(plan, before.values)) {
+    // Counted when the caller hears it (`question_heard`), not here.
+    if (heardCounting && COUNTED_WHEN_HEARD.test(key)) continue;
     const earlier = asked[key];
     if (earlier?.turn === turn) continue;
     // Put again on this turn, but not as one more ask: the turn it was last put on moves, the count does not.
@@ -460,6 +505,8 @@ function issue(original: ConversationContext, plan: NextActionPlan, turn: number
       const detail = ASKS_FOR[key];
       if (detail && REQUIREMENTS_BY_ID[detail].isSatisfied(before.values)) continue;
       displaced = true;
+      // Counted when heard: what was heard stays counted.
+      if (heardCounting && COUNTED_WHEN_HEARD.test(key)) continue;
       if (counted.count > 1) asked[key] = { count: counted.count - 1, turn: turn - 1 };
       else delete asked[key];
     }
@@ -581,12 +628,16 @@ export function applyIntake(
     op.kind !== 'judgment' &&
     op.kind !== 'read_back_cut' &&
     op.kind !== 'ask_unheard' &&
+    op.kind !== 'question_heard' &&
     op.kind !== 'heard_two_ways';
   const described = describeIntake(step.context, plan, options.callerTurn);
   const took = op.kind === 'state' ? (step.output.tookFromWords as string[] | undefined) : undefined;
   const state: IntakeSnapshot = took && took.length > 0 ? { ...described, tookFromWords: took } : described;
   const blind = op.kind === 'state' && !options.callerSaid?.trim();
-  let context = delivered ? issue(step.context, plan, turn, op.kind === 'state' && talkedOfSomethingElse(step.context, plan, options.callerSaid, turn), blind) : step.context;
+  const heardCounting = options.countAsksWhenHeard === true;
+  let context = delivered
+    ? issue(step.context, plan, turn, !heardCounting && op.kind === 'state' && talkedOfSomethingElse(step.context, plan, options.callerSaid, turn), blind && !heardCounting, heardCounting)
+    : step.context;
   // Noted on the turn it is first delivered; the snapshot above, built before
   // this, still asks for the acknowledgement on that turn.
   if (delivered && context.urgency?.level === 'high' && context.urgencyNotedTurn === undefined) {
@@ -1358,6 +1409,8 @@ function run(
     }
     case 'ask_unheard':
       return { context: unask(ctx, op.action, turn), effects: [], output: {}, ended: false };
+    case 'question_heard':
+      return { context: heardAsked(ctx, op.topics, turn, planOptions), effects: [], output: {}, ended: false };
     case 'heard_two_ways': {
       // Only what was saved as heard: a value already in doubt stays so, and the number they rang from was never heard at all.
       const fields = op.fields.filter((key) => ctx.values[key] !== undefined && (ctx.fieldSources?.[key] === 'stated' || ctx.fieldSources?.[key] === 'inferred'));

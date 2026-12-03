@@ -520,7 +520,7 @@ export class CascadeVoiceGateway {
   private operate(call: CascadeCall, op: IntakeOperation, meta: Record<string, unknown> = {}): Promise<OperationResult | null> {
     if (!call.businessId || !call.callId) return Promise.resolve(null);
     const { businessId, callId } = call;
-    return this.enqueue(call, () => call.services.callSession.applyIntakeOperation(businessId, callId, op, { callerTurn: call.turnCount, evidence: true, ...meta })).then(
+    return this.enqueue(call, () => call.services.callSession.applyIntakeOperation(businessId, callId, op, { callerTurn: call.turnCount, evidence: true, countAsksWhenHeard: true, ...meta })).then(
       (result) => {
         const state = result?.output.state as IntakeSnapshot | undefined;
         if (state) call.state = state;
@@ -862,7 +862,7 @@ export class CascadeVoiceGateway {
         void this.operate(call, effect.op);
         return;
       case 'ask.unheard':
-        void this.operate(call, { kind: 'ask_unheard', action: effect.action } as IntakeOperation, { callerTurn: effect.turn });
+        // Asks are counted on this path when the caller hears them (`question_heard`): one never heard was never counted.
         return;
       case 'idle.check':
         this.checkIdle(call);
@@ -1536,8 +1536,6 @@ export class CascadeVoiceGateway {
     this.hush(call, reply);
     reply.busy = false;
     this.toPlayback(call, { type: 'response.dropped', responseId: reply.id });
-    // Its question was counted as asked when it was planned; the caller never heard it.
-    if (reply.asked && questionsIn(reply.text).length > 0) void this.operate(call, { kind: 'ask_unheard', action: reply.asked } as IntakeOperation, { callerTurn: reply.turn });
     call.history.heard(reply.id, '');
     if (call.reply === reply) call.reply = null;
   }
@@ -1693,6 +1691,14 @@ export class CascadeVoiceGateway {
       call.replies.delete(replyId);
       if (call.reply === reply) call.reply = null;
       if (item.stopped === 'stale' && reply.text) call.unheard ||= reply.text;
+    }
+    // The questions the caller heard, counted as asked by their topics (brief G): not what the clerk planned, what was said.
+    if (heard && reply && reply.kind !== 'filler') {
+      const topics = [...new Set(questionsIn(heard).flatMap((question) => question.topics))];
+      if (topics.length > 0) {
+        call.journal?.output('cascade', 'asked', { reply: reply.id, turn: reply.turn, topics });
+        void this.operate(call, { kind: 'question_heard', topics } as IntakeOperation, { callerTurn: reply.turn > 0 ? reply.turn : call.turnCount });
+      }
     }
     if (heard && call.businessId && call.callId) {
       const text = item.stopped && item.stopped !== 'stale' ? `${heard} [interrupted]` : heard;

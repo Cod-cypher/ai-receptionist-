@@ -218,3 +218,41 @@ describe('the cascade path, simulated: stage 3, the hard cases', () => {
     expect(heard(call)).not.toContain(LINE_CUT_LINE);
   });
 });
+
+describe('the cascade path, simulated: open faults of the replayed calls (Dec 2026 brief E to H)', () => {
+  /**
+   * Replayed call d16a64b4: asked "Is this the best number to reach you on?" the caller answered with something else
+   * ("Why do you keep apologizing?"…) and the number was asked four turns running. An ask put again after the caller
+   * asked or complained about something else was not counted (`talkedOfSomethingElse`, up to `UNCOUNTED_LIMIT` = 2),
+   * so two counted asks and two uncounted ones made four. Counted when heard, it is asked twice at most.
+   */
+  const NUMBER_DODGED: Scenario = {
+    name: 'number-dodged',
+    steps: [
+      say("Hi, I need a tow. My car won't start.", { calls: save({ serviceType: 'tow', vehicleCondition: "won't start" }) }),
+      say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
+      say("It's a Honda Civic.", { calls: save({ vehicleMake: 'Honda', vehicleModel: 'Civic' }) }),
+      say('My name is Ali.', { calls: save({ customerName: 'Ali' }) }),
+      say("It's a 2016.", { calls: save({ vehicleYear: '2016' }) }),
+      say('How long is it going to take?'),
+      say('Why do you keep apologizing?'),
+      say('Can you just hurry up, please?'),
+      say("Yes, that's right.", { calls: confirm }),
+    ],
+  };
+
+  it('asks for the callback number at most twice when the caller answers it with something else (replayed call d16a64b4)', async () => {
+    const call = await run(NUMBER_DODGED);
+    const numberAsks = heard(call).filter((line) => /best number|this number|number to reach/i.test(line));
+    expect(numberAsks.length).toBeLessThanOrEqual(2);
+    expect(heard(call).some((line) => /Did I get all that right\?/.test(line))).toBe(true);
+  });
+
+  it('counts a question as asked when the caller hears it, by its topic, not when the clerk plans it', async () => {
+    const call = await run(PLAIN_TOW);
+    const heardAsks = ops(call, 'question_heard').map((one) => (one.op as { topics: string[] }).topics);
+    expect(heardAsks.flat()).toEqual(expect.arrayContaining(['location', 'vehicle', 'name', 'callback_number']));
+    // Nothing is taken back: nothing was counted that was not heard.
+    expect(ops(call, 'ask_unheard')).toEqual([]);
+  });
+});

@@ -44,6 +44,8 @@ export interface SpeechResponse {
   status: number;
   contentType: string;
   body: AsyncIterable<Buffer>;
+  /** OpenRouter's id for the request (`X-Generation-Id`): what it charged is looked up by it. */
+  generationId?: string;
 }
 
 /** Sends one speech request: the default goes over HTTPS with a kept-alive connection; tests hand in a fake. */
@@ -57,6 +59,8 @@ export interface OpenRouterVoiceOptions {
   post?: SpeechPost;
   /** Touches the connection (a request that costs nothing); tests hand in a fake. */
   ping?: () => Promise<void>;
+  /** Told of each response as it begins: for the measurement tool. */
+  onResponse?: (text: string, response: SpeechResponse) => void;
 }
 
 /** One sentence of an utterance: its request, and its audio until its turn to play comes. */
@@ -87,7 +91,15 @@ export class OpenRouterVoice implements CascadeVoice {
     this.name = `openrouter:${this.model}:${this.voiceId}`;
     const baseUrl = options.baseUrl ?? BASE_URL;
     const agent = new Agent({ keepAlive: true, maxSockets: 16 });
-    this.post = options.post ?? httpsPost(`${baseUrl}/audio/speech`, options.apiKey, agent);
+    const post = options.post ?? httpsPost(`${baseUrl}/audio/speech`, options.apiKey, agent);
+    const told = options.onResponse;
+    this.post = told
+      ? async (body, signal) => {
+          const response = await post(body, signal);
+          told(String(body['input']), response);
+          return response;
+        }
+      : post;
     this.ping = options.ping ?? httpsPing(`${baseUrl}/key`, options.apiKey, agent);
   }
 
@@ -226,7 +238,8 @@ function converterFor(response: SpeechResponse): Pcm24kToMulaw8k {
   return new Pcm24kToMulaw8k();
 }
 
-function httpsPost(url: string, apiKey: string, agent: Agent): SpeechPost {
+/** The default request, exported for the measurement tool. */
+export function httpsPost(url: string, apiKey: string, agent: Agent): SpeechPost {
   return (body, signal) =>
     new Promise<SpeechResponse>((resolve, reject) => {
       const payload = JSON.stringify(body);
@@ -241,7 +254,8 @@ function httpsPost(url: string, apiKey: string, agent: Agent): SpeechPost {
           res.on('error', reject);
           return;
         }
-        resolve({ status, contentType, body: res });
+        const generationId = res.headers['x-generation-id'];
+        resolve({ status, contentType, body: res, ...(typeof generationId === 'string' ? { generationId } : {}) });
       });
       req.on('error', reject);
       req.end(payload);
