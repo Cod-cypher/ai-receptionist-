@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SttProvider, SttSession, SttSessionCallbacks } from '../stt/stt-provider.interface';
-import { LiveWords, createLiveWordsProvider } from './live-words';
+import { LiveWords, backlogStart, createLiveWordsProvider } from './live-words';
 
 /** A transcriber the test speaks for: it reports whatever the test says it heard. */
 function fakeTranscriber(options: { fail?: string } = {}) {
@@ -30,6 +30,80 @@ function fakeTranscriber(options: { fail?: string } = {}) {
 
 const opened = () => new Promise((resolve) => setImmediate(resolve));
 const FRAME = Buffer.alloc(160, 0xff);
+
+describe('the audio kept while the connection opens', () => {
+  /** A transcriber whose session says when its socket opens: nothing is written to it before. */
+  function opensLater() {
+    const fake = fakeTranscriber();
+    (fake.session as { reportsOpen?: boolean }).reportsOpen = true;
+    return fake;
+  }
+  const FRAME_MS = 20;
+  const feed = (live: LiveWords, fromMs: number, toMs: number) => {
+    for (let at = fromMs; at < toMs; at += FRAME_MS) live.write(FRAME, at);
+  };
+
+  it('sends nothing until the socket opens, then the frames from the start chosen, and every frame after', async () => {
+    const { provider, session, hears } = opensLater();
+    const live = new LiveWords(provider, { label: 'call-1', onWords: () => undefined });
+    await opened();
+    feed(live, 0, 3_000);
+    expect(session.written).toHaveLength(0);
+    expect(live.queuedSpan()).toEqual({ fromMs: 0, toMs: 3_000 });
+    hears().onOpen?.({ openedAt: Date.now(), keepFromMs: 2_500 });
+    expect(session.written).toHaveLength(25);
+    feed(live, 3_000, 3_100);
+    expect(session.written).toHaveLength(30);
+    // Its count of audio begins at the first frame sent: a result at 0-400 ms of it lies at 2.5-2.9 s of the call.
+    hears().onSettledSegment?.('Hello.', { startMs: 0, endMs: 400, isFinal: true });
+    expect(live.latestPlaced()).toEqual(expect.objectContaining({ fromMs: 2_500, toMs: 2_900, text: 'Hello.' }));
+  });
+
+  it('sends all it kept when no start is chosen, and at once for a session that does not say when it opens', async () => {
+    const later = opensLater();
+    const one = new LiveWords(later.provider, { label: 'call-1', onWords: () => undefined });
+    await opened();
+    feed(one, 0, 1_000);
+    later.hears().onOpen?.({ openedAt: Date.now() });
+    expect(later.session.written).toHaveLength(50);
+
+    const now = fakeTranscriber();
+    const two = new LiveWords(now.provider, { label: 'call-2', onWords: () => undefined });
+    feed(two, 0, 1_000);
+    await opened();
+    expect(now.session.written).toHaveLength(50);
+  });
+
+  it('keeps the last 5 s while it waits, and counts from the first frame it sends', async () => {
+    const { provider, session, hears } = opensLater();
+    const live = new LiveWords(provider, { label: 'call-1', onWords: () => undefined });
+    await opened();
+    feed(live, 0, 8_000);
+    expect(live.queuedSpan()).toEqual({ fromMs: 3_000, toMs: 8_000 });
+    hears().onOpen?.({ openedAt: Date.now() });
+    expect(session.written).toHaveLength(250);
+    hears().onSettledSegment?.('Hi.', { startMs: 0, endMs: 300, isFinal: true });
+    expect(live.latestPlaced()).toEqual(expect.objectContaining({ fromMs: 3_000, toMs: 3_300 }));
+  });
+});
+
+describe('from where the audio kept while the connection opened is sent (backlogStart)', () => {
+  const span = { fromMs: 0, toMs: 2_400 };
+  it('is 300 ms before the first speech Silero heard in it', () => {
+    // Windows of 32 ms: speech in the window ending at 1,632 began at 1,600.
+    expect(backlogStart(span, [1_632, 1_664, 1_696], 32)).toBe(1_300);
+  });
+  it('is the last 0.5 s when Silero heard no speech in it', () => {
+    expect(backlogStart(span, [], 32)).toBe(1_900);
+    // Speech before the audio kept is none of it.
+    expect(backlogStart({ fromMs: 3_000, toMs: 5_000 }, [1_000], 32)).toBe(4_500);
+  });
+  it('never sends less than the last 0.5 s, nor from before the first frame kept', () => {
+    expect(backlogStart(span, [2_368], 32)).toBe(1_900);
+    expect(backlogStart(span, [64], 32)).toBe(0);
+    expect(backlogStart({ fromMs: 0, toMs: 300 }, [], 32)).toBe(0);
+  });
+});
 
 describe('the caller\'s words, as they are said', () => {
   afterEach(() => vi.restoreAllMocks());
@@ -338,16 +412,16 @@ describe('the live words of a stretch of the call\'s audio', () => {
     expect(live.between(1_900, 3_400)).toMatchObject({ text: 'And how long will', final: false });
   });
 
-  it('stops placing words once a frame was not passed on: the transcriber\'s count is no longer the call\'s', async () => {
+  it('keeps placing words when more audio came than is kept while the connection opens: its count begins at the oldest frame kept', async () => {
     const stt = fakeTranscriber();
     const live = new LiveWords(stt.provider, { label: 'call-1', onWords: vi.fn() });
-    // More audio than is kept while the connection opens: the rest is never sent.
+    // 6 s while it opens: the first second is let go, and the transcriber's count begins at 1 s of the call.
     for (let at = 0; at < 6_000; at += 20) live.write(FRAME, at);
     await opened();
     stt.hears().onSettledSegment?.('Yes.', result(900, 1_500, [['Yes.', 1_000, 1_400]]));
 
-    expect(live.positioned).toBe(false);
-    expect(live.between(0, 6_000)).toBeNull();
+    expect(live.positioned).toBe(true);
+    expect(live.latestPlaced()).toEqual(expect.objectContaining({ fromMs: 2_000, toMs: 2_400 }));
   });
 
   it('stops placing words when the transcriber says it did not send on all it was given, or places words in audio it never had', async () => {

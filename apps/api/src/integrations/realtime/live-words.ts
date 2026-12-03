@@ -21,14 +21,14 @@
 import { Logger } from '@nestjs/common';
 
 import { DeepgramSttProvider } from '../stt/deepgram.provider';
-import type { SttHealth, SttProvider, SttResultMeta, SttSession, SttWord } from '../stt/stt-provider.interface';
+import type { SttHealth, SttOpened, SttProvider, SttResultMeta, SttSession, SttWord } from '../stt/stt-provider.interface';
 
 /** The transcriber that listens beside the realtime session, when one is set up. */
 export const REALTIME_LIVE_WORDS = Symbol('REALTIME_LIVE_WORDS');
 
 export type LiveWordsSetting = 'off' | 'deepgram';
 
-/** Audio that arrives before the transcriber's connection is open: 5 s of 20 ms frames. */
+/** Audio kept while the transcriber's connection opens: the last 5 s, in 20 ms frames. Older frames are let go: what is sent is chosen at the opening. */
 const EARLY_FRAMES = 250;
 /** Caller audio is 8 kHz mu-law: 8 bytes a millisecond. */
 const BYTES_PER_MS = 8;
@@ -172,6 +172,26 @@ const PLACE_SAME_MS = 50;
 /** Results with a place kept: far more than one turn holds. */
 const PLACED_KEPT = 80;
 
+/** With no speech heard in the audio kept while a connection opened, this much of its end is sent (`backlogStart`). */
+export const BACKLOG_TAIL_MS = 500;
+/** With speech heard in it, it is sent from this long before the speech began. */
+export const BACKLOG_LEAD_MS = 300;
+
+/**
+ * From where in the call's audio the frames kept while the live
+ * transcriber's connection opened (`span`) are sent: from 300 ms before the
+ * first speech Silero heard in them, or, with none, the last 0.5 s only.
+ * `speechEnds`: where each of Silero's windows it heard speech in ends,
+ * oldest first; `windowMs`, how long each window is. Never later than the
+ * last 0.5 s, nor before the first frame kept.
+ */
+export function backlogStart(span: { fromMs: number; toMs: number }, speechEnds: readonly number[], windowMs: number): number {
+  const tail = Math.max(span.fromMs, span.toMs - BACKLOG_TAIL_MS);
+  const first = speechEnds.find((endMs) => endMs > span.fromMs && endMs - windowMs < span.toMs);
+  if (first === undefined) return tail;
+  return Math.max(span.fromMs, Math.min(tail, first - windowMs - BACKLOG_LEAD_MS));
+}
+
 export interface LiveWordsOptions {
   /** The call, for the log. */
   label: string;
@@ -182,7 +202,12 @@ export interface LiveWordsOptions {
 export class LiveWords {
   private readonly logger = new Logger('LiveWords');
   private session: SttSession | null = null;
-  private early: Buffer[] = [];
+  /** The caller's frames kept while the connection opens, with where each begins in the call's audio. */
+  private early: Array<{ frame: Buffer; atMs?: number }> = [];
+  /** Frames are handed to the transcriber as they come: its connection is open and what was kept for it has been sent. */
+  private flowing = false;
+  /** The connection's socket has opened (`SttSessionCallbacks.onOpen`), and from where the audio kept is to be sent. */
+  private opened: SttOpened | null = null;
   private closed = false;
   private failed = false;
   /** Parts of what was said that will not change, oldest first. */
@@ -272,6 +297,11 @@ export class LiveWords {
           onClose: () => {
             if (mine() && !this.closed) this.fail('the connection closed');
           },
+          onOpen: (opened) => {
+            if (!mine() || this.closed) return;
+            this.opened = opened;
+            if (this.session) this.flow(opened.keepFromMs);
+          },
         },
       })
       .then((session) => {
@@ -280,8 +310,9 @@ export class LiveWords {
           return;
         }
         this.session = session;
-        for (const frame of this.early) session.write(frame);
-        this.early = [];
+        // A session that says when its socket opens is sent nothing until then (`onOpen`); another, everything kept, now.
+        if (!session.reportsOpen) this.flow(undefined);
+        else if (this.opened) this.flow(this.opened.keepFromMs);
       })
       .catch((error: unknown) => {
         if (mine()) this.fail(error instanceof Error ? error.message : String(error));
@@ -357,17 +388,52 @@ export class LiveWords {
     this.generation += 1;
     this.session?.close();
     this.session = null;
-    this.origin = recent[0]?.atMs ?? null;
+    this.origin = null;
     this.sentMs = 0;
     this.heardMs = 0;
     this.adrift = false;
-    this.early = [];
-    for (const { frame } of recent) {
-      this.sentMs += frame.length / BYTES_PER_MS;
-      this.early.push(frame);
-    }
+    this.flowing = false;
+    this.opened = null;
+    this.early = recent.map(({ frame, atMs }) => ({ frame, atMs }));
     this.connect();
     return true;
+  }
+
+  /**
+   * Where in the call's audio the frames kept while the connection opens
+   * lie, or null when none is kept (or none says where it lies). Read by the
+   * gateway at the opening, to choose from where they are sent.
+   */
+  queuedSpan(): { fromMs: number; toMs: number } | null {
+    const placed = this.early.filter((kept) => kept.atMs !== undefined);
+    if (this.flowing || placed.length === 0) return null;
+    const last = placed.at(-1)!;
+    return { fromMs: placed[0]!.atMs!, toMs: last.atMs! + last.frame.length / BYTES_PER_MS };
+  }
+
+  /**
+   * The connection is open: the frames kept for it are sent, those from
+   * `keepFromMs` on (all of them when it is not given), and every frame from
+   * here as it comes. Its count of audio begins at the first frame sent.
+   * Sent all at once, a backlog of seconds put the transcriber that far
+   * behind the call, and it was slow to catch up (2.4 to 3.3 s behind in the
+   * first seconds of real calls).
+   */
+  private flow(keepFromMs: number | undefined): void {
+    if (this.flowing || !this.session) return;
+    const kept = keepFromMs === undefined ? this.early : this.early.filter((one) => one.atMs === undefined || one.atMs + one.frame.length / BYTES_PER_MS > keepFromMs);
+    this.early = [];
+    this.flowing = true;
+    for (const { frame, atMs } of kept) this.send(frame, atMs);
+  }
+
+  /** One frame to the transcriber, counted: where it lies must follow on from the last, or the count is adrift. */
+  private send(frame: Buffer, atMs: number | undefined): void {
+    if (atMs === undefined) this.adrift = true;
+    else if (this.origin === null) this.origin = atMs;
+    else if (Math.abs(this.origin + this.sentMs - atMs) > 1) this.adrift = true;
+    this.sentMs += frame.length / BYTES_PER_MS;
+    this.session?.write(frame);
   }
 
   /** The latest settled text, and when it came: kept through `clear`, to know a repeat of it by. */
@@ -470,18 +536,13 @@ export class LiveWords {
    */
   write(frame: Buffer, atMs?: number): void {
     if (this.closed || this.failed) return;
-    const handedOn = this.session !== null || this.early.length < EARLY_FRAMES;
-    if (!handedOn) {
-      // Not sent, and never will be: from here the transcriber's count runs behind the call's by an amount nothing reports.
-      this.adrift = true;
+    if (this.flowing) {
+      this.send(frame, atMs);
       return;
     }
-    if (atMs === undefined) this.adrift = true;
-    else if (this.origin === null) this.origin = atMs;
-    else if (Math.abs(this.origin + this.sentMs - atMs) > 1) this.adrift = true;
-    this.sentMs += frame.length / BYTES_PER_MS;
-    if (this.session) this.session.write(frame);
-    else this.early.push(frame);
+    // Kept until the connection opens; the oldest let go past the last 5 s, as the count begins at what is sent.
+    this.early.push(atMs === undefined ? { frame } : { frame, atMs });
+    if (this.early.length > EARLY_FRAMES) this.early.shift();
   }
 
   /** Whether the transcriber's results can be placed in the call's audio: it has been sent every frame since its first, and has placed something. */

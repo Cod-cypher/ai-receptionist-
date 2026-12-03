@@ -12,6 +12,8 @@ import { RealtimeFillerBank } from '../realtime/filler-bank';
 import { GreetingBank } from '../realtime/greeting-bank';
 import { createLineStore } from '../realtime/line-store';
 import { REALTIME_LIVE_WORDS, createLiveWordsProvider } from '../realtime/live-words';
+import { STT_PREOPENER, SttPreopener } from '../realtime/stt-preopen';
+import type { SttProvider } from '../stt/stt-provider.interface';
 import { REALTIME_TURN_MODELS, TurnModels } from '../realtime/turn-models';
 import { CALL_JOURNAL_SINK } from '../realtime/journal/call-journal';
 import { createJournalSink } from '../realtime/journal/file-sink';
@@ -104,6 +106,12 @@ function realtimeSpeed(value: unknown): number | undefined {
         if (provider) new Logger('TelephonyModule').log(`The caller's words are read live by ${provider.name}; the first reply does not wait for the transcript.`);
         return provider;
       },
+    },
+    {
+      // The live transcriber's connection for each call, opened at its voice webhook, or null with no live transcriber.
+      provide: STT_PREOPENER,
+      inject: [REALTIME_LIVE_WORDS],
+      useFactory: (provider: SttProvider | null) => (provider ? new SttPreopener(provider) : null),
     },
     {
       // Silero VAD and Smart Turn, listening to each call in shadow, or null

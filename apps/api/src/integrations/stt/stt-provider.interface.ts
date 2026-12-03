@@ -78,9 +78,29 @@ export interface SttSessionCallbacks {
   onUtteranceEnd?: (meta?: SttMomentMeta) => void;
   onError: (error: Error) => void;
   onClose?: () => void;
+  /**
+   * The connection is open and audio written from now on is sent straight
+   * away: the moment its socket opened, not when `open` was asked. Called
+   * once, by a provider whose sessions say so (`SttSession.reportsOpen`).
+   */
+  onOpen?: (opened: SttOpened) => void;
+}
+
+/** What is known of a connection's opening (`onOpen`). */
+export interface SttOpened {
+  /** When its socket opened (ms since the epoch): earlier than the callback for a connection opened ahead of its call. */
+  openedAt: number;
+  /**
+   * From where in the call's audio the audio held while it opened is sent
+   * (ms): set by whoever decides it on the way to `LiveWords`, the gateway on
+   * a live call or the journal on a replay. Left out, all of it is sent.
+   */
+  keepFromMs?: number;
 }
 
 export interface SttSession {
+  /** The session calls `onOpen` when its socket opens: audio is best held until then, and its start chosen (`LiveWords`). */
+  readonly reportsOpen?: boolean;
   /** Feed raw audio. Encoding is fixed by the session's configuration. */
   write(chunk: Buffer): void;
   /** Signal end of input and let the provider flush any pending transcript. */

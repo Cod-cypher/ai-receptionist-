@@ -229,8 +229,9 @@ import {
   type RequestKind,
   type TurnRef,
 } from '../../realtime/kernel/reply';
-import { LiveWords, REALTIME_LIVE_WORDS, STALL_BACKLOG_BYTES, type PlacedWords } from '../../realtime/live-words';
-import { REALTIME_TURN_MODELS, turnModelsPayload, type OwnTurnModels, type TurnModelsOfTurn, type TurnModelsProvider, type TurnModelsShadow } from '../../realtime/turn-models';
+import { LiveWords, REALTIME_LIVE_WORDS, STALL_BACKLOG_BYTES, backlogStart, type PlacedWords } from '../../realtime/live-words';
+import { STT_PREOPENER, type SttPreopener } from '../../realtime/stt-preopen';
+import { REALTIME_TURN_MODELS, SPEECH_PROBABILITY, turnModelsPayload, type OwnTurnModels, type TurnModelsOfTurn, type TurnModelsProvider, type TurnModelsShadow } from '../../realtime/turn-models';
 import { SILERO_WINDOW_MS, initialOwnTurns, stepOwnTurns, type EndedBy, type OpenedBy, type OwnTurnsEffect, type OwnTurnsEvent, type OwnTurnsState } from '../../realtime/kernel/own-turns';
 import { GreetingBank } from '../../realtime/greeting-bank';
 import {
@@ -491,6 +492,8 @@ const PATIENCE_MAX_MS = 2_000;
  * with a moment of the line before it, as OpenAI's own detector pads a turn.
  */
 const OWN_PREROLL_MS = 300;
+/** How far back Silero's speech windows are kept for that. */
+const SPEECH_ENDS_KEPT_MS = 15_000;
 /** Our name for a caller turn begun at our own commit, before OpenAI has given its id (`ownCommitted`). */
 const OWN_TURN_KEY = 'own-';
 /**
@@ -1196,6 +1199,12 @@ class RealtimeCallSession {
   readonly heardNothing = new Set<string>();
   /** Replies dropped unheard whose end has not come yet: once it has, what they said is taken out of the model's conversation (`forgetUnheard`). */
   readonly droppedReplies = new Set<string>();
+  /** Silero is running on this call: it has judged some of the caller's audio (`keepFrom`). */
+  sileroHeard = false;
+  /** Where each of Silero's windows it heard speech in ends, in the call's audio, over the last 15 s. */
+  speechEnds: number[] = [];
+  /** Twilio's id for the call, from the stream's start: the live transcriber opened for it at the voice webhook is taken by it. */
+  callSid: string | null = null;
   /** With our own turn ends: the turns committed whose acknowledgement has not come, oldest first, by our name for each (`ownCommitted`). */
   unacked: Array<{ key: string; at: number }> = [];
   /** Our own commits so far, to name each turn by. */
@@ -1484,6 +1493,8 @@ export class RealtimeVoiceGateway {
      * them: what they say goes only into each turn's timing.
      */
     @Optional() @Inject(REALTIME_TURN_MODELS) private readonly turnModels?: TurnModelsProvider | null,
+    /** The live transcriber's connections opened at each call's voice webhook (`SttPreopener`); without it each is opened as its stream starts. */
+    @Optional() @Inject(STT_PREOPENER) private readonly sttPreopener?: SttPreopener | null,
   ) {
     this.wordsWaitMs = readWordsWait(wordsWaitMs ?? process.env.AI_REALTIME_WORDS_WAIT_MS);
     this.speakFirst = speakFirst ?? process.env.AI_REALTIME_SPEAK_FIRST === 'on';
@@ -1720,6 +1731,18 @@ export class RealtimeVoiceGateway {
           onUtteranceEnd: (meta) => enter('onUtteranceEnd', meta ? withMeta({}, meta) : undefined, () => to.onUtteranceEnd?.()),
           onError: (error) => enter('onError', { message: describe(error) }, () => to.onError(error)),
           onClose: () => enter('onClose', undefined, () => to.onClose?.()),
+          // The moment its socket really opened, and from where the audio kept for it is sent (`keepFrom`). A
+          // replay hands back the start the recording chose.
+          onOpen: (opened) => {
+            const span = session.liveWords?.queuedSpan() ?? null;
+            const keepFromMs = opened.keepFromMs ?? (span ? this.keepFrom(session, span) : undefined);
+            const data = {
+              openedMsAgo: Math.max(0, Date.now() - opened.openedAt),
+              ...(span ? { queuedFromMs: span.fromMs, queuedToMs: span.toMs } : {}),
+              ...(keepFromMs !== undefined ? { keepFromMs } : {}),
+            };
+            enter('socketOpen', data, () => to.onOpen?.({ openedAt: opened.openedAt, ...(keepFromMs !== undefined ? { keepFromMs } : {}) }));
+          },
         };
         const opening = provider.open({ ...options, callbacks });
         // Written on the provider's own promise, which is handed on as it is: `LiveWords` hears of it just after, as it always did.
@@ -1733,6 +1756,27 @@ export class RealtimeVoiceGateway {
         return opening;
       },
     };
+  }
+
+  /**
+   * From where in the call's audio the frames kept while the live
+   * transcriber's connection opened (`span`) are sent to it. From 300 ms
+   * before the first speech Silero heard in them; with none, the last 0.5 s
+   * only. Sent whole, the seconds kept while it opened put it that far behind
+   * the call (2.4 to 3.3 s on real calls), and most of them were the greeting
+   * playing to a quiet line. Without Silero on the call, nothing says where
+   * speech was, and all of it is sent, as before.
+   */
+  private keepFrom(session: RealtimeCallSession, span: { fromMs: number; toMs: number }): number | undefined {
+    return session.sileroHeard ? backlogStart(span, session.speechEnds, SILERO_WINDOW_MS) : undefined;
+  }
+
+  /** One of Silero's verdicts on the caller's audio, kept for `keepFrom`: the end of each window it heard speech in, over the last 15 s. */
+  private sileroWindow(session: RealtimeCallSession, endMs: number, probability: number): void {
+    session.sileroHeard = true;
+    if (probability < SPEECH_PROBABILITY) return;
+    session.speechEnds.push(endMs);
+    while (session.speechEnds.length > 0 && endMs - session.speechEnds[0]! > SPEECH_ENDS_KEPT_MS) session.speechEnds.shift();
   }
 
   private handleMessage(socket: MediaSocket, session: RealtimeCallSession, raw: string): void | Promise<void> {
@@ -1806,6 +1850,7 @@ export class RealtimeVoiceGateway {
       return;
     }
     session.streamSid = message.streamSid ?? null;
+    session.callSid = message.start?.callSid ?? null;
     const params = message.start?.customParameters ?? {};
     let businessId = params['businessId'] ?? null;
     let callId = params['callId'] ?? null;
@@ -1974,7 +2019,9 @@ export class RealtimeVoiceGateway {
     session.conversation = session.journal ? journalledConversation(session.journal, conversation) : conversation;
 
     if (this.liveWordsProvider) {
-      session.liveWords = new LiveWords(this.fromTranscriber(session, this.liveWordsProvider), {
+      // The connection opened for this call at its voice webhook, if there is one still good (`SttPreopener`).
+      const provider = this.sttPreopener ? this.sttPreopener.forCall(session.callSid) : this.liveWordsProvider;
+      session.liveWords = new LiveWords(this.fromTranscriber(session, provider), {
         label: session.callId,
         onWords: () => this.liveWordsHeard(session),
       });
@@ -1983,7 +2030,12 @@ export class RealtimeVoiceGateway {
       session.ownModels = this.turnModels?.forOwnCall?.() ?? null;
       if (!session.ownModels) this.logger.warn(`Call ${session.callId}: AI_REALTIME_ENDPOINT=own, but the turn models are not loaded: turns open on the live words alone`);
       if (session.liveWords) this.armSttHealth(session);
-    } else if (this.turnModels?.forCall) session.turnModels = this.turnModels.forCall(() => session.callerAudioMs);
+    } else if (this.turnModels?.forCall) {
+      session.turnModels = this.turnModels.forCall(
+        () => session.callerAudioMs,
+        (window) => this.sileroWindow(session, window.endMs, window.probability),
+      );
+    }
 
     // The greeting was chosen and stored by the voice webhook. Played from a
     // recording, it is put in the conversation as the model's own words, so
@@ -3892,6 +3944,7 @@ export class RealtimeVoiceGateway {
   /** Silero's verdict on 32 ms of the caller's audio, with what the frames under it said. */
   private ownWindow(session: RealtimeCallSession, endMs: number, probability: number): void {
     if (session.closed) return;
+    this.sileroWindow(session, endMs, probability);
     const from = endMs - SILERO_WINDOW_MS;
     const under = session.ownFrames.filter((kept) => kept.atMs + kept.frame.length / BYTES_PER_MS > from && kept.atMs < endMs);
     this.toOwn(session, {

@@ -220,8 +220,9 @@ export class TurnModelsShadow {
     private readonly silero: SileroStream,
     smartTurn: SmartTurnRunner,
     now: () => number,
+    onWindow?: (window: SileroWindow & { endMs: number }) => void,
   ) {
-    this.listener = new TurnListener(silero, smartTurn, now);
+    this.listener = new TurnListener(silero, smartTurn, now, onWindow);
   }
 
   frame(mulaw: Uint8Array, atMs: number): void {
@@ -336,8 +337,9 @@ export class TurnModels {
     }
   }
 
-  forCall(now: () => number): TurnModelsShadow {
-    return new TurnModelsShadow(this.vad.stream(), this.smartTurn, now);
+  /** `onWindow`: each of Silero's verdicts, as it comes (the gateway keeps where it heard speech, `keepFrom`). */
+  forCall(now: () => number, onWindow?: (window: SileroWindow & { endMs: number }) => void): TurnModelsShadow {
+    return new TurnModelsShadow(this.vad.stream(), this.smartTurn, now, onWindow);
   }
 
   /** For a call whose turns the gateway ends itself (AI_REALTIME_ENDPOINT=own). */

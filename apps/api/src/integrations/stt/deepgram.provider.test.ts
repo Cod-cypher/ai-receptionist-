@@ -93,6 +93,19 @@ const SETTLED_META = {
   ],
 };
 
+describe('the moment the socket opens', () => {
+  it('is told when the socket opens, not when the session is handed back', async () => {
+    const { session, socket, callbacks } = await listening();
+    const onOpen = vi.fn();
+    (callbacks as Record<string, unknown>).onOpen = onOpen;
+    expect(session.reportsOpen).toBe(true);
+    expect(onOpen).not.toHaveBeenCalled();
+    socket.readyState = fake.FakeSocket.OPEN;
+    for (const listener of (socket as unknown as { listeners: Map<string, Array<() => void>> }).listeners.get('open') ?? []) listener();
+    expect(onOpen).toHaveBeenCalledWith({ openedAt: expect.any(Number) });
+  });
+});
+
 describe('what Deepgram says of a result beside its text', () => {
   // Kept for the call's journal. On a real call (4dbce454) the wrong "So it's
   // not static." came with a confidence of 0.68 and the right "It's not

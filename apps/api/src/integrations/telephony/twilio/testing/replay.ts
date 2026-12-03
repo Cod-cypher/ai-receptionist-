@@ -443,6 +443,7 @@ class Replay {
 
   /** The transcriber's openings the recording has, in order. */
   private readonly openings: JournalEntry[];
+  private readonly reportsOpen: boolean;
   private opened = 0;
   private transcriber: SttSessionCallbacks | null = null;
   private model: RealtimeConversationCallbacks | null = null;
@@ -475,6 +476,8 @@ class Replay {
       if (entry.dir === 'in' && entry.source === 'result' && isRecord(entry.data) && typeof entry.data.of === 'number') this.results.set(entry.data.of, entry);
     }
     this.openings = this.inputs.filter((entry) => entry.source === 'stt' && kindOf(entry) === 'settle');
+    // A call recorded with the moment each socket opened: the sessions say so, and the audio waits for it.
+    this.reportsOpen = this.inputs.some((entry) => entry.source === 'stt' && entry.name === 'socketOpen');
     this.healths = this.inputs.filter((entry) => entry.source === 'stt' && entry.name === 'health');
 
     const { settings } = header;
@@ -945,6 +948,9 @@ class Replay {
       // Written by the gateway itself, once a second; what it reads is `recordedHealth`.
       case 'health':
         return;
+      // The socket opened: from where the audio kept for it was sent is the recording's, not chosen again.
+      case 'socketOpen':
+        return to.onOpen?.({ openedAt: entry.t - (typeof data.openedMsAgo === 'number' ? data.openedMsAgo : 0), ...(typeof data.keepFromMs === 'number' ? { keepFromMs: data.keepFromMs } : {}) });
       default:
         this.notes.push(`The recording has a transcriber input the replay does not know: ${entry.name} (#${entry.seq}).`);
     }
@@ -954,7 +960,7 @@ class Replay {
 
   /** A live transcriber that opens, or fails to, when the journal says it did, and reports what the journal has it report. */
   private transcriberStub(): SttProvider {
-    const session: SttSession = { write: () => undefined, finish: () => Promise.resolve(), finalize: () => undefined, health: () => this.recordedHealth() ?? { backlogBytes: null, sentMs: 0, heardMs: null, behindMs: null, ready: false }, close: () => undefined };
+    const session: SttSession = { ...(this.reportsOpen ? { reportsOpen: true } : {}), write: () => undefined, finish: () => Promise.resolve(), finalize: () => undefined, health: () => this.recordedHealth() ?? { backlogBytes: null, sentMs: 0, heardMs: null, behindMs: null, ready: false }, close: () => undefined };
     return {
       name: 'replay',
       open: (options) => {

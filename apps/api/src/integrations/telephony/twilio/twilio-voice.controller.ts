@@ -17,7 +17,9 @@ import {
   Controller,
   Header,
   HttpCode,
+  Inject,
   Logger,
+  Optional,
   Post,
   Query,
   Req,
@@ -32,6 +34,7 @@ import { z } from 'zod';
 import { CallSessionService, type TurnResult } from '../../../call-session/call-session.service';
 import { BusinessConfigService } from '../../../modules/businesses/business-config.service';
 import { Public } from '../../../common/decorators/public.decorator';
+import { STT_PREOPENER, type SttPreopener } from '../../realtime/stt-preopen';
 import { REALTIME_STREAM_PATH } from './realtime-voice.gateway';
 import { StreamGate } from './stream-gate';
 import { TwilioSignatureGuard } from './twilio-signature.guard';
@@ -83,6 +86,8 @@ export class TwilioVoiceController {
     private readonly businessConfig: BusinessConfigService,
     private readonly streams: StreamGate,
     config: ConfigService,
+    /** Opens each realtime call's live transcriber here, before its stream starts (`SttPreopener`). */
+    @Optional() @Inject(STT_PREOPENER) private readonly sttPreopener?: SttPreopener | null,
   ) {
     this.voice = config.get<string>('TWILIO_TTS_VOICE', 'Polly.Joanna');
     this.baseUrl = config.get<string>('PUBLIC_BASE_URL', 'http://localhost:3000');
@@ -113,6 +118,10 @@ export class TwilioVoiceController {
         { hangup: true },
       );
     }
+
+    // The live transcriber's connection is opened now, while the call is set up and Twilio starts its stream:
+    // opened as the stream started, it was 2 s and more before it was ready (151e1a32).
+    if (this.pipeline === 'chatgpt') this.sttPreopener?.open(payload.CallSid);
 
     try {
       const result = await this.callSession.startCall({

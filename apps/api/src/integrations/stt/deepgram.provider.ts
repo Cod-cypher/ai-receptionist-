@@ -123,6 +123,8 @@ function momentMeta(seconds: unknown): SttMomentMeta | undefined {
 
 class DeepgramSession implements SttSession {
   private readonly logger = new Logger('Deepgram');
+  /** Says when its socket opens (`onOpen`). */
+  readonly reportsOpen = true;
   /** Audio that arrived before the socket finished opening. */
   private readonly pending: Buffer[] = [];
   /** Audio given while the socket was not open and the buffer for that was full, or after the socket had gone. */
@@ -153,6 +155,7 @@ class DeepgramSession implements SttSession {
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'KeepAlive' }));
       }, KEEP_ALIVE_MS);
       this.keepAlive.unref?.();
+      this.options.callbacks.onOpen?.({ openedAt: Date.now() });
     });
 
     socket.on('message', (raw) => this.handleMessage(raw));
