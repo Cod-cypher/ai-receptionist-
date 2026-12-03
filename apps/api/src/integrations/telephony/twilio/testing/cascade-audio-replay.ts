@@ -23,7 +23,7 @@
 
 import '../../../../database/load-env';
 
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import { Logger } from '@nestjs/common';
@@ -193,6 +193,11 @@ async function replay(id: string, turnModels: TurnModels | null): Promise<void> 
   await sleep(1_500);
 
   const journal = sink.last;
+  // CASCADE_REPLAY_JOURNAL=<dir>: the replay's own journal, one entry a line, to read decision by decision.
+  if (process.env.CASCADE_REPLAY_JOURNAL && journal) {
+    mkdirSync(process.env.CASCADE_REPLAY_JOURNAL, { recursive: true });
+    writeFileSync(join(process.env.CASCADE_REPLAY_JOURNAL, `${id}-replay.jsonl`), journal.entries.map((entry) => JSON.stringify(entry)).join('\n'));
+  }
   const words = new Map<number, string>();
   for (const entry of journal?.entries ?? []) if (entry.source === 'cascade' && entry.name === 'words') words.set(Number((entry.data as { turn: number }).turn), String((entry.data as { words: string }).words));
   const timings = session.events.filter((event) => event.type === 'TURN_TIMING').map((event) => event.payload as { turn: number; path: string; fromLastSoundMs: Record<string, number | undefined>; ackPlayed?: number; early?: string });

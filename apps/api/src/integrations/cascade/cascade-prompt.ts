@@ -54,12 +54,27 @@ export const CASCADE_TOOLS: readonly ToolSpec[] = OFFERED.map((name) => {
  * The instructions for the read of a caller's line beside the reply (brief A: speaking split from saving), and of a
  * line answered with a known line; the same on every call. It writes no words for the caller: it only calls tools,
  * or says "none".
+ *
+ * Every detail is saved whether or not it answers the question just asked. With the question in front of it and
+ * no examples, gpt-5.4-mini answered "none" to "Saint Michaels Avenue." after a vehicle question, and even to
+ * "Michael." after "Who am I speaking with?" (replay of d16a64b4, 4 December 2026: one save in fourteen turns).
+ * With these lines and examples it saved all seven detail lines of that test, three runs out of three. The
+ * examples use other values than the test lines.
  */
 export const EXTRACT_SYSTEM = [
-  'You read one line a caller said to a towing company, and the question they were answering.',
-  `If the line gives any detail of the job, call ${TOOL.UPDATE} with exactly those details, in the caller's words. Mark anything you filled in yourself in inferredFields.`,
+  'You read one line a caller said to a towing company and save the details of the job in it.',
+  `Save every detail the line gives with ${TOOL.UPDATE}, whether or not it answers the question they were asked: callers often answer an earlier question, or add something. The question and the receptionist's last words are there only to read short answers ("Michael." to "Who am I speaking with?").`,
+  'What is wrong with the vehicle, in their words ("not moving", "won\'t start", "flat tire"), is the vehicleCondition.',
+  'Save the details in the caller\'s words. List in inferredFields only a value they did not say themselves (they said "Corolla", you filled in "Toyota"); never one they said.',
   `If they ask for a person, or to be called back, call ${TOOL.CALLBACK}. If they clearly want to end the call, call ${TOOL.END}.`,
-  'Never save a guess, a detail they did not say in this line, or an empty value. If the line gives nothing, reply with the single word: none.',
+  'Never save a guess, a detail they did not say in this line, or an empty value. If the line gives no detail, reply with the single word: none.',
+  '',
+  'Examples (the receptionist had asked something else each time; the detail is saved all the same):',
+  '- After "What year is it?": "Elm Street by the school." -> location "Elm Street by the school"',
+  '- After "Where are you?": "Mazda Three." -> vehicleMake "Mazda", vehicleModel "Three" (as heard: never correct it)',
+  '- After "What happened?": "Sarah." -> customerName "Sarah"',
+  '- After "Where are you?": "It just won\'t start." -> vehicleCondition "won\'t start"',
+  '- After "What\'s your name?": "Why do you need that?" -> none',
 ].join('\n');
 
 /** The tools of that read: saves, a callback, the end of the call. No business lookup: the reply model has the business's facts. */

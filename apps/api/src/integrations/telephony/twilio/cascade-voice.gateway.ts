@@ -1351,10 +1351,19 @@ export class CascadeVoiceGateway {
     const results: ReadResult[] = [];
     const run = async () => {
       call.usage.modelRequests += 1;
-      for await (const event of this.extractModel.stream(request)) {
-        this.counted(call, event);
-        if (event.type === 'tool') results.push({ name: event.name, result: await this.toolCall(call, turn, event, words) });
+      let text = '';
+      try {
+        for await (const event of this.extractModel.stream(request)) {
+          this.counted(call, event);
+          if (event.type === 'text') text += event.text;
+          if (event.type === 'tool') results.push({ name: event.name, result: await this.toolCall(call, turn, event, words) });
+        }
+      } catch (error) {
+        call.journal?.output('text', 'extract failed', { turn: turn.turn, error: describe(error) });
+        throw error;
       }
+      // What the read came to: the saves it asked for, or its words when it asked for none ("none").
+      call.journal?.output('text', 'extracted', { turn: turn.turn, tools: results.map((one) => one.name), ...(text ? { text: text.slice(0, 120) } : {}) });
     };
     // One retry, as for a reply: a line has been said on the strength of this save (fuzz seed 609: a vehicle lost).
     const done = run()
