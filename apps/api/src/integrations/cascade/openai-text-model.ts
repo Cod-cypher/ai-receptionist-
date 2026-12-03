@@ -141,10 +141,15 @@ export class OpenAiTextModel implements TextModel {
 }
 
 /** The least thinking a reasoning model allows: none from gpt-5.1 on, minimal for the first gpt-5 models; nothing for others. */
-function reasoningOff(model: string): { reasoning_effort?: 'none' | 'minimal' } {
-  if (/^gpt-5\.\d/.test(model)) return { reasoning_effort: 'none' };
-  if (/^gpt-5(?:-|$)/.test(model)) return { reasoning_effort: 'minimal' };
-  return {};
+export function reasoningOff(model: string): { reasoning_effort?: 'none' | 'minimal'; reasoning?: { effort: 'none' | 'minimal' } } {
+  // Through OpenRouter the model is named with its maker ("openai/gpt-5.4-nano"), and the setting is OpenRouter's own. It is
+  // sent for every model there: Claude Haiku 5.5 chose to think, unseen, on most turn notes (4 December 2026) and spent
+  // all 80 tokens of a reply on it, saying nothing.
+  const routed = model.includes('/');
+  const name = model.startsWith('openai/') ? model.slice('openai/'.length) : model;
+  const effort = /^gpt-5(?:-|$)/.test(name) ? 'minimal' : /^gpt-5\.\d/.test(name) || routed ? 'none' : null;
+  if (!effort) return {};
+  return routed ? { reasoning: { effort } } : { reasoning_effort: effort };
 }
 
 function toOpenAiTool(tool: ToolSpec): OpenAI.Chat.ChatCompletionTool {
