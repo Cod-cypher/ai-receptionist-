@@ -39,7 +39,7 @@ const OFFERED = [TOOL.UPDATE, TOOL.BUSINESS, TOOL.CALLBACK, TOOL.END] as const;
 /** What each tool is for, said for a model that writes a reply and may save in the same breath. */
 const PURPOSE: Record<(typeof OFFERED)[number], string> = {
   [TOOL.UPDATE]:
-    "Save details of the job the caller has just given, in their words. Only what they said, never a guess (mark anything you filled in yourself in inferredFields). Call it in the same reply as the words you say. Don't call it when they gave no detail: small talk, a question, a complaint, a thank-you.",
+    "Save details of the job the caller gave in the line they just said, in their words. Only what that line says, never a guess, never a detail already saved, never an empty or null value. Call it after the words you say, in the same reply. Don't call it at all when the line gives no new detail: small talk, a question, a complaint, a thank-you, a request for a callback.",
   [TOOL.BUSINESS]: 'Look up the business before answering any question about it (hours, areas, services, prices, contact). Your reply is said after the answer comes back.',
   [TOOL.CALLBACK]: 'Arrange for someone from the towing team to call the caller back: when they ask for a person, or want something you cannot do on this call.',
   [TOOL.END]: 'The caller clearly wants to finish the call. What was collected is kept and passed on.',
@@ -71,6 +71,7 @@ export function cascadeSystemPrompt(facts: Pick<BusinessFacts, 'name' | 'service
     "Take down what the towing team needs to send help: what help they need, where the vehicle is, the vehicle, what is wrong with it, whether it can move, the caller's name and the best number to call back on. The note with each turn says what is still needed and what to ask next.",
     '',
     'HOW TO REPLY',
+    '- Every reply has words for the caller, written first. A tool call comes after your words, never in place of them.',
     '- One or two short sentences. Plain spoken English, no lists, no symbols, no stage directions.',
     '- If they said something that needs an answer (a question, a complaint, small talk), answer it first in a few words, then ask the next thing.',
     '- Ask one question per reply, about one thing.',

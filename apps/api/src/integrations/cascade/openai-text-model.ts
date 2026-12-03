@@ -44,6 +44,9 @@ export class OpenAiTextModel implements TextModel {
       new OpenAI({
         apiKey: options.apiKey,
         ...(options.baseURL ? { baseURL: options.baseURL } : {}),
+        // Node's own fetch: the SDK's bundled node-fetch ended every streamed reply with "Premature close" on
+        // Node 24 on this machine (3 December 2026), before a word of it came.
+        ...(typeof globalThis.fetch === 'function' ? { fetch: globalThis.fetch as never } : {}),
       });
     this.model = options.model;
     this.name = `openai:${options.model}`;
@@ -77,6 +80,9 @@ export class OpenAiTextModel implements TextModel {
           // while every current chat model, gpt-4.1-mini included, takes this
           // one. A switch of model is then a setting and nothing more.
           max_completion_tokens: request.maxTokens,
+          // A gpt-5 model thinks before it writes unless told not to: on a call that is time the caller waits in silence.
+          // ('none' and 'minimal' are newer than this SDK's types; the API takes them.)
+          ...(reasoningOff(this.model) as Record<string, never>),
           stream: true,
           // The usage comes in one last chunk with no choices in it.
           stream_options: { include_usage: true },
@@ -127,6 +133,13 @@ export class OpenAiTextModel implements TextModel {
       throw error;
     }
   }
+}
+
+/** The least thinking a reasoning model allows: none from gpt-5.1 on, minimal for the first gpt-5 models; nothing for others. */
+function reasoningOff(model: string): { reasoning_effort?: 'none' | 'minimal' } {
+  if (/^gpt-5\.\d/.test(model)) return { reasoning_effort: 'none' };
+  if (/^gpt-5(?:-|$)/.test(model)) return { reasoning_effort: 'minimal' };
+  return {};
 }
 
 function toOpenAiTool(tool: ToolSpec): OpenAI.Chat.ChatCompletionTool {

@@ -295,7 +295,7 @@ describe('AnthropicTextModel', () => {
 
 describe('createTextModel', () => {
   it('builds the chosen provider with its default model', () => {
-    expect(createTextModel({ provider: 'openai', openaiApiKey: 'k' }).name).toBe('openai:gpt-4.1-mini');
+    expect(createTextModel({ provider: 'openai', openaiApiKey: 'k' }).name).toBe('openai:gpt-5.4-mini');
     expect(createTextModel({ provider: 'anthropic', anthropicApiKey: 'k' }).name).toBe(
       'anthropic:claude-haiku-5-5',
     );

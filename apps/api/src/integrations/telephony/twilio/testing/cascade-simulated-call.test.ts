@@ -9,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { CALLBACK_GOODBYE_LINE, FAILURE_GOODBYE_LINE, LINE_CUT_LINE, SILENCE_GOODBYE_LINE } from '../../../cascade/cascade-prompt';
 import { ETA_ANSWER } from '../../../../conversation/ready-answers';
 import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
+import { withoutPlaceholders } from '../cascade-voice.gateway';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
 import { runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { ASKS_ABOUT_THE_BUSINESS, ASKS_FOR_A_MOMENT, CALLER_IN_DANGER, NO_ANSWER, WANTS_A_CALLBACK } from './more-scenarios';
@@ -56,6 +57,13 @@ describe('the cascade path, simulated: stage 1, the talking skeleton', () => {
     const call = await run(CORRECTION_OVER_READ_BACK, { seed: 3 });
     const requests = call.journal!.entries.filter((entry) => entry.dir === 'out' && entry.source === 'text' && entry.name === 'request');
     expect(requests.length).toBeGreaterThan(0);
+  });
+});
+
+describe('a save with nothing in it', () => {
+  it('loses its null, empty and placeholder values before the clerk sees it', () => {
+    expect(JSON.parse(withoutPlaceholders('{"customerName":null,"location":"unknown","vehicleMake":"Ford","vehicleModel":" ","serviceType":"not provided yet"}'))).toEqual({ vehicleMake: 'Ford' });
+    expect(withoutPlaceholders('not json')).toBe('not json');
   });
 });
 

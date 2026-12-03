@@ -7,7 +7,8 @@ import { AnthropicTextModel } from './anthropic-text-model';
 import { OpenAiTextModel } from './openai-text-model';
 import type { TextModel, TextModelProvider } from './text-model';
 
-export const DEFAULT_OPENAI_TEXT_MODEL = 'gpt-4.1-mini';
+/** Measured 3 December 2026 (docs/cascade-build-log.md): of the OpenAI models, the one that saves right most often, at a first sentence in under a second. */
+export const DEFAULT_OPENAI_TEXT_MODEL = 'gpt-5.4-mini';
 export const DEFAULT_ANTHROPIC_TEXT_MODEL = 'claude-haiku-5-5';
 
 export interface CreateTextModelOptions {

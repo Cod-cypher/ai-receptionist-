@@ -334,6 +334,24 @@ function isShortCompleteLine(text: string): boolean {
   return readYesNo(text) !== null && text.trim().split(/\s+/).length <= 4;
 }
 
+/**
+ * A save's arguments without the values that say nothing: null, empty, or a
+ * placeholder ("unknown", "not provided"). Measured 3 December 2026, the text
+ * models sent `customerName: null` and `location: "unknown"` on lines with no
+ * detail in them; the clerk must never take one as what the caller said.
+ */
+export function withoutPlaceholders(argumentsJson: string): string {
+  try {
+    const args = JSON.parse(argumentsJson) as Record<string, unknown>;
+    const kept = Object.fromEntries(
+      Object.entries(args).filter(([, value]) => value !== null && !(typeof value === 'string' && /^\s*(?:|unknown|not (?:provided|given|known|sure)(?: yet)?|n\/?a|none|tbd)\s*$/i.test(value))),
+    );
+    return JSON.stringify(kept);
+  } catch {
+    return argumentsJson;
+  }
+}
+
 /** The words the clerk saves with no model, and the call's yes or no to a question it asked. */
 function yesOrNo(words: string): 'yes' | 'no' | null {
   const answer = readYesNo(words);
@@ -1149,7 +1167,7 @@ export class CascadeVoiceGateway {
   /** A tool call of the model's, done by the clerk with the turn's words. */
   private async toolCall(call: CascadeCall, turn: Turn, event: Extract<TextModelEvent, { type: 'tool' }>, words: string): Promise<OperationResult | null> {
     call.journal?.input('text', 'tool', { name: event.name, arguments: event.arguments });
-    const op = toIntakeOperation(event.name, event.arguments);
+    const op = toIntakeOperation(event.name, event.name === TOOL.UPDATE ? withoutPlaceholders(event.arguments) : event.arguments);
     if (!op) return null;
     const result = await this.operate(call, op, { callerTurn: turn.turn, callerSaid: words });
     const rejected = (result?.output.rejected as Array<{ field: string; reason: string }> | undefined) ?? [];
