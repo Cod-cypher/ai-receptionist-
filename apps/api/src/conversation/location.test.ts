@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CallJudgments } from '../integrations/judgment/judgment.interface';
-import { assessLocation, classifyLocation, placeOnly, refineLocation } from './location';
+import { assessLocation, classifyLocation, placeOnly, refineLocation, samePlace } from './location';
 import { initialContext } from './types';
 
 const AREAS = ['Dallas', 'Fort Worth', 'Lahore'];
@@ -174,5 +174,16 @@ describe('refineLocation', () => {
     expect(refineLocation('2250 Elm Street in Fort Worth', '300 Main Street in Dallas', { noRepeats: true })).toBe('300 Main Street in Dallas');
     // A previous place a driver could not find is replaced, as before.
     expect(refineLocation('somewhere downtown', 'Next to the Shell gas station.', { noRepeats: true })).toBe('Next to the Shell gas station.');
+  });
+});
+
+describe('samePlace', () => {
+  it('finds two descriptions of the same spot, and only those (rehearsal f1)', () => {
+    expect(samePlace('300 Reunion Boulevard', '300 Reunion Boulevard in Dallas, in the hotel car park')).toBe(true);
+    expect(samePlace('300 Reunion Blvd, Dallas', '300 Reunion Boulevard in Dallas')).toBe(true);
+    expect(samePlace("Joe's Garage", "joe's garage")).toBe(true);
+    expect(samePlace('300 Reunion Boulevard', "Joe's Garage on 12 Main Street")).toBe(false);
+    expect(samePlace('300 Reunion Boulevard', '301 Reunion Boulevard')).toBe(false);
+    expect(samePlace('', 'Main Street')).toBe(false);
   });
 });

@@ -298,3 +298,28 @@ describe('rehearsal j2, round 3: one thing said over is read as said once', () =
     expect(call.finalContext.values.serviceType).toBe('jump start');
   });
 });
+
+describe('rehearsal f1, last run: a destination that is where the vehicle already is', () => {
+  for (const order of ['destination first', 'together'] as const) {
+    it(`is not kept, and the read-back does not say the place twice (${order})`, async () => {
+      const first = order === 'destination first'
+        ? save({ serviceType: 'tow', destination: '300 Reunion Boulevard in Dallas, in the hotel car park', vehicleMake: 'Kia', vehicleModel: 'Sorento', vehicleCondition: 'flat tire' })
+        : save({ serviceType: 'tow', location: '300 Reunion Boulevard in Dallas, in the hotel car park', destination: '300 Reunion Boulevard', vehicleMake: 'Kia', vehicleModel: 'Sorento', vehicleCondition: 'flat tire' });
+      const scenario: Scenario = {
+        name: `rehearsal-f1-destination-${order}`,
+        steps: [
+          say('My rental Kia Sorento has a flat tire, and the spare is flat too. I need a tow to 300 Reunion Boulevard in Dallas, in the hotel car park.', { calls: first }),
+          ...(order === 'destination first' ? [say("I'm in the hotel car park, 300 Reunion Boulevard.", { calls: save({ location: 'the hotel car park, 300 Reunion Boulevard' }) })] : []),
+          say('Oliver Hart.', { calls: save({ customerName: 'Oliver Hart' }) }),
+          say("It won't move.", { calls: save({ vehicleMovable: false }) }),
+          say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
+          say('Yes.', { calls: confirm }),
+        ],
+      };
+      const call = await run(scenario);
+      expect(call.finalContext.values.destination).toBeUndefined();
+      expect(heard(call).filter((line) => /going to/i.test(line))).toEqual([]);
+      expect(String(call.finalContext.values.location)).toMatch(/300 Reunion Boulevard/);
+    });
+  }
+});

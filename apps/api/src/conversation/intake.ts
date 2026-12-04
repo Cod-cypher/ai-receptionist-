@@ -55,7 +55,7 @@ import {
 } from '../integrations/realtime/caller-words';
 import { resolveFaq } from './faq-resolver';
 import { saysNoVehicle, writesNoVehicle } from './no-vehicle';
-import { placeOnly, refineLocation, type LocationStatus } from './location';
+import { placeOnly, refineLocation, type LocationStatus, samePlace } from './location';
 import {
   ASKED_ONCE,
   askKeys,
@@ -1783,6 +1783,14 @@ function update(
   const nameDoubted = Boolean(options.cascade && accepted.customerName && !ctx.nameChecked && doubtfulName(accepted.customerName, ctx, accepted));
   if (nameDoubted && !stated.unsure.includes('customerName')) stated.unsure.push('customerName');
 
+  // On the cascade path a destination that is the place the vehicle already is was misheard ("a tow to 300 Reunion
+  // Boulevard" said of where they were): not saved. Rehearsal f1, last run: read back "at 300 Reunion Boulevard, going
+  // to 300 Reunion Boulevard...".
+  const pickup = accepted.location ?? ctx.values.location;
+  if (ctx.cascade && accepted.destination && pickup && samePlace(accepted.destination, pickup)) {
+    rejected.push({ key: 'destination', reason: 'the same place as where the vehicle is, so not where it is going' });
+    delete accepted.destination;
+  }
   const merged = mergeSlots(ctx, accepted, rejected, { preferSpecific: true });
   // Where a value did not come from the caller's own words, the trail says so.
   const sourceOf: Partial<Record<SlotKey, string>> = {};
@@ -1811,6 +1819,13 @@ function update(
   const year = withVehicleYear(next, vehicleYear.year, merged.changed.length === 0);
   next = year.context;
   effects.push(...year.effects);
+  // The other order (rehearsal f1, last run): "a tow to 300 Reunion Boulevard" saved as the destination, then the same
+  // place given as where they are. The destination was where they are, misheard: taken off.
+  if (ctx.cascade && merged.changed.includes('location') && next.values.destination && next.values.location && samePlace(next.values.destination, next.values.location)) {
+    const { destination, ...values } = next.values;
+    next = { ...next, values };
+    effects.push(log(CallEventType.FIELD_REJECTED, { field: 'destination', value: String(destination), reason: 'the same place as where the vehicle is, so not where it is going' }));
+  }
 
   // Where each value came from. Re-sending a value the model was unsure of,
   // without flagging it again, means the caller has now confirmed it.

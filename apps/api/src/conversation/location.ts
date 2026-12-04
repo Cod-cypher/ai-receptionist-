@@ -268,6 +268,25 @@ export function assessLocation(ctx: ConversationContext, options: LocationOption
   return ruled;
 }
 
+/** Lower case, letters and figures only. */
+const placeKey = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+/** A house number and the word after it: "300 reunion". */
+const HOUSE = /\b(\d{1,6}) ([a-z]+)/;
+
+/**
+ * Two place descriptions of the same spot: one holds the other, or both give the same house number on the same
+ * street ("300 Reunion Boulevard" and "300 Reunion Boulevard in Dallas, in the hotel car park").
+ */
+export function samePlace(a: string, b: string): boolean {
+  const one = placeKey(a);
+  const two = placeKey(b);
+  if (!one || !two) return false;
+  if (one.includes(two) || two.includes(one)) return true;
+  const houseOne = HOUSE.exec(one);
+  const houseTwo = HOUSE.exec(two);
+  return Boolean(houseOne && houseTwo && houseOne[0] === houseTwo[0]);
+}
+
 /** What a correction takes back, at its end: ", not 1450", "instead of Elm". */
 const TAKEN_BACK = /,?\s*(?:not|instead of|rather than)\s+[^,.;!?]*[.!?]?$/i;
 /** A place given only as beside something: "next to the Shell gas station", "it's by the school". */
