@@ -32,7 +32,16 @@ export interface LocationAssessment {
 export interface LocationOptions {
   /** Areas the business serves. A bare area name is too vague to dispatch to. */
   knownAreas?: readonly string[];
+  /**
+   * The cascade path's stricter reading (real call df64611e, item 5): an intersection is two roads in one sentence,
+   * a landmark word with no name to it ("the nearby town I see is hospital") is no landmark, and the judge lifts a
+   * location the rules call partial to complete only when it is sure (`STRICT_UPGRADE_FLOOR`).
+   */
+  strict?: boolean;
 }
+
+/** On the cascade path, how sure the judge must be to call complete a location the rules call partial. */
+export const STRICT_UPGRADE_FLOOR = 0.8;
 
 const SUFFIX =
   'street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|way|court|ct|place|pl|parkway|pkwy|highway|hwy|expressway|freeway|circle|cir|terrace|trail|trl|pike|square|sq';
@@ -142,13 +151,14 @@ export const LOCATION_RULES: Rule[] = [
   {
     name: 'intersection',
     status: 'complete',
-    test: (t) => {
+    test: (t, o) => {
       if (INTERSECTION_WORDS.test(t)) return true;
+      if (o.strict) return t.split(/(?<=[.!?;,])\s+/).some((sentence) => strictIntersection(sentence));
       const parts = t.split(/\s+(?:and|&|at)\s+/i).filter((p) => p.trim().length > 0);
       return parts.length >= 2 && parts.some((p) => STREET.test(p) || NUMBERED_ROAD.test(p)) && parts.every((p) => !VAGUE.test(p));
     },
   },
-  { name: 'named landmark', status: 'complete', test: (t) => LANDMARK.test(t) },
+  { name: 'named landmark', status: 'complete', test: (t, o) => (o.strict ? strictLandmark(t) : LANDMARK.test(t)) },
   {
     name: 'near a specific place',
     status: 'complete',
@@ -185,6 +195,33 @@ export function classifyLocation(
   return { status: 'complete', reason: NO_RULE, road: roadIn(text) };
 }
 
+/** Two roads joined in one sentence: "Main Street and 5th Avenue", "I-95 at Route 1". Not "Street, Texas. And the nearby town". */
+function strictIntersection(sentence: string): boolean {
+  const parts = sentence.split(/\s+(?:and|&|at)\s+/i).map((p) => p.trim()).filter(Boolean);
+  if (parts.length < 2) return false;
+  const road = (p: string) => STREET.test(p) || NUMBERED_ROAD.test(p);
+  return parts.filter(road).length >= 2 && parts.every((p) => !VAGUE.test(p));
+}
+
+/** Words a landmark is known by on their own, without a name: a brand, or a kind there is only one of nearby. */
+const NAMED_ON_ITS_OWN =
+  /\b(?:walmart|target|costco|home depot|lowe'?s|mcdonald'?s|starbucks|shell|exxon|chevron|texaco|love'?s|pilot|flying j|buc-?ee'?s|qt|quiktrip|7-eleven|gas station|petrol station|service station|truck stop|rest (?:area|stop)|travel (?:center|centre|plaza)|toll (?:booth|plaza))\b/i;
+
+/**
+ * A landmark a driver could find: a brand or a named place ("St. Mary's Hospital", "the Lincoln bridge"), not a kind
+ * of place on its own ("is hospital", "a store").
+ */
+function strictLandmark(text: string): boolean {
+  if (NAMED_ON_ITS_OWN.test(text)) return true;
+  const match = LANDMARK.exec(text);
+  if (!match) return false;
+  // A name before the kind of place: a capitalised word that does not open the sentence ("near Lincoln Park").
+  const before = text.slice(0, match.index).trimEnd();
+  const word = /([A-Za-z0-9'&.-]+)$/.exec(before)?.[1] ?? '';
+  const opensSentence = /(?:^|[.!?]\s*)[A-Za-z0-9'&.-]+$/.test(before);
+  return /^[A-Z0-9]/.test(word) && !opensSentence && !/^(?:The|A|An|I|It|My)$/.test(word);
+}
+
 /**
  * The call's saved location: Jev's judgment when it was made about exactly
  * this text and the model was sure enough, otherwise the rules above. Jev
@@ -200,11 +237,15 @@ export function classifyLocation(
 export function assessLocation(ctx: ConversationContext, options: LocationOptions = {}): LocationAssessment {
   const text = (ctx.values.location ?? '').trim();
   const judged = ctx.judgments?.location;
-  const ruled = classifyLocation(ctx.values.location, options);
+  const strict = options.strict ?? Boolean(ctx.cascade);
+  const ruled = classifyLocation(ctx.values.location, { ...options, strict });
   // "The highway" is never somewhere a driver can find (151e1a32: judged otherwise, the detail was never asked).
   if (BARE_ROAD.test(text)) return { ...ruled, status: 'partial', reason: 'a road and nothing on it' };
   if (text && judged && judged.text === ctx.values.location) {
-    if (judged.confidence >= LOCATION_CONFIDENCE_FLOOR) {
+    // On the cascade path a location the rules call partial is lifted to complete only by a sure judge (real call
+    // df64611e: "Pakistan one two three Street Number 4" was judged complete at 0.61 and never asked about again).
+    const lifting = strict && ruled.status === 'partial' && ruled.reason !== NO_RULE && judged.status === 'complete';
+    if (judged.confidence >= (lifting ? STRICT_UPGRADE_FLOOR : LOCATION_CONFIDENCE_FLOOR)) {
       return { status: judged.status, reason: `judged ${judged.status} (confidence ${judged.confidence.toFixed(2)})`, road: roadIn(text) };
     }
     if (ruled.reason === NO_RULE) {

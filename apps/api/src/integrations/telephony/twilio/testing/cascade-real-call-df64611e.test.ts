@@ -7,7 +7,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { buildLeadNotes } from '../../../../conversation/lead-notes';
-import { refineLocation } from '../../../../conversation/location';
+import { assessLocation, classifyLocation, refineLocation } from '../../../../conversation/location';
+import { initialContext } from '../../../../conversation/types';
 import { endsMidPhrase } from '../../../cascade/fragments';
 import { PHONE_AGAIN_LINES, digitsSaid, phoneSaid } from '../../../cascade/phone-words';
 import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../../cascade/service-words';
@@ -263,5 +264,54 @@ describe('real call df64611e, item 4: the service question', () => {
     const call = await run(DF_LATE_SERVICE, { maxCallSeconds: 6 });
     expect(journalled(call, 'late detail').map((one) => one.serviceType)).toEqual(['tow']);
     expect(call.finalContext.values.serviceType).toBe('tow');
+  });
+});
+
+/** Turns 9 to 13: a location in pieces, never one a driver could find, then the vehicle; and the read-back it got. */
+const DF_LOCATION: Scenario = {
+  name: 'df64611e-location',
+  steps: [
+    say('I need a tow.', { calls: save({ serviceType: 'tow' }) }),
+    say("It's Pakistan one two three Street Number 4.", { calls: save({ location: 'Pakistan one two three Street Number 4' }) }),
+    sayInParts([
+      { text: 'Street, Texas.', calls: save({ location: 'Street, Texas' }) },
+      { text: 'And the nearby town I see is hospital.', pause: 1_370, calls: save({ location: 'Street, Texas. And the nearby town I see is hospital.' }) },
+    ]),
+    say("It's a 2016 Honda Civic. It won't start.", { calls: save({ vehicleMake: 'Honda', vehicleModel: 'Civic', vehicleYear: '2016', vehicleCondition: "won't start" }) }),
+    say("No, it won't move.", { calls: save({ vehicleMovable: false }) }),
+    say('My name is Ali.', { calls: save({ customerName: 'Ali' }) }),
+    say('Yes, it is.', { calls: save({ callerIdConfirmed: true }) }),
+    say("Yes, that's right.", { calls: confirm }),
+  ],
+};
+
+describe('real call df64611e, item 5: locations', () => {
+  const RAMBLE = 'Pakistan one two three Street Number 4, Street, Texas, the nearby town I see is hospital';
+
+  it('reads "Street, Texas. And the nearby town" as no intersection, and "is hospital" as no landmark (cascade only)', () => {
+    expect(classifyLocation(RAMBLE, { strict: true }).status).toBe('partial');
+    expect(classifyLocation(`${RAMBLE.replace(', the nearby', '. And the nearby')}`, { strict: true }).status).toBe('partial');
+    // The older pipelines read it as before.
+    expect(classifyLocation(RAMBLE).status).toBe('complete');
+    // What a driver can find is still complete.
+    for (const place of ['Main Street and 5th Avenue', 'Near Lincoln Park', "next to the Shell station on Route 9", 'Corner of Elm Street and Oak Avenue', "Outside St. Mary's Hospital"]) expect(classifyLocation(place, { strict: true }).status, place).toBe('complete');
+  });
+
+  it('lifts a location the rules call partial only when the judge is sure (cascade only)', () => {
+    const text = 'Pakistan one two three Street Number 4';
+    const judged = (confidence: number, cascade: boolean) => ({ ...initialContext(), ...(cascade ? { cascade: true } : {}), values: { location: text }, judgments: { location: { text, status: 'complete' as const, confidence } } });
+    expect(assessLocation(judged(0.61, true) as never).status).toBe('partial');
+    expect(assessLocation(judged(0.61, false) as never).status).toBe('complete');
+    expect(assessLocation(judged(0.9, true) as never).status).toBe('complete');
+  });
+
+  it("marks the call's location partial and never reads the rambling back; the read-back is short", async () => {
+    const call = await run(DF_LOCATION);
+    expect(assessLocation(call.finalContext).status).toBe('partial');
+    const readBack = heard(call).find((line) => /Did I get all that right\?$/.test(line)) ?? '';
+    expect(readBack).not.toBe('');
+    expect(readBack).not.toMatch(/hospital|Texas|nearby/);
+    // Under eight seconds at the call's own pace (18 characters a second, real call df64611e).
+    expect(readBack.length / 18).toBeLessThan(8);
   });
 });

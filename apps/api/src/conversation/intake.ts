@@ -611,6 +611,7 @@ export function applyIntake(
   config: FlowConfig,
   options: IntakeOptions = {},
 ): IntakeResult {
+  if (options.cascade && !ctx.cascade) ctx = { ...ctx, cascade: true };
   const turn = options.callerTurn ?? ctx.turnCount;
   const planOptions: NextActionOptions = {
     emergencyNumber: options.emergencyNumber,

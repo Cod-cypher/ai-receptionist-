@@ -652,6 +652,7 @@ const READ_ALOUD: readonly string[] = ['Service', 'Location', 'Destination', 'Ve
  */
 export function readBack(ctx: ConversationContext): SummaryLine[] {
   const lines = buildSummary(ctx.values).filter((line) => READ_ALOUD.includes(line.label));
+  if (ctx.cascade) shortPlace(ctx, lines);
   const vehicle = lines.findIndex((line) => line.label === 'Vehicle');
   if (ctx.vehicleYear && vehicle !== -1) lines.splice(vehicle, 0, { label: 'Vehicle year', value: ctx.vehicleYear });
   // A caller ID the caller said no to is never read back (real call df64611e): the lead says no number was confirmed.
@@ -665,6 +666,35 @@ export function readBack(ctx: ConversationContext): SummaryLine[] {
     lines.push({ label: callerId ? 'Callback caller ID' : 'Callback number', value: ctx.values.customerPhone });
   }
   return lines;
+}
+
+/** Most words of a location read back on the cascade path: the read-back is kept under eight seconds. */
+const READ_BACK_PLACE_WORDS = 10;
+
+/**
+ * The location as the cascade path reads it back (real call df64611e, item 5): never the caller's rambling. One the
+ * rules and the judge do not call complete is read as its road, or not at all; a complete one is cut to its first
+ * clause when it is long. The whole of it stays on the lead.
+ */
+function shortPlace(ctx: ConversationContext, lines: SummaryLine[]): void {
+  const at = lines.findIndex((line) => line.label === 'Location');
+  if (at === -1) return;
+  const assessed = assessLocation(ctx);
+  if (assessed.status !== 'complete') {
+    if (assessed.road) lines[at] = { ...lines[at]!, value: assessed.road };
+    else lines.splice(at, 1);
+    return;
+  }
+  const value = String(lines[at]!.value);
+  if (value.split(/\s+/).length <= READ_BACK_PLACE_WORDS) return;
+  const clauses = value.split(/(?<=[,.;])\s+/);
+  let kept = clauses[0]!.replace(/[,.;]$/, '');
+  for (const clause of clauses.slice(1)) {
+    const next = `${kept}, ${clause.replace(/[,.;]$/, '')}`;
+    if (next.split(/\s+/).length > READ_BACK_PLACE_WORDS) break;
+    kept = next;
+  }
+  lines[at] = { ...lines[at]!, value: kept.split(/\s+/).slice(0, READ_BACK_PLACE_WORDS).join(' ') };
 }
 
 /**

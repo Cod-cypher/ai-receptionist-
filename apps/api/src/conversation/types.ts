@@ -63,6 +63,11 @@ export interface ConversationContext {
    * taken as confirmed, and a lead with no other number says so plainly (real call df64611e: refused, then read back).
    */
   callerIdRefused?: boolean;
+  /**
+   * The call is on the cascade path. Its stricter rules hang on this (`assessLocation`, `readBack`), so the older
+   * pipelines' calls are read exactly as before.
+   */
+  cascade?: boolean;
 
   /** Populated when the call is heading for a callback rather than a lead. */
   escalationReason: string | null;
