@@ -167,6 +167,25 @@ export function settleUnderstanding(understood: Understanding, question: string 
   return { ...rest, answer, also, ...(answer === 'option' && option ? { option } : {}) };
 }
 
+/** Open questions for a detail, which a short line answers whatever its tone. */
+const DETAIL_ASKS = /^ASK_(?:CUSTOMER_NAME|LOCATION|LOCATION_DETAIL|VEHICLE|VEHICLE_DETAIL|VEHICLE_YEAR)$/;
+/** First words of a line that does ask something back. */
+const ASKING_START = /^(?:what|what's|who|who's|where|where's|when|why|how|how's|which|is|isn't|are|aren't|was|were|do|does|did|don't|can|could|will|would|should|have|has|you|so|and|really|huh|sorry|pardon|excuse|hello|hi|right|okay|ok|eh|me|mine)\b/i;
+
+/**
+ * The line's question mark is only how it was said: a short answer to an open question for a detail, ending in "?"
+ * with no question in its words ("Michael?" to "And who am I speaking with?", rehearsal m2: sent to the reply model as
+ * a question, which said "Yes, this is Michael."). Read as the statement it is.
+ */
+export function intonationOnly(action: string | null | undefined, words: string): boolean {
+  const line = words.trim();
+  if (!action || !DETAIL_ASKS.test(action) || !/\?\s*$/.test(line)) return false;
+  if ((line.match(/\?/g) ?? []).length > 1) return false;
+  const bare = line.replace(/[?.!,]+/g, ' ').trim();
+  const count = bare.split(/\s+/).length;
+  return count >= 1 && count <= 4 && !ASKING_START.test(bare) && !/\byou\b/i.test(bare);
+}
+
 /**
  * The line answered nothing: it only asked something back or complained. The question put again after
  * it is not one more ask (rehearsal p, 4 December 2026: two complaints used up the location's asks). Read by the

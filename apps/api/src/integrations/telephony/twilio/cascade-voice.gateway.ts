@@ -60,7 +60,9 @@ import {
   SILENCE_GOODBYE_LINE,
   SILENCE_GOODBYE_NOTHING_LINE,
   jobExists,
+  claimsReady,
   promisesHelp,
+  speaksAsCaller,
   TAKE_YOUR_TIME_LINE,
   TURN_LIMIT_GOODBYE_LINE,
   UNCONFIRMED_GOODBYE_LINE,
@@ -74,7 +76,7 @@ import {
 import { CascadeHistory } from '../../cascade/history';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
-import { meaningOf, parseUnderstanding, questionIn, settleUnderstanding, talkedOfSomethingElse, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
+import { intonationOnly, meaningOf, parseUnderstanding, questionIn, settleUnderstanding, talkedOfSomethingElse, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
 import { restatesDetails } from '../../cascade/summary-check';
 import { asksForCallback, asksToEnd, saidOnce } from '../../cascade/caller-intent';
 import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase, withToo } from '../../cascade/fragments';
@@ -1645,9 +1647,12 @@ export class CascadeVoiceGateway {
   }
 
   /** What to say to a turn whose words are known and read. */
-  private async answer(call: CascadeCall, turn: Turn, words: string, judged: Promise<boolean>, read: OperationResult, askedBefore: string | null): Promise<void> {
+  private async answer(call: CascadeCall, turn: Turn, said: string, judged: Promise<boolean>, read: OperationResult, askedBefore: string | null): Promise<void> {
     const state = call.state!;
     const action = state.nextAction;
+    // "Michael?" to the name question is the name, said with a rising tone (A3, rehearsal m2): no question to answer.
+    const words = intonationOnly(askedBefore ?? action, said) ? said.replace(/\?\s*$/, '.') : said;
+    if (words !== said) call.journal?.output('cascade', 'tone, not a question', { turn: turn.turn, said });
     // The question they were answering, and the clerk's fast reading of the reply where its rules are certain of it.
     turn.asking = askedBefore ?? action;
     turn.words = words;
@@ -2285,7 +2290,10 @@ export class CascadeVoiceGateway {
       const apology = call.saidSorry && APOLOGY.test(sentence);
       // No promise of a call, or of help under way, before a lead or a call back exists (real call abfbb3e4).
       const promise = !jobExists(call.state) && promisesHelp(sentence);
-      if (violations.length === 0 && !asks && !repeated && !summary && !apology && !promise) {
+      // Never "I have what I need" before it has (rehearsal p1), and never the caller's words as its own (rehearsal m2).
+      const ready = !jobExists(call.state) && claimsReady(sentence);
+      const asCaller = speaksAsCaller(sentence, words, call.state?.collected?.customerName ? String(call.state.collected.customerName) : null);
+      if (violations.length === 0 && !asks && !repeated && !summary && !apology && !promise && !ready && !asCaller) {
         turn.times.firstApprovedAt ??= Date.now();
         this.speak(call, reply, sentence);
         return true;
@@ -2296,6 +2304,10 @@ export class CascadeVoiceGateway {
           ? 'asked a question: only answer them, the receptionist asks the next thing after your sentence'
           : promise
             ? 'promised a call or help under way, and nothing has gone to the towing team yet: say you just need a couple of details first'
+            : ready
+            ? 'said you have what you need, and details are still missing: say you just need a couple more details'
+            : asCaller
+            ? "spoke as if you were the caller: you are the receptionist, and the caller's name and car are theirs"
             : apology
             ? 'said sorry again: the caller has had an apology already; own it in a few words with no apology'
             : repeated

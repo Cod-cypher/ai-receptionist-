@@ -7,8 +7,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { MAX_ASKS } from '../../../../conversation/next-action';
+import { claimsReady, speaksAsCaller } from '../../../cascade/cascade-prompt';
 import { endOfCallerId, wholeNumber } from '../../../cascade/phone-words';
-import { talkedOfSomethingElse } from '../../../cascade/understanding';
+import { intonationOnly, talkedOfSomethingElse } from '../../../cascade/understanding';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
 import { runCascadeCall, understood, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { confirm, save, say, type Scenario } from './simulated-call';
@@ -121,5 +122,50 @@ describe('a number is kept only when it is whole (A2)', () => {
       ],
     });
     expect(String(call.finalContext.values.customerPhone)).toBe('+18174098408');
+  });
+});
+
+describe('two sentences the checks let through (A3)', () => {
+  it('knows a claim of having what it needs, or of the caller being done', () => {
+    for (const line of ['Got it, I have what you need to request the tow.', "That's everything I need.", "I've got all the details I need.", "You're all set.", "I've passed everything to the team."]) expect(claimsReady(line), line).toBe(true);
+    for (const line of ['I just need a couple more details.', 'Got it.', 'What do you need help with?', 'I need your location so the driver can find you.']) expect(claimsReady(line), line).toBe(false);
+  });
+
+  it('knows the receptionist speaking as the caller', () => {
+    expect(speaksAsCaller('Yes, this is Michael.', 'Michael?')).toBe(true);
+    expect(speaksAsCaller('My name is Trevor.', 'Why?', 'Trevor Johnson')).toBe(true);
+    expect(speaksAsCaller('My car broke down on the highway.', 'What?')).toBe(true);
+    expect(speaksAsCaller('Yes, this is Liberty Towing.', 'Is this Liberty Towing?')).toBe(false);
+    expect(speaksAsCaller('Thanks, Michael.', 'Michael?', 'Michael')).toBe(false);
+    expect(speaksAsCaller('So the driver can find your car quickly.', 'Why are you asking me where I am?')).toBe(false);
+  });
+
+  it('reads "Michael?" to the name question as the name said with a rising tone, and nothing else as one', () => {
+    expect(intonationOnly('ASK_CUSTOMER_NAME', 'Michael?')).toBe(true);
+    expect(intonationOnly('ASK_LOCATION', '173rd Street?')).toBe(true);
+    expect(intonationOnly('ASK_CUSTOMER_NAME', 'Why do you need that?')).toBe(false);
+    expect(intonationOnly('ASK_CUSTOMER_NAME', 'Sorry?')).toBe(false);
+    expect(intonationOnly('ASK_CUSTOMER_NAME', 'Hello?')).toBe(false);
+    expect(intonationOnly('CONFIRM_CALLBACK_NUMBER', 'This one?')).toBe(false);
+    expect(intonationOnly('ASK_SERVICE_TYPE', 'A tow?')).toBe(false);
+  });
+
+  it('rehearsal m2: "Michael?" to "And who am I speaking with?" is saved as the name, and the model is not asked to answer it', async () => {
+    const call = await run({
+      name: 'm2-michael-tone',
+      steps: [
+        say("Hi, I need a tow, my Toyota Corolla won't move.", { calls: save({ serviceType: 'tow', vehicleMake: 'Toyota', vehicleModel: 'Corolla', vehicleMovable: false }) }),
+        say("I'm at 27th Street on Michael Avenue.", { calls: save({ location: '27th Street on Michael Avenue' }) }),
+        say('Michael?', { calls: save({ customerName: 'Michael' }) }),
+        say("I don't know.", { calls: [] }),
+        say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
+        say('Yes.', { calls: confirm }),
+      ],
+    });
+    const tone = call.journal!.entries.filter((entry) => entry.source === 'cascade' && entry.name === 'tone, not a question');
+    expect(tone.length).toBe(1);
+    const turn = (tone[0]!.data as { turn: number }).turn;
+    expect(call.receptionist.filter((line) => line.kind === 'model' && line.turn === turn)).toEqual([]);
+    expect(call.finalContext.values.customerName).toBe('Michael');
   });
 });

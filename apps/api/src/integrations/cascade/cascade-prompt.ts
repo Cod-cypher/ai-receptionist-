@@ -338,6 +338,41 @@ export function promisesHelp(sentence: string): boolean {
   );
 }
 
+/**
+ * A sentence that says the receptionist has what it needs, or that the caller is done: "I have what you need to request
+ * the tow" (rehearsal p1, said with the location still missing), "That's everything I need", "You're all set". Only the
+ * clerk's goodbye may say so, once the lead or the call back is made.
+ */
+export function claimsReady(sentence: string): boolean {
+  return (
+    /\b(?:I|we)(?:'ve| have|'ve got| got)\s+(?:what|everything|all)\b[^.?!]*\b(?:need|needed|needs)\b/i.test(sentence) ||
+    /\b(?:that's|that is|that'll be|that should be)\s+(?:all|everything)\s+(?:I|we)\s+need\b/i.test(sentence) ||
+    /\b(?:you're|you are)\s+all\s+set\b|\b(?:I've|I have)\s+(?:passed|sent|put)\s+(?:it|that|everything|this|your)\b/i.test(sentence)
+  );
+}
+
+/** Capitalised words that are not names. */
+const NOT_A_NAME = /^(?:i|yes|yeah|no|okay|ok|hi|hello|hey|so|well|the|it|my|sure|right|what|who|where|is|are|this|that)$/i;
+
+/**
+ * A sentence the receptionist says as if it were the caller: "Yes, this is Michael." (rehearsal m2, after the caller
+ * gave their name as "Michael?"), "My name is Trevor", "My car broke down". The receptionist never names itself with the
+ * caller's name, and has no car.
+ */
+export function speaksAsCaller(sentence: string, callerWords: string, callerName?: string | null): boolean {
+  const names = new Set<string>();
+  // The saved name, and a name the caller has just given as a short answer ("Michael?"): not the words of a longer
+  // line ("Is this Liberty Towing?").
+  const short = callerWords.trim().split(/\s+/).length <= 3;
+  for (const one of [callerName ?? '', ...(short ? callerWords.match(/\b\p{Lu}\p{Ll}+\b/gu) ?? [] : [])]) {
+    const first = one.trim().split(/\s+/)[0]?.replace(/[^\p{L}'-]/gu, '');
+    if (first && first.length > 1 && !NOT_A_NAME.test(first)) names.add(first.toLowerCase());
+  }
+  const named = [...names].some((name) => new RegExp(`\\b(?:this is|my name is|my name's|i am|i'm|it's me,?|call me)\\s+${name}\\b`, 'i').test(sentence));
+  const breakdown = /\bmy (?:car|vehicle|truck|suv|van)\b|\bI (?:need|want) (?:a |the )?(?:tow|jump|lockout)\b|\bI(?:'m| am) (?:stuck|stranded|broken down)\b|\bI broke down\b/i.test(sentence);
+  return named || breakdown;
+}
+
 /** Topics whose reason a caller is given when they ask why (`REASON_FOR`), kept here so the prompt and the clerk agree. */
 export const TOPIC_REASONS = REASON_FOR;
 
