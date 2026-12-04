@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ConversationState, type SlotValues } from '@towai/shared';
 
+import { renderReadBack } from '../integrations/realtime/spoken-lines';
 import { checkReply } from './guardrails';
 import { ASK_PHRASINGS, MAX_ASKS, MAX_LOCATION_DETAIL_ATTEMPTS, askPhrasing, determineNextAction, locationDetailLimit, locationSettled, readBack } from './next-action';
 import { initialContext, type ConversationContext } from './types';
@@ -1072,5 +1073,20 @@ describe('what is read back', () => {
     expect(vehicle({ ...ALL, vehicleMake: 'Chevrolet', vehicleModel: 'Silverado', vehicleType: 'truck' })).toBe('Chevrolet Silverado');
     // Only the kind known: the kind is read.
     expect(vehicle({ ...ALL, vehicleMake: undefined, vehicleModel: undefined, vehicleType: 'sedan' })).toMatch(/sedan/i);
+  });
+
+  it('on the cascade path, says no number for a confirmed caller ID, and groups a foreign number by its code (rehearsal round 3)', () => {
+    const callback = (extra: Partial<ConversationContext>, values: SlotValues = ALL) =>
+      readBack(ctx(values, { cascade: true, ...extra })).filter((line) => line.label.startsWith('Callback'));
+    // Rehearsal d: "We'll call you back on this number." took the read-back to 8.4 s, a turn after the yes to it.
+    expect(callback({ phoneConfirmed: true, fieldSources: { customerPhone: 'caller_id' } })).toEqual([]);
+    // The older pipelines still say it.
+    expect(readBack(ctx(ALL, { phoneConfirmed: true, fieldSources: { customerPhone: 'caller_id' } })).some((line) => line.label === 'Callback caller ID')).toBe(true);
+    // Rehearsal f: "+44 7700 900 123" was read "plus 4 4 7, 7 0 0, 9 0 0, 1 2 3".
+    const dictated = callback({ phoneConfirmed: true, fieldSources: { customerPhone: 'stated' } }, { ...ALL, customerPhone: '+447700900123' });
+    expect(dictated).toEqual([{ label: 'Callback number', value: '+44 7700 900 123' }]);
+    expect(renderReadBack(readBack(ctx({ ...ALL, customerPhone: '+447700900123' }, { cascade: true, phoneConfirmed: true, fieldSources: { customerPhone: 'stated' } })))).toContain('plus 4 4, 7 7 0 0, 9 0 0, 1 2 3');
+    // The older pipelines read it as before.
+    expect(renderReadBack(readBack(ctx({ ...ALL, customerPhone: '+923001234567' }, { phoneConfirmed: true, fieldSources: { customerPhone: 'stated' } })))).toContain('plus 9 2 3, 0 0 1, 2 3 4, 5 6 7');
   });
 });

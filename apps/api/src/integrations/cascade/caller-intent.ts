@@ -30,3 +30,17 @@ export function asksToEnd(words: string): boolean {
 export function asksForCallback(words: string): boolean {
   return CALLBACK.test(words.replace(/[’‘]/g, "'"));
 }
+
+/**
+ * A line that is one thing said over ("Something else. Something else.", "No, no."), as that thing said once; any
+ * other line as it is. Rehearsal j2, round 3: "Something else. Something else." was not read as "something else", went
+ * to the model as a remark, and the service was asked again.
+ */
+export function saidOnce(words: string): string {
+  const pieces = words.trim().split(/[.,!?;]+\s*/).map((piece) => piece.trim()).filter(Boolean);
+  if (pieces.length < 2) return words;
+  const first = pieces[0]!.toLowerCase();
+  if (!pieces.every((piece) => piece.toLowerCase() === first)) return words;
+  const end = /[?!]\s*$/.exec(words.trim())?.[0].trim() ?? '.';
+  return `${pieces[0]}${end}`;
+}

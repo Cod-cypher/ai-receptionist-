@@ -121,9 +121,35 @@ export function spokenDigits(e164: string): string {
     const n = digits.slice(1);
     return `${spaced(n.slice(0, 3))}, ${spaced(n.slice(3, 6))}, ${spaced(n.slice(6))}`;
   }
-  const groups = digits.match(/.{1,3}/g) ?? [digits];
+  // Groups given with the number (`groupedNumber`, the cascade path) are kept as they are.
+  const given = e164.trim().replace(/^\+/, '').split(/\s+/).filter(Boolean);
+  const groups = given.length > 1 ? given : (digits.match(/.{1,3}/g) ?? [digits]);
   // A number kept as the caller said it, with no country code (the cascade path, any country): no "plus" before it.
   return `${e164.startsWith('+') ? 'plus ' : ''}${groups.map(spaced).join(', ')}`;
+}
+
+/**
+ * Another country's number as it is read back on the cascade path: its country code on its own, then the rest in
+ * threes, a four first when they do not divide ("+44 7700 900 123"). Rehearsal f, round 3: "+44 7700 900 123" was read
+ * "plus 4 4 7, 7 0 0, 9 0 0, 1 2 3". A North American number, or one with no country code, is left as it is.
+ */
+export function groupedNumber(e164: string): string {
+  const digits = e164.replace(/\D/g, '');
+  if (!e164.startsWith('+') || e164.startsWith('+1')) return e164;
+  const country = countryCode(digits);
+  const rest = digits.slice(country.length);
+  const lead = rest.length % 3 === 1 && rest.length > 4 ? 4 : rest.length % 3 === 2 && rest.length > 5 ? 2 : 3;
+  const groups = [rest.slice(0, lead), ...(rest.slice(lead).match(/.{1,3}/g) ?? [])].filter(Boolean);
+  return `+${[country, ...groups].join(' ')}`;
+}
+
+/** Country calling codes of two digits (the codes are prefix-free: 1 and 7 are one digit, the rest not listed are three). */
+const TWO_DIGIT_COUNTRY = new Set([20, 27, 30, 31, 32, 33, 34, 36, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56, 57, 58, 60, 61, 62, 63, 64, 65, 66, 81, 82, 84, 86, 90, 91, 92, 93, 94, 95, 98]);
+
+/** The country calling code a number's digits open with. */
+function countryCode(digits: string): string {
+  if (/^[17]/.test(digits)) return digits.slice(0, 1);
+  return TWO_DIGIT_COUNTRY.has(Number(digits.slice(0, 2))) ? digits.slice(0, 2) : digits.slice(0, 3);
 }
 
 /** The question that ends every read-back. The backend, the live check and the eval wait for the answer to it. */

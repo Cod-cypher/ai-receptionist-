@@ -28,6 +28,7 @@ import {
 } from '@towai/shared';
 
 import { CORRECTION_FLOOR, SERVICE_LABEL } from '../integrations/judgment/typesafe-questions';
+import { groupedNumber } from '../integrations/realtime/spoken-lines';
 import { assessLocation, type LocationAssessment } from './location';
 import { HIGH_SPEED_ROAD_HAZARD } from './risk';
 import { buildSummary } from './state-machine';
@@ -672,7 +673,11 @@ export function readBack(ctx: ConversationContext): SummaryLine[] {
     // the caller never said. A number they dictated is read
     // back digit by digit, as that is the one that can have been misheard.
     const callerId = ctx.phoneConfirmed && ctx.fieldSources?.customerPhone === 'caller_id';
-    lines.push({ label: callerId ? 'Callback caller ID' : 'Callback number', value: ctx.values.customerPhone });
+    // On the cascade path the number they are ringing from, once they have said yes to it, is not said again: they
+    // have just confirmed it, and "We'll call you back on this number" took the read-back past eight seconds
+    // (rehearsal d, round 3: 8.4 s). The lead has it.
+    if (ctx.cascade && callerId) return lines;
+    lines.push({ label: callerId ? 'Callback caller ID' : 'Callback number', value: ctx.cascade ? groupedNumber(ctx.values.customerPhone) : ctx.values.customerPhone });
   }
   return lines;
 }

@@ -68,7 +68,7 @@ import { CascadeHistory } from '../../cascade/history';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
 import { restatesDetails } from '../../cascade/summary-check';
-import { asksForCallback, asksToEnd } from '../../cascade/caller-intent';
+import { asksForCallback, asksToEnd, saidOnce } from '../../cascade/caller-intent';
 import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase } from '../../cascade/fragments';
 import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, digitCount, phoneSaid, saysAYear } from '../../cascade/phone-words';
 import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../cascade/service-words';
@@ -1405,6 +1405,11 @@ export class CascadeVoiceGateway {
       words = '';
     }
     turn.times.wordsAt = Date.now();
+    // One thing said over is read as said once ("Something else. Something else.": rehearsal j2, round 3).
+    if (words && saidOnce(words) !== words) {
+      call.journal?.output('cascade', 'said once', { turn: turn.turn, words, as: saidOnce(words) });
+      words = saidOnce(words);
+    }
     turn.times.words = words;
     if (!this.still(call, turn)) return;
     call.journal?.output('cascade', 'words', { turn: turn.turn, words, final: this.wordsOf(call, turn, from).final, ...(from !== turn ? { fromTurn: from.turn } : {}) });

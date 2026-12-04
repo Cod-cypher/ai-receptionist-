@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { asVehicleYear } from '../../../../conversation/intake';
 import { classifyLocation } from '../../../../conversation/location';
 import { readVehicle, writtenModel } from '../../../../conversation/vehicle-names';
-import { asksForCallback, asksToEnd } from '../../../cascade/caller-intent';
+import { asksForCallback, asksToEnd, saidOnce } from '../../../cascade/caller-intent';
 import { SentenceCutter } from '../../../cascade/sentences';
 import { TOOL } from '../../../realtime/realtime-tools';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
@@ -271,5 +271,30 @@ describe('rehearsal f2, round 2: a line that ends on a comma and goes no further
     const call = await run(scenario);
     expect(heard(call).filter((line) => /^Go ahead/.test(line))).toEqual([]);
     expect(call.finalContext.values.customerName).toBe('Oliver Hart');
+  });
+});
+
+describe('rehearsal j2, round 3: one thing said over is read as said once', () => {
+  it('keeps a line of one sentence repeated as that sentence, and any other line as it is', () => {
+    expect(saidOnce('Something else. Something else.')).toBe('Something else.');
+    expect(saidOnce('No, no.')).toBe('No.');
+    expect(saidOnce('Yes? Yes?')).toBe('Yes?');
+    for (const line of ["It's it's 207 7th Street.", 'No. Not a tow.', 'Something else.', 'Oak Lawn, Oak Lawn Avenue.']) expect(saidOnce(line)).toBe(line);
+  });
+
+  it('"Something else. Something else." gets the follow-up asking what they need, not the service question again', async () => {
+    const scenario: Scenario = {
+      name: 'rehearsal-j2-twice',
+      steps: [
+        say('Something else. Something else.'),
+        say('My battery is dead and I need a jump start.', { calls: save({ serviceType: 'jump start' }) }),
+        { kind: 'hangup' },
+      ],
+    };
+    const call = await run(scenario);
+    expect(journalled(call, 'said once').map((one) => one.as)).toEqual(['Something else.']);
+    expect(heard(call).filter((line) => /tow you need, or something else/i.test(line))).toEqual([]);
+    expect(heard(call).some((line) => /What do you need help with|What kind of help do you need/.test(line))).toBe(true);
+    expect(call.finalContext.values.serviceType).toBe('jump start');
   });
 });
