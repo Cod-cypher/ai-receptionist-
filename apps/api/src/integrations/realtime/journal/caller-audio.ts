@@ -121,10 +121,19 @@ export interface CallerTurn {
   liveConfidence?: number;
   /** How the session's transcription of the turn ended. */
   transcriptStatus?: string;
+  /**
+   * Which pipeline took the call. On the cascade there is no session transcriber: `transcript` is the words the
+   * gateway used for the turn (joined with the turns before it when it carried them on), and `joinedTo` the turn
+   * they were joined from.
+   */
+  pipeline?: 'realtime' | 'cascade';
+  joinedTo?: number;
 }
 
 /** Sound kept before the speech the session measured, which it may have clipped the start of. */
 const TURN_LEAD_MS = 250;
+/** Sound kept after a cascade turn's last speech: the turn detector places it at the last loud frame, before the word's tail. */
+const TURN_TAIL_MS = 250;
 
 const dataOf = (entry: JournalEntry) => (entry.data ?? {}) as Record<string, unknown>;
 /** What the provider said beside what the call used, when the journal kept it: never assumed to be there, or of any shape. */
@@ -153,7 +162,38 @@ export function callerTurns(journal: Pick<ParsedJournal, 'entries'>): CallerTurn
   let stopped: { endMs: number; durationMs: number; session?: { startMs?: number; endMs?: number } } | null = null;
   const liveAt: Array<{ atMs: number; text: string; confidence?: number; startMs?: number; endMs?: number }> = [];
 
+  const cascadeTurns = new Map<number, CallerTurn>();
   for (const entry of journal.entries) {
+    if (entry.source === 'cascade' && entry.dir === 'out') {
+      // The cascade pipeline (real call df64611e): its turn detector counts the same audio the gateway received.
+      const data = dataOf(entry);
+      const number = count(data.turn);
+      if (entry.name === 'turn' && number !== undefined) {
+        const fromMs = count(data.fromMs) ?? position / CALLER_AUDIO_BYTES_PER_MS;
+        const lastMs = count(data.lastSpeechMs) ?? position / CALLER_AUDIO_BYTES_PER_MS;
+        const turn: CallerTurn = {
+          turn: turns.length + 1,
+          itemId: typeof data.key === 'string' ? data.key : `t${number}`,
+          startMs: Math.max(turns.at(-1)?.endMs ?? 0, fromMs - TURN_LEAD_MS, 0),
+          endMs: lastMs + TURN_TAIL_MS,
+          transcript: null,
+          live: null,
+          pipeline: 'cascade',
+        };
+        turns.push(turn);
+        cascadeTurns.set(number, turn);
+      } else if (entry.name === 'words' && number !== undefined && typeof data.words === 'string') {
+        const turn = cascadeTurns.get(number);
+        if (turn && data.words.trim()) {
+          turn.transcript = data.words.trim();
+          const from = count(data.fromTurn);
+          const joined = from !== undefined ? cascadeTurns.get(from) : undefined;
+          if (joined) turn.joinedTo = joined.turn;
+          else delete turn.joinedTo;
+        }
+      }
+      continue;
+    }
     if (entry.dir !== 'in') continue;
     const data = dataOf(entry);
     const meta = metaOf(data);
@@ -189,6 +229,7 @@ export function callerTurns(journal: Pick<ParsedJournal, 'entries'>): CallerTurn
     }
   }
 
+  for (const turn of turns) if (turn.endMs < turn.startMs) turn.endMs = turn.startMs;
   for (const segment of liveAt) {
     // The latest turn whose speech had begun when the words came; before any had, the first.
     const turn = [...turns].reverse().find((candidate) => candidate.startMs <= segment.atMs) ?? turns[0];

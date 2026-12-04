@@ -158,6 +158,42 @@ describe('callerTurns', () => {
     expect(callerTurns(journal)).toEqual([{ turn: 1, itemId: 'item-1', startMs: 850, endMs: 2000, transcript: 'Artó?', live: 'A tow.', liveAudio: { startMs: 1200 } }]);
   });
 
+  it('reads the cascade pipeline’s own turns and the words it used, joined turns marked (real call df64611e)', () => {
+    const { journal, audio, hears } = recorded();
+    // Turn 4 of the call: a sound with no words.
+    hears(15000);
+    journal.output('cascade', 'turn', { turn: 4, key: 't4', fromMs: 14756, lastSpeechMs: 15748, endedBy: 'ceiling', openedBy: 'strong voice' });
+    journal.output('cascade', 'words', { turn: 4, words: '', final: false });
+    // Turns 10 and 11: "Street, Texas." and then the same words carried on.
+    hears(46000);
+    journal.input('stt', 'onSettledSegment', { text: 'Street, Texas.' });
+    journal.output('cascade', 'turn', { turn: 10, key: 't10', fromMs: 60100, lastSpeechMs: 61028, endedBy: 'smart turn', openedBy: 'strong voice' });
+    journal.output('cascade', 'words', { turn: 10, words: 'Street, Texas.', final: true });
+    hears(4000);
+    journal.input('stt', 'onSettledSegment', { text: 'And the nearby town I see is hospital.' });
+    journal.output('cascade', 'turn', { turn: 11, key: 't11', fromMs: 62596, lastSpeechMs: 65444, endedBy: 'smart turn', openedBy: 'words' });
+    journal.output('cascade', 'words', { turn: 11, words: 'Street, Texas. And the nearby town I see is hospital.', final: true, fromTurn: 10 });
+
+    const turns = callerTurns(journal);
+    expect(turns).toEqual([
+      { turn: 1, itemId: 't4', startMs: 14506, endMs: 15998, transcript: null, live: null, pipeline: 'cascade' },
+      { turn: 2, itemId: 't10', startMs: 59850, endMs: 61278, transcript: 'Street, Texas.', live: 'Street, Texas.', pipeline: 'cascade' },
+      {
+        turn: 3,
+        itemId: 't11',
+        startMs: 62346,
+        endMs: 65694,
+        transcript: 'Street, Texas. And the nearby town I see is hospital.',
+        live: 'And the nearby town I see is hospital.',
+        pipeline: 'cascade',
+        joinedTo: 2,
+      },
+    ]);
+    // The cascade counts the audio the gateway received: the cut is those frames.
+    const all = audio.mulaw();
+    expect(turnAudio(all, turns[1]!)).toEqual(all.subarray(59850 * CALLER_AUDIO_BYTES_PER_MS, 61278 * CALLER_AUDIO_BYTES_PER_MS));
+  });
+
   it('cuts nothing out of audio that ends before the turn does', () => {
     expect(turnAudio(Buffer.alloc(800), { startMs: 500, endMs: 900 }).length).toBe(0);
     expect(turnAudio(Buffer.alloc(800), { startMs: 50, endMs: 900 }).length).toBe(400);

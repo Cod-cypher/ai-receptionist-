@@ -40,6 +40,10 @@
  *   --keyterm <term>        a key term for Deepgram, to see what it changes; may be given several times
  *   --turn <n>              only this turn; may be given several times
  *
+ * A call on the cascade pipeline (VOICE_PIPELINE=cascade) is read the same
+ * way: its turns are the gateway's own, shown with the words it used and
+ * what Deepgram settled; --transcribe there asks Deepgram alone.
+ *
  * The audio is there only for calls taken with CALL_JOURNAL_AUDIO=on. For a
  * call without it, the turns and what was written on the call are still listed.
  */
@@ -170,6 +174,8 @@ async function main(): Promise<void> {
   if (turns.length === 0) fail('No caller turn in this journal.');
 
   const transcribe = args.includes('--transcribe');
+  // A cascade call is written again by Deepgram alone: that pipeline calls nothing of OpenAI's.
+  const cascade = journal.header.settings?.pipeline === 'cascade' || turns.some((turn) => turn.pipeline === 'cascade');
   if (transcribe && !mulaw) fail('--transcribe needs the audio, and none was kept for this call.');
   const prompt = values(args, '--prompt')[0];
   const keyterms = values(args, '--keyterm');
@@ -205,7 +211,11 @@ async function main(): Promise<void> {
       at ? `${at.startMs !== undefined ? (at.startMs / 1000).toFixed(2) : '?'}-${at.endMs !== undefined ? (at.endMs / 1000).toFixed(2) : '?'} s of its own audio` : null;
     const openaiSaid = [seconds(turn.sessionAudio), turn.transcriptStatus && turn.transcriptStatus !== 'completed' ? turn.transcriptStatus : null].filter(Boolean).join(', ');
     const deepgramSaid = [turn.liveConfidence !== undefined ? `confidence ${turn.liveConfidence.toFixed(2)}` : null, seconds(turn.liveAudio)].filter(Boolean).join(', ');
-    console.log(`  on the call   OpenAI   ${quoted(turn.transcript)}${openaiSaid ? `  [${openaiSaid}]` : ''}`);
+    if (turn.pipeline === 'cascade') {
+      // The cascade has one transcriber: what it settled on, and the words the gateway used (joined across turns).
+      const joined = turn.joinedTo !== undefined ? `  [joined to turn ${turn.joinedTo}]` : '';
+      console.log(`  on the call   used     ${quoted(turn.transcript)}${joined}`);
+    } else console.log(`  on the call   OpenAI   ${quoted(turn.transcript)}${openaiSaid ? `  [${openaiSaid}]` : ''}`);
     console.log(`                Deepgram ${quoted(turn.live)}${deepgramSaid ? `  [${deepgramSaid}]` : ''}`);
     if (!mulaw || !turnsDir) return;
     const slice = turnAudio(mulaw, turn);
@@ -218,7 +228,7 @@ async function main(): Promise<void> {
     writeFileSync(file, wav);
     if (transcribe) {
       const [openai, deepgram] = await Promise.all([
-        set.openaiKey ? openaiWrites(wav, set.openaiKey, model, prompt).catch((error: unknown) => `(failed: ${error instanceof Error ? error.message : String(error)})`) : null,
+        set.openaiKey && !cascade ? openaiWrites(wav, set.openaiKey, model, prompt).catch((error: unknown) => `(failed: ${error instanceof Error ? error.message : String(error)})`) : null,
         set.deepgramKey
           ? deepgramWrites(slice, set.deepgramKey, set.deepgramModel!, keyterms).catch((error: unknown) => ({ text: `(failed: ${error instanceof Error ? error.message : String(error)})`, confidence: null }))
           : null,
@@ -238,8 +248,9 @@ async function main(): Promise<void> {
   // By the call's own measure of two readings of one turn (`sameWords`).
   const differ = turns.filter((turn) => turn.transcript && turn.live && !sameWords(turn.transcript, turn.live));
   const which = differ.length > 0 ? ` (turn${differ.length === 1 ? '' : 's'} ${differ.map((turn) => turn.turn).join(', ')})` : '';
-  console.log(`\n${turns.length} turn${turns.length === 1 ? '' : 's'}; on ${differ.length} the two transcribers read the caller differently on the call${which}.`);
-  if (mulaw && !transcribe) console.log('Add --transcribe to have both write each turn again (a fraction of a cent).');
+  const compared = cascade ? 'the words used differ from what Deepgram settled while the turn was the latest' : 'the two transcribers read the caller differently on the call';
+  console.log(`\n${turns.length} turn${turns.length === 1 ? '' : 's'}; on ${differ.length} ${compared}${which}.`);
+  if (mulaw && !transcribe) console.log(`Add --transcribe to have ${cascade ? 'Deepgram' : 'both'} write each turn again (a fraction of a cent).`);
 
   // What was said and decided, from the database, beside the audio.
   const callId = journal.header.callId;
