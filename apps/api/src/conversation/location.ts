@@ -268,12 +268,27 @@ export function assessLocation(ctx: ConversationContext, options: LocationOption
   return ruled;
 }
 
+/** What a correction takes back, at its end: ", not 1450", "instead of Elm". */
+const TAKEN_BACK = /,?\s*(?:not|instead of|rather than)\s+[^,.;!?]*[.!?]?$/i;
+/** A place given only as beside something: "next to the Shell gas station", "it's by the school". */
+const ONLY_BESIDE = /^(?:(?:it'?s|i'?m|we'?re|it is|i am)\s+)?(?:right\s+|just\s+)?(?:near|next to|by|behind|beside|opposite|across (?:the street )?from|in front of|outside(?: of)?|close to|just (?:past|before|after))\b/i;
+
 /**
  * A later detail that only makes sense on the road already given ("exit 42"
  * after "I-95") is combined with it, so the lead says "I-95, exit 42".
  */
-export function refineLocation(previous: string | undefined, next: string, options: { noRepeats?: boolean } = {}): string {
+export function refineLocation(previous: string | undefined, nextSaid: string, options: { noRepeats?: boolean } = {}): string {
+  // The cascade path: a correction keeps what it puts right, not what it takes back. Rehearsal e1: "Oh wait, it's 1540
+  // Oak Lawn, not 1450." was saved as "1540 Oak Lawn, not 1450" and read back so.
+  const taken = options.noRepeats ? nextSaid.replace(TAKEN_BACK, '').trim() : nextSaid;
+  const next = taken || nextSaid;
   if (!previous) return next;
+  // The cascade path: a landmark said on its own after a place a driver can find is more about that place, not a new
+  // one. Rehearsal c2: "I'm at 2250 Elm Street in Fort Worth ... next to the Shell gas station." was two turns, and the
+  // second replaced the address with "Next to the Shell gas station".
+  if (options.noRepeats && ONLY_BESIDE.test(next) && !ADDRESS.test(next) && classifyLocation(previous, { strict: true }).status === 'complete') {
+    return next.toLowerCase().includes(previous.toLowerCase()) ? next : `${previous}, ${next.charAt(0).toLowerCase()}${next.slice(1).replace(/[\s.!?,;:]+$/, '')}`;
+  }
   const before = classifyLocation(previous);
   if (before.status !== 'partial' || !before.road) return next;
   if (roadIn(next) || next.toLowerCase().includes(previous.toLowerCase())) return next;

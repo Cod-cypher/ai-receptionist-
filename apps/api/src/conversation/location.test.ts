@@ -160,4 +160,19 @@ describe('refineLocation', () => {
     expect(refineLocation('123 Main Street', 'Liberty Market')).toBe('Liberty Market');
     expect(refineLocation(undefined, 'exit 42')).toBe('exit 42');
   });
+
+  it('on the cascade path, keeps what a correction puts right, not what it takes back (rehearsal e1)', () => {
+    expect(refineLocation('1450 Oak Lawn Avenue in Dallas', '1540 Oak Lawn, not 1450.', { noRepeats: true })).toBe('1540 Oak Lawn');
+    expect(refineLocation(undefined, '1540 Oak Lawn instead of 1450', { noRepeats: true })).toBe('1540 Oak Lawn');
+    // The older pipelines as before.
+    expect(refineLocation(undefined, '1540 Oak Lawn, not 1450.')).toBe('1540 Oak Lawn, not 1450.');
+  });
+
+  it('on the cascade path, adds a landmark said alone to a place a driver can find (rehearsal c2)', () => {
+    expect(refineLocation('2250 Elm Street in Fort Worth', 'Next to the Shell gas station.', { noRepeats: true })).toBe('2250 Elm Street in Fort Worth, next to the Shell gas station');
+    // A new address replaces it.
+    expect(refineLocation('2250 Elm Street in Fort Worth', '300 Main Street in Dallas', { noRepeats: true })).toBe('300 Main Street in Dallas');
+    // A previous place a driver could not find is replaced, as before.
+    expect(refineLocation('somewhere downtown', 'Next to the Shell gas station.', { noRepeats: true })).toBe('Next to the Shell gas station.');
+  });
 });

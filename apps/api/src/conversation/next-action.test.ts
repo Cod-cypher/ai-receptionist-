@@ -1062,4 +1062,15 @@ describe('what is read back', () => {
     // The older pipelines read it as before.
     expect(readBack(ctx({ ...ALL, location: 'the parking lot of the Walmart at 4100 Lake June Road in Dallas' }, { phoneConfirmed: true })).find((line) => line.label === 'Location')?.value).toBe('the parking lot of the Walmart at 4100 Lake June Road in Dallas');
   });
+
+  it('on the cascade path, reads a highway spot as the road and the marker, and a named vehicle by its name (rehearsal round 2)', () => {
+    const place = (location: string) => readBack(ctx({ ...ALL, location }, { cascade: true, phoneConfirmed: true })).find((line) => line.label === 'Location')?.value;
+    // Rehearsal g2: the words between the road and the marker were read back with them.
+    expect(place('southbound on Highway 287 just past the Loves truck stop at mile marker 40 on the shoulder')).toBe('Highway 287 at mile marker 40');
+    // Rehearsal d1: "the 2012 Chevrolet Silverado truck", a 9.7 s read-back. The kind stays on the lead.
+    const vehicle = (values: SlotValues) => readBack(ctx(values, { cascade: true, phoneConfirmed: true })).find((line) => line.label === 'Vehicle')?.value;
+    expect(vehicle({ ...ALL, vehicleMake: 'Chevrolet', vehicleModel: 'Silverado', vehicleType: 'truck' })).toBe('Chevrolet Silverado');
+    // Only the kind known: the kind is read.
+    expect(vehicle({ ...ALL, vehicleMake: undefined, vehicleModel: undefined, vehicleType: 'sedan' })).toMatch(/sedan/i);
+  });
 });

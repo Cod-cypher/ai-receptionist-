@@ -658,6 +658,11 @@ export function readBack(ctx: ConversationContext): SummaryLine[] {
   const lines = buildSummary(ctx.values).filter((line) => READ_ALOUD.includes(line.label));
   if (ctx.cascade) shortPlace(ctx, lines);
   const vehicle = lines.findIndex((line) => line.label === 'Vehicle');
+  // On the cascade path a named vehicle is read by its name alone: "the 2012 Chevrolet Silverado", not "...Silverado
+  // truck" (rehearsal d1, a 9.7 s read-back). The kind stays on the lead.
+  if (ctx.cascade && vehicle !== -1 && ctx.values.vehicleMake && ctx.values.vehicleModel) {
+    lines[vehicle] = { ...lines[vehicle]!, value: `${ctx.values.vehicleMake} ${ctx.values.vehicleModel}` };
+  }
   if (ctx.vehicleYear && vehicle !== -1) lines.splice(vehicle, 0, { label: 'Vehicle year', value: ctx.vehicleYear });
   // A caller ID the caller said no to is never read back (real call df64611e): the lead says no number was confirmed.
   const refused = ctx.callerIdRefused && !ctx.phoneConfirmed;
@@ -681,9 +686,9 @@ const READ_BACK_PLACE_WORDS = 8;
 /** A street address: a house number, up to four words of name, and the kind of street ("4100 Lake June Road"). */
 const STREET_ADDRESS =
   /\b\d{1,6}\s+(?:[A-Za-z0-9.'-]+\s+){0,4}?(?:street|st|road|rd|avenue|ave|boulevard|blvd|drive|dr|lane|ln|way|court|ct|place|pl|parkway|pkwy|circle|cir|trail|terrace|highway|hwy)\b\.?/i;
-/** A highway and where on it: "I-95 at exit 12", "Highway 287 at mile marker 40". */
+/** A highway and where on it, read as the two: "I-95 at exit 12", "Highway 287 at mile marker 40". */
 const HIGHWAY_SPOT =
-  /\b(?:I-?\s?\d+|interstate\s+\d+|highway\s+\d+|hwy\s+\d+|route\s+\d+|US\s+\d+|state\s+highway\s+\d+)\b[^,.;]{0,30}?\b(?:exit|mile\s*marker)\s*\d+/i;
+  /\b(I-?\s?\d+|interstate\s+\d+|state\s+highway\s+\d+|highway\s+\d+|hwy\s+\d+|route\s+\d+|US\s+\d+)\b[^,.;]{0,45}?\b((?:exit|mile\s*marker)\s*\d+)/i;
 /** Words a cut place must not end on: "the Walmart at". */
 const DANGLING = /\s+(?:at|on|in|of|the|a|an|near|by|and|to|from|off|with)$/i;
 
@@ -704,7 +709,8 @@ function shortPlace(ctx: ConversationContext, lines: SummaryLine[]): void {
   }
   const value = String(lines[at]!.value);
   if (value.split(/\s+/).length <= READ_BACK_PLACE_WORDS) return;
-  const spot = (STREET_ADDRESS.exec(value) ?? HIGHWAY_SPOT.exec(value))?.[0].replace(/[.,]$/, '');
+  const highway = HIGHWAY_SPOT.exec(value);
+  const spot = (STREET_ADDRESS.exec(value)?.[0] ?? (highway ? `${highway[1]} at ${highway[2]!.toLowerCase()}` : undefined))?.replace(/[.,]$/, '');
   if (spot && spot.split(/\s+/).length <= READ_BACK_PLACE_WORDS) {
     lines[at] = { ...lines[at]!, value: spot };
     return;

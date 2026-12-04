@@ -238,6 +238,8 @@ export const CLERK_LINES: readonly string[] = [
  * them). The acknowledgement is heard meanwhile; past this, the question is chosen on what is saved by then.
  */
 const CLERK_READ_WAIT_MS = 2_500;
+/** More, when the read is late: without it the clerk would plan from the rules alone. */
+const CLERK_READ_MORE_MS = 2_500;
 /**
  * The most the model's one sentence may take after the turn's words are in, across a failure, a refusal and their
  * retries (fuzz seed 731: a failed request, then a slow one refused, then a slow retry left "My name is Jacob."
@@ -1455,6 +1457,9 @@ export class CascadeVoiceGateway {
         if (!turn.fragment) this.markFragment(call, turn, from, 'stopped on a comma, then went on', words);
         return;
       }
+      // They did not go on: the line is finished as it is. Read with its comma it was "unfinished", and "Oliver Hart,"
+      // was answered "Go ahead." (rehearsal f2, round 2).
+      words = `${words.replace(/[,\s]+$/, '')}.`;
     }
     // An answer people stop and think over (an address, the vehicle), not whole yet: a moment more for them to go on
     // (audit: the old path's patience). If they do, their next turn is read from this one's start, as one answer.
@@ -1730,6 +1735,14 @@ export class CascadeVoiceGateway {
         new Promise((resolve) => setTimeout(resolve, CLERK_READ_WAIT_MS)),
       ]);
       call.journal?.output('cascade', 'clerk waited', { turn: turn.turn, waitedMs: Date.now() - began, read: results !== null });
+      // The read is late: a little longer for it. Without it the plan is the rules' alone, and they miss most of a
+      // line, so the clerk would ask for what was just said. Rehearsal j2: "It's dead." to "Does it still start and drive,
+      // or is it dead?", the read 2.5 s late, and the caller heard "Can you still drive it?".
+      if ((results as ReadResult[] | null) === null && this.still(call, turn)) {
+        const more = Date.now();
+        await Promise.race([reading.then((done) => (results = done)), new Promise((resolve) => setTimeout(resolve, CLERK_READ_MORE_MS))]);
+        call.journal?.output('cascade', 'clerk waited more', { turn: turn.turn, waitedMs: Date.now() - more, read: (results as ReadResult[] | null) !== null });
+      }
     }
     turn.times.clerkAt = Date.now();
     if (!this.still(call, turn)) return;

@@ -234,3 +234,42 @@ describe('rehearsal f1: the kind of vehicle is a kind', () => {
     expect(call.finalContext.values.vehicleModel).toBe('Sorento');
   });
 });
+
+describe('rehearsal j2: a late read never makes the clerk ask again what was just answered', () => {
+  it('waits longer for a late read, so the next question is about something not yet said', async () => {
+    const scenario: Scenario = {
+      name: 'rehearsal-j2',
+      steps: [
+        say('I need a tow. My 2015 Ford Focus broke down at 2250 Elm Street in Fort Worth.', { calls: save({ serviceType: 'tow', location: '2250 Elm Street in Fort Worth', vehicleYear: '2015', vehicleMake: 'Ford', vehicleModel: 'Focus' }) }),
+        say("It's dead.", { calls: save({ vehicleMovable: false }) }),
+        say('Dana Price.', { calls: save({ customerName: 'Dana Price' }) }),
+        say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
+        say('Yes.', { calls: confirm }),
+      ],
+    };
+    // The reads take 3 s or more, past the clerk's first 2.5 s wait, as rehearsal j2's did.
+    const call = await run(scenario, { cascadeTimings: { textFirstMs: { min: 3_100, max: 3_400 } } });
+    const movable = heard(call).filter((line) => /\b(?:drive|driv(?:e|ing)|move|start)\b/i.test(line) && /\?/.test(line));
+    expect(movable.length, movable.join(' | ')).toBeLessThanOrEqual(1);
+    // Without the longer wait the clerk planned from the rules alone and asked "Where are you right now?" after the address.
+    expect(heard(call).filter((line) => /where are you/i.test(line))).toEqual([]);
+    expect(call.finalContext.values.vehicleMovable).toBe(false);
+  });
+});
+
+describe('rehearsal f2, round 2: a line that ends on a comma and goes no further is a whole line', () => {
+  it('"Oliver Hart," with nothing after it is a name, not met with "Go ahead."', async () => {
+    const scenario: Scenario = {
+      name: 'rehearsal-f2-comma',
+      steps: [
+        say('I need a tow for my Kia Sorento at 300 Reunion Boulevard in Dallas.', { calls: save({ serviceType: 'tow', location: '300 Reunion Boulevard in Dallas', vehicleMake: 'Kia', vehicleModel: 'Sorento' }) }),
+        say("It won't move.", { calls: save({ vehicleMovable: false }) }),
+        say('Oliver Hart,', { calls: save({ customerName: 'Oliver Hart' }) }),
+        { kind: 'hangup' },
+      ],
+    };
+    const call = await run(scenario);
+    expect(heard(call).filter((line) => /^Go ahead/.test(line))).toEqual([]);
+    expect(call.finalContext.values.customerName).toBe('Oliver Hart');
+  });
+});
