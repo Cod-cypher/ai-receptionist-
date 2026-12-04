@@ -444,6 +444,33 @@ describe('the live words of a stretch of the call\'s audio', () => {
     expect(live.hasInterim(0)).toBe(false);
     expect(live.between(800, 2_000)).toMatchObject({ text: 'Jacob.', final: true });
   });
+  describe('a connection opened again in place of a stalled one (cascade fuzz seeds 534, 901, 997)', () => {
+    /** The first connection heard "Highway 10, I'm" running, then stalled; the second is sent the call's audio from 2,000 ms. */
+    async function reconnected(newConnectionWins: boolean) {
+      const stt = fakeTranscriber();
+      const live = new LiveWords(stt.provider, { label: 'call-1', onWords: vi.fn(), ...(newConnectionWins ? { newConnectionWins } : {}) });
+      await opened();
+      for (let at = 0; at < 3_000; at += 20) live.write(FRAME, at);
+      stt.hears().onInterimTranscript?.("Highway 10, I'm", result(1_000, 2_600, [['Highway', 1_000, 1_400], ['10,', 1_400, 1_800], ["I'm", 2_200, 2_600]]));
+      const recent: Array<{ frame: Buffer; atMs: number }> = [];
+      for (let at = 2_000; at < 3_000; at += 20) recent.push({ frame: FRAME, atMs: at });
+      live.reconnect(recent);
+      await opened();
+      // Its own count begins at the call's 2,000 ms: "I'm" again, where it was said, and what followed.
+      stt.hears().onSettledSegment?.("I'm on exit.", result(200, 1_000, [["I'm", 200, 600], ['on', 600, 800], ['exit.', 800, 1_000]]));
+      return live;
+    }
+
+    it("takes the new connection's words for the audio it was sent, and keeps the old one's from before it", async () => {
+      const live = await reconnected(true);
+      expect(live.between(0, 3_200)?.text).toBe("Highway 10, I'm on exit.");
+    });
+
+    it('is as it was on the realtime path, where the option is not set', async () => {
+      const live = await reconnected(false);
+      expect(live.between(0, 3_200)?.text).toBe("I'm on exit.");
+    });
+  });
 });
 
 /**

@@ -209,8 +209,9 @@ export class ScriptedTextModel implements TextModel {
     else {
       fresh = this.heard.splice(0);
       // A half answer read again with what followed it (item 2: the gateway joins the turns and drops the first read's
-      // held saves): the real model reads the joined words whole, so it saves what both parts say.
-      const joined = fresh.length > 0 && said !== undefined && Boolean(this.lastSaid) && said !== this.lastSaid && said.startsWith(this.lastSaid!);
+      // held saves): the real model reads the joined words whole, so it saves what both parts say. The same words read again
+      // with a noise after them (fuzz seed 869) are that answer again.
+      const joined = fresh.length > 0 && said !== undefined && Boolean(this.lastSaid) && said.startsWith(this.lastSaid!);
       parts = fresh.length === 0 && said !== undefined && said === this.lastSaid ? this.lastParts : joined ? [...this.lastParts, ...fresh] : fresh;
       this.lastSaid = said;
       this.lastParts = parts;

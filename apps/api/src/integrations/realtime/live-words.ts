@@ -147,6 +147,8 @@ interface Placed {
   final: boolean;
   /** When it arrived, by the gateway's clock: kept for the record, and decides nothing here. */
   at: number;
+  /** The connection it came from (`reconnect` opens another). */
+  generation?: number;
 }
 
 /** What the transcriber made of a stretch of the call's audio (`LiveWords.between`). */
@@ -197,6 +199,12 @@ export interface LiveWordsOptions {
   label: string;
   /** New words have come in: a reply held for the caller's words may be able to go. */
   onWords: () => void;
+  /**
+   * A connection opened in place of a stalled one is sent the caller's last moments again: its words for that audio
+   * replace the old connection's, which keeps only what it heard before them. Without this both are kept, and a line
+   * said as the connection stalled is read with its start twice (cascade fuzz seeds 534, 901, 997).
+   */
+  newConnectionWins?: boolean;
 }
 
 export class LiveWords {
@@ -600,10 +608,31 @@ export class LiveWords {
     // A running text is of everything since the last settled one: it gives
     // way to the next running text over any of its audio, and to the settled
     // text of it.
+    // First, an older connection's words over this audio give way, keeping what they heard before it.
+    if (this.options.newConnectionWins) this.giveWayTo(start, end, words);
     for (let i = this.placed.length - 1; i >= 0; i -= 1) if (!this.placed[i]!.final && overlaps(this.placed[i]!)) this.placed.splice(i, 1);
-    this.placed.push({ text, startMs: start, endMs: end, words, ...(typeof meta?.confidence === 'number' ? { confidence: meta.confidence } : {}), final, at: Date.now() });
+    this.placed.push({ text, startMs: start, endMs: end, words, ...(typeof meta?.confidence === 'number' ? { confidence: meta.confidence } : {}), final, at: Date.now(), generation: this.generation });
     if (this.placed.length > PLACED_KEPT) this.placed.shift();
     return 'kept';
+  }
+
+  /**
+   * A result from this connection over audio an older connection had heard (`newConnectionWins`): the older one's
+   * words from where this one's begin are dropped, and those before are kept. One with no place for each word is
+   * dropped if it lies across this one.
+   */
+  private giveWayTo(start: number, end: number, words: Placed['words']): void {
+    const from = words?.[0]?.startMs ?? start;
+    for (let i = this.placed.length - 1; i >= 0; i -= 1) {
+      const other = this.placed[i]!;
+      if ((other.generation ?? 0) === this.generation || other.endMs <= from + PLACE_SAME_MS || other.startMs >= end) continue;
+      const before = other.words?.filter((word) => (word.startMs + word.endMs) / 2 < from) ?? [];
+      if (before.length === 0) {
+        this.placed.splice(i, 1);
+        continue;
+      }
+      this.placed[i] = { ...other, words: before, text: before.map((word) => word.word).join(' '), endMs: before.at(-1)!.endMs };
+    }
   }
 
   /**
@@ -662,6 +691,17 @@ export class LiveWords {
     const heard = this.session?.health?.()?.heardMs;
     if (typeof heard !== 'number') return null;
     return this.origin + heard >= callMs;
+  }
+
+  /**
+   * How far into the call's audio this connection got (a position in the call's audio): the furthest of its own report
+   * and its results. Null when its count is not the call's. Read before `reconnect`: a connection opened in place of
+   * this one is sent the audio from here, so nothing said as it stalled is never heard (cascade fuzz seed 815).
+   */
+  heardThrough(): number | null {
+    if (this.adrift || this.origin === null) return null;
+    const told = this.session?.health?.()?.heardMs;
+    return this.origin + Math.max(this.heardMs, typeof told === 'number' ? told : 0);
   }
 
   /** Whether any of what `words(since)` gives is a running text, which the transcriber may still change. */

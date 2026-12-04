@@ -2502,6 +2502,7 @@ export class LiveTranscriber implements SttProvider {
 
   open(options: SttSessionOptions): Promise<SttSession> {
     this.sessions += 1;
+    const askedAt = Date.now();
     if (this.sessions > 1) {
       // Opened again in place of one that stalled: its count of audio starts again with what it is sent.
       this.opened = false;
@@ -2530,9 +2531,23 @@ export class LiveTranscriber implements SttProvider {
         if (this.cascade) {
           this.callbacks?.onOpen?.({ openedAt: Date.now() });
           if (session > 1) {
-            // What was said in the last 1.5 s, sent to it first: heard again, where it was said.
-            const now = Date.now();
-            for (const said of this.recent.filter((one) => one.at + one.ms >= now - 1_500)) this.hear(said.step, Math.max(FRAME_MS, said.at + said.ms - now), said.at);
+            // What the gateway sends it first, the caller's last moments, is heard again where it was said: only the
+            // words in that audio, measured by what it is sent at once as it opens. A word said before it was never
+            // sent to this connection, so it cannot hear it.
+            this.later(1, () => {
+              const now = Date.now();
+              const from = now - this.frames * FRAME_MS;
+              // A line begun since it was asked for is heard by it already (its words wait for it to open): not twice.
+              for (const said of this.recent.filter((one) => one.at + one.ms >= from && one.at < askedAt)) {
+                const text = said.step.liveTranscript !== undefined ? said.step.liveTranscript : said.step.transcript !== undefined ? said.step.transcript : said.step.text;
+                const words = (text ?? '').split(/\s+/).filter(Boolean);
+                const each = said.ms / Math.max(1, words.length);
+                const first = words.findIndex((_, index) => said.at + each * index >= from);
+                if (first < 0) continue;
+                const heard = words.slice(first).join(' ');
+                this.hear({ ...said.step, liveTranscript: heard }, Math.max(FRAME_MS, said.at + said.ms - now), said.at + each * first);
+              }
+            });
           }
         }
         resolve({
@@ -2572,7 +2587,7 @@ export class LiveTranscriber implements SttProvider {
     if (this.cascade && began === undefined) {
       const now = Date.now();
       this.recent.push({ step, ms, at: now });
-      while (this.recent.length > 0 && this.recent[0]!.at + this.recent[0]!.ms < now - 5_000) this.recent.shift();
+      while (this.recent.length > 0 && this.recent[0]!.at + this.recent[0]!.ms < now - 8_000) this.recent.shift();
     }
     const b = this.behaviour;
     // Drawn for every line, whatever comes of it, so one line's fate does not move the next one's.

@@ -539,3 +539,37 @@ because a plain call no longer calls the reply model at all.
 last sound in the simulator (the ack is heard at ~0.5–0.7 s). Part 5 measures this on the replays.
 
 Cascade tests (70), cascade module and journal tests (97) and 200 fuzz seeds pass.
+
+### Part 4: the open fuzz faults (done)
+
+Each seed was first run on the code from before the LONG RUN (a separate worktree at `38851f6`) to see its
+mechanism; two of the three passed on the new code only because the turn path had changed, so each was fixed at
+its cause, not taken as fixed.
+
+| Seed | Fault | Cause | Fix | Test |
+|---|---|---|---|---|
+| 534 | Two replies' audio sent mixed (two voices) | A reply began while the voice was still making the one before; each one's frames went to Twilio as they came | A reply's audio waits until no earlier live reply is still being made, then goes in order (`replyStillComing`, `waitingAudio`) | `cascade-fuzz-faults.test.ts`: the rule case by case, seeds 534 and 997 |
+| 731 | "My name is Jacob." unanswered 8.2 s | The model failed, a slow retry was refused, and a slow retry again: no limit on the chain | The model has 3 s after the words, across failures, refusals and retries; past it "Okay." and the clerk's question (`MODEL_DEADLINE_MS`). A model failure now falls back to the clerk's line too. The read wait counts from the words, not from the sentence. A request given up is no longer waited on (`untilAborted`; the early reply's replay stops on abort) | a call whose model takes 6 s gets "Okay." and the next question 3 s after the words |
+| 901 | A location said as Deepgram reconnected saved with its start twice | A new connection's words and the stalled one's running text for the same audio were both kept | For the cascade only (`newConnectionWins`), a new connection's words replace an older one's over the same audio; the older keeps what it heard before them | `live-words.test.ts` (both settings), seed 901's location has no repeats |
+
+Found on the way, and fixed:
+
+- **Seed 815: words said as Deepgram stalled reached no connection.** The new connection was sent only the last
+  1.5 s, but the old one had stalled before the caller began. It is now sent the audio from where the old one got
+  to (up to 6 s back). Test: seed 815's "I'm at 5532 Big River Drive" is heard and saved.
+- **Seed 869: no line at all** after a plain yes (8 s of silence). With the door left open once ("Whenever you need
+  a tow…"), the clerk had nothing left to say. It now asks what they need again, in another wording.
+- **Seeds 958 and 940: a half line never written down** when what followed it was lost to a stall, or the caller
+  hung up. It goes in the transcript as heard, with nothing saved from it.
+
+**Decisions the brief did not cover**
+
+1. **The simulator was wrong in three places, and was fixed**, because each made a fault look real or hid one: a
+   reconnected Deepgram reported the whole line, even words from before the audio it was sent; a line begun while
+   it was reconnecting was heard twice; a turn re-read with a noise after it lost the first part's saves.
+2. **The fuzz invariant "caller line lost" now accepts turns the gateway judged a sound** (blip, echo, a word over
+   the greeting), as it already did noise: the reason is in the journal, and the realtime path does the same.
+3. **The deadline is 3 s after the words**, not after the turn end: the words can be late (item 1), and the model
+   cannot start before them.
+
+1,000 fuzz seeds hold every rule. Cascade, realtime and module tests: 1,828 pass.

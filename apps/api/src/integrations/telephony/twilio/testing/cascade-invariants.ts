@@ -271,6 +271,9 @@ function startsOverCaller(call: CascadeSimulatedCall): CascadeViolation[] {
 function callerLineLost(call: CascadeSimulatedCall): CascadeViolation[] {
   const entries = call.journal?.entries ?? [];
   const kept = new Set(entries.map(keptLine).filter((line): line is { text: string; turn: number } => line?.turn !== undefined).map((line) => line.turn));
+  // Words the gateway judged a sound, not something said (a blip, its own words back, a word or two over the greeting),
+  // with its reason in the journal: not the caller's line, so not lost.
+  for (const entry of entries) if (entry.dir === 'out' && entry.source === 'cascade' && ['blip', 'echo', 'over the greeting'].includes(entry.name)) kept.add(Number(fields(entry.data).turn));
   const ended = entries.some((entry) => isIn(entry, 'twilio', 'stop') || isOut(entry, 'twilio', 'close'));
   const turns = turnsOf(call);
   const found: CascadeViolation[] = [];
