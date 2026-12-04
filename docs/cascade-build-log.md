@@ -617,3 +617,26 @@ Aura-2 starts about 0.36 s sooner and streams the rest as it speaks (the whole l
 current voice sends each sentence nearly whole. Samples to listen to: `apps/api/.cache/voice-samples/aura-thalia.wav`,
 `aura-andromeda.wav`, `aura-helena.wav`, beside the existing ones. Switching would also mean re-recording every
 stored line in the new voice. Not done: the brief says measure only. Cost of both runs: about 7 US cents.
+
+**Item 19: after Part 3, the three recorded calls replayed** (`cascade-audio-replay.ts 073065aa d16a64b4 7a0baa79`,
+real Deepgram, turn models, OpenRouter models and voice, the clerk's lines recorded up front as the API records
+them; 4 December 2026). The replay now prints the share of turns whose first sound was a stored recording, and
+first sound by path.
+
+| Call | Turns answered | Stored audio first | Clerk line (known line) median | Model median | All turns median |
+|---|---|---|---|---|---|
+| 073065aa | 11 | 5 (45 %) | 862 ms (7 turns) | 2,712 ms (4) | 1,985 ms |
+| d16a64b4 | 13 | 2 (15 %) | 898 ms (6) | 2,425 ms (7) | 2,189 ms |
+| 7a0baa79 | 14 | 6 (43 %) | 1,405 ms (6) | 2,690 ms (6) | 2,131 ms |
+| **All three** | 38 | **13 (34 %)** | **1,127 ms (18)** | **2,425 ms (17)** | — |
+
+Last sound to first audio by path, across the three: a stored acknowledgement first, median 898 ms (12 turns);
+a clerk line, median 1,127 ms (its slow ones, 1.8–2.6 s, are lines with a name or vehicle in them, voiced live,
+with no acknowledgement in front because the turn's words came late); a model reply, median 2,425 ms, p90 about
+3.2 s. The model turns are the caller's questions and chat, and more of them than on a live call: the recorded
+caller was answering the old receptionist, so on this path many of their lines land as off-script remarks.
+The rehearsal (Part 6) measures the same split with a caller who answers what was asked.
+
+Decision not covered by the brief: the share counts a turn as stored when its first frame came from a recording
+other than a filler (an acknowledgement or a clerk line); a filler in front of a model reply does not count, as
+it answers nothing. Spend: about 15 US cents (6.5 Deepgram minutes, the voice's characters, the models' tokens).

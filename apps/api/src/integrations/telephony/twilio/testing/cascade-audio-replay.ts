@@ -43,7 +43,8 @@ import { MemoryJournalSink } from '../../../realtime/journal/call-journal';
 import { createLiveWordsProvider } from '../../../realtime/live-words';
 import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
 import { TurnModels } from '../../../realtime/turn-models';
-import { CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from '../cascade-voice.gateway';
+import { GO_ON_LINE } from '../../../cascade/fragments';
+import { CLERK_LINES, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from '../cascade-voice.gateway';
 
 void CASCADE_TOOLS;
 const JOURNALS = process.env.CALL_JOURNAL_DIR ?? 'C:/Users/mones/call-journals';
@@ -162,10 +163,11 @@ async function replay(id: string, turnModels: TurnModels | null): Promise<void> 
     env.CASCADE_VOICE_PROVIDER === 'elevenlabs' && env.ELEVENLABS_API_KEY && env.ELEVENLABS_VOICE_ID
       ? new ElevenLabsVoice({ apiKey: env.ELEVENLABS_API_KEY, voiceId: env.ELEVENLABS_VOICE_ID, model: env.ELEVENLABS_MODEL || undefined })
       : env.CASCADE_VOICE_PROVIDER !== 'elevenlabs' && env.OPENROUTER_API_KEY
-        ? new OpenRouterVoice({ apiKey: env.OPENROUTER_API_KEY, model: env.CASCADE_VOICE_MODEL || undefined, voice: env.CASCADE_VOICE_ID || undefined })
+        ? new OpenRouterVoice({ apiKey: env.OPENROUTER_API_KEY, model: env.CASCADE_VOICE_MODEL || undefined, voice: env.CASCADE_VOICE_ID || undefined, primeSpeech: true })
         : new TimedVoice();
   const greeting = 'Thanks for calling Liberty Towing. How can I help?';
-  const texts = [...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, ...ACK_LINES, ...Object.values(FILLER_LINES).flat(), greeting];
+  // What the API records as it starts (the gateway's `makeLines`), the clerk's lines with them (item 14).
+  const texts = [...new Set([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, ...ACK_LINES, ...Object.values(FILLER_LINES).flat(), ...CLERK_LINES, greeting])];
   const recorded = new Set<string>(texts);
   // A real voice plays the takes the API recorded in it (made here if missing); the stand-in plays silence as long.
   const bank = voice instanceof TimedVoice ? null : new LineBank(voice, createLineStore(env.AI_REALTIME_LINES_DIR || './.cache/realtime-lines', lineVoiceOf(voice.name)));
@@ -200,7 +202,7 @@ async function replay(id: string, turnModels: TurnModels | null): Promise<void> 
   }
   const words = new Map<number, string>();
   for (const entry of journal?.entries ?? []) if (entry.source === 'cascade' && entry.name === 'words') words.set(Number((entry.data as { turn: number }).turn), String((entry.data as { words: string }).words));
-  const timings = session.events.filter((event) => event.type === 'TURN_TIMING').map((event) => event.payload as { turn: number; path: string; fromLastSoundMs: Record<string, number | undefined>; ackPlayed?: number; early?: string });
+  const timings = session.events.filter((event) => event.type === 'TURN_TIMING').map((event) => event.payload as { turn: number; path: string; fromLastSoundMs: Record<string, number | undefined>; ackPlayed?: number; early?: string; stored?: boolean });
   const show = (value: number | undefined) => (value === undefined ? '    -' : String(Math.round(value)).padStart(5));
   console.log(`  voice: ${voice.name}; replies: ${model.name}; details: ${models.extract.name}`);
   console.log('  turn | path        | end words clerk text1 sent1 voice frame   ack early     | old: end  voice | words');
@@ -221,11 +223,15 @@ async function replay(id: string, turnModels: TurnModels | null): Promise<void> 
   const counts = new Map<string, number>();
   for (const one of timings) counts.set(one.path, (counts.get(one.path) ?? 0) + 1);
   console.log(`  paths: ${[...counts].map(([path, n]) => `${path} ${n} of ${timings.length} (first sound median ${median(paths.get(path) ?? []) ?? '-'} ms)`).join('; ')}`);
+  // Item 19: the turns answered from stored audio (a recording first), of those answered at all.
+  const answered = timings.filter((one) => one.stored !== undefined);
+  const stored = answered.filter((one) => one.stored).length;
+  console.log(`  stored audio first: ${stored} of ${answered.length} answered turns (${answered.length ? Math.round((100 * stored) / answered.length) : 0} %)`);
   const early = timings.filter((one) => one.early);
   console.log(`  early reply (B): kept ${early.filter((one) => one.early === 'kept').length}, restarted ${early.filter((one) => one.early === 'restarted').length}, of ${timings.filter((one) => one.path === 'model').length} model turns; acknowledgements (C): ${timings.filter((one) => one.ackPlayed !== undefined).length}, median ${median(timings.map((one) => one.ackPlayed).filter((ms): ms is number => typeof ms === 'number')) ?? '-'} ms`);
   const all = [...frames];
   const p90 = all.length ? [...all].sort((a, b) => a - b)[Math.min(all.length - 1, Math.ceil(all.length * 0.9) - 1)] : null;
-  console.log(`  REPLAY_SUMMARY ${JSON.stringify({ id, frames, p90, paths: Object.fromEntries([...paths].map(([path, list]) => [path, { n: counts.get(path), firstSound: list }])), early: early.map((one) => one.early), acks: timings.map((one) => one.ackPlayed).filter((ms) => ms !== undefined) })}`);
+  console.log(`  REPLAY_SUMMARY ${JSON.stringify({ id, frames, p90, stored, answered: answered.length, paths: Object.fromEntries([...paths].map(([path, list]) => [path, { n: counts.get(path), firstSound: list }])), early: early.map((one) => one.early), acks: timings.map((one) => one.ackPlayed).filter((ms) => ms !== undefined) })}`);
   console.log('  receptionist said (new path):');
   for (const said of session.events.filter((event) => event.type === 'AI_RESPONSE')) {
     const payload = said.payload as { kind?: string; heard?: string; text?: string; stopped?: string | null; turn?: number };

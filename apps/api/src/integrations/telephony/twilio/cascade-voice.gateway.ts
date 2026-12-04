@@ -374,6 +374,8 @@ interface StageTimes {
   words?: string;
   /** When the recorded acknowledgement began (brief C). */
   ackAt?: number;
+  /** The turn's reply began with stored audio, a recording, not the live voice (item 19). */
+  stored?: boolean;
   /** The reply begun at our turn end: kept, or begun again on the settled words (brief B). */
   early?: 'kept' | 'restarted';
 }
@@ -2263,6 +2265,7 @@ export class CascadeVoiceGateway {
       // reply's first frame is done here (LONG RUN Part 3, where most lines are recordings: without it, every turn's
       // words were read again with the next as never answered).
       if (opened && effects.some((effect) => effect.type === 'audio.send' && effect.key === opened.key)) {
+        if (times && times.firstFrameAt === undefined && kind !== 'filler') times.stored = true;
         if (times) times.firstFrameAt ??= Date.now();
         if (turn > 0 && kind !== 'filler' && call.unansweredFrom && call.unansweredFrom.turn <= turn && !call.turns.get(`t${turn}`)?.fragment) call.unansweredFrom = null;
       }
@@ -2609,6 +2612,7 @@ export class CascadeVoiceGateway {
       ...(t.extractWaitMs !== undefined ? { extractWaitMs: t.extractWaitMs } : {}),
       ...(t.regenerated ? { regenerated: true } : {}),
       ...(t.fallback ? { fallback: true } : {}),
+      ...(t.firstFrameAt !== undefined ? { stored: Boolean(t.stored) } : {}),
       words: t.words ?? '',
     };
     call.timings.push(payload);
