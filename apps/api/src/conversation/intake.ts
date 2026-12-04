@@ -53,6 +53,7 @@ import {
   saysUnsure,
   spelledName,
 } from '../integrations/realtime/caller-words';
+import { wholeNumber } from '../integrations/cascade/phone-words';
 import { resolveFaq } from './faq-resolver';
 import { saysNoVehicle, writesNoVehicle } from './no-vehicle';
 import { placeOnly, refineLocation, type LocationStatus, samePlace } from './location';
@@ -204,7 +205,7 @@ export type IntakeOperation =
    * count it (the cascade path: the model may ask something else, or the
    * reply may never play).
    */
-  | { kind: 'question_heard'; topics: Topic[] }
+  | { kind: 'question_heard'; topics: Topic[]; uncounted?: boolean }
   /**
    * Details saved on the caller's latest turn turned out to rest on a turn
    * two settled transcripts disagree on (the second came after the save).
@@ -385,7 +386,8 @@ function stillNeeded(ctx: ConversationContext, plan: NextActionPlan, turn: numbe
       const action = askOf(ctx, id);
       const asked = ctx.asked?.[action];
       const counted = asked ? (turn !== undefined && asked.turn === turn ? asked.count - 1 : asked.count) : 0;
-      return { topic: TOPIC_OF_REQUIREMENT[id], asked: Math.max(0, counted) + (ctx.talkedOver?.[action] ?? 0) };
+      // On the cascade path a question put again only because the caller talked of something else is no ask (`heardAsked`).
+      return { topic: TOPIC_OF_REQUIREMENT[id], asked: Math.max(0, counted) + (ctx.cascade ? 0 : (ctx.talkedOver?.[action] ?? 0)) };
     });
 }
 
@@ -439,10 +441,26 @@ const COUNTED_WHEN_HEARD = /^(?:ASK_|CONFIRM_CALLBACK_NUMBER$|CLARIFY_FIELD)/;
  * turn: the plan's own ask when it is about that topic (a check of an unclear
  * detail is kept by its value), else the ask for the detail of that topic.
  */
-function heardAsked(ctx: ConversationContext, topics: readonly Topic[], turn: number, planOptions: NextActionOptions): ConversationContext {
+function heardAsked(ctx: ConversationContext, topics: readonly Topic[], turn: number, planOptions: NextActionOptions, uncounted = false): ConversationContext {
   const plan = determineNextAction(ctx, planOptions);
   const asked = { ...(ctx.asked ?? {}) };
   let changed = false;
+  // Put again only because the caller's last line asked, complained or chatted instead of answering: not one more ask
+  // (`talkedOfSomethingElse`, for this path). Rehearsal p, 4 December 2026: "Goddamn, straight to the business." and
+  // "Why are you asking me so directly where I am?" used up both asks for the location, and the lead went without it.
+  let talkedOver = ctx.talkedOver;
+  if (uncounted && ctx.talkedOverTurn !== turn) {
+    for (const topic of new Set(topics)) {
+      const keys = plan.topic === topic ? askKeys(plan, ctx.values) : [];
+      for (const key of keys) {
+        const earlier = asked[key];
+        if (!earlier || earlier.turn === turn || (talkedOver?.[key] ?? 0) >= UNCOUNTED_LIMIT) continue;
+        asked[key] = { count: earlier.count, turn };
+        talkedOver = { ...(talkedOver ?? {}), [key]: (talkedOver?.[key] ?? 0) + 1 };
+        changed = true;
+      }
+    }
+  }
   for (const topic of new Set(topics)) {
     let keys: string[];
     if (plan.topic === topic) keys = askKeys(plan, ctx.values);
@@ -456,7 +474,8 @@ function heardAsked(ctx: ConversationContext, topics: readonly Topic[], turn: nu
       changed = true;
     }
   }
-  return changed ? { ...ctx, asked } : ctx;
+  if (!changed) return ctx;
+  return talkedOver !== ctx.talkedOver ? { ...ctx, asked, talkedOver, talkedOverTurn: turn } : { ...ctx, asked };
 }
 
 /** Asks and read-backs a question asked once can take the place of, within a turn (`issue`). */
@@ -1470,7 +1489,7 @@ function run(
     case 'ask_unheard':
       return { context: unask(ctx, op.action, turn), effects: [], output: {}, ended: false };
     case 'question_heard':
-      return { context: heardAsked(ctx, op.topics, turn, planOptions), effects: [], output: {}, ended: false };
+      return { context: heardAsked(ctx, op.topics, turn, planOptions, op.uncounted === true), effects: [], output: {}, ended: false };
     case 'heard_two_ways': {
       // Only what was saved as heard: a value already in doubt stays so, and the number they rang from was never heard at all.
       const fields = op.fields.filter((key) => ctx.values[key] !== undefined && (ctx.fieldSources?.[key] === 'stated' || ctx.fieldSources?.[key] === 'inferred'));
@@ -1775,6 +1794,12 @@ function update(
 ): Step {
   const op = guessedDestinationAsLocation(ctx, sent, options);
   const { accepted, rejected } = validateSlots(op.slots, { defaultRegionPrefix: options.defaultRegionPrefix, ...(options.cascade ? { anyCountry: true } : {}) });
+  // On the cascade path a number is kept only when it is whole: part of one, or a garbled one, never takes the place of
+  // the number they ring from (rehearsal o2: "8 Weaven Scene 4098408" saved as 84098408 over the confirmed caller ID).
+  if (ctx.cascade && accepted.customerPhone !== undefined && !wholeNumber(String(op.slots.customerPhone ?? ''))) {
+    delete accepted.customerPhone;
+    rejected.push({ key: 'customerPhone', reason: 'not a whole phone number: part of one, or not clearly heard' });
+  }
   const placeholders = dropPlaceholders(accepted);
   // Dropped without a word to the model: told a detail was refused, it asks
   // for it again, and there is nothing here to ask for. The trail says why.

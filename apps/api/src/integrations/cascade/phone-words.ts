@@ -86,6 +86,40 @@ export function phoneSaid(words: string): string | null {
   return count >= PHONE_MIN_DIGITS && count <= PHONE_MAX_DIGITS ? said : null;
 }
 
+/** A North American number's ten digits: an area code and an exchange, neither starting with 0 or 1. */
+const NANP = /^[2-9]\d{2}[2-9]\d{6}$/;
+
+/**
+ * A whole phone number, one the towing team could dial: ten North American digits (or eleven with the 1), a number
+ * said with its country ("plus", "00", "011") of 8 to 15 digits, or a national number abroad with its 0 (10 to 12
+ * digits, real call df64611e: "032893111114"). Anything shorter is part of a number, or a garbled one: rehearsal o2
+ * heard "(817) 409-8408" as "8 Weaven Scene 4098408", and 84098408 was saved over the confirmed caller ID.
+ */
+export function wholeNumber(raw: string): boolean {
+  const trimmed = raw.trim();
+  const digits = trimmed.replace(/\D/g, '');
+  if (trimmed.startsWith('+')) {
+    if (digits.startsWith('1')) return digits.length === 11 && NANP.test(digits.slice(1));
+    return digits.length >= 8 && digits.length <= 15;
+  }
+  if (digits.startsWith('011')) return digits.length >= 11 && digits.length <= 18;
+  if (digits.startsWith('00')) return digits.length >= 10 && digits.length <= 17;
+  if (digits.startsWith('0')) return digits.length >= 10 && digits.length <= 12;
+  if (digits.length === 11 && digits.startsWith('1')) return NANP.test(digits.slice(1));
+  return digits.length === 10 && NANP.test(digits);
+}
+
+/**
+ * Part of the number they are calling from, the rest lost or garbled: at least seven digits, whose last seven are the
+ * caller ID's own ("8 Weaven Scene 4098408" for "(817) 409-8408": the "one seven" became words). That is the caller ID,
+ * not a new number.
+ */
+export function endOfCallerId(digits: string, callerId: string): boolean {
+  const said = digits.replace(/\D/g, '');
+  const own = callerId.replace(/\D/g, '');
+  return said.length >= 7 && own.length >= 7 && said.slice(-7) === own.slice(-7);
+}
+
 /**
  * Said when a number did not come through: never the question again word for word, and never "sorry" (the call's
  * one apology is kept for a complaint).

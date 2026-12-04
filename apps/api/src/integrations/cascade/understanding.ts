@@ -167,6 +167,19 @@ export function settleUnderstanding(understood: Understanding, question: string 
   return { ...rest, answer, also, ...(answer === 'option' && option ? { option } : {}) };
 }
 
+/**
+ * The line answered nothing: it only asked something back or complained. The question put again after
+ * it is not one more ask (rehearsal p, 4 December 2026: two complaints used up the location's asks). Read by the
+ * understanding when there is one, else by the words' class with no yes or no in them.
+ */
+export function talkedOfSomethingElse(understood: Understanding | undefined, words: string | undefined): boolean {
+  if (!words?.trim()) return false;
+  // Small talk is not one of them: a caller who only chats is asked twice and the call moves on (item 2, 4 December).
+  if (understood) return understood.answer === 'none' && (understood.also === 'question' || understood.also === 'complaint');
+  const kind = classifyCallerWords(words);
+  return (kind === 'question' || kind === 'complaint' || kind === 'line_check') && readYesNo(words) === null;
+}
+
 /** What the reply means for the plan: the slots it fills, a yes or no to the number, or one of the clerk's own moves. */
 export type Meaning =
   | { kind: 'save'; slots: Record<string, unknown>; callerIdConfirmed?: boolean; keys: string[] }

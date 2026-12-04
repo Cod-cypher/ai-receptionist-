@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 
 import { CALLBACK_GOODBYE_LINE, FAILURE_GOODBYE_LINE, LINE_CUT_LINE, SILENCE_GOODBYE_LINE, SILENCE_GOODBYE_NOTHING_LINE } from '../../../cascade/cascade-prompt';
 import { ETA_ANSWER } from '../../../../conversation/ready-answers';
+import { UNCOUNTED_LIMIT } from '../../../../conversation/intake';
 import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
 import { withoutPlaceholders } from '../cascade-voice.gateway';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
@@ -247,7 +248,10 @@ describe('the cascade path, simulated: open faults of the replayed calls (Dec 20
   it('asks for the callback number at most twice when the caller answers it with something else (replayed call d16a64b4)', async () => {
     const call = await run(NUMBER_DODGED);
     const numberAsks = heard(call).filter((line) => /best number|this number|number to reach/i.test(line));
-    expect(numberAsks.length).toBeLessThanOrEqual(2);
+    // Since 5 December 2026 (A1) a put after a line that only asked back or complained is no ask: twice in earnest, and
+    // put again at most `UNCOUNTED_LIMIT` times besides.
+    expect(numberAsks.length).toBeLessThanOrEqual(2 + UNCOUNTED_LIMIT);
+    expect(call.finalContext.asked?.CONFIRM_CALLBACK_NUMBER?.count ?? 0).toBeLessThanOrEqual(2);
     expect(heard(call).some((line) => /Did I get all that right\?/.test(line))).toBe(true);
   });
 

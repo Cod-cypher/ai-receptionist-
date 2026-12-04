@@ -74,11 +74,11 @@ import {
 import { CascadeHistory } from '../../cascade/history';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
-import { meaningOf, parseUnderstanding, questionIn, settleUnderstanding, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
+import { meaningOf, parseUnderstanding, questionIn, settleUnderstanding, talkedOfSomethingElse, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
 import { restatesDetails } from '../../cascade/summary-check';
 import { asksForCallback, asksToEnd, saidOnce } from '../../cascade/caller-intent';
 import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase, withToo } from '../../cascade/fragments';
-import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, digitCount, phoneSaid, saysAYear } from '../../cascade/phone-words';
+import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, digitCount, endOfCallerId, phoneSaid, saysAYear, wholeNumber } from '../../cascade/phone-words';
 import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../cascade/service-words';
 import { locationAnswer, numberYes, serviceAnswer } from '../../cascade/known-follow-ups';
 import { CASCADE_EXTRACT_MODEL, CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent } from '../../cascade/text-model';
@@ -287,6 +287,8 @@ interface Turn {
   understanding?: Understanding;
   /** The question the caller was answering, as the plan had it before their words. */
   asking?: string;
+  /** The caller's words, as answered. */
+  words?: string;
   /** What `understanding` means for the plan (`meaningOf`), once worked out. */
   meaning?: Meaning;
   /** A half answer whose words went in the transcript as heard, never read with what followed (`writeDownHalves`). */
@@ -1648,6 +1650,7 @@ export class CascadeVoiceGateway {
     const action = state.nextAction;
     // The question they were answering, and the clerk's fast reading of the reply where its rules are certain of it.
     turn.asking = askedBefore ?? action;
+    turn.words = words;
     const rules = understandByRules(turn.asking, call.lastQuestion || null, words);
     if (rules) {
       turn.understanding = rules;
@@ -1922,7 +1925,14 @@ export class CascadeVoiceGateway {
     // yes to it. Saved as a new number it was "nothing new", the yes was never taken, and the same question came
     // again (rehearsals d1, e1, h1).
     const callerId = String(call.state?.collected?.customerPhone ?? '').replace(/\D/g, '').slice(-10);
-    if (number && callerId.length === 10 && number.replace(/\D/g, '').slice(-10) === callerId && call.state && !call.state.phoneConfirmed && yesOrNo(words) !== 'no') {
+    // Part of the number they ring from, the rest lost ("8 Weaven Scene 4098408" for "(817) 409-8408", rehearsal o2):
+    // the same yes to it. Already confirmed, nothing is saved over it, and the plan goes on.
+    const ownNumber = number !== null && callerId.length === 10 && (number.replace(/\D/g, '').slice(-10) === callerId || (!wholeNumber(number) && endOfCallerId(number, callerId)));
+    if (ownNumber && call.state?.phoneConfirmed && yesOrNo(words) !== 'no') {
+      call.journal?.output('cascade', 'number is the caller ID', { turn: turn.turn, words, already: true });
+      return this.sayPlan(call, turn, 'fixed line');
+    }
+    if (ownNumber && call.state && !call.state.phoneConfirmed && yesOrNo(words) !== 'no') {
       const confirmed = await this.operate(call, { kind: 'update', slots: {}, callerIdConfirmed: true }, { callerTurn: turn.turn, callerSaid: words });
       turn.times.clerkAt = Date.now();
       if (!this.still(call, turn)) return;
@@ -2808,8 +2818,11 @@ export class CascadeVoiceGateway {
     if (heard && reply && reply.kind !== 'filler') {
       const topics = [...new Set(questionsIn(heard).flatMap((question) => question.topics))];
       if (topics.length > 0) {
-        call.journal?.output('cascade', 'asked', { reply: reply.id, turn: reply.turn, topics });
-        void this.operate(call, { kind: 'question_heard', topics } as IntakeOperation, { callerTurn: reply.turn > 0 ? reply.turn : call.turnCount });
+        // After a line that only asked back, complained or chatted, the question put again is not one more ask (A1).
+        const from = [...call.turns.values()].find((one) => one.turn === reply.turn);
+        const uncounted = reply.turn > 0 && talkedOfSomethingElse(from?.understanding, from?.words);
+        call.journal?.output('cascade', 'asked', { reply: reply.id, turn: reply.turn, topics, ...(uncounted ? { uncounted } : {}) });
+        void this.operate(call, { kind: 'question_heard', topics, ...(uncounted ? { uncounted } : {}) } as IntakeOperation, { callerTurn: reply.turn > 0 ? reply.turn : call.turnCount });
       }
     }
     if (heard && call.businessId && call.callId) {
