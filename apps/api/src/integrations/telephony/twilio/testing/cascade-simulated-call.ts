@@ -26,7 +26,7 @@ import { Logger } from '@nestjs/common';
 import { vi } from 'vitest';
 
 import type { ConversationContext, FlowConfig } from '../../../../conversation/types';
-import { ACK_LINES, EXTRACT_SYSTEM, FIXED_LINES } from '../../../cascade/cascade-prompt';
+import { ACK_LINES, EXTRACT_SYSTEM, FIXED_LINES, UNDERSTAND_SYSTEM } from '../../../cascade/cascade-prompt';
 import { GO_ON_LINE } from '../../../cascade/fragments';
 import type { TextModel, TextModelEvent, TextModelRequest } from '../../../cascade/text-model';
 import { UNDERSTAND_TOOL, type AlsoKind, type AnswerKind } from '../../../cascade/understanding';
@@ -177,6 +177,19 @@ export const understood = (answer: AnswerKind, also: AlsoKind = 'none', option?:
 ];
 
 /**
+ * The understanding's request, scripted: the script's `understood(...)` for the words the save was just given (the
+ * gateway sends the save first, and both are made at once), the last part's for a joined line. Without one it calls
+ * nothing, as the read did before the understanding step. It draws nothing from the seed, so seeded calls written
+ * before it run as they did.
+ */
+async function* scriptedUnderstanding(calls: readonly ScriptedToolCall[], delayMs: number, signal?: AbortSignal): AsyncIterable<TextModelEvent> {
+  await sleep(delayMs);
+  if (signal?.aborted) return;
+  for (const call of calls) yield toolEvent(call);
+  yield { type: 'usage', inputTokens: 300, cachedInputTokens: 0, outputTokens: 15 };
+}
+
+/**
  * The text model, scripted: it saves what the script says the caller's words
  * since its last request hold (`partEnded`), and writes its reply from the
  * note: an answer by the kind of line it was told, then the question the note
@@ -200,12 +213,24 @@ export class ScriptedTextModel implements TextModel {
     private readonly rng: Seeded,
   ) {}
 
+  private understand(request: TextModelRequest): AsyncIterable<TextModelEvent> {
+    const note = String(request.messages.at(-1)?.content ?? '');
+    const said = /What the caller said: "(.*)"/.exec(note)?.[1];
+    const parts = said !== undefined && said === this.lastSaid ? this.lastParts : this.heard;
+    const calls = parts.flatMap((part) => part.calls ?? []).filter((call) => call.tool === UNDERSTAND_TOOL).slice(-1);
+    return scriptedUnderstanding(calls, this.timings.textFirstMs.min, request.signal);
+  }
+
   /** A stretch of the caller's speech has been said: what the next request may save. */
   partEnded(part: HeardPart): void {
     this.heard.push(part);
   }
 
   async *stream(request: TextModelRequest): AsyncIterable<TextModelEvent> {
+    if (request.system === UNDERSTAND_SYSTEM) {
+      yield* this.understand(request);
+      return;
+    }
     const extract = request.system === EXTRACT_SYSTEM;
     // A reply with no tools (brief A): it writes from the words, and the read beside it saves. It takes nothing from what was heard.
     const replyOnly = !extract && request.tools.length === 0;
@@ -230,10 +255,8 @@ export class ScriptedTextModel implements TextModel {
     // real call df64611e saved "moving, but it" from "It's moving, but it".
     const cut = parts.at(-1);
     const cutCalls = extract && cut && !cut.last && cut.ifCut ? cut.ifCut : [];
-    // The understanding is the read's own, given first and once (the last part's, for a joined line); a reply never has it.
-    const all = [...parts.flatMap((part) => part.calls ?? []), ...cutCalls].filter((call) => OFFERED.has(call.tool) && (replyOnly || offered.has(call.tool)));
-    const understanding = extract ? all.filter((call) => call.tool === UNDERSTAND_TOOL).slice(-1) : [];
-    const calls = [...understanding, ...all.filter((call) => call.tool !== UNDERSTAND_TOOL)];
+    // The understanding is a request of its own (`understand`): never in a save or a reply.
+    const calls = [...parts.flatMap((part) => part.calls ?? []), ...cutCalls].filter((call) => call.tool !== UNDERSTAND_TOOL && OFFERED.has(call.tool) && (replyOnly || offered.has(call.tool)));
     // Drawn for every request, in this order, whatever comes of them.
     const fails = this.rng.chance(this.faults.modelFails);
     const slow = this.rng.chance(this.faults.slowStart);

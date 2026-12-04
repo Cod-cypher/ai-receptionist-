@@ -4,23 +4,27 @@
  *   npx tsx src/integrations/cascade/scoreboard/scoreboard.cli.ts --rules     no model: the word rules alone, free
  *   npx tsx src/integrations/cascade/scoreboard/scoreboard.cli.ts --live      the read before and after, through
  *                                                                             OpenRouter (CASCADE_EXTRACT_MODEL)
+ *   ... --replay <file>                                                       score again from a --live run's kept
+ *                                                                             model outputs (--out): free, for a
+ *                                                                             change to the code after the model
  *   ... --unsure                                                              list the labels marked unsure
  *   ... --out <file>                                                          keep every line's readings
  *
- * --live makes two requests a line (one where the clerk's rules read it), about 650 for the 324 lines: under a dollar
- * on gpt-5.4-mini. The spend is read from the key's usage before and after.
+ * --live makes the save's request for every line (the same before and after: the save did not change) and the
+ * understanding's where the clerk's rules do not read the line: about 600 requests for the 324 lines, about 15 US
+ * cents on gpt-5.4-mini. The spend is read from the key's usage before and after.
  */
 
 import '../../../database/load-env';
 
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { request } from 'node:https';
 
 import { TOOL } from '../../realtime/realtime-tools';
-import { CASCADE_TOOLS, EXTRACT_SYSTEM, EXTRACT_TOOLS, extractMessage } from '../cascade-prompt';
+import { CASCADE_TOOLS, UNDERSTAND_SYSTEM, UNDERSTAND_TOOLS, understandMessage } from '../cascade-prompt';
 import { createTextModel, DEFAULT_EXTRACT_MODEL } from '../text-model.factory';
 import type { TextModel, TextModelRequest } from '../text-model';
-import { parseUnderstanding, topicOf, understandByRules, UNDERSTAND_TOOL, type Understanding } from '../understanding';
+import { parseUnderstanding, settleUnderstanding, topicOf, understandByRules, UNDERSTAND_TOOL, type Understanding } from '../understanding';
 import { EXTRACT_SYSTEM_BEFORE, extractMessageBefore } from './extract-before';
 import { alsoRight, answerRight, loadLines, percent, readingAfter, readingBefore, tally, type Reading, type ScoreLine } from './score';
 
@@ -134,6 +138,26 @@ async function main(): Promise<void> {
   }
   const before = new Map<number, Reading>();
   const after = new Map<number, Reading>();
+  const replayAt = argv.indexOf('--replay');
+  if (replayAt >= 0) {
+    // The model's outputs of a --live run, read again with the code as it is now.
+    type Kept = { id: number; raw?: { saved: Record<string, unknown>; number?: boolean; model: Understanding | null } };
+    const kept = new Map((JSON.parse(readFileSync(argv[replayAt + 1]!, 'utf8')) as Kept[]).map((row) => [row.id, row.raw]));
+    for (const line of lines) {
+      const raw = kept.get(line.id);
+      if (!raw) continue;
+      before.set(line.id, withNumber(readingBefore(line, raw.saved), line, raw.number));
+      const rules = understandByRules(line.action, line.question, line.said);
+      // A line the rules read now, but the model read then: the rules', as the gateway would.
+      const understood = rules ?? (raw.model ? settleUnderstanding(raw.model, line.question, line.said) : null);
+      after.set(line.id, withNumber(readingAfter(line, understood, raw.saved), line, raw.number));
+    }
+    console.log(`${before.size} lines, the model's outputs kept from ${argv[replayAt + 1]}:`);
+    report('before', lines, before);
+    report('after', lines, after);
+    wrong(lines, after, 80);
+    return;
+  }
   if (!argv.includes('--live')) {
     for (const line of lines) {
       before.set(line.id, readingBefore(line, {}));
@@ -159,18 +183,21 @@ async function main(): Promise<void> {
     tokens.requests += 1;
   };
   let done = 0;
+  const raw = new Map<number, unknown>();
   await pool(lines, 6, async (line) => {
     const lastSaid = line.after || GREETING;
-    const old = await read(model, { system: EXTRACT_SYSTEM_BEFORE, messages: [{ role: 'user', content: extractMessageBefore(line.action, lastSaid, line.said) }], tools: [...TOOLS_BEFORE], maxTokens: 160 });
-    count(old);
-    before.set(line.id, withNumber(readingBefore(line, old.saved), line, old.number));
+    // The save, as it was and is: its request is the same before and after the understanding step.
     const rules = understandByRules(line.action, line.question, line.said);
-    if (rules) after.set(line.id, readingAfter(line, rules, {}));
-    else {
-      const now = await read(model, { system: EXTRACT_SYSTEM, messages: [{ role: 'user', content: extractMessage(line.question, topicOf(line.action), lastSaid, line.said) }], tools: [...EXTRACT_TOOLS], maxTokens: 160 });
-      count(now);
-      after.set(line.id, withNumber(readingAfter(line, now.understood, now.saved), line, now.number));
-    }
+    const [old, now] = await Promise.all([
+      read(model, { system: EXTRACT_SYSTEM_BEFORE, messages: [{ role: 'user', content: extractMessageBefore(line.action, lastSaid, line.said) }], tools: [...TOOLS_BEFORE], maxTokens: 160 }),
+      rules ? Promise.resolve(null) : read(model, { system: UNDERSTAND_SYSTEM, messages: [{ role: 'user', content: understandMessage(line.question, topicOf(line.action), lastSaid, line.said) }], tools: [...UNDERSTAND_TOOLS], maxTokens: 80 }),
+    ]);
+    count(old);
+    if (now) count(now);
+    before.set(line.id, withNumber(readingBefore(line, old.saved), line, old.number));
+    const understood = rules ?? (now?.understood ? settleUnderstanding(now.understood, line.question, line.said) : null);
+    after.set(line.id, withNumber(readingAfter(line, understood, old.saved), line, old.number));
+    raw.set(line.id, { saved: old.saved, ...(old.number !== undefined ? { number: old.number } : {}), model: now?.understood ?? null });
     done += 1;
     if (done % 50 === 0) console.error(`${done}/${lines.length}`);
   });
@@ -184,7 +211,7 @@ async function main(): Promise<void> {
   const usd = spentBefore !== null && spentAfter !== null ? spentAfter - spentBefore : null;
   console.log(`\ntokens: ${tokens.input} in (${tokens.cached} cached), ${tokens.output} out; spend: ${usd === null ? 'unknown' : `about $${usd.toFixed(3)} (the key's usage, can lag a minute)`}`);
   if (outAt >= 0) {
-    const rows = lines.map((line) => ({ id: line.id, said: line.said, before: before.get(line.id), after: after.get(line.id) }));
+    const rows = lines.map((line) => ({ id: line.id, said: line.said, before: before.get(line.id), after: after.get(line.id), raw: raw.get(line.id) }));
     writeFileSync(argv[outAt + 1]!, JSON.stringify(rows, null, 1));
   }
 }

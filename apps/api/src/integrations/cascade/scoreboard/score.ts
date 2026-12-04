@@ -124,11 +124,17 @@ export function readingBefore(line: ScoreLine, saved: Record<string, unknown>): 
   return { answer: 'none', also, slots: {}, by: 'words' };
 }
 
-/** The reading now: the clerk's rules where they are certain, else the read's `understand_reply`, with what it saved and what the answer means. */
+/**
+ * The reading now: the clerk's rules where they are certain, else the model's `understand_reply` (settled), with what
+ * the save saved and what the answer means. "None" from a line the save took a detail from is a detail: the detail is
+ * saved and the plan moves on, whatever the understanding said.
+ */
 export function readingAfter(line: ScoreLine, understood: Understanding | null, saved: Record<string, unknown>): Reading {
-  const reading: Understanding = understood ?? { answer: Object.keys(saved).length > 0 ? 'detail' : 'none', also: 'none', by: 'model' };
+  const savedSome = Object.keys(saved).length > 0;
+  const given: Understanding = understood ?? { answer: savedSome ? 'detail' : 'none', also: 'none', by: 'model' };
+  const reading: Understanding = given.answer === 'none' && savedSome ? { ...given, answer: 'detail' } : given;
   const slots: Record<string, unknown> = { ...saved };
-  const meaning = meaningOf(line.action, line.question, reading);
+  const meaning = meaningOf(line.action, line.question, reading, line.said);
   if (meaning?.kind === 'save') Object.assign(slots, meaning.slots);
   if (meaning?.kind === 'something_else') slots.somethingElse = true;
   return { answer: reading.answer, ...(reading.option ? { option: reading.option } : {}), also: reading.also, slots, by: reading.by };

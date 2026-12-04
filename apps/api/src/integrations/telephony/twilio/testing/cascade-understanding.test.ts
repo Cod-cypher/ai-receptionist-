@@ -11,10 +11,10 @@ import { describe, expect, it } from 'vitest';
 import { describeIntake } from '../../../../conversation/intake';
 import { determineNextAction, MAX_ASKS } from '../../../../conversation/next-action';
 import { initialContext } from '../../../../conversation/types';
-import { extractMessage, jobExists, promisesHelp, turnNote } from '../../../cascade/cascade-prompt';
+import { jobExists, promisesHelp, turnNote, understandMessage } from '../../../cascade/cascade-prompt';
 import { endsMidPhrase, GO_ON_LINE, tooHeardAsTo, withToo } from '../../../cascade/fragments';
 import { SERVICE_WHAT_LINES } from '../../../cascade/service-words';
-import { meaningOf, parseUnderstanding, questionIn, understandByRules, yesNoQuestion } from '../../../cascade/understanding';
+import { meaningOf, parseUnderstanding, questionIn, settleUnderstanding, understandByRules, yesNoQuestion, type Understanding } from '../../../cascade/understanding';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
 import { runCascadeCall, understood, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { confirm, save, say, type Scenario } from './simulated-call';
@@ -55,6 +55,26 @@ describe('understanding a reply with the question asked (item 1)', () => {
     for (const q of ["What's going on with the car?", 'Where is the car right now?', 'Who am I speaking with?']) expect(yesNoQuestion(q), q).toBe(false);
   });
 
+  it('knows a question that says back what was heard, or puts a yes-or-no question after a few words, as one a yes answers', () => {
+    for (const q of ['Sorry, Michael— is this the best number to reach you on?', 'Sorry, where was that—173rd Street?', 'Sorry, what was your name, Taylor?', "What's the vehicle make and model, do you know?", 'Got it—is this the best number to reach you on?']) expect(yesNoQuestion(q), q).toBe(true);
+    for (const q of ["What's the nearest exit, cross street, or a business you can see?", 'So what do you need, a tow or something else?', "Sorry, it's a what?"]) expect(yesNoQuestion(q), q).toBe(false);
+  });
+
+  it("settles the model's reading with the clerk's word rules (scoreboard, 4 December 2026)", () => {
+    const model = (answer: Understanding['answer'], also: Understanding['also'] = 'none', option?: string): Understanding => ({ answer, also, by: 'model', ...(option ? { option } : {}) });
+    // A yes to a question no yes answers is none; a choice from a question with no choices is the detail.
+    expect(settleUnderstanding(model('yes', 'small_talk'), 'How can I help?', "Yeah. How's it going?")).toMatchObject({ answer: 'none', also: 'small_talk' });
+    expect(settleUnderstanding(model('option', 'none', 'not moving'), "What's going on with the car?", "It's not moving.")).toMatchObject({ answer: 'detail' });
+    // A question back with no yes in it is no yes.
+    expect(settleUnderstanding(model('yes', 'question'), 'Do you need a tow, or something else?', 'What did I just say?').answer).toBe('none');
+    // What else they did, by the words where the words are clear: a noise on its own is nothing, a name is no question.
+    expect(settleUnderstanding(model('none', 'small_talk'), 'What year is the Corolla?', 'Ah').also).toBe('none');
+    expect(settleUnderstanding(model('detail', 'question'), 'And who am I speaking with?', 'Trevor').also).toBe('none');
+    expect(settleUnderstanding(model('none', 'none'), "What's going on with the car?", 'How is your day going?').also).not.toBe('none');
+    // The help named in the caller's words is what they chose.
+    expect(meaningOf('ASK_SERVICE_TYPE', 'Do you need a tow, or something else?', model('option', 'none', 'a tow'), "It's a flat tire, so I don't know what to do now.")).toMatchObject({ slots: { serviceType: 'flat tire' } });
+  });
+
   it('reads a bare yes, a bare no and "I don\'t know" by its rules; a line with a question in it is for the model', () => {
     const q = 'Is it a tow you need, or something else?';
     expect(understandByRules('ASK_SERVICE_TYPE', q, 'Yeah.')).toMatchObject({ answer: 'yes', also: 'none', by: 'rules' });
@@ -88,7 +108,7 @@ describe('understanding a reply with the question asked (item 1)', () => {
   });
 
   it('gives the read the question word for word, with what it is about', () => {
-    const message = extractMessage('Is it a tow you need, or something else?', 'what help they need', SERVICE_QUESTION, 'Yeah.');
+    const message = understandMessage('Is it a tow you need, or something else?', 'what help they need', SERVICE_QUESTION, 'Yeah.');
     expect(message).toContain('The receptionist asked: "Is it a tow you need, or something else?" (about what help they need)');
     expect(message).toContain(`Their whole line was: "${SERVICE_QUESTION}"`);
     expect(message).toContain('What the caller said: "Yeah."');

@@ -63,41 +63,68 @@ export const CASCADE_TOOLS: readonly ToolSpec[] = OFFERED.map((name) => {
  * examples use other values than the test lines.
  */
 export const EXTRACT_SYSTEM = [
-  'You read one line a caller said to a towing company: their reply to the question the receptionist just asked.',
-  `First call ${UNDERSTAND_TOOL}, every time, once: what the line means as an answer to that question, and whether they also asked something, complained or made small talk.`,
-  '- yes / no: a yes or a no to a yes-or-no question, in any words ("Yep", "Sure, that one", "I need that", "That\'s right", "Nope", "Not really"). A yes to a question that offers something ("Is it a tow you need, or something else?") is yes.',
-  '- option: the question offered choices and they picked one. Give it in the question\'s words ("a tow", "dead").',
-  '- detail: they gave the detail asked for (a place, a name, the vehicle, what is wrong).',
-  '- dont_know: they do not know, or are not sure.',
-  '- none: the line does not answer the question (a question back, a complaint, a greeting, an unrelated remark).',
-  '- also: question if they asked anything at all ("What?", "Why do you need that?", "How long will it be?"); complaint if they are unhappy with the call, the wait or the questions; small_talk for greetings and chat ("How are you doing?"); otherwise none. A line can answer and ask at once: "Yep. How long will this take?" is yes, also question.',
-  `Then save every detail of the job the line gives with ${TOOL.UPDATE}, whether or not it answers the question asked: callers often answer an earlier question, or add something. A bare yes or no is not a detail: ${UNDERSTAND_TOOL} carries it.`,
+  'You read one line a caller said to a towing company and save the details of the job in it.',
+  `Save every detail the line gives with ${TOOL.UPDATE}, whether or not it answers the question they were asked: callers often answer an earlier question, or add something. The question and the receptionist's last words are there only to read short answers ("Michael." to "Who am I speaking with?").`,
   'What is wrong with the vehicle, in their words ("not moving", "won\'t start", "flat tire"), is the vehicleCondition.',
   'Save the details in the caller\'s words. List in inferredFields only a value they did not say themselves (they said "Corolla", you filled in "Toyota"); never one they said.',
   `If they ask for a person, or to be called back, call ${TOOL.CALLBACK}. If they clearly want to end the call, call ${TOOL.END}.`,
-  `Never save a guess, a detail they did not say in this line, or an empty value. If the line gives no detail, call only ${UNDERSTAND_TOOL}.`,
+  'Never save a guess, a detail they did not say in this line, or an empty value. If the line gives no detail, reply with the single word: none.',
   '',
-  'Examples:',
-  '- Asked "Should I put you down for a tow?": "Yep, please." -> understand_reply yes, also none',
-  '- Asked "Is it a tow you need, or something else?": "Sure, I need one. How long does it take?" -> understand_reply yes, also question',
-  '- Asked "Does it run, or is it stuck where it is?": "Stuck." -> understand_reply option "stuck where it is", also none',
-  '- Asked "What year is it?": "Elm Street by the school." -> understand_reply none, also none; location "Elm Street by the school"',
-  '- Asked "Where are you?": "Mazda Three." -> understand_reply none, also none; vehicleMake "Mazda", vehicleModel "Three" (as heard: never correct it)',
-  '- Asked "Who am I speaking with?": "Sarah." -> understand_reply detail, also none; customerName "Sarah"',
-  '- Asked "What year is it?": "No clue, it belongs to my brother." -> understand_reply dont_know, also none',
-  '- Asked "What\'s your name?": "Why do you need that?" -> understand_reply none, also question',
-  '- Asked "Where are you right now?": "Ugh, this is taking forever." -> understand_reply none, also complaint',
+  'Examples (the receptionist had asked something else each time; the detail is saved all the same):',
+  '- After "What year is it?": "Elm Street by the school." -> location "Elm Street by the school"',
+  '- After "Where are you?": "Mazda Three." -> vehicleMake "Mazda", vehicleModel "Three" (as heard: never correct it)',
+  '- After "What happened?": "Sarah." -> customerName "Sarah"',
+  '- After "Where are you?": "It just won\'t start." -> vehicleCondition "won\'t start"',
+  '- After "What\'s your name?": "Why do you need that?" -> none',
 ].join('\n');
 
-/** The message of that read: the question asked, word for word, what it is about, and the caller's line. */
-export function extractMessage(question: string | null, topic: string | null, lastSaid: string | null, words: string): string {
+/** The message of the save: the question's name and the receptionist's last line, word for word. */
+export function saveMessage(action: string, lastSaid: string | null, words: string): string {
+  const said = lastSaid ? `\nThe receptionist had just said: "${lastSaid}"` : '';
+  return `The question they were answering: ${action}.${said}\nWhat they said: "${words}"`;
+}
+
+/** The tools of the save: saves, a callback, the end of the call. No business lookup: the reply model has the business's facts. */
+export const EXTRACT_TOOLS: readonly ToolSpec[] = CASCADE_TOOLS.filter((tool) => tool.name === TOOL.UPDATE || tool.name === TOOL.CALLBACK || tool.name === TOOL.END);
+
+/**
+ * The understanding of a caller's line (`understanding.ts`), a request of its own beside the save, on the same model.
+ * Asked in the save's own request first, gpt-5.4-mini stopped saving: names and places were read as "none" and not
+ * saved (scoreboard, 4 December 2026: 79.6% right against 86.7% before). Apart, the save is as it was.
+ */
+export const UNDERSTAND_SYSTEM = [
+  'You read one line a caller said to a towing company, as a reply to the question the receptionist just asked them.',
+  `Call ${UNDERSTAND_TOOL} once: what the line means as an answer to that question, and whether the caller also asked something, complained or made small talk. Save nothing.`,
+  '- yes / no: a yes or a no to a question that a yes or a no answers ("Is it...?", "Should I...?", "Is this the best number?"), in any words ("Yep", "Sure, that one", "I need that", "That\'s right", "Nope", "Not really"). A yes to a question that offers something ("Is it a tow you need, or something else?") is yes. A "yeah" before other words to a question no yes answers ("Yeah, how are you?" to "How can I help?") is not a yes.',
+  '- option: the question offered choices and they picked one. Give it in the question\'s words ("a tow", "dead").',
+  '- detail: they gave what was asked for, however short or odd it sounds: a name ("Trevor", "Big Mike"), a place ("Church Street"), a vehicle ("a city", "Corolla"), what is wrong ("it crashed").',
+  '- dont_know: they do not know, or are not sure.',
+  '- none: the line does not answer the question (a question back, a complaint, a greeting, a remark about something else, a word or noise on its own).',
+  '- also: question if the caller asks something in this line ("What?", "Why do you need that?", "How long will it be?"); complaint if they are unhappy with the call, the wait or the questions; small_talk for greetings, thanks and chat ("How are you doing?"); otherwise none. Only what the caller says counts: the receptionist\'s question is not theirs. A line can answer and ask at once: "Yep. How long will this take?" is yes, also question.',
+  '',
+  'Examples:',
+  '- Asked "Should I put you down for a tow?": "Yep, please." -> yes, also none',
+  '- Asked "Is it a tow you need, or something else?": "Sure, I need one. How long does it take?" -> yes, also question',
+  '- Asked "Does it run, or is it stuck where it is?": "Stuck." -> option "stuck where it is", also none',
+  '- Asked "Who am I speaking with?": "Sarah." -> detail, also none',
+  '- Asked "Where is it?": "Oak Lane, by the bank." -> detail, also none',
+  '- Asked "What year is it?": "Elm Street by the school." -> none, also none',
+  '- Asked "What year is it?": "No clue, it belongs to my brother." -> dont_know, also none',
+  '- Asked "How can I help?": "Hey, how\'s your evening?" -> none, also small_talk',
+  '- Asked "What\'s your name?": "Why do you need that?" -> none, also question',
+  '- Asked "Where are you right now?": "Ugh, this is taking forever." -> none, also complaint',
+  '- Asked "What\'s the make and model?": "Hmm." -> none, also none',
+].join('\n');
+
+/** The message of the understanding: the question asked, word for word, what it is about, and the caller's line. */
+export function understandMessage(question: string | null, topic: string | null, lastSaid: string | null, words: string): string {
   const asked = question ? `The receptionist asked: "${question}"${topic ? ` (about ${topic})` : ''}` : `The receptionist had just said: "${lastSaid ?? ''}"${topic ? ` (the next thing to ask is ${topic})` : ''}`;
   const whole = question && lastSaid && lastSaid.trim() !== question ? `\nTheir whole line was: "${lastSaid}"` : '';
   return `${asked}${whole}\nWhat the caller said: "${words}"`;
 }
 
-/** The tools of that read: what the reply means, saves, a callback, the end of the call. No business lookup: the reply model has the business's facts. */
-export const EXTRACT_TOOLS: readonly ToolSpec[] = [UNDERSTAND_SPEC, ...CASCADE_TOOLS.filter((tool) => tool.name === TOOL.UPDATE || tool.name === TOOL.CALLBACK || tool.name === TOOL.END)];
+/** The one tool of the understanding. */
+export const UNDERSTAND_TOOLS: readonly ToolSpec[] = [UNDERSTAND_SPEC];
 
 /** The acknowledgements played from the recordings as soon as a detail turn's words are in (LONG RUN item 15), in turn: never the same twice running. */
 export const ACK_LINES: readonly string[] = ['Okay.', 'Got it.', 'Alright.', 'Right.'];

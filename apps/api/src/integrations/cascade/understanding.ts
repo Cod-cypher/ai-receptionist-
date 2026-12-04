@@ -118,9 +118,53 @@ export function understandByRules(action: string, question: string | null, words
   return null;
 }
 
-/** A question a yes or a no answers: it opens with a helping verb ("Is it...", "Can you...", "Should I..."). */
+const HELPING_VERB = /^(?:(?:so|and|okay|ok|alright|right|got it|sorry|now|then|great|thanks)[,.]?\s+)*(?:is|are|was|were|do|does|did|can|could|will|would|should|shall|have|has|had|may|might)\b/i;
+
+/**
+ * A question a yes or a no answers: a part of it opens with a helping verb ("Is it...", "Sorry, Michael— is this the
+ * best number...?", "What's the make and model, do you know?"), or it says back what was heard to be checked
+ * ("Sorry, where was that—173rd Street?", "Sorry, what was your name, Taylor?").
+ */
 export function yesNoQuestion(question: string): boolean {
-  return /^(?:(?:so|and|okay|ok|alright|right|got it)[,.]?\s+)?(?:is|are|was|were|do|does|did|can|could|will|would|should|shall|have|has|had|may|might)\b/i.test(question.trim());
+  const q = question.trim();
+  const parts = q
+    .split(/\s*(?:[—–]|\s-\s|,|…|\.\.\.)\s*/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.some((part) => HELPING_VERB.test(part))) return true;
+  return parts.length > 1 && /\b(?:was|is) (?:that|it)\b|\bwhat was your\b/i.test(q);
+}
+
+/**
+ * The model's understanding, settled with the clerk's word rules where they are certain (the scoreboard, 4 December
+ * 2026: the word classes were right on what else the caller did 94% of the time, the model 87%):
+ *  - what else the caller did: a question, a complaint, small talk, by the words' class when it is one of those; none
+ *    for a backchannel, half a line or a request for time; for a detail with no question mark, never a question; the
+ *    model's otherwise.
+ *  - a yes or a no to a question no yes answers ("Yeah, how are you?" to "How can I help?") is no answer, and a choice
+ *    from a question that offered none is the detail asked for.
+ */
+export function settleUnderstanding(understood: Understanding, question: string | null, words: string): Understanding {
+  const kind = classifyCallerWords(words);
+  let also = understood.also;
+  if (kind === 'question' || kind === 'line_check') also = 'question';
+  else if (kind === 'complaint') also = 'complaint';
+  else if (kind === 'small_talk') also = 'small_talk';
+  else if (kind === 'backchannel' || kind === 'unfinished' || kind === 'asking_for_time') also = 'none';
+  else if (kind === 'detail' && also === 'question' && !words.includes('?')) also = 'none';
+  // A word or a noise on its own ("Ah", "Evening", "I mean") is no question, complaint or chat.
+  else if (kind === 'unknown' && words.trim().split(/\s+/).length <= 2) also = 'none';
+  const offersChoice = question ? /\bor\b/i.test(question) : false;
+  let answer = understood.answer;
+  // A yes or a no to a question no yes answers ("Yeah, how are you?" to "How can I help?") is no answer.
+  if ((answer === 'yes' || answer === 'no') && question !== null && !yesNoQuestion(question) && !offersChoice) answer = 'none';
+  // A question back with no yes or no in its words is no yes ("What did I just say?" to "Do you need a tow, or something
+  // else?" was read as a yes, and a tow saved: scoreboard, 4 December 2026).
+  if ((answer === 'yes' || answer === 'no') && (kind === 'question' || kind === 'line_check') && readYesNo(words) === null) answer = 'none';
+  // A choice from a question that offered none ("It's not moving." to "What's going on with the car?") is the detail asked for.
+  if (answer === 'option' && question !== null && !offersChoice) answer = 'detail';
+  const { option, ...rest } = understood;
+  return { ...rest, answer, also, ...(answer === 'option' && option ? { option } : {}) };
 }
 
 /** What the reply means for the plan: the slots it fills, a yes or no to the number, or one of the clerk's own moves. */
@@ -139,10 +183,14 @@ const CANNOT_MOVE = /\b(?:dead|stuck|won'?t|can'?t|cannot|not|no|tow(?:ed)?|brok
  * What a yes, a no or an option means as the answer to the question asked; null when the answer is the detail itself
  * (saved by the read in the caller's words) or nothing.
  */
-export function meaningOf(action: string, question: string | null, understood: Understanding): Meaning | null {
+export function meaningOf(action: string, question: string | null, understood: Understanding, words?: string): Meaning | null {
   const { answer } = understood;
   if (answer === 'dont_know') return { kind: 'dont_know' };
   if (action === 'ASK_SERVICE_TYPE') {
+    // The help the caller names in their own words is what they chose, whatever the choice was read as ("It's a flat
+    // tire" to "Do you need a tow, or something else?" was read as "a tow": scoreboard, 4 December 2026).
+    const theirs = words ? serviceNamed(words) : null;
+    if ((answer === 'option' || answer === 'yes') && theirs) return { kind: 'save', slots: { serviceType: theirs }, keys: ['serviceType'] };
     if (answer === 'option') {
       const chosen = understood.option ?? '';
       if (saysSomethingElse(chosen)) return { kind: 'something_else' };

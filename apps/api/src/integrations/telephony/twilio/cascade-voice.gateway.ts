@@ -45,8 +45,11 @@ import {
   ACK_LINES,
   CALLBACK_GOODBYE_LINE,
   EXTRACT_SYSTEM,
-  extractMessage,
   EXTRACT_TOOLS,
+  saveMessage,
+  UNDERSTAND_SYSTEM,
+  UNDERSTAND_TOOLS,
+  understandMessage,
   FAILURE_GOODBYE_LINE,
   FALLBACK_OPENING,
   FIXED_LINES,
@@ -71,7 +74,7 @@ import {
 import { CascadeHistory } from '../../cascade/history';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
-import { meaningOf, parseUnderstanding, questionIn, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
+import { meaningOf, parseUnderstanding, questionIn, settleUnderstanding, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
 import { restatesDetails } from '../../cascade/summary-check';
 import { asksForCallback, asksToEnd, saidOnce } from '../../cascade/caller-intent';
 import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase, withToo } from '../../cascade/fragments';
@@ -2033,11 +2036,10 @@ export class CascadeVoiceGateway {
    * words, as any other. The next turn waits for it, at most 1.5 s.
    */
   private extract(call: CascadeCall, turn: Turn, words: string, action: string): Promise<ReadResult[]> {
-    // The question asked, word for word, and what it is about (the understanding step): a yes means what it offered.
     const asking = turn.asking ?? action;
     const request = {
       system: EXTRACT_SYSTEM,
-      messages: [{ role: 'user' as const, content: extractMessage(call.lastQuestion || null, topicOf(asking), call.lastSaid || null, words) }],
+      messages: [{ role: 'user' as const, content: saveMessage(action, call.lastSaid || null, words) }],
       tools: [...EXTRACT_TOOLS],
       maxTokens: 160,
     };
@@ -2050,17 +2052,6 @@ export class CascadeVoiceGateway {
         for await (const event of this.extractModel.stream(request)) {
           this.counted(call, event);
           if (event.type === 'text') text += event.text;
-          if (event.type === 'tool' && event.name === UNDERSTAND_TOOL) {
-            const understood = parseUnderstanding(event.arguments);
-            call.journal?.input('text', 'understood', { turn: turn.turn, ...(understood ?? { unreadable: event.arguments }) });
-            // The clerk's rules read it first, for certain: the read's own understanding is kept beside, not over it.
-            if (understood && !turn.understanding) {
-              turn.understanding = understood;
-              const done = await this.applyMeaning(call, turn, words, understood, asking);
-              if (done) results.push({ name: UNDERSTAND_TOOL, result: done });
-            }
-            continue;
-          }
           if (event.type === 'tool') results.push({ name: event.name, result: await this.toolCall(call, turn, event, words) });
         }
       } catch (error) {
@@ -2071,15 +2062,17 @@ export class CascadeVoiceGateway {
       call.journal?.output('text', 'extracted', { turn: turn.turn, tools: results.map((one) => one.name), ...(text ? { text: text.slice(0, 120) } : {}) });
     };
     // One retry, as for a reply: a line has been said on the strength of this save (fuzz seed 609: a vehicle lost).
-    const done = run()
+    const saving = run()
       .catch((error: unknown) => {
         this.logger.warn(`Call ${call.callId}: the background read of turn ${turn.turn} failed, trying once more: ${describe(error)}`);
         if (call.closed) return;
         call.journal?.output('text', 'request', { turn: turn.turn, kind: 'extract again' });
         return run();
       })
-      .catch((error: unknown) => this.logger.warn(`Call ${call.callId}: the background read of turn ${turn.turn} failed: ${describe(error)}`))
-      .then(() => results);
+      .catch((error: unknown) => this.logger.warn(`Call ${call.callId}: the background read of turn ${turn.turn} failed: ${describe(error)}`));
+    // What the reply means as an answer to the question asked, beside the save; not asked when the clerk's rules read it.
+    const understanding = turn.understanding ? Promise.resolve() : this.understand(call, turn, words, asking, results);
+    const done = Promise.all([saving, understanding]).then(() => results);
     // The next turn waits for it (at most `extractWaitMs`), so its plan is made with these saves in.
     const tracked: Promise<void> = done.then(() => undefined);
     call.extraction = tracked;
@@ -2091,6 +2084,41 @@ export class CascadeVoiceGateway {
   }
 
   /**
+   * The understanding of the caller's line (`understanding.ts`), a request of its own beside the save: the question asked,
+   * word for word, and their words; what the reply means as an answer to it, and whether they also asked, complained or
+   * made small talk. Settled with the clerk's word rules (`settleUnderstanding`), then done (`applyMeaning`). A failure
+   * leaves the turn as it was before the understanding step: the save and the words' class decide.
+   */
+  private async understand(call: CascadeCall, turn: Turn, words: string, asking: string, results: ReadResult[]): Promise<void> {
+    const question = call.lastQuestion || null;
+    const request = {
+      system: UNDERSTAND_SYSTEM,
+      messages: [{ role: 'user' as const, content: understandMessage(question, topicOf(asking), call.lastSaid || null, words) }],
+      tools: [...UNDERSTAND_TOOLS],
+      maxTokens: 80,
+    };
+    call.journal?.output('text', 'request', { turn: turn.turn, kind: 'understand' });
+    call.usage.modelRequests += 1;
+    try {
+      for await (const event of this.extractModel.stream(request)) {
+        this.counted(call, event);
+        if (event.type !== 'tool' || event.name !== UNDERSTAND_TOOL) continue;
+        const raw = parseUnderstanding(event.arguments);
+        const understood = raw ? settleUnderstanding(raw, question, words) : null;
+        call.journal?.input('text', 'understood', { turn: turn.turn, ...(understood ?? { unreadable: event.arguments }) });
+        // The clerk's rules may have read it meanwhile, for certain: theirs stands.
+        if (understood && !turn.understanding) {
+          turn.understanding = understood;
+          const done = await this.applyMeaning(call, turn, words, understood, asking);
+          if (done) results.push({ name: UNDERSTAND_TOOL, result: done });
+        }
+      }
+    } catch (error) {
+      call.journal?.output('text', 'understand failed', { turn: turn.turn, error: describe(error) });
+    }
+  }
+
+  /**
    * What a reply means as the answer to the question asked, done (`meaningOf`): a yes to "Is it a tow you need, or
    * something else?" saves a tow, a yes to the number confirms it, a yes to the read-back makes the record, "don't know"
    * closes the question. Real call abfbb3e4: "Yeah." and "I need that too." were no detail, three times. Null when the
@@ -2098,7 +2126,7 @@ export class CascadeVoiceGateway {
    */
   private async applyMeaning(call: CascadeCall, turn: Turn, words: string, understood: Understanding, asking: string): Promise<OperationResult | null> {
     const question = call.lastQuestion || null;
-    const meaning = meaningOf(asking, question, understood);
+    const meaning = meaningOf(asking, question, understood, words);
     if (!meaning) return null;
     turn.meaning = meaning;
     call.journal?.output('cascade', 'meaning', { turn: turn.turn, by: understood.by, ...meaning });
