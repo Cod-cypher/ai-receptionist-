@@ -32,6 +32,7 @@
     "cascade:collect": "tsx src/integrations/cascade/scoreboard/collect.cli.ts",
     "cascade:scoreboard": "tsx src/integrations/cascade/scoreboard/scoreboard.cli.ts",
     "cascade:hearing": "tsx src/integrations/cascade/scoreboard/hearing.cli.ts",
+    "cascade:end-of-call": "tsx src/integrations/cascade/end-of-call.cli.ts",
     "typesafe:check": "tsx src/integrations/judgment/typesafe-check.ts",
     "models:fetch": "tsx src/integrations/audio/fetch-turn-models.ts"
   },

@@ -52,6 +52,7 @@ import { CALL_JUDGE, type CallJudge, type JudgmentAsked } from '../integrations/
 import { summariseJudgments } from '../integrations/judgment/judgment-summary';
 import { NoopJudge } from '../integrations/judgment/noop.judge';
 import { ANSWERED_FLOOR, MOVE_CONFIDENCE_FLOOR } from '../integrations/judgment/typesafe-questions';
+import { checkNote, markedSources, type EndOfCallCheck, type EndOfCallInput } from '../integrations/cascade/end-of-call';
 import { CallSessionStore } from './call-session.store';
 
 export interface StartCallInput {
@@ -307,6 +308,44 @@ export class CallSessionService {
     });
     await this.recordEvent(businessId, callId, CallEventType.FIELD_EXTRACTED, { ...slots, source: 'said after the call was closed', words });
     return true;
+  }
+
+  /**
+   * What the end-of-call pass reads (C8, `end-of-call.ts`): the whole transcript, the caller ID, and what was saved turn
+   * by turn.
+   */
+  async endOfCallRecord(businessId: string, callId: string): Promise<EndOfCallInput & { outcome: string | null }> {
+    const { call, context, turns } = await this.loadSession(businessId, callId);
+    return {
+      lines: turns.map((turn) => ({ who: turn.speaker === 'customer' ? ('caller' as const) : ('receptionist' as const), text: turn.text })),
+      callerId: call.fromNumber ?? null,
+      saved: { ...context.values, ...(context.vehicleYear ? { vehicleYear: context.vehicleYear } : {}) },
+      callerIdFromCaller: context.fieldSources?.customerPhone === 'caller_id',
+      outcome: call.outcome ?? null,
+    };
+  }
+
+  /**
+   * The end-of-call pass's result, kept: an event with all of it, and on the call's lead each field it disagreed on
+   * marked for a human to check, with both values, and a note saying so. Nothing saved is replaced.
+   */
+  async recordEndOfCallCheck(businessId: string, callId: string, check: EndOfCallCheck): Promise<void> {
+    const note = checkNote(check.differences);
+    if (note) {
+      await this.database.withTenant(businessId, async (tx) => {
+        const [lead] = await tx.select({ id: leads.id, fieldSources: leads.fieldSources }).from(leads).where(eq(leads.callId, callId)).limit(1);
+        if (!lead) return;
+        await tx
+          .update(leads)
+          .set({
+            fieldSources: markedSources(lead.fieldSources ?? {}, check.differences),
+            additionalNotes: sql`coalesce(${leads.additionalNotes} || ${'\n'}, '') || ${note}`,
+            updatedAt: new Date(),
+          })
+          .where(eq(leads.id, lead.id));
+      });
+    }
+    await this.recordEvent(businessId, callId, CallEventType.END_OF_CALL_CHECK, { details: check.details, unquoted: check.unquoted, differences: check.differences });
   }
 
   /** Records a call event raised outside a turn, e.g. by a voice gateway. */

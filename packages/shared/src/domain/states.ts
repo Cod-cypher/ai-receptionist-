@@ -129,6 +129,8 @@ export const CallEventType = {
   CONFIRMATION_JUDGED: 'CONFIRMATION_JUDGED',
   /** Where one caller turn's wait went: the turn detector, the backend, the wait for their words, each model reply. */
   TURN_TIMING: 'TURN_TIMING',
+  /** The end-of-call pass: the whole transcript read once, the final details, and where they differ from the saves. */
+  END_OF_CALL_CHECK: 'END_OF_CALL_CHECK',
   CALL_ENDED: 'CALL_ENDED',
 } as const;
 

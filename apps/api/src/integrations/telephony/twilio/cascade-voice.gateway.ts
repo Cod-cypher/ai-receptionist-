@@ -80,6 +80,7 @@ import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
 import { intonationOnly, meaningOf, parseUnderstanding, questionIn, settleUnderstanding, talkedOfSomethingElse, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
 import { restatesDetails } from '../../cascade/summary-check';
+import { endOfCallPass } from '../../cascade/end-of-call';
 import { asksForCallback, asksToEnd, saidOnce } from '../../cascade/caller-intent';
 import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase, joinSplitOrdinals, withToo } from '../../cascade/fragments';
 import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, digitCount, endOfCallerId, phoneSaid, saysAYear, wholeNumber } from '../../cascade/phone-words';
@@ -194,6 +195,8 @@ const STALL_REPLAY_MAX_MS = 6_000;
 const STALL_REPLAY_MARGIN_MS = 300;
 /** How often the transcriber's health is looked at, and journalled. */
 const STT_HEALTH_MS = 1_000;
+/** The end-of-call pass is given this long; past it, the lead stands as saved turn by turn. */
+const END_OF_CALL_MS = 25_000;
 /** Deepgram stalled this long and still not back: the call cannot hear, and ends with a callback. */
 const STALL_GIVE_UP_MS = 8_000;
 /** A transcriber connection that went down is opened again at most this often. */
@@ -275,7 +278,7 @@ const UNHEARD_TAKEN_BACK = new Set(['HANDLE_SAFETY', 'AWAIT_CONFIRMATION']);
 
 type Collaborators = {
   callSession: Pick<CallSessionService, 'applyIntakeOperation' | 'logCallEvent' | 'appendAiTranscriptLine' | 'handleEvent' | 'judgeCallerLine'> &
-    Partial<Pick<CallSessionService, 'recordLateDetail'>>;
+    Partial<Pick<CallSessionService, 'recordLateDetail' | 'endOfCallRecord' | 'recordEndOfCallCheck'>>;
   businessConfig: Pick<BusinessConfigService, 'load'>;
   gate?: Pick<StreamGate, 'admit'>;
 };
@@ -787,6 +790,12 @@ export class CascadeVoiceGateway {
         judgeCallerLine: (...a) => watched('callSession.judgeCallerLine', { text: a[2] }, () => callSession.judgeCallerLine(...a)),
         ...(callSession.recordLateDetail
           ? { recordLateDetail: (...a: Parameters<CallSessionService['recordLateDetail']>) => watched('callSession.recordLateDetail', { words: a[2], slots: a[3] }, () => callSession.recordLateDetail!(...a)) }
+          : {}),
+        ...(callSession.endOfCallRecord && callSession.recordEndOfCallCheck
+          ? {
+              endOfCallRecord: (...a: Parameters<CallSessionService['endOfCallRecord']>) => watched('callSession.endOfCallRecord', {}, () => callSession.endOfCallRecord!(...a)),
+              recordEndOfCallCheck: (...a: Parameters<CallSessionService['recordEndOfCallCheck']>) => watched('callSession.recordEndOfCallCheck', { check: a[2] }, () => callSession.recordEndOfCallCheck!(...a)),
+            }
           : {}),
       },
       businessConfig: { load: (...a) => watched('businessConfig.load', {}, () => businessConfig.load(...a)) },
@@ -3068,9 +3077,35 @@ export class CascadeVoiceGateway {
         });
         const input = call.failure && !call.ending ? ({ kind: 'PROVIDER_ERROR', message: call.failure } as const) : ({ kind: 'HANGUP' } as const);
         await this.enqueue(call, () => call.services.callSession.handleEvent(businessId, callId, input, { phrase: false, trace: { endedBy: call.failure ? 'failure' : call.ending ? 'receptionist' : 'caller hung up', pipeline: 'cascade' } } as never));
+        await this.endOfCall(call, businessId, callId);
       }
     } finally {
       this.handOver(call);
+    }
+  }
+
+  /**
+   * The end-of-call pass (C8, `end-of-call.ts`): the reliable model reads the whole transcript once and gives the final
+   * details with the words for each; where they differ from the saves, the lead keeps both and the field is marked for a
+   * human. Never fails the call's close: it is given `END_OF_CALL_MS`, and an error is only logged. Off with
+   * CASCADE_END_OF_CALL=off, and where the call session does not offer it (the simulator's).
+   */
+  private async endOfCall(call: CascadeCall, businessId: string, callId: string): Promise<void> {
+    const session = call.services.callSession;
+    if (!session.endOfCallRecord || !session.recordEndOfCallCheck || process.env.CASCADE_END_OF_CALL === 'off') return;
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), END_OF_CALL_MS);
+    try {
+      const record = await session.endOfCallRecord(businessId, callId);
+      call.usage.modelRequests += 1;
+      const check = await endOfCallPass(this.extractModel, record, abort.signal);
+      call.journal?.output('cascade', 'end of call', check ? { details: check.details, unquoted: check.unquoted, differences: check.differences } : { none: true });
+      if (check) await session.recordEndOfCallCheck(businessId, callId, check);
+    } catch (error) {
+      call.journal?.output('cascade', 'end of call failed', { error: describe(error) });
+      this.logger.warn(`Call ${callId}: the end-of-call pass failed: ${describe(error)}`);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
