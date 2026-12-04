@@ -96,7 +96,7 @@ import {
   type FloorTimer,
   type StoppedReply,
 } from '../../realtime/kernel/floor';
-import { SILERO_WINDOW_MS, initialOwnTurns, stepOwnTurns, type OwnTurnsEffect, type OwnTurnsEvent, type OwnTurnsState } from '../../realtime/kernel/own-turns';
+import { SILERO_WINDOW_MS, initialOwnTurns, stepOwnTurns, type OpenedBy, type OwnTurnsEffect, type OwnTurnsEvent, type OwnTurnsState } from '../../realtime/kernel/own-turns';
 import {
   BYTES_PER_MS,
   bytesToMs,
@@ -273,6 +273,8 @@ type OperationResult = Awaited<ReturnType<CallSessionService['applyIntakeOperati
 interface Turn {
   turn: number;
   key: string;
+  /** What opened it: words from the transcriber, or a strong voice (`own-turns`). Absent on a turn made by the gateway. */
+  openedBy?: OpenedBy;
   /** A half answer whose words went in the transcript as heard, never read with what followed (`writeDownHalves`). */
   writtenDown?: boolean;
   /** Where it began and its last speech ended, in the call's audio (ms). */
@@ -1106,6 +1108,7 @@ export class CascadeVoiceGateway {
       endedAt: now,
       startedAt: now - Math.max(0, effect.atMs - effect.fromMs),
       lastSoundAt: now - Math.max(0, effect.atMs - effect.lastSpeechMs),
+      openedBy: effect.openedBy,
       times: {},
     };
     call.turns.set(key, turn);
@@ -1946,6 +1949,15 @@ export class CascadeVoiceGateway {
         call.lineCutSaid = true;
         return this.sayText(call, turn, LINE_CUT_LINE, 'not caught');
       }
+      this.checkIdle(call);
+      return;
+    }
+    // Opened by words, and none of them its own: they were the turn before's, settled late, and nobody spoke. Rehearsal
+    // f2, round 5: "Oliver Hart." settled 0.5 s after its turn ended, opened a turn of its own, and the caller heard "I
+    // didn't catch that." before they had said a word.
+    if (turn.openedBy === 'words') {
+      call.journal?.output('cascade', 'opened by words not its own', { turn: turn.turn, voicedMs });
+      this.clearFiller(call);
       this.checkIdle(call);
       return;
     }
