@@ -574,7 +574,7 @@ Found on the way, and fixed:
 
 1,000 fuzz seeds hold every rule. Cascade, realtime and module tests: 1,828 pass.
 
-### Part 5: speed
+### Part 5: speed (done)
 
 **Item 18: why call df64611e's worst reply took 5.1 s, and the voice up to 1.3 s.** From the call's journal
 (times from the caller's last sound, turn 3, "Hi. How's it going?"):
@@ -640,3 +640,115 @@ The rehearsal (Part 6) measures the same split with a caller who answers what wa
 Decision not covered by the brief: the share counts a turn as stored when its first frame came from a recording
 other than a filler (an acknowledgement or a clerk line); a filler in front of a model reply does not count, as
 it answers nothing. Spend: about 15 US cents (6.5 Deepgram minutes, the voice's characters, the models' tokens).
+
+### Part 6: rehearsal with a talking caller (done, two runs still fail on read-back length)
+
+**The harness (item 21)**: `testing/cascade-rehearsal.ts` (`22281db`). A caller played by gpt-5.4-mini through
+OpenRouter is given a persona and the facts of its breakdown and answers whatever the receptionist says. Its lines
+are voiced by OpenRouter's speech route in another voice (Brian), turned into 8 kHz mu-law with a little line hiss,
+and sent to the real cascade gateway as Twilio frames in real time. Deepgram, Silero and Smart Turn, the clerk, the
+models and the current voice (Sarah) all run as on a call; the database is the in-memory session. Run:
+`CASCADE_REHEARSAL_DIR=<dir> npx tsx src/integrations/telephony/twilio/testing/cascade-rehearsal.ts [a b ...] --runs 2 --parallel 2`.
+It writes each run's journal and score, prints the transcript, a score table and the spend (OpenRouter key usage
+before and after, Deepgram minutes).
+
+**Scenarios (item 22)**: a to l as the brief lists them, each run twice. The caller pauses ("...") for 1.6 s in c,
+is silent for 10 s in i, and hangs up after its fourth line in l.
+
+**Scoring (item 23)**: each expected detail right, wrong or missing; the callback number; a question asked twice
+(by topic, from what the caller heard); a question about something already said; a silence over 3 s from a caller
+line's end to the next receptionist audio; "didn't catch that" over a line that had words; the read-back said,
+correct (location and vehicle, no refused number) and under 8 s; lead or callback as expected; median first sound.
+
+**First run against last run** (24 runs each; the last full run is after round 3 of the fixes):
+
+| | First run | Last full run |
+|---|---|---|
+| Runs passing every check | 3 of 24 | 22 of 24 |
+| Details saved right | 108 of 110 | 110 of 110 |
+| Runs with a question asked twice | 10 | 0 |
+| Runs asking about something already said | 7 | 0 |
+| Silences over 3 s | 0 | 0 |
+| "Didn't catch that" with words there | 0 | 0 |
+| Read-back correct | 19 of 21 | 22 of 22 |
+| Read-back over 8 s | 14 of 21 | 2 of 22 (both scenario f) |
+| Lead or callback right | 23 of 24 | 24 of 24 |
+| Turns whose first sound was stored audio | 53 % | 53 % |
+
+The scorer was corrected between the two (see decisions), so the first run's counts are as that scorer gave them.
+
+**Scenario f after the last full run**: f1 read the place twice ("at 300 Reunion Boulevard, going to 300 Reunion
+Boulevard...", 11.9 s); fixed in round 4. A rerun found f2's "a tow to 300 Reunion Boulevard" saved as the
+destination and the pickup lost (a callback, not a lead); fixed in round 5. The second rerun: both runs saved every
+detail and made a lead; both read-backs were 8.6 and 9.3 s; one run said "I didn't catch that" before the caller
+spoke (round 6). **Still failing**: scenario f's read-back is over 8 s, because a 12-digit foreign number read digit
+by digit takes about 4 s on its own.
+
+**Timings by path, last full run** (last sound to first audio; 167 turns):
+
+| Path | Turns | First sound median / p90 | Own line median |
+|---|---|---|---|
+| Clerk's known line (ack first) | 107 | 576 / 1,895 ms | 1,561 ms |
+| Fixed line | 24 | 1,282 / 1,683 ms | 1,327 ms |
+| Goodbye | 22 | 1,248 / 1,531 ms | 1,248 ms |
+| Model answer | 14 | 2,139 / 2,935 ms | 2,139 ms |
+| All | 167 | 821 / 2,103 ms | 1,514 ms |
+
+First run, same split: known line 567 ms (own line 1,530), fixed line 1,241, goodbye 1,267, model 2,678 (p90 3,468).
+
+**Fixes (item 24)**, each with its test in `testing/cascade-rehearsal-faults.test.ts` unless named:
+
+| Round | Commit | Fault (run) | Fix |
+|---|---|---|---|
+| 1 | `9d2b081` | Goodbye after the first sentence (f2) | The model's end_call or callback is done only when the caller's words ask for it (`caller-intent.ts`) |
+| 1 | | Caller ID asked again after it was said out (d1, e1, h1) | The number they call from, said with a yes, confirms it |
+| 1 | | Eight read-backs (e1) | At most three read-backs and two "What should I change?", then the call ends for confirmation on the call back |
+| 1 | | "Near some gas station" taken as a place (g1) | A generic kind after some / a / any names no place (strict rules) |
+| 1 | | A line for a turn the caller went on from (f1, c1) | Not said; a line with no audio is not heard or counted |
+| 1 | | "Still there?" under a long line (b1, k) | The wait restarts when a line begins |
+| 1 | | "c x five" not the CX-5; "rental Kia Sorento" as the kind (k, f1) | Spoken model names read as written; the kind is a kind word |
+| 1 | | House number lost (h2) | Words ending on a comma are waited on for 2 s |
+| 1 | | The model's answer cut at a comma (d1) | Cut at sentence ends only |
+| 1 | | "20 team" saved as 2020 (g2) | A two-figure year only as people say one |
+| 1 | | 9 s read-backs (a) | A long place read as its street address or highway spot (`next-action.test.ts`) |
+| 2 | `599bf7e` | "Can you still drive it?" after "It's dead." (j2) | A late read: the clerk waits up to 2.5 s more rather than plan on the rules alone |
+| 2 | | "Oliver Hart," met with "Go ahead." (f2) | A comma with nothing after it, once waited on, is a finished line |
+| 2 | | "1540 Oak Lawn, not 1450" saved as said; a landmark replacing the address (e, c2) | A correction keeps what it puts right; a landmark alone is added to a findable place (`location.test.ts`) |
+| 2 | | Read-backs at 9.7 s (d1, g2) | Highway spot as road and marker; a named vehicle by make and model (`next-action.test.ts`) |
+| 3 | `832675f` | Service asked twice after "Something else. Something else." (j2) | One thing said over is read as said once (`saidOnce`) |
+| 3 | | Read-backs at 8.4 s (d) and "plus 4 4 7, 7 0 0..." (f) | A caller ID just confirmed is not said again; a foreign number grouped by its country code (cascade only) |
+| 4 | `89887b2` | Place read twice (f1) | A destination that is the pickup place is not kept (`samePlace`) |
+| 5 | `2b66a26` | Pickup saved as the destination, lead lost (f2) | A destination the model marked as guessed, with no place given yet, is the place |
+| 6 | `cf4f3cf` | "I didn't catch that" before the caller spoke (f2) | A turn opened by words with none of its own is not answered. **No test**: no simulation reproduces it yet |
+
+**Decisions the brief did not cover**
+
+1. **The caller is gpt-5.4-mini, its voice OpenRouter's Brian**, both through OpenRouter: different from the
+   receptionist's voice, and nothing calls OpenAI directly.
+2. **Two runs at a time** (`--parallel 2`): a full pass takes about 10 minutes, not 20, and the timings did not
+   move between parallel and single runs in the smoke test.
+3. **The scorer was corrected twice, not to make runs pass**: questions are counted from what the caller heard
+   (the first version counted planned questions); scenario d may ask the name twice, because the caller asks
+   "why do you need that?" in place of answering; the read-back judged is the last full one (a caller who corrects
+   a detail hears it again), and the longest is timed.
+4. **Scenario e now corrects the house number** (1450 to 1540) rather than a detail the receptionist never reads
+   back.
+5. **A foreign number is not shortened in the read-back** to meet 8 s: the read-back is the caller's one chance to
+   catch a wrong digit.
+6. **The phantom-turn rule (round 6) is in without a test of its own.** The likely cause is words Deepgram gives
+   without a place in the audio, which `wordsCame` places "now"; the turn detector is shared with the older path, so
+   it was not changed. Simulated late, duplicate and unplaced finals did not reproduce it.
+7. **A synthetic caller speaks more cleanly than a real one**: plain words, no noise in the room, no accent, a
+   steady pace and patience. Passing here does not prove a real call.
+
+**Spend for Part 6**: about $2.95 (five rehearsal runs, $0.06 to $0.89 each).
+
+### Finish (item 25)
+
+- Full suite once (`npm test`): shared 39 and API 3,093 tests pass, 4 skipped.
+- 1,000 fuzz seeds on the cascade path: no failures.
+- `npm run build` (shared, then API): clean.
+- The API started on the current `.env` (cascade, OpenRouter text models, Sarah): all routes mapped, "Cascade
+  voice gateway listening", "Listening on port 3000", no errors; stopped after 30 s. Its startup line names the
+  text models `openai:openai/gpt-5.4-...`: that is the client's wire format, pointed at OpenRouter's URL.
+- **Spend for the whole LONG RUN**: about $3.20 of the $8 limit (OpenRouter and Deepgram).
