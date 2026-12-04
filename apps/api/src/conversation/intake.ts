@@ -1733,12 +1733,27 @@ function vehicleByName(accepted: Partial<SlotValues>, ctx: ConversationContext):
   };
 }
 
+/**
+ * On the cascade path a destination the model only guessed at, while no place the vehicle is has been given, is that
+ * place: the one place a caller names is where they are far more often than where they are going, and a wrong guess
+ * is read back as "at ..." for them to put right, where a lost pickup ended the call without one. Rehearsal f2, last
+ * run: "I need a tow to 300 Reunion Boulevard in Dallas, in the hotel car park." saved as the destination (marked
+ * inferred), the location asked for, "I don't know.", and a callback in place of a lead.
+ */
+function guessedDestinationAsLocation(ctx: ConversationContext, op: Extract<IntakeOperation, { kind: 'update' }>, options: IntakeOptions): Extract<IntakeOperation, { kind: 'update' }> {
+  const slots = op.slots as Record<string, unknown>;
+  if (!options.cascade || !slots.destination || slots.location || ctx.values.location || !op.inferred?.includes('destination')) return op;
+  const { destination, ...rest } = slots;
+  return { ...op, slots: { ...rest, location: destination } as typeof op.slots, inferred: op.inferred.filter((key) => key !== 'destination') };
+}
+
 function update(
   ctx: ConversationContext,
-  op: Extract<IntakeOperation, { kind: 'update' }>,
+  sent: Extract<IntakeOperation, { kind: 'update' }>,
   turn: number,
   options: IntakeOptions,
 ): Step {
+  const op = guessedDestinationAsLocation(ctx, sent, options);
   const { accepted, rejected } = validateSlots(op.slots, { defaultRegionPrefix: options.defaultRegionPrefix, ...(options.cascade ? { anyCountry: true } : {}) });
   const placeholders = dropPlaceholders(accepted);
   // Dropped without a word to the model: told a detail was refused, it asks

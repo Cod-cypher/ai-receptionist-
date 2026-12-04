@@ -323,3 +323,25 @@ describe('rehearsal f1, last run: a destination that is where the vehicle alread
     });
   }
 });
+
+describe('rehearsal f2, last run: a destination the model guessed at, with no place given yet', () => {
+  it('"I need a tow to 300 Reunion Boulevard..." is where the vehicle is, and the call makes a lead', async () => {
+    const scenario: Scenario = {
+      name: 'rehearsal-f2-guessed-destination',
+      steps: [
+        say('My rental Kia Sorento has a flat tire and the spare is flat too. I need a tow to 300 Reunion Boulevard in Dallas in the hotel car park.', {
+          calls: save({ serviceType: 'tow', destination: '300 Reunion Boulevard in Dallas in the hotel car park', vehicleMake: 'Kia', vehicleModel: 'Sorento', vehicleCondition: 'flat tire', inferredFields: ['serviceType', 'destination'] }),
+        }),
+        say('Oliver Hart.', { calls: save({ customerName: 'Oliver Hart' }) }),
+        say("It won't move.", { calls: save({ vehicleMovable: false }) }),
+        say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
+        say('Yes.', { calls: confirm }),
+      ],
+    };
+    const call = await run(scenario);
+    expect(String(call.finalContext.values.location)).toMatch(/300 Reunion Boulevard/);
+    expect(call.finalContext.values.destination).toBeUndefined();
+    expect(heard(call).filter((line) => /where are you|street name or a business/i.test(line))).toEqual([]);
+    expect(call.lead).not.toBeNull();
+  });
+});
