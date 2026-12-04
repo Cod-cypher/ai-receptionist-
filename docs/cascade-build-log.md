@@ -372,3 +372,14 @@ answers fit the old receptionist's questions, not these, so some turns are not a
 time, why-questions, corrections, a detail with a question, a location the rules do not positively call
 complete, answers with several details, vehicles and conditions the plain-answer rules do not catch, and
 anything during the read-back other than a bare yes or no.
+
+**End checks.** Full suite: 3,013 passed, 0 failed (before the cutter fix below). 1,000 fuzz seeds: the first
+run hung on seed 229. The sentence cutter looped for ever on a number before a stop ("…at Highway 10. A
+driver…"), which on a real call would stop the whole process and every call on it; fixed in `09048c5`, with
+the cutter's first tests. Run again: 997 of 1,000 hold every rule. Open:
+- seed 534: a reply's audio sent again after another's had begun (two voices);
+- seed 731: "My name is Jacob." had no reply for 8.2 s;
+- seed 901: a location said slowly in pieces saved with its repeats ("Highway 10, I'm Highway 10, I'm on
+  Highway 10, near exit 42…") and confirmed so.
+
+`.env` left as it was: with the OpenAI account out of credit, the default text route gives no replies.
