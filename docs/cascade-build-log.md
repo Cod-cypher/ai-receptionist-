@@ -604,3 +604,16 @@ Not ours: the 1.2 s hold (the caller was making sound), and OpenRouter's own var
 
 Tests: `openrouter-voice.test.ts` (the read-back's pieces; numbers with commas left whole; priming on request,
 off by default).
+
+**Item 20: Deepgram's streaming voice (Aura-2), measured only, not switched.** The same 20 lines, one at a time on
+one warm connection, from this machine, 4 December 2026 (`measure-aura.ts`; the current voice by `measure-voices.ts`):
+
+| Voice | First audio median / p90 | Whole line median / p90 | Price |
+|---|---|---|---|
+| Aura-2 Thalia (Deepgram, WebSocket, phone audio asked for directly) | **335 / 343 ms** | 1,461 / 2,126 ms | $0.030 per 1,000 characters |
+| ElevenLabs Flash v2.5 Sarah through OpenRouter (current) | 699 / 769 ms | 754 / 887 ms | $0.040 per 1,000 characters (OpenRouter's figure) |
+
+Aura-2 starts about 0.36 s sooner and streams the rest as it speaks (the whole line comes in real time); the
+current voice sends each sentence nearly whole. Samples to listen to: `apps/api/.cache/voice-samples/aura-thalia.wav`,
+`aura-andromeda.wav`, `aura-helena.wav`, beside the existing ones. Switching would also mean re-recording every
+stored line in the new voice. Not done: the brief says measure only. Cost of both runs: about 7 US cents.
