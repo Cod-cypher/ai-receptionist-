@@ -81,7 +81,7 @@ import { SentenceCutter } from '../../cascade/sentences';
 import { intonationOnly, meaningOf, parseUnderstanding, questionIn, settleUnderstanding, talkedOfSomethingElse, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
 import { restatesDetails } from '../../cascade/summary-check';
 import { asksForCallback, asksToEnd, saidOnce } from '../../cascade/caller-intent';
-import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase, withToo } from '../../cascade/fragments';
+import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase, joinSplitOrdinals, withToo } from '../../cascade/fragments';
 import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, digitCount, endOfCallerId, phoneSaid, saysAYear, wholeNumber } from '../../cascade/phone-words';
 import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../cascade/service-words';
 import { locationAnswer, numberYes, serviceAnswer } from '../../cascade/known-follow-ups';
@@ -1445,6 +1445,11 @@ export class CascadeVoiceGateway {
     if (words && withToo(words) !== words) {
       call.journal?.output('cascade', 'too, not to', { turn: turn.turn, words });
       words = withToo(words);
+    }
+    // A street number the transcriber's formatting split ("20 7th Street" for twenty-seventh): joined.
+    if (words && joinSplitOrdinals(words) !== words) {
+      call.journal?.output('cascade', 'street number joined', { turn: turn.turn, words });
+      words = joinSplitOrdinals(words);
     }
     turn.times.words = words;
     if (!this.still(call, turn)) return;
