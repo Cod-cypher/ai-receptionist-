@@ -725,8 +725,8 @@ First run, same split: known line 567 ms (own line 1,530), fixed line 1,241, goo
 
 1. **The caller is gpt-5.4-mini, its voice OpenRouter's Brian**, both through OpenRouter: different from the
    receptionist's voice, and nothing calls OpenAI directly.
-2. **Two runs at a time** (`--parallel 2`): a full pass takes about 10 minutes, not 20, and the timings did not
-   move between parallel and single runs in the smoke test.
+2. **Two runs at a time** (`--parallel 2`): a full pass takes about 10 minutes, not 20. Not measured: whether two
+   calls at once on this machine slow the timings.
 3. **The scorer was corrected twice, not to make runs pass**: questions are counted from what the caller heard
    (the first version counted planned questions); scenario d may ask the name twice, because the caller asks
    "why do you need that?" in place of answering; the read-back judged is the last full one (a caller who corrects
