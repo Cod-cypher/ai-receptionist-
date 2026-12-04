@@ -2415,6 +2415,12 @@ export interface LiveTranscription {
    * again afterwards works. Not set: it never stalls.
    */
   stallAtMs?: number;
+  /**
+   * The cascade path only: every result arrives this much later than it would, and its report of how far it has got
+   * runs as far behind. Deepgram behind the audio, not stalled: on real call df64611e it ran about 300 ms behind,
+   * more at a call's start. Not set: no lag.
+   */
+  lagMs?: number;
 }
 
 export const STEADY_TRANSCRIBER: LiveTranscription = { failsToOpen: 0, lateSettle: 0, neverSettles: 0, hearsNothing: 0, drops: 0, noSpeechFinal: 0, staleInterim: 0, duplicateFinal: 0 };
@@ -2477,6 +2483,13 @@ export class LiveTranscriber implements SttProvider {
 
   /** How long a Finalize takes to come back settled (`cascade`): a generator of its own. */
   private readonly finalizeRng: Seeded;
+  /**
+   * `cascade`: when the last words heard were said to their end (on the clock), and how far into its audio its results
+   * have reported (its count). Deepgram's report of how far it has got comes from its results: it never passes words it
+   * has not reported.
+   */
+  private saidUntil: number | null = null;
+  private reportedToMs = 0;
 
   /** Connections opened, the first included: only the first stalls (`stallAtMs`). */
   private sessions = 0;
@@ -2497,6 +2510,8 @@ export class LiveTranscriber implements SttProvider {
         // A new connection: what happened to the one before is not this one's.
         this.over = false;
         this.open_ = null;
+        this.saidUntil = null;
+        this.reportedToMs = 0;
       }
     }
     this.callbacks = options.callbacks;
@@ -2537,7 +2552,11 @@ export class LiveTranscriber implements SttProvider {
             const stallAt = this.behaviour.stallAtMs;
             const stalledFor = stallAt !== undefined && session === 1 ? Math.max(0, Date.now() - SIMULATION_EPOCH - stallAt) : 0;
             const sentMs = this.frames * FRAME_MS;
-            return { backlogBytes: stalledFor * 8, sentMs, heardMs: sentMs - stalledFor, behindMs: stalledFor, ready: true };
+            // The cascade path's Deepgram, as on the real calls: its reports run about 300 ms behind the audio, and
+            // never past the start of words it has not yet reported at all (they are on their way, not missing).
+            const pending = this.saidUntil !== null && this.audioAt(this.saidUntil) > this.reportedToMs + FRAME_MS;
+            const heardMs = this.cascade ? Math.min(sentMs - stalledFor, Math.max(0, sentMs - 300 - (this.behaviour.lagMs ?? 0)), pending ? this.reportedToMs : Infinity) : sentMs - stalledFor;
+            return { backlogBytes: stalledFor * 8, sentMs, heardMs, behindMs: stalledFor, ready: true };
           },
           close: () => this.close(),
         });
@@ -2625,6 +2644,7 @@ export class LiveTranscriber implements SttProvider {
     const before = stretch.parts.map((part) => part.text).join(' ');
     stretch.endpointAt = endsAt + this.timings.sttEndpointMs;
     if (text) stretch.parts.push({ text, confidence: step.liveConfidence ?? 0.98, beganAt: began ?? now, endedAt: endsAt });
+    if (text && this.cascade) this.saidUntil = Math.max(this.saidUntil ?? 0, endsAt);
     const mine = stretch;
 
     if (text) {
@@ -2726,11 +2746,18 @@ export class LiveTranscriber implements SttProvider {
     this.clearTimers();
   }
 
-  private report(name: 'onInterimTranscript' | 'onSettledSegment' | 'onFinalTranscript', text: string, confidence?: number, meta?: SttResultMeta): void {
+  private report(name: 'onInterimTranscript' | 'onSettledSegment' | 'onFinalTranscript', text: string, confidence?: number, meta?: SttResultMeta, lagged = false): void {
     if (!this.opened || this.over || !this.callbacks) return;
+    // Behind the audio (`lagMs`): the result comes that much later, and nothing of it is reported till then.
+    const lag = this.cascade ? (this.behaviour.lagMs ?? 0) : 0;
+    if (lag > 0 && !lagged) {
+      this.later(lag, () => this.report(name, text, confidence, meta, true));
+      return;
+    }
     // Stalled: the first connection sends nothing more.
     const stallAt = this.behaviour.stallAtMs;
     if (stallAt !== undefined && this.sessions === 1 && Date.now() - SIMULATION_EPOCH >= stallAt) return;
+    if (meta && typeof meta.endMs === 'number') this.reportedToMs = Math.max(this.reportedToMs, meta.endMs);
     try {
       // With nothing beside the text, each is called as it always was.
       if (name === 'onFinalTranscript') {

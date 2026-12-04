@@ -651,6 +651,19 @@ export class LiveWords {
     return { text: parts.map((part) => part.text).join(' ').replace(/\s+/g, ' ').trim(), final: final && parts.length > 0, ...(confidence !== undefined ? { confidence } : {}), uncertain };
   }
 
+  /**
+   * Whether the transcriber has worked through the call's audio up to `callMs` (a position in the call's audio):
+   * its own report of how far it has got, which every result moves on, an empty one too, has passed it. A turn it has
+   * not caught up with may still have words on their way: late words are not missing words. Null when that cannot be
+   * told: no report of its progress, or its count of audio not the call's.
+   */
+  caughtUpTo(callMs: number): boolean | null {
+    if (this.failed || this.closed || this.adrift || this.origin === null) return null;
+    const heard = this.session?.health?.()?.heardMs;
+    if (typeof heard !== 'number') return null;
+    return this.origin + heard >= callMs;
+  }
+
   /** Whether any of what `words(since)` gives is a running text, which the transcriber may still change. */
   hasInterim(since: number): boolean {
     return this.interim !== null && this.interim.at >= since;

@@ -175,6 +175,14 @@ const REVIVE_EVERY_MS = 3_000;
 const UNHEARD_SPEECH_VOICED_MS = 500;
 /** Speech windows of Silero's kept, for where to start a new transcriber connection. */
 const SPEECH_ENDS_KEPT_MS = 15_000;
+/**
+ * Deepgram has not yet worked through a turn's audio when its words are due: they are late, not missing, and are
+ * waited for this much longer (the filler covers the wait). Real call df64611e: "I didn't catch that" was said twice in
+ * its first 18 s.
+ */
+const LATE_WORDS_MAX_MS = 2_500;
+/** How often the wait for late words looks again at how far Deepgram has got (its empty results move it on, and wake nothing). */
+const LATE_WORDS_POLL_MS = 100;
 
 type Collaborators = {
   callSession: Pick<CallSessionService, 'applyIntakeOperation' | 'logCallEvent' | 'appendAiTranscriptLine' | 'handleEvent' | 'judgeCallerLine'>;
@@ -1059,6 +1067,33 @@ export class CascadeVoiceGateway {
     return this.wordsOf(call, turn, from).text;
   }
 
+  /**
+   * The words of a turn Deepgram has not yet worked through: waited for until some come (then until they settle, as
+   * for any turn), it has got past the turn's audio with none, or `LATE_WORDS_MAX_MS` has gone by.
+   */
+  private async waitForLateWords(call: CascadeCall, turn: Turn, from: Turn): Promise<string> {
+    const live = call.liveWords!;
+    const began = Date.now();
+    call.journal?.output('cascade', 'late words', { turn: turn.turn, words: this.wordsOf(call, turn, from).text, heardToMs: live.health().heardMs, lastSpeechMs: turn.lastSpeechMs });
+    while (Date.now() - began < LATE_WORDS_MAX_MS && this.still(call, turn)) {
+      const now = this.wordsOf(call, turn, from);
+      if (now.final && now.text) return now.text;
+      if (live.caughtUpTo(turn.lastSpeechMs) !== false) break;
+      await new Promise<void>((resolve) => {
+        let waiters = this.wordWaiters.get(call);
+        if (!waiters) this.wordWaiters.set(call, (waiters = new Set()));
+        const done = () => {
+          clearTimeout(timer);
+          waiters!.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, LATE_WORDS_POLL_MS);
+        waiters.add(done);
+      });
+    }
+    return this.wordsOf(call, turn, from).text;
+  }
+
   /** The turn now being answered: a newer one has taken its place when this returns false. */
   private still(call: CascadeCall, turn: Turn): boolean {
     return call.current === turn && !call.closed && !call.ending;
@@ -1124,6 +1159,11 @@ export class CascadeVoiceGateway {
   private async turnWith(call: CascadeCall, turn: Turn, from: Turn, stalled: boolean, given: string | undefined): Promise<void> {
     let words = given ?? (await this.waitForWords(call, turn, stalled ? this.settings.stalledWordsWaitMs : this.settings.wordsWaitMs, from));
     const live = call.liveWords;
+    if (!given && live && !stalled && this.still(call, turn) && !this.wordsOf(call, turn, from).final && live.caughtUpTo(turn.lastSpeechMs) === false) {
+      // Deepgram has not yet got through this turn's audio: its words are late, not missing, and a running text of it
+      // is not the whole line. Waited for (the filler covers the wait), until they settle or it has got past the turn.
+      words = await this.waitForLateWords(call, turn, from);
+    }
     if (!given && words && live && !this.wordsOf(call, turn, from).final && (live.updatedAt ?? 0) < turn.endedAt) {
       // Never settled, and not a word from Deepgram since the turn ended though it was asked to settle: it has stalled.
       // Half a line is not taken for the line: the caller is asked to say it again, and Deepgram is connected again.
@@ -1137,7 +1177,6 @@ export class CascadeVoiceGateway {
     call.journal?.output('cascade', 'words', { turn: turn.turn, words, final: this.wordsOf(call, turn, from).final, ...(from !== turn ? { fromTurn: from.turn } : {}) });
 
     if (!words) {
-      if (call.unansweredFrom === turn) call.unansweredFrom = null;
       await this.noWords(call, turn);
       return;
     }
@@ -1307,6 +1346,14 @@ export class CascadeVoiceGateway {
     const voicedMs = turn.lastSpeechMs - turn.fromMs;
     const stalled = Boolean(call.liveWords?.isStalled) || !call.liveWords?.listening;
     turn.times.path = 'none';
+    // The caller has the floor again: what they are saying now answers for this turn too (its words, if any come, are
+    // read with the next turn's, from this one's start). Never "I didn't catch that" over a caller who is speaking: real
+    // call df64611e said it twice in its first 18 s, each time with the caller already into their next line.
+    if (isCallerSpeaking(call.floor) || isSounding(call.floor)) {
+      call.journal?.output('cascade', 'no words, caller speaking', { turn: turn.turn, voicedMs });
+      return;
+    }
+    if (call.unansweredFrom === turn) call.unansweredFrom = null;
     if (voicedMs < UNHEARD_SPEECH_VOICED_MS) {
       call.journal?.output('cascade', 'noise', { turn: turn.turn, voicedMs });
       this.clearFiller(call);
