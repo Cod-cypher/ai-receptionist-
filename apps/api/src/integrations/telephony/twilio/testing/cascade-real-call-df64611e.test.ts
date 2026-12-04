@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 
+import { doubtfulName } from '../../../../conversation/intake';
 import { buildLeadNotes } from '../../../../conversation/lead-notes';
 import { assessLocation, classifyLocation, refineLocation } from '../../../../conversation/location';
 import { initialContext } from '../../../../conversation/types';
@@ -313,5 +314,34 @@ describe('real call df64611e, item 5: locations', () => {
     expect(readBack).not.toMatch(/hospital|Texas|nearby/);
     // Under eight seconds at the call's own pace (18 characters a second, real call df64611e).
     expect(readBack.length / 18).toBeLessThan(8);
+  });
+});
+
+/** Turn 17: asked their name, the caller said "Sudan." (Deepgram's "sedan", the vehicle they had just given), and it was kept. */
+const DF_NAME: Scenario = {
+  name: 'df64611e-name',
+  steps: [
+    say('I need a tow.', { calls: save({ serviceType: 'tow' }) }),
+    say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
+    say("It's a 2027 sedan. It won't start.", { calls: save({ vehicleType: 'sedan', vehicleYear: '2027', vehicleCondition: "won't start" }) }),
+    say("No, it won't move.", { calls: save({ vehicleMovable: false }) }),
+    say('Sudan.', { calls: save({ customerName: 'Sudan' }) }),
+    say("No, it's Ali.", { calls: save({ customerName: 'Ali' }) }),
+    { kind: 'hangup' },
+  ],
+};
+
+describe('real call df64611e, item 6: names', () => {
+  it('doubts a name that is a vehicle word or no name at all', () => {
+    const ctx = { ...initialContext(), values: { vehicleType: 'Sedan' } };
+    for (const name of ['Sudan', 'Sedan', 'Honda', '2027', 'Yes', 'Truck']) expect(doubtfulName(name, { ...ctx, values: { vehicleType: 'Sedan', vehicleMake: 'Honda' } } as never), name).toBe(true);
+    for (const name of ['Ali', 'Sarah', 'Mike Jones', 'Trevor']) expect(doubtfulName(name, ctx as never), name).toBe(false);
+  });
+
+  it('checks "Sudan" with the caller once before keeping it, and keeps the name they give instead', async () => {
+    const call = await run(DF_NAME);
+    const checks = heard(call).filter((line) => /your name, Sudan\?/i.test(line));
+    expect(checks).toHaveLength(1);
+    expect(call.finalContext.values.customerName).toBe('Ali');
   });
 });

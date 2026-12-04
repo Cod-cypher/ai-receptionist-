@@ -68,6 +68,8 @@ export interface ConversationContext {
    * pipelines' calls are read exactly as before.
    */
   cascade?: boolean;
+  /** A doubtful name was checked with the caller (cascade path, `doubtfulName` in intake.ts): never twice. */
+  nameChecked?: boolean;
 
   /** Populated when the call is heading for a callback rather than a lead. */
   escalationReason: string | null;

@@ -895,6 +895,36 @@ function nameNote(accepted: SlotValues, ctx: ConversationContext, turn: number):
   ];
 }
 
+/** Kinds of vehicle a transcriber may hand back as a name ("Sudan" for "sedan" on real call df64611e). */
+const VEHICLE_KINDS = ['sedan', 'coupe', 'truck', 'pickup', 'suv', 'van', 'minivan', 'hatchback', 'wagon', 'jeep', 'convertible', 'motorcycle'];
+/** Words that are no one's name. */
+const NOT_A_NAME = new Set(['yes', 'yeah', 'no', 'nope', 'okay', 'ok', 'hello', 'hi', 'sorry', 'what', 'the', 'it', "it's", 'its', 'is', 'a', 'tow', 'towing', 'street', 'road', 'highway', 'help', 'nothing', 'none', 'unknown', 'me', 'my', 'name', 'caller', 'thanks', 'thank', 'you']);
+
+/** Letters apart, at most one: "sudan" and "sedan". */
+function nearlySame(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.abs(a.length - b.length) > 1 || Math.min(a.length, b.length) < 4) return false;
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i += 1;
+  const rest = (x: string, skip: number) => x.slice(i + skip);
+  return rest(a, 1) === rest(b, 1) || rest(a, 1) === rest(b, 0) || rest(a, 0) === rest(b, 1);
+}
+
+/**
+ * A name worth checking with the caller before it is kept (real call df64611e, item 6): one that is, or sounds
+ * like, a vehicle word said on the call ("Sudan" beside the sedan), or that is not name-like at all (a figure, a
+ * common word, a sentence).
+ */
+export function doubtfulName(name: string, ctx: ConversationContext, accepted: Partial<SlotValues> = {}): boolean {
+  const words = name.toLowerCase().replace(/[‘’]/g, "'").match(/[a-z0-9']+/g) ?? [];
+  if (words.length === 0 || words.length > 3 || /\d/.test(name)) return true;
+  if (words.every((word) => NOT_A_NAME.has(word))) return true;
+  const vehicle = [accepted.vehicleType, accepted.vehicleMake, accepted.vehicleModel, ctx.values.vehicleType, ctx.values.vehicleMake, ctx.values.vehicleModel]
+    .flatMap((value) => (value ? String(value).toLowerCase().match(/[a-z]+/g) ?? [] : []))
+    .concat(VEHICLE_KINDS);
+  return words.some((word) => vehicle.some((said) => nearlySame(word, said)));
+}
+
 /** Keeps a judgment on the context. A judgment about other text is harmless: nothing reads it. */
 /**
  * A yes to the read-back with a question after it is not a correction. On a
@@ -1734,6 +1764,9 @@ function update(
   ];
   // What is sent as said, held to what the caller has said on the call.
   const stated = unfoundedStated(accepted, ctx, op.slots as Readonly<Record<string, unknown>>, [...inferred, ...(op.unsure ?? [])], turn, options);
+  // A name that is a vehicle word, or no name at all, is checked with the caller once before it is kept (cascade path).
+  const nameDoubted = Boolean(options.cascade && accepted.customerName && !ctx.nameChecked && doubtfulName(accepted.customerName, ctx, accepted));
+  if (nameDoubted && !stated.unsure.includes('customerName')) stated.unsure.push('customerName');
 
   const merged = mergeSlots(ctx, accepted, rejected, { preferSpecific: true });
   // Where a value did not come from the caller's own words, the trail says so.
@@ -1775,7 +1808,7 @@ function update(
     // before has now been said.
     else if (merged.changed.includes(key) || sources[key] === 'unsure' || sources[key] === 'inferred') sources[key] = 'stated';
   }
-  next = { ...next, fieldSources: sources };
+  next = { ...next, fieldSources: sources, ...(nameDoubted ? { nameChecked: true } : {}) };
   // Where each detail came from, for the lead: only where the pipeline asks, so other leads are as they were.
   const heardWords = (options.callerSaid ?? '').trim();
   if (options.evidence && heardWords && merged.changed.length > 0) {

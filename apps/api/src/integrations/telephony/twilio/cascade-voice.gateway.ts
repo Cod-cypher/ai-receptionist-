@@ -32,7 +32,8 @@ import { CallEventType, type BusinessFacts } from '@towai/shared';
 import { WebSocketServer } from 'ws';
 
 import { CallSessionService } from '../../../call-session/call-session.service';
-import type { IntakeOperation, IntakeSnapshot } from '../../../conversation/intake';
+import { doubtfulName, type IntakeOperation, type IntakeSnapshot } from '../../../conversation/intake';
+import type { ConversationContext } from '../../../conversation/types';
 import { ASKED_AS_ONE, ASK_PHRASINGS, type NextActionPlan } from '../../../conversation/next-action';
 import { askedAbout } from '../../../conversation/ready-answers';
 import { ETA_ANSWER, PRICE_ANSWER } from '../../../conversation/ready-answers';
@@ -70,7 +71,7 @@ import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../casca
 import { locationAnswer, numberYes, serviceAnswer } from '../../cascade/known-follow-ups';
 import { CASCADE_EXTRACT_MODEL, CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent } from '../../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice, type VoiceSession } from '../../cascade/voice';
-import { classifyCallerWords, isAskingForTime, isBackchannel, isNoise, readYesNo } from '../../realtime/caller-words';
+import { classifyCallerWords, isAskingForTime, isBackchannel, isNoise, nameIn, readYesNo } from '../../realtime/caller-words';
 import { CallerAudio } from '../../realtime/journal/caller-audio';
 import { CALL_JOURNAL_SINK, CallJournal, type JournalInputSource, type JournalSink } from '../../realtime/journal/call-journal';
 import {
@@ -406,6 +407,8 @@ class CascadeCall {
   pricingAllowed = false;
   /** The not-caught line was said for the last turn: the next with no words is not asked about again. */
   notCaughtSaid = false;
+  /** A doubted name was put to the caller to check: their next words are read for the answer (item 6). */
+  nameCheckPending = false;
   /** The goodbye ended over the caller: the line is put down once their turn has been read. */
   hangUpAfterTurn = false;
   /** Times a callback number did not come through: its line is said in turn, never the same twice running. */
@@ -1339,6 +1342,23 @@ export class CascadeVoiceGateway {
 
     // Lines the clerk says itself, from the words alone.
     if (action === 'HANDLE_SAFETY') return this.sayPlan(call, turn, 'fixed line');
+    // The answer to that check: a yes keeps the name, as heard; another name is saved in its place. Read by the clerk,
+    // so the next question never goes out before it.
+    if (call.nameCheckPending && call.state?.collected?.customerName) {
+      call.nameCheckPending = false;
+      const other = nameIn(words);
+      const answer = yesOrNo(words);
+      const name = other && other.toLowerCase() !== String(call.state.collected.customerName).toLowerCase() ? other : answer === 'yes' ? String(call.state.collected.customerName) : null;
+      if (name) {
+        const saved = await this.operate(call, { kind: 'update', slots: { customerName: name } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words });
+        turn.times.clerkAt = Date.now();
+        if (!this.still(call, turn)) return;
+        if (saved?.ended) return this.endingAfter(call, turn, saved);
+        call.journal?.output('cascade', 'name checked', { turn: turn.turn, name });
+        const next = this.planLine(call);
+        return this.sayText(call, turn, next ? `${ackFor('ASK_CUSTOMER_NAME', words)} ${next}` : ackFor('ASK_CUSTOMER_NAME', words), 'fixed line');
+      }
+    }
     // A callback number, read by the clerk itself (item 3): saved as said, from any country; one that does not come
     // through is asked for again slowly, in other words. Real call df64611e: "032893111114." was refused after the
     // reply had gone out, and the caller heard the same question again, word for word.
@@ -1384,6 +1404,22 @@ export class CascadeVoiceGateway {
       const answer = asked.map((about) => (about === 'eta' ? ETA_ANSWER : PRICE_ANSWER)).join(' ');
       const next = sampleOf(state.ask);
       return this.sayText(call, turn, next ? `${answer} ${next}` : answer, 'fixed line');
+    }
+    // A name that is a vehicle word, or no name (real call df64611e: "Sudan." for "sedan", item 6): the clerk saves it
+    // itself, as not clearly heard, and its plan is then the check with the caller. Never the next question over it.
+    if (action === 'ASK_CUSTOMER_NAME' && askedBefore === 'ASK_CUSTOMER_NAME' && !state.collected?.customerName) {
+      // As the name reader has it, or the whole of a short answer ("Sudan." is no name it knows, and still the answer).
+      const bare = words.replace(/[.!]+$/, '').trim();
+      const name = nameIn(words) ?? (!words.includes('?') && bare.split(/\s+/).length <= 3 && /^[\p{L}' -]+$/u.test(bare) ? bare : null);
+      if (name && doubtfulName(name, { values: state.collected ?? {} } as ConversationContext)) {
+        const saved = await this.operate(call, { kind: 'update', slots: { customerName: name } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words });
+        turn.times.clerkAt = Date.now();
+        if (!this.still(call, turn)) return;
+        if (saved?.ended) return this.endingAfter(call, turn, saved);
+        call.journal?.output('cascade', 'name doubted', { turn: turn.turn, name });
+        call.nameCheckPending = call.state?.nextAction === 'CLARIFY_FIELD';
+        return this.sayPlan(call, turn, 'fixed line');
+      }
     }
     // A plain, complete answer to the question pending: its follow-up is known, and said now; the answer is saved beside it.
     if (state.ifAnswered && plainAnswer(action, words) && !read.output.tookFromWords) {

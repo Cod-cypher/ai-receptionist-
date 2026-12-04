@@ -893,7 +893,11 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
     .filter((key) => askedBefore(ctx, `CLARIFY_FIELD:${key}=${String(ctx.values[key])}`, turn) < MAX_CLARIFICATIONS);
   // The check put on this very turn is the one being decided again here, and does not count against itself.
   const checksSoFar = (ctx.clarifications?.count ?? 0) - (turn !== undefined && ctx.clarifications?.turn === turn ? 1 : 0);
-  if (unsure.length > 0 && checksSoFar < MAX_CLARIFICATIONS_PER_CALL) {
+  // The cascade path checks one thing with the caller: a doubted name (`doubtfulName` in intake.ts; real call
+  // df64611e kept "Sudan"). Everything else is put right in the read-back, as on every path.
+  const nameCheck = Boolean(ctx.cascade && ctx.nameChecked && unsure.includes('customerName'));
+  if (nameCheck && checksSoFar < 1) unsure.splice(0, unsure.length, 'customerName');
+  if (unsure.length > 0 && checksSoFar < (nameCheck ? 1 : MAX_CLARIFICATIONS_PER_CALL)) {
     const check = clarifyPhrasing(unsure, ctx.values);
     return plan(
       'CLARIFY_FIELD',
