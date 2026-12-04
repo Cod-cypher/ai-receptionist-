@@ -752,3 +752,49 @@ First run, same split: known line 567 ms (own line 1,530), fixed line 1,241, goo
   voice gateway listening", "Listening on port 3000", no errors; stopped after 30 s. Its startup line names the
   text models `openai:openai/gpt-5.4-...`: that is the client's wire format, pointed at OpenRouter's URL.
 - **Spend for the whole LONG RUN**: about $3.20 of the $8 limit (OpenRouter and Deepgram).
+
+
+## Understanding in context (4 December 2026, after real call abfbb3e4)
+
+Call abfbb3e4: "Yeah." and "I need that too." to "Is it a tow you need, or something else?" were read as no detail
+three times; the service was asked six times and nothing else; the model said "the towing team will call you" with
+nothing sent; "I need that too", written "I need that to", was taken for half a line and "Go ahead." said over the
+caller.
+
+Built (commits abf6c2d..e15cb0e, not pushed):
+
+- **Understanding** (`cascade/understanding.ts`): for every caller turn, what the reply means as an answer to the
+  question asked word for word (yes, no, the option, a detail, don't know, none) and what else the caller did
+  (asked, complained, small talk). The clerk's word rules read the lines they are certain of; the rest go to
+  gpt-5.4-mini in a request of its own beside the save. The model's reading is settled with the word rules
+  (`settleUnderstanding`), and what it means is done (`meaningOf`, `applyMeaning`): a yes to the tow question saves a
+  tow, a yes to the number confirms it, "don't know" closes the question.
+- **First try failed**: understanding asked in the save's own request made the save stop saving names and places
+  (scoreboard 79.6% against 86.7% before). The save is back to its old request, unchanged.
+- **Two asks, then the next topic** on the cascade path (no open-door hold); the clerk never puts a question whose
+  asks are used; "something else" still gets its one follow-up.
+- **No promises** of a call or help under way before a lead or callback: in the note, refused in the sentence check,
+  out of the system prompt; the silence goodbye promises a call only when one was made.
+- **"that to"** at the end of a line is "too".
+- **Scoreboard** (`cascade/scoreboard`, `npm run cascade:scoreboard`): the 324 caller lines of the 24 journals on this
+  machine, labelled (48 marked unsure); `--live`, `--replay`, `--rules`, `--unsure`.
+- **Personas m to q** in the rehearsal, from the real transcripts; a third ask and a promise before the read-back are
+  hard failures; the first scenario named is no longer dropped when `--parallel` is not given.
+
+**Scoreboard** (gpt-5.4-mini, second live run; after replayed on that run's model outputs with the final code):
+
+| | answer | also | both | certain labels only |
+|---|---|---|---|---|
+| before | 90.7% | 94.4% | 86.1% | 87.0% |
+| after | 94.8% | 94.4% | 89.5% | 91.3% |
+
+**Rehearsal** (personas, twice each): n 2/2 pass, q 2/2 pass; m 0/2 (lead and all details right both times, failed
+only the harness's asked-twice rule on the location detail follow-up); o 0/2 (service asks used by questions back:
+callback, not lead; a number misheard as "8 Weaven Scene 4098408" saved as 84098408 over the confirmed caller ID); p
+0/2 (both location asks used by complaints: callback, not lead).
+
+**Open**: an ask answered only by a complaint or a question back still counts as one of the two; a partial number
+replaces the confirmed caller ID; the old save's junk saves ("There am I" as a location, "Schaut zu" as a name);
+"Yes, this is Michael." said by the receptionist (m2). No real call on this code yet.
+
+**Spend**: about $0.88 (scoreboard two live runs $0.45, rehearsal 12 runs $0.43).
