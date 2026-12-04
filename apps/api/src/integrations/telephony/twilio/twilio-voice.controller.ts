@@ -40,6 +40,7 @@ import { CASCADE_STREAM_PATH } from './cascade-voice.gateway';
 import { StreamGate } from './stream-gate';
 import { TwilioSignatureGuard } from './twilio-signature.guard';
 import { escapeXml } from './twiml.builder';
+import { cascadeKeyterms } from '../../cascade/keyterms';
 
 /** Twilio's inbound voice webhook payload, narrowed to what is used. */
 const VoiceWebhookSchema = z.object({
@@ -122,7 +123,15 @@ export class TwilioVoiceController {
 
     // The live transcriber's connection is opened now, while the call is set up and Twilio starts its stream:
     // opened as the stream started, it was 2 s and more before it was ready (151e1a32).
-    if (this.pipeline === 'chatgpt' || this.pipeline === 'cascade') this.sttPreopener?.open(payload.CallSid);
+    // On the cascade path with the business's key terms (its name, its service areas, the words of the trade).
+    if (this.pipeline === 'chatgpt') this.sttPreopener?.open(payload.CallSid);
+    if (this.pipeline === 'cascade' && this.sttPreopener) {
+      const preopener = this.sttPreopener;
+      void this.businessConfig.load(businessId).then(
+        (config) => preopener.open(payload.CallSid, { keyterms: cascadeKeyterms(config.flow.facts) }),
+        () => preopener.open(payload.CallSid, { keyterms: cascadeKeyterms() }),
+      );
+    }
 
     try {
       const result = await this.callSession.startCall({

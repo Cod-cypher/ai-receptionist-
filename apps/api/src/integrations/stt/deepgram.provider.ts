@@ -327,6 +327,8 @@ export class DeepgramSttProvider implements SttProvider {
       vad_events: 'true',
       endpointing: String(ENDPOINTING_MS),
     });
+    // Key terms, where the call has them (the cascade path): Nova-3 listens for each.
+    if ((this.options.model ?? 'nova-3').startsWith('nova-3')) for (const term of sessionOptions.keyterms ?? []) params.append('keyterm', term);
 
     const socket = new WebSocket(
       `wss://api.deepgram.com/v1/listen?${params.toString()}`,

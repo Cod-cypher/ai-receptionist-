@@ -143,6 +143,11 @@ export interface SttSessionOptions {
    * makes, towing terms. Providers that support biasing use it; others ignore it.
    */
   vocabularyHint?: string;
+  /**
+   * Words and phrases the transcriber is told to listen for (Deepgram Nova-3's `keyterm`): set on the cascade path
+   * only (`cascadeKeyterms`). Providers without it ignore it.
+   */
+  keyterms?: readonly string[];
   callbacks: SttSessionCallbacks;
 }
 

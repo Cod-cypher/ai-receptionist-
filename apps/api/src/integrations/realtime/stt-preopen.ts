@@ -45,7 +45,7 @@ export class SttPreopener {
   ) {}
 
   /** At the voice webhook: a connection is opened for the call `callSid`, to be taken by its stream. */
-  open(callSid: string): void {
+  open(callSid: string, extra: { keyterms?: readonly string[] } = {}): void {
     if (!callSid || this.waiting.has(callSid)) return;
     const entry = {} as Opened;
     // Its events go to the call once it has taken it; before that only whether it opened, or died, is kept.
@@ -71,7 +71,7 @@ export class SttPreopener {
     entry.target = null;
     entry.opened = null;
     entry.dead = false;
-    entry.session = this.provider.open({ ...CALL_AUDIO, callbacks: relay });
+    entry.session = this.provider.open({ ...CALL_AUDIO, ...(extra.keyterms?.length ? { keyterms: extra.keyterms } : {}), callbacks: relay });
     entry.session.catch(() => {
       entry.dead = true;
     });

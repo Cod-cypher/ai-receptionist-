@@ -189,3 +189,20 @@ describe('what Deepgram says of a result beside its text', () => {
     }
   });
 });
+
+describe('key terms (B6, 5 December 2026)', () => {
+  const callbacks = { onFinalTranscript: vi.fn(), onError: vi.fn() };
+
+  it('sends each key term the call has as a keyterm on Nova-3, and none when it has none', async () => {
+    await new DeepgramSttProvider({ apiKey: 'test-key' }).open({ encoding: 'mulaw', sampleRate: 8000, language: 'en', keyterms: ['tow truck', 'Corolla', 'Liberty Towing'], callbacks });
+    const url = new URL(fake.FakeSocket.instances.at(-1)!.url);
+    expect(url.searchParams.getAll('keyterm')).toEqual(['tow truck', 'Corolla', 'Liberty Towing']);
+    await new DeepgramSttProvider({ apiKey: 'test-key' }).open({ encoding: 'mulaw', sampleRate: 8000, language: 'en', callbacks });
+    expect(new URL(fake.FakeSocket.instances.at(-1)!.url).searchParams.getAll('keyterm')).toEqual([]);
+  });
+
+  it('sends none to a model that does not take them', async () => {
+    await new DeepgramSttProvider({ apiKey: 'test-key', model: 'nova-2' }).open({ encoding: 'mulaw', sampleRate: 8000, language: 'en', keyterms: ['tow truck'], callbacks });
+    expect(new URL(fake.FakeSocket.instances.at(-1)!.url).searchParams.getAll('keyterm')).toEqual([]);
+  });
+});

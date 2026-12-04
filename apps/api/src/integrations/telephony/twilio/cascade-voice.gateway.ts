@@ -74,6 +74,7 @@ import {
   turnNote,
 } from '../../cascade/cascade-prompt';
 import { CascadeHistory } from '../../cascade/history';
+import { cascadeKeyterms } from '../../cascade/keyterms';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
 import { intonationOnly, meaningOf, parseUnderstanding, questionIn, settleUnderstanding, talkedOfSomethingElse, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
@@ -1026,7 +1027,8 @@ export class CascadeVoiceGateway {
             });
           },
         };
-        const opening = provider.open({ ...options, callbacks });
+        // With the key terms of the trade and the business (B6): a connection opened again has them too.
+        const opening = provider.open({ ...options, keyterms: cascadeKeyterms(call.facts), callbacks });
         const journal = call.journal;
         if (journal) opening.then(() => void journal.input('stt', 'opened', {}), (error: unknown) => void journal.input('stt', 'openFailed', { message: describe(error) }));
         return opening;
