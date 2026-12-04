@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { OpenRouterVoice, type SpeechPost, type SpeechResponse } from './openrouter-voice';
+import { OpenRouterVoice, piecesOf, type SpeechPost, type SpeechResponse } from './openrouter-voice';
 
 /** A response whose body the test feeds by hand. */
 class FakeResponse {
@@ -171,6 +171,40 @@ describe('OpenRouterVoice', () => {
     await tick();
     await tick();
     expect(other.events).toEqual(['r1:error:OpenRouter speech sent PCM at 44100 Hz; only 24000 Hz is converted']);
+  });
+
+  it('sends a long sentence in pieces where it pauses, so its first audio comes sooner (real call df64611e)', async () => {
+    // The read-back on df64611e: 198 characters as one request, 1.27 s to first audio.
+    const readBack = "The 2027 sedan at Pakistan one two three Street Number 4, Street, Texas. We'll call you back on this number. Did I get all that right?";
+    expect(piecesOf(readBack)).toEqual(['The 2027 sedan at Pakistan one two three Street Number 4,', "Street, Texas. We'll call you back on this number.", 'Did I get all that right?']);
+    expect(piecesOf(readBack).join(' ')).toBe(readBack);
+    // Short sentences, and numbers with commas in them, are left whole.
+    expect(piecesOf('Where is the car now?')).toEqual(['Where is the car now?']);
+    expect(piecesOf('It is at 3,114 Holloway Street, by the old gas station near the corner of Fifth and Main, in town.')).toEqual(['It is at 3,114 Holloway Street,', 'by the old gas station near the corner of Fifth and Main, in town.']);
+    const { session, requests } = fakeVoice();
+    session.speak('r1', readBack);
+    await tick();
+    expect(requests.map((one) => one.body['input'])).toEqual(piecesOf(readBack));
+    expect(session.characters).toBe(readBack.length);
+    session.close();
+  });
+
+  it('when asked, wakes the speech route as the call opens with a short sentence it throws away', async () => {
+    const asked: string[] = [];
+    const post: SpeechPost = async (body) => {
+      asked.push(String(body['input']));
+      return { status: 200, contentType: 'audio/pcm;rate=24000', body: (async function* () { yield Buffer.alloc(60); })() };
+    };
+    const events: string[] = [];
+    const callbacks = { onAudio: (id: string) => events.push(id), onDone: (id: string) => events.push(`${id}:done`), onError: () => undefined };
+    new OpenRouterVoice({ apiKey: 'test', post, ping: async () => undefined, primeSpeech: true }).open(callbacks).close();
+    await tick();
+    expect(asked).toEqual(['Okay.']);
+    // Its audio reaches no one; and off by default.
+    expect(events).toEqual([]);
+    new OpenRouterVoice({ apiKey: 'test', post, ping: async () => undefined }).open(callbacks).close();
+    await tick();
+    expect(asked).toEqual(['Okay.']);
   });
 
   it('names itself by model and voice, for the cache of recorded lines', () => {

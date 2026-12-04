@@ -204,6 +204,8 @@ function realtimeSpeed(value: unknown): number | undefined {
           apiKey: config.get<string>('OPENROUTER_API_KEY') ?? '',
           model: config.get<string>('CASCADE_VOICE_MODEL') || undefined,
           voice: config.get<string>('CASCADE_VOICE_ID') || undefined,
+          // The call's first live sentence does not pay for a cold speech route (real call df64611e, item 18).
+          primeSpeech: true,
         });
         new Logger('TelephonyModule').log(`Cascade voice: ${voice.name}.`);
         return voice;

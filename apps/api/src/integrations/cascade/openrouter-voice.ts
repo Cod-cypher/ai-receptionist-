@@ -38,6 +38,15 @@ const BASE_URL = 'https://openrouter.ai/api/v1';
 const PCM_RATE = 24_000;
 /** While a call is open, the connection is touched this often so the next sentence finds it open. */
 const KEEP_WARM_MS = 20_000;
+/**
+ * A sentence longer than this is sent in pieces, cut where it pauses (", ", "; ", ". "), each piece at least
+ * `PIECE_MIN_CHARS`: OpenRouter answers a request nearly whole, so first audio grows with its length (real call
+ * df64611e: a 198-character read-back took 1.27 s to start). The pieces are asked for at once and played in order.
+ */
+const SPLIT_OVER_CHARS = 90;
+const PIECE_MIN_CHARS = 25;
+/** What is said, and thrown away, to wake the speech route as the call opens (`primeSpeech`). */
+const PRIME_TEXT = 'Okay.';
 
 /** A response as the session reads it: its status, content type and body as it streams. */
 export interface SpeechResponse {
@@ -61,6 +70,12 @@ export interface OpenRouterVoiceOptions {
   ping?: () => Promise<void>;
   /** Told of each response as it begins: for the measurement tool. */
   onResponse?: (text: string, response: SpeechResponse) => void;
+  /**
+   * As each call opens, one short sentence is asked for and thrown away, so the call's first real sentence does not
+   * pay for a cold route (real call df64611e: its first live sentence took 2.06 s to start, later ones about 0.6 s).
+   * The ping keeps only the connection to OpenRouter open. A few characters a call. Off unless asked for.
+   */
+  primeSpeech?: boolean;
 }
 
 /** One sentence of an utterance: its request, and its audio until its turn to play comes. */
@@ -101,7 +116,10 @@ export class OpenRouterVoice implements CascadeVoice {
         }
       : post;
     this.ping = options.ping ?? httpsPing(`${baseUrl}/key`, options.apiKey, agent);
+    this.primeSpeech = options.primeSpeech ?? false;
   }
+
+  readonly primeSpeech: boolean;
 
   /** The request body for one sentence. */
   body(text: string): Record<string, unknown> {
@@ -121,6 +139,27 @@ export class OpenRouterVoice implements CascadeVoice {
   }
 }
 
+/** A sentence as it is asked for: whole, or in pieces where it pauses if it is long (`SPLIT_OVER_CHARS`). */
+export function piecesOf(text: string): string[] {
+  if (text.length <= SPLIT_OVER_CHARS) return [text];
+  const parts = text.split(/(?<=[,;.?!])\s+/);
+  const pieces: string[] = [];
+  let piece = '';
+  for (const part of parts) {
+    piece = piece ? `${piece} ${part}` : part;
+    if (piece.length >= PIECE_MIN_CHARS) {
+      pieces.push(piece);
+      piece = '';
+    }
+  }
+  // A short tail goes with the piece before it.
+  if (piece) {
+    if (pieces.length > 0) pieces[pieces.length - 1] = `${pieces[pieces.length - 1]} ${piece}`;
+    else pieces.push(piece);
+  }
+  return pieces;
+}
+
 class OpenRouterSession implements VoiceSession {
   characters = 0;
   private readonly utterances = new Map<string, Utterance>();
@@ -138,6 +177,7 @@ class OpenRouterSession implements VoiceSession {
     this.warm();
     this.warmTimer = setInterval(() => this.warm(), KEEP_WARM_MS);
     this.warmTimer.unref?.();
+    if (voice.primeSpeech) this.prime();
   }
 
   speak(id: string, text: string): void {
@@ -148,9 +188,21 @@ class OpenRouterSession implements VoiceSession {
       utterance = { sentences: [], ended: false, gone: false };
       this.utterances.set(id, utterance);
     }
-    const sentence: Sentence = { text, abort: new AbortController(), waiting: [], done: false };
-    utterance.sentences.push(sentence);
-    void this.fetch(id, utterance, sentence);
+    for (const piece of piecesOf(text)) {
+      const sentence: Sentence = { text: piece, abort: new AbortController(), waiting: [], done: false };
+      utterance.sentences.push(sentence);
+      void this.fetch(id, utterance, sentence);
+    }
+  }
+
+  /** The speech route woken with a short sentence whose audio is thrown away. */
+  private prime(): void {
+    this.characters += PRIME_TEXT.length;
+    const abort = new AbortController();
+    void (async () => {
+      const response = await this.post(this.voice.body(PRIME_TEXT), abort.signal);
+      for await (const chunk of response.body) void chunk;
+    })().catch(() => undefined);
   }
 
   end(id: string): void {

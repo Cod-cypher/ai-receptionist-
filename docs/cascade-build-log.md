@@ -573,3 +573,34 @@ Found on the way, and fixed:
    cannot start before them.
 
 1,000 fuzz seeds hold every rule. Cascade, realtime and module tests: 1,828 pass.
+
+### Part 5: speed
+
+**Item 18: why call df64611e's worst reply took 5.1 s, and the voice up to 1.3 s.** From the call's journal
+(times from the caller's last sound, turn 3, "Hi. How's it going?"):
+
+| Stage | At | Took | Why |
+|---|---|---|---|
+| Our turn end | 0.32 s | 0.32 s | Smart Turn, normal |
+| Deepgram's settled words | 0.62 s | 0.30 s | normal |
+| The model's first words | 1.82 s | 1.20 s | the early reply was begun on "Hi. How's it", dropped when the words grew, begun again, then waited for the clerk and the judge (about 0.75 s) before it was used |
+| The voice's first audio | 3.90 s | **2.06 s** | the call's first live sentence: OpenRouter's speech route was cold. The ping every 20 s keeps only the connection to OpenRouter open |
+| First frame sent | 5.11 s | **1.21 s** | held: Deepgram heard the caller start again just as the audio arrived, and the floor does not start over a caller. Correct |
+
+The voice's start on the other turns: 0.45–0.75 s for most, 1.1–1.3 s on four. Length explains part of it
+(the 198-character read-back took 1.27 s: OpenRouter answers a request nearly whole), but "Thanks." also took
+1.28 s once, which is OpenRouter's side and not ours.
+
+Fixed (ours):
+- **The speech route is woken as each call opens** with "Okay.", asked for and thrown away (five characters a
+  call, about $0.0002), so the first real sentence does not pay for a cold route. On for live calls only
+  (`primeSpeech`). Not yet seen on a real call.
+- **A sentence over 90 characters is sent in pieces** where it pauses (each at least 25 characters), all asked
+  for at once and played in order, so first audio no longer waits for the whole read-back.
+- **The model's 1.2 s on turn 3 is gone from the clerk's turns** (Part 3: the model is not called on a detail),
+  and is now capped at 3 s after the words on the turns it does answer (Part 4).
+
+Not ours: the 1.2 s hold (the caller was making sound), and OpenRouter's own variance.
+
+Tests: `openrouter-voice.test.ts` (the read-back's pieces; numbers with commas left whole; priming on request,
+off by default).
