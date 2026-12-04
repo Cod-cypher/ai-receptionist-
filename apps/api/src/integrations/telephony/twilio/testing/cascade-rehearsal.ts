@@ -28,7 +28,7 @@ import { join, resolve } from 'node:path';
 import { Logger } from '@nestjs/common';
 
 import { questionsIn } from '../../../../conversation/response-check';
-import { ACK_LINES, FIXED_LINES } from '../../../cascade/cascade-prompt';
+import { ACK_LINES, FIXED_LINES, promisesHelp } from '../../../cascade/cascade-prompt';
 import { GO_ON_LINE } from '../../../cascade/fragments';
 import { LineBank, lineVoiceOf } from '../../../cascade/line-bank';
 import { OpenRouterVoice } from '../../../cascade/openrouter-voice';
@@ -222,6 +222,69 @@ export const SCENARIOS: RehearsalScenario[] = [
     outcome: 'callback',
     hangUpAfter: 3,
     readBack: false,
+  },
+  // Personas from the real calls (4 December 2026), each built from the caller's own lines in the journals. They talk
+  // as the user did on those calls; the facts are of the same calls where the journals have them.
+  {
+    id: 'm',
+    name: 'chatty, answers "yeah" and "I need that", like call abfbb3e4',
+    persona:
+      'Chatty and informal, like real call abfbb3e4. Your first line is exactly "Yeah. How\'s it going?". When asked if it is a tow you need, or what you need, answer only "Yeah." the first time and "Yeah. I need that too." if asked again: never say the word "tow" yourself. Once, early on, ask "So what\'s the holdup?". Otherwise short, informal answers ("Yeah, it\'s a Corolla.").',
+    facts: `Your name is Michael. Your Toyota Corolla is not moving. It is at 27th Street on Michael Avenue in Saint John's. You need a tow. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /michael/i, location: /27|michael/i, vehicleMake: /toyota/i, vehicleModel: /corolla/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    // The greeting asks what they need, and small talk answers it: the question is put once more, never a third time.
+    mayAskTwice: ['service'],
+    readBack: true,
+  },
+  {
+    id: 'n',
+    name: 'small talk and lonely, like calls ae4aa49a and 39280ff6',
+    persona:
+      'Lonely and chatty, like real calls ae4aa49a and 39280ff6. Your first line is exactly "Yeah. So how are you doing today?". If the receptionist does not answer your small talk, say "Are you not gonna ask me how I\'m doing?" or "So you just ignored me?". Once, say "You know I get quite lonely at times." Otherwise give each fact when asked, in short lines.',
+    facts: `Your name is Jimmy Johnson. Your Hyundai Sonata is not moving. It is on 57th Street at Church Bishop Street. You need a tow. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /jimmy/i, location: /57|bishop/i, vehicleMake: /hyundai/i, vehicleModel: /sonata/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    mayAskTwice: ['service'],
+    readBack: true,
+  },
+  {
+    id: 'o',
+    name: 'asks questions back, like calls 4dbce454, ca8243f5 and b870cc31',
+    persona:
+      'You answer questions with questions, like real calls 4dbce454 and ca8243f5. Your first line is exactly "Hey, where are you guys located?". When asked what you need, first ask "What do you guys do?", and answer once told. When asked the make and model, first ask "Make and model of what?", then answer. When the details are read back, say "Yeah, but how soon will he call me back?"',
+    facts: `Your name is Jacob. Your Honda Civic is not starting. It is at 5532 Big River Drive. You need a tow. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /jacob/i, location: /5532|big river/i, vehicleMake: /honda/i, vehicleModel: /civic/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    mayAskTwice: ['service', 'vehicle'],
+    readBack: true,
+  },
+  {
+    id: 'p',
+    name: 'complains about the pace, like calls f2024525 and 7a0baa79',
+    persona:
+      'You complain about the pace and the questions, like real call f2024525. The first time you are asked where you are, say "Goddamn, straight to the business." The second time, say "Don\'t need to be so rushy rushy." and then give the place. Once, say "Why are you asking me so directly where I am?". If any question is put to you again, say "What did I just tell you?". You still give each fact, grudgingly.',
+    facts: `Your name is Trevor Johnson. Your Toyota Corolla broke down and is not moving. It is at 173rd Street and Michael Avenue. You need a tow. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /trevor/i, location: /173|michael/i, vehicleMake: /toyota/i, vehicleModel: /corolla/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    mayAskTwice: ['location'],
+    readBack: true,
+  },
+  {
+    id: 'q',
+    name: 'short "yeah" / "I need that" answers, like calls 116f03e7 and d16a64b4',
+    persona:
+      'Very short, informal answers, like real calls 116f03e7 and d16a64b4. Your first line is exactly "Yo, how\'s it going?". The first time you are asked what you need, say "I don\'t know what I need." When you are offered a tow, say only "Yeah. I need that." Answer every yes-or-no question with only "Yeah", "Ya." or "Yep.", never repeating the question\'s words.',
+    facts: `Your name is Taylor. Your Toyota Corolla starts but is not moving. It is on 79th Street at Michael Street. You need a tow. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /taylor/i, location: /79/i, vehicleMake: /toyota/i, vehicleModel: /corolla/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    mayAskTwice: ['service'],
+    readBack: true,
   },
 ];
 
@@ -511,6 +574,9 @@ async function rehearse(scenario: RehearsalScenario, run: number, turnModels: Tu
   for (const one of asked) for (const topic of one.topics) if (topic !== 'details') counts.set(topic, (counts.get(topic) ?? 0) + 1);
   const askedTwice = [...counts].filter(([topic, n]) => n >= 2 && !(scenario.mayAskTwice ?? []).includes(topic)).map(([topic, n]) => `${topic} x${n}`);
   if (askedTwice.length) failures.push(`asked twice: ${askedTwice.join(', ')}`);
+  // Two asks and no more, whatever the scenario allows (real call abfbb3e4: the service six times).
+  const askedThrice = [...counts].filter(([, n]) => n >= 3).map(([topic, n]) => `${topic} x${n}`);
+  if (askedThrice.length) failures.push(`asked three times or more: ${askedThrice.join(', ')}`);
   const askedKnown: string[] = [];
   for (const one of asked) {
     for (const topic of one.topics) {
@@ -550,6 +616,9 @@ async function rehearse(scenario: RehearsalScenario, run: number, turnModels: Tu
     (scenario.expect.vehicleMake ? scenario.expect.vehicleMake.test(readBackLine!.text) : true) &&
     (scenario.phone.callerId || !/8 ?1 ?7\D{0,3}4 ?0 ?9|this number/i.test(readBackLine!.text));
   const readBack = { said: Boolean(readBackLine), ms: longestReadBackMs, correct: readBackOk, text: readBackLine?.text ?? '' };
+  // No call promised, and no help said to be under way, before the details are read back (real call abfbb3e4).
+  const promised = heard.filter((one, i) => i < heard.length - 1 && one.at < (readBacks[0]?.at ?? Number.POSITIVE_INFINITY) && promisesHelp(one.text));
+  if (promised.length) failures.push(`promised a call before a lead: ${promised.map((one) => JSON.stringify(one.text)).join(', ')}`);
   if (scenario.readBack && (!readBack.said || !readBack.correct || (readBack.ms ?? 0) > 8_000)) failures.push(`read-back: ${readBack.said ? `${readBack.ms} ms, ${readBack.correct ? 'right' : 'wrong'}` : 'never said'}`);
 
   const lead = session.leadCreatedAtTurn !== null;
