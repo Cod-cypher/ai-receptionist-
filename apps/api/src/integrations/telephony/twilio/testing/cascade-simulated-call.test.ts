@@ -13,7 +13,7 @@ import { withoutPlaceholders } from '../cascade-voice.gateway';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
 import { NO_CASCADE_FAULTS, OWN_QUESTION, runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { ASKS_ABOUT_THE_BUSINESS, ASKS_FOR_A_MOMENT, CALLER_IN_DANGER, NO_ANSWER, WANTS_A_CALLBACK } from './more-scenarios';
-import { CORRECTION_OVER_READ_BACK, HESITANT_CALLER, PLAIN_TOW, confirm, save, say, type Scenario } from './simulated-call';
+import { A_2016, CORRECTION_OVER_READ_BACK, HESITANT_CALLER, PLAIN_TOW, confirm, save, say, type Scenario } from './simulated-call';
 
 const LOGS = Boolean(process.env.CASCADE_LOGS);
 
@@ -170,10 +170,10 @@ describe('the cascade path, simulated: stage 3, the hard cases', () => {
   });
 
   it('covers a slow model with a filler, and a failing one with a retry, then the fixed line', async () => {
-    const slow = await run(PLAIN_TOW, { faults: { slowStart: 1 } });
+    const slow = await run(ASKS_AND_ANSWERS, { faults: { slowStart: 1 } });
     expect(slow.receptionist.some((line) => line.kind === 'filler')).toBe(true);
     expect(slow.lead).not.toBeNull();
-    const failing = await run(PLAIN_TOW, { faults: { modelFails: 1 } });
+    const failing = await run(ASKS_AND_ANSWERS, { faults: { modelFails: 1 } });
     expect(failing.endedBy).not.toBe('limit');
     expect(failing.timings.some((one) => one.regenerated === true)).toBe(true);
   });
@@ -185,7 +185,7 @@ describe('the cascade path, simulated: stage 3, the hard cases', () => {
   });
 
   it('never says a sentence that broke a rule: the first is written again, a later one ends the reply', async () => {
-    const call = await run(PLAIN_TOW, { faults: { breaksRules: 1, asksTwice: 1 } });
+    const call = await run(ASKS_AND_ANSWERS, { faults: { breaksRules: 1, asksTwice: 1 } });
     expect(call.events.some((event) => event.type === 'GUARDRAIL_TRIPPED')).toBe(true);
     expect(call.lead).not.toBeNull();
   });
@@ -272,9 +272,9 @@ describe('the cascade path, simulated: the wait for the yes to the read-back', (
 
   it("never says a question of the model's own while the yes is awaited: the read-back question in its place", async () => {
     const call = await run(CHATS_BEFORE_THE_YES, { faults: { ...NO_CASCADE_FAULTS, ownQuestion: 1 } });
-    const held = (call.journal?.entries ?? []).filter((entry) => entry.source === 'cascade' && entry.name === 'held').map((entry) => entry.data as { sentence: string; plan: string });
-    // The model did ask it (the fault fired), and it was held back.
-    expect(held).toEqual(expect.arrayContaining([expect.objectContaining({ sentence: OWN_QUESTION, plan: 'AWAIT_CONFIRMATION' })]));
+    const refused = (call.journal?.entries ?? []).filter((entry) => entry.source === 'cascade' && entry.name === 'refused').map((entry) => entry.data as { sentence: string });
+    // The model did ask it (the fault fired), and it was refused: the model asks nothing (LONG RUN item 13).
+    expect(refused).toEqual(expect.arrayContaining([expect.objectContaining({ sentence: OWN_QUESTION })]));
     expect(heard(call).some((line) => line.includes(OWN_QUESTION))).toBe(false);
     // What the caller heard on that turn ends on the read-back's question, and their yes confirms the details.
     const thanks = call.receptionist.filter((line) => line.kind !== 'filler' && line.turn === CHATS_BEFORE_THE_YES.steps.length - 1).map((line) => line.heard).join(' ');
@@ -284,11 +284,28 @@ describe('the cascade path, simulated: the wait for the yes to the read-back', (
   });
 });
 
+/** A call with lines the model answers (LONG RUN item 13): a why, small talk, a complaint, a check of the line. */
+const ASKS_AND_ANSWERS: Scenario = {
+  name: 'asks-and-answers',
+  steps: [
+    say("Hi, I need a tow. My car won't start.", { calls: save({ serviceType: 'tow', vehicleCondition: "won't start" }) }),
+    say('Why do you need that?'),
+    say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
+    say('Ugh, this is taking forever.'),
+    say("It's a Honda Civic.", { calls: save({ vehicleMake: 'Honda', vehicleModel: 'Civic' }) }),
+    say("How's your day going, by the way?"),
+    say('My name is Ali.', { calls: save({ customerName: 'Ali' }) }),
+    A_2016,
+    say('Yes, it is.', { calls: save({ callerIdConfirmed: true }) }),
+    say("Yes, that's right.", { calls: confirm }),
+  ],
+};
+
 describe('the cascade path, simulated: speed (Dec 2026 brief A to D)', () => {
   const journalled = (call: CascadeSimulatedCall, source: string, name: string) => (call.journal?.entries ?? []).filter((entry) => entry.source === source && entry.name === name).map((entry) => entry.data as Record<string, unknown>);
 
   it('A: writes each reply with no tools and reads the details beside it, with the reliable model', async () => {
-    const call = await run(HESITANT_CALLER);
+    const call = await run(ASKS_AND_ANSWERS);
     const replies = call.text.filter((request) => request.kind === 'reply');
     expect(replies.length).toBeGreaterThan(0);
     expect(replies.every((request) => request.offered === 0)).toBe(true);
@@ -300,25 +317,26 @@ describe('the cascade path, simulated: speed (Dec 2026 brief A to D)', () => {
   });
 
   it('B: begins the reply at our turn end on the words so far, and keeps it when the settled words are the same', async () => {
-    const call = await run(HESITANT_CALLER);
+    const call = await run(ASKS_AND_ANSWERS);
     const early = journalled(call, 'cascade', 'early');
     expect(early.some((one) => one.kept === true)).toBe(true);
     expect(call.timings.some((one) => one.early === 'kept')).toBe(true);
   });
 
   it('B: begins it again when the settled words differ from those it began on', async () => {
-    const call = await run(HESITANT_CALLER, { transcriber: { lateSettle: 1 }, seed: 2 });
+    const call = await run(ASKS_AND_ANSWERS, { transcriber: { lateSettle: 1 }, seed: 2 });
     const early = journalled(call, 'cascade', 'early');
     expect(early.length).toBeGreaterThan(0);
     // Whatever was begun on half a line was given up, never said.
     for (const given of early.filter((one) => one.kept === false && one.why === 'the settled words differ')) expect(String(given.settled).length).toBeGreaterThan(0);
   });
 
-  it('C: plays a recorded acknowledgement as soon as a detail is in, never two turns running, and tells the model', async () => {
+  it('C: plays a recorded acknowledgement as soon as a detail is in, never the same one twice running (LONG RUN item 15)', async () => {
     const call = await run(HESITANT_CALLER);
-    const acks = journalled(call, 'cascade', 'ack').map((one) => Number(one.turn));
-    expect(acks.length).toBeGreaterThan(0);
-    for (let i = 1; i < acks.length; i += 1) expect(acks[i]! - acks[i - 1]!).toBeGreaterThan(1);
+    const played = journalled(call, 'cascade', 'ack');
+    const acks = played.map((one) => Number(one.turn));
+    expect(acks.length).toBeGreaterThan(1);
+    for (let i = 1; i < played.length; i += 1) expect(played[i]!.text).not.toBe(played[i - 1]!.text);
     // Never for a question or a complaint.
     const words = new Map(journalled(call, 'cascade', 'words').map((one) => [Number(one.turn), String(one.words)]));
     for (const turn of acks) expect(words.get(turn) ?? '').not.toMatch(/\?/);

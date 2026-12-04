@@ -96,7 +96,7 @@ function oneReplyPerTurn(call: CascadeSimulatedCall): CascadeViolation[] {
   const heard = new Map<number, string[]>();
   for (const line of call.receptionist) {
     if (line.kind !== 'model' && line.kind !== 'line') continue;
-    if (line.text === SILENCE_CHECK_LINE || !line.heard) continue;
+    if (line.text === SILENCE_CHECK_LINE || !line.heard || line.part) continue;
     heard.set(line.turn, [...(heard.get(line.turn) ?? []), `"${line.heard}"${line.stopped ? ` (${line.stopped})` : ''}`]);
   }
   return [...heard.entries()]

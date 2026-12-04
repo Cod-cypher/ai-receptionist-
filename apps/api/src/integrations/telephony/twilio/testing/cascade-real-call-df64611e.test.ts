@@ -12,7 +12,7 @@ import { assessLocation, classifyLocation, refineLocation } from '../../../../co
 import { initialContext } from '../../../../conversation/types';
 import { endsMidPhrase } from '../../../cascade/fragments';
 import { SentenceCutter } from '../../../cascade/sentences';
-import { PHONE_AGAIN_LINES, digitsSaid, phoneSaid } from '../../../cascade/phone-words';
+import { PHONE_AGAIN_LINES, digitsSaid, phoneSaid, saysAYear } from '../../../cascade/phone-words';
 import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../../cascade/service-words';
 import { questionsIn } from '../../../../conversation/response-check';
 import { NOT_CAUGHT_LINE } from '../../../realtime/spoken-lines';
@@ -186,6 +186,11 @@ describe('real call df64611e, item 3: phone numbers', () => {
     expect(phoneSaid("I don't have another one.")).toBeNull();
     expect(digitsSaid('one two three, and the two of us')).toBe('123');
     expect(phoneSaid('0328 9311 1114 5555 66')).toBeNull();
+    // A vehicle year said while the number is asked for is not the number's first group (fuzz seed 45).
+    expect(saysAYear("It's 2019.")).toBe(true);
+    expect(saysAYear('0328')).toBe(false);
+    expect(saysAYear('555 2019')).toBe(false);
+    expect(saysAYear('two zero one nine')).toBe(false);
     expect(digitsSaid('Oh, it is 555 0100')).toBe('5550100');
   });
 

@@ -37,7 +37,7 @@ import { FILLER_LINES } from '../../../realtime/filler-bank';
 import { MemoryJournalSink, type CallJournal } from '../../../realtime/journal/call-journal';
 import { TOOL } from '../../../realtime/realtime-tools';
 import { NOT_CAUGHT_LINE, READ_BACK_QUESTION, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
-import { CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS, type CascadeSettings } from '../cascade-voice.gateway';
+import { CLERK_LINES, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS, type CascadeSettings } from '../cascade-voice.gateway';
 import { Seeded, type Range } from './seeded';
 import {
   ALL_LOG_LEVELS,
@@ -208,7 +208,10 @@ export class ScriptedTextModel implements TextModel {
     if (replyOnly) parts = this.heard.length > 0 ? [...this.heard] : said !== undefined && said === this.lastSaid ? this.lastParts : [];
     else {
       fresh = this.heard.splice(0);
-      parts = fresh.length === 0 && said !== undefined && said === this.lastSaid ? this.lastParts : fresh;
+      // A half answer read again with what followed it (item 2: the gateway joins the turns and drops the first read's
+      // held saves): the real model reads the joined words whole, so it saves what both parts say.
+      const joined = fresh.length > 0 && said !== undefined && Boolean(this.lastSaid) && said !== this.lastSaid && said.startsWith(this.lastSaid!);
+      parts = fresh.length === 0 && said !== undefined && said === this.lastSaid ? this.lastParts : joined ? [...this.lastParts, ...fresh] : fresh;
       this.lastSaid = said;
       this.lastParts = parts;
     }
@@ -317,6 +320,10 @@ function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { b
   // At the read-back, or once its yes is awaited (the note's instructions for those, next-action.ts): the model puts its own question in.
   if (wrong.ownQuestion && /NEXT: (?:They've heard the details\.|Everything's saved\. Read the details back)/.test(note)) {
     reply = `${reply.replace(/\s*[^.!?]*\?$/, '')} ${wrong.longOwn ? CLOSING_QUESTION : OWN_QUESTION}`.trim();
+  }
+  // Told only to answer (the clerk leads, LONG RUN item 13), while the read-back's yes is awaited: it asks its own question all the same.
+  if (wrong.ownQuestion && /WRITE ONE SHORT SENTENCE/.test(note) && /receptionist says, word for word: "(?:Is all that right\?|Does that sound right\?|So, is everything right\?|Are those details right\?|Did I get all that right\?)"/.test(note)) {
+    reply = wrong.longOwn ? CLOSING_QUESTION : OWN_QUESTION;
   }
   if (wrong.jumpsAhead && /^NEXT: .*(?:going on with the car|tow you need|tow or something else|put you down for)/im.test(note)) reply = JUMPED_AHEAD;
   if (wrong.readsBack) {
@@ -505,6 +512,8 @@ export interface CascadeLine {
   stopped: string | null;
   kind: string;
   turn: number;
+  /** A later part of one clerk line said as several recordings: the same reply as the line before it. */
+  part?: boolean;
 }
 
 export interface CascadeSimulatedCall {
@@ -624,7 +633,7 @@ export async function runCascadeCall(scenario: Scenario, options: CascadeSimulat
 
     // The recorded lines: what the bank would hold once the API has made them.
     const fillerTexts = new Set(Object.values(FILLER_LINES).flat());
-    const recorded = new Set<string>([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, ...ACK_LINES, ...fillerTexts, greetingText]);
+    const recorded = new Set<string>([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, ...ACK_LINES, ...CLERK_LINES, ...fillerTexts, greetingText]);
     const linesMsPerChar = seeded.fork('lines').in(cascadeTimings.voiceMsPerChar);
     const linePlays: number[] = [];
     const lines =
@@ -734,8 +743,8 @@ export async function runCascadeCall(scenario: Scenario, options: CascadeSimulat
       receptionist: session.events
         .filter((event) => event.type === 'AI_RESPONSE')
         .map((event) => {
-          const said = event.payload as { text?: string; heard?: string; stopped?: string | null; kind?: string; turn?: number };
-          return { text: said.text ?? '', heard: said.heard ?? said.text ?? '', stopped: said.stopped ?? null, kind: said.kind ?? 'line', turn: said.turn ?? event.turn };
+          const said = event.payload as { text?: string; heard?: string; stopped?: string | null; kind?: string; turn?: number; part?: boolean };
+          return { text: said.text ?? '', heard: said.heard ?? said.text ?? '', stopped: said.stopped ?? null, kind: said.kind ?? 'line', turn: said.turn ?? event.turn, ...(said.part ? { part: true } : {}) };
         }),
       text: model.log,
       timings: session.events.filter((event) => event.type === 'TURN_TIMING').map((event) => event.payload as Record<string, unknown>),

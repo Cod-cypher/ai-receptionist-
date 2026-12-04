@@ -80,8 +80,8 @@ export const EXTRACT_SYSTEM = [
 /** The tools of that read: saves, a callback, the end of the call. No business lookup: the reply model has the business's facts. */
 export const EXTRACT_TOOLS: readonly ToolSpec[] = CASCADE_TOOLS.filter((tool) => tool.name === TOOL.UPDATE || tool.name === TOOL.CALLBACK || tool.name === TOOL.END);
 
-/** The acknowledgements played from the recordings as soon as a detail is in, ahead of the model's reply (brief C), in turn. */
-export const ACK_LINES: readonly string[] = ['Got it.', 'Okay.'];
+/** The acknowledgements played from the recordings as soon as a detail turn's words are in (LONG RUN item 15), in turn: never the same twice running. */
+export const ACK_LINES: readonly string[] = ['Okay.', 'Got it.', 'Alright.', 'Right.'];
 
 /**
  * The instructions for the model that writes what is said (brief A), with no tools: shorter than
@@ -167,6 +167,11 @@ export interface TurnNoteExtras {
   replyOnly?: boolean;
   /** An acknowledgement the caller has already heard on this turn (brief C): the reply goes straight on. */
   acked?: string;
+  /**
+   * The clerk leads (LONG RUN item 13): the model writes one sentence that answers the caller, and asks nothing.
+   * `then` is the clerk's line said after it, when known, so the sentence leads into it.
+   */
+  answerOnly?: { then: string | null };
 }
 
 /**
@@ -175,6 +180,7 @@ export interface TurnNoteExtras {
  * so the instructions before it stay the same.
  */
 export function turnNote(state: IntakeSnapshot, extras: TurnNoteExtras): string {
+  if (extras.answerOnly) return answerNote(state, extras, extras.answerOnly.then);
   const lines: string[] = ['CALL STATE'];
   const c = state.collected;
   const saved: string[] = [];
@@ -215,6 +221,48 @@ export function turnNote(state: IntakeSnapshot, extras: TurnNoteExtras): string 
     else lines.push(extras.replyOnly ? 'If it gives details of the job, ask the next thing.' : `If it gives details of the job, save them with ${TOOL.UPDATE} in this reply. Then ask the next thing.`);
   }
   if (extras.acked) lines.push(`They have just heard you say "${extras.acked}". Don't acknowledge again: go straight on.`);
+  if (extras.retryBecause) lines.push('', `Your last try at this reply was not said: it ${extras.retryBecause}. Write it again without that.`);
+  return lines.join('\n');
+}
+
+/** How each kind of line is answered when the model only answers (item 13): no "then ask the next thing". */
+const ANSWER_RULE: Partial<Record<CallerWordsKind, string>> = {
+  question: 'That is a question. Answer it (never make up a live fact: say the team will tell them).',
+  complaint: "That is a complaint. Own it in a few words (\"You're right.\", \"Fair enough.\"), with no apology. Don't explain.",
+  line_check: 'They are checking the line. Say you can hear them.',
+  small_talk: 'That is small talk. Answer like a person, in a few words.',
+};
+
+/**
+ * The note when the clerk leads (LONG RUN item 13): the model is called only for a question, a complaint or small
+ * talk, and writes ONE short sentence that answers it. It never asks a question and never brings up a topic: the
+ * clerk's own line is said after it, word for word.
+ */
+function answerNote(state: IntakeSnapshot, extras: TurnNoteExtras, then: string | null): string {
+  const lines: string[] = ['CALL STATE'];
+  const c = state.collected;
+  const saved: string[] = [];
+  if (c.serviceType) saved.push(`Service: ${c.serviceType}`);
+  if (c.location) saved.push(`Location: ${c.location}`);
+  const vehicle = [state.vehicleYear, c.vehicleMake, c.vehicleModel, c.vehicleType].filter(Boolean).join(' ');
+  if (vehicle) saved.push(`Vehicle: ${vehicle}`);
+  if (c.vehicleCondition) saved.push(`Problem: ${c.vehicleCondition}`);
+  if (c.customerName) saved.push(`Name: ${c.customerName}`);
+  lines.push(...(saved.length > 0 ? saved.map((line) => `- ${line}`) : ['- nothing saved yet']));
+  if (extras.unheard) lines.push(`The caller did not hear your last reply ("${extras.unheard}"). Never say you answered them.`);
+  lines.push('');
+  const words = extras.words.trim();
+  lines.push(`THE CALLER JUST SAID: "${words}"`);
+  const kind = classifyCallerWords(words);
+  const why = (kind === 'question' || kind === 'complaint') && asksWhy(words) ? reasonFor(words, state.nextAction) : undefined;
+  if (why) lines.push(`They asked why you need it. Give the reason in your own words (it's ${why}).`);
+  else if ((kind === 'question' || kind === 'complaint') && saysAskedAlready(words)) lines.push('They say they already told you. Say you have it, in a few words, without listing it back.');
+  else lines.push(ANSWER_RULE[kind] ?? (words.includes('?') ? ANSWER_RULE.question! : 'Answer what they said, in a few words.'));
+  lines.push(
+    '',
+    'WRITE ONE SHORT SENTENCE that answers them, and nothing else. Never ask a question. Never ask for a detail or bring up another topic. Never say their details back.',
+    then ? `After your sentence the receptionist says, word for word: "${then}". Don't say any of it yourself.` : 'Nothing is said after your sentence.',
+  );
   if (extras.retryBecause) lines.push('', `Your last try at this reply was not said: it ${extras.retryBecause}. Write it again without that.`);
   return lines.join('\n');
 }
@@ -264,6 +312,10 @@ export const CALLBACK_GOODBYE_LINE = "Okay. Someone from the towing team will ca
 export const LINE_CUT_LINE = 'Sorry, the line cut out for a second. Could you say that again?';
 /** Said when a few words that mean nothing were said over the greeting and cut it short: the end of the greeting again. */
 export const GREETING_AGAIN_LINE = 'How can I help?';
+/** Said when the caller asks for a moment: nothing is asked after it (item 13: the clerk's line, never the model's). */
+export const TAKE_YOUR_TIME_LINE = 'Sure, take your time.';
+/** Said once, when the caller has been asked twice what they need and has not said (the plan's open door). */
+export const OPEN_DOOR_LINE = 'Whenever you need a tow or roadside help, I can take the details.';
 /** Said to a bare no to the read-back. */
 export const READ_BACK_NO_LINE = 'Okay. What should I change?';
 /** Said in place of a first sentence that failed its check twice: the question on the table follows it. */
@@ -279,4 +331,6 @@ export const FIXED_LINES: readonly string[] = [
   LINE_CUT_LINE,
   READ_BACK_NO_LINE,
   GREETING_AGAIN_LINE,
+  TAKE_YOUR_TIME_LINE,
+  OPEN_DOOR_LINE,
 ];

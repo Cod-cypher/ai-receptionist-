@@ -498,3 +498,44 @@ with the intake failing; a plain call unchanged. 453 cascade, kernel and line te
 4. **Found, not fixed here**: the early reply is begun on the plan from before the turn, so on the danger call
    the model said the safety advice a second time to a caller who had heard it. Part 3 takes the questions
    away from the model, which removes this route.
+
+### Part 3: the clerk leads (done)
+
+| Item | What changed | Test |
+|---|---|---|
+| 12 | An answer, a detail or an acknowledgement gets the clerk's own line, chosen after that turn's details are read (`answer()` → `clerkSays`); the reply model is not called | `cascade-clerk-leads.test.ts` item 12: a plain tow makes a lead with no reply request |
+| 13 | A question, a complaint, small talk or a line check goes to the model with an answer-only note: ONE short sentence, no question, no topic, no details said back. Only the first sentence is taken; a refused one is written once more, then "Okay." and the clerk's line. The clerk's line follows the sentence | item 13: why / complaint / small talk each get one sentence with no question; the model is asked only on those three turns |
+| 14 | `CLERK_LINES`: every question wording with no name, road or vehicle in it, the service follow-ups, the number-again lines, the price and arrival answers, the read-back question and the take-your-time line are recorded at start in the current voice. `clerkLine` never picks the wording said last when the question has another. Lines with a detail in them are voiced live | item 14: question lines come from recordings; no line said twice running |
+| 15 | A stored ack ("Okay." / "Got it." / "Alright." / "Right.") plays when a detail turn's words are in, never the one played last, none before an answer to a question or complaint | item 15: acks first on their turn, never repeated back to back, none on the why / complaint / small-talk turns |
+| 16 | Several details in one turn: the clerk's line is chosen after the read, so it asks about something not said | item 16: "I need a tow, my name is Mike, my Honda Civic broke down on I-95 at exit 12" saves all five, and the next question is not about service, name, vehicle or road |
+
+**Decisions the brief did not cover**
+
+1. **The clerk's line after a model sentence is voiced live**, joined to the sentence: a recording sent after a
+   live sentence would be heard first (recordings go out whole the moment they are chosen).
+2. **The clerk waits for the read at most 2.5 s** (`CLERK_READ_WAIT_MS`), and not at all when the clerk saved the
+   detail itself (a location answer) or the words were a plain answer it reads itself. Past 2.5 s it asks on what
+   is saved; a late save still lands and the next line accounts for it.
+3. **An "unknown" line that saved nothing and left the plan unchanged goes to the model**, not the clerk: it is
+   probably something the caller wanted answered, and repeating the question at them is what df64611e did.
+4. **The early reply (brief B) is begun only for lines the model answers**, with the same answer-only note. This
+   also removes the Part 2 finding: the early reply could no longer ask a stale question.
+5. **A recorded line now counts as heard for the turn** (`firstFrameAt`, and the turn's words are no longer carried
+   into the next): before, every turn answered from a recording had its words read again with the next turn's.
+6. **Multi-part clerk lines** (an answer then the question, two recordings) are tagged `part` so "one reply per
+   turn" still holds.
+7. **The simulated model's "asks its own question" fault** now fires on the answer-only note too, so the refusal is
+   exercised.
+8. **A year is not the start of a phone number** (`saysAYear`): fuzz seed 45 held "It's 2019." as part of a number
+   while the number was asked, then lost it when Deepgram stalled. One figure from 1950 to 2049 and nothing else.
+9. **The simulator reads a joined turn whole**: when a half answer is read again with what followed it, the
+   scripted model now saves what both parts say, as a real model reading the joined words does (seeds 143, 189).
+
+**Tests rewritten**: the simulated-call tests that expected a model reply on every turn (A, B, slow / failing
+model, rule breaker) now run on a call with questions, a complaint and small talk in it (`ASKS_AND_ANSWERS`),
+because a plain call no longer calls the reply model at all.
+
+**Seen, not fixed here**: a known line waits for the read, so the clerk's question lands ~1.6–1.9 s after the
+last sound in the simulator (the ack is heard at ~0.5–0.7 s). Part 5 measures this on the replays.
+
+Cascade tests (70), cascade module and journal tests (97) and 200 fuzz seeds pass.

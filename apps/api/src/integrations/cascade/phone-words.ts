@@ -69,6 +69,16 @@ export function digitCount(words: string): number {
   return digitsSaid(words).replace('+', '').length;
 }
 
+/**
+ * The line's only number is a year ("It's a 2019.", "2016"): one figure from 1950 to 2049 and no other digits. Not
+ * the start of a phone number, even while the number is being asked for (fuzz seed 45: a vehicle year said after the
+ * number question was held as part of a number and lost).
+ */
+export function saysAYear(words: string): boolean {
+  const figures = words.match(/\d+/g) ?? [];
+  return figures.length === 1 && /^(19[5-9]\d|20[0-4]\d)$/.test(figures[0]!) && digitsSaid(words) === figures[0];
+}
+
 /** A whole phone number in the caller's words, 7 to 15 digits, or null. */
 export function phoneSaid(words: string): string | null {
   const said = digitsSaid(words);
