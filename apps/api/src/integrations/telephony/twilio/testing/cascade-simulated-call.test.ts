@@ -11,7 +11,7 @@ import { ETA_ANSWER } from '../../../../conversation/ready-answers';
 import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
 import { withoutPlaceholders } from '../cascade-voice.gateway';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
-import { runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
+import { NO_CASCADE_FAULTS, OWN_QUESTION, runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { ASKS_ABOUT_THE_BUSINESS, ASKS_FOR_A_MOMENT, CALLER_IN_DANGER, NO_ANSWER, WANTS_A_CALLBACK } from './more-scenarios';
 import { CORRECTION_OVER_READ_BACK, HESITANT_CALLER, PLAIN_TOW, confirm, save, say, type Scenario } from './simulated-call';
 
@@ -256,6 +256,31 @@ describe('the cascade path, simulated: open faults of the replayed calls (Dec 20
     expect(heardAsks.flat()).toEqual(expect.arrayContaining(['location', 'vehicle', 'name', 'callback_number']));
     // Nothing is taken back: nothing was counted that was not heard.
     expect(ops(call, 'ask_unheard')).toEqual([]);
+  });
+});
+
+describe('the cascade path, simulated: the wait for the yes to the read-back', () => {
+  /**
+   * Replayed call 073065aa: after the read-back the model asked "Is the car in a safe spot to work, or is there
+   * traffic right nearby?", and the caller's next words would have been taken as the answer to the read-back. While
+   * its yes is awaited the only question asked is the read-back's own.
+   */
+  const CHATS_BEFORE_THE_YES: Scenario = {
+    name: 'chats-before-the-yes',
+    steps: [...PLAIN_TOW.steps.slice(0, -1), say("Thanks, you've been really helpful."), say("Yes, that's right.", { calls: confirm })],
+  };
+
+  it("never says a question of the model's own while the yes is awaited: the read-back question in its place", async () => {
+    const call = await run(CHATS_BEFORE_THE_YES, { faults: { ...NO_CASCADE_FAULTS, ownQuestion: 1 } });
+    const held = (call.journal?.entries ?? []).filter((entry) => entry.source === 'cascade' && entry.name === 'held').map((entry) => entry.data as { sentence: string; plan: string });
+    // The model did ask it (the fault fired), and it was held back.
+    expect(held).toEqual(expect.arrayContaining([expect.objectContaining({ sentence: OWN_QUESTION, plan: 'AWAIT_CONFIRMATION' })]));
+    expect(heard(call).some((line) => line.includes(OWN_QUESTION))).toBe(false);
+    // What the caller heard on that turn ends on the read-back's question, and their yes confirms the details.
+    const thanks = call.receptionist.filter((line) => line.kind !== 'filler' && line.turn === CHATS_BEFORE_THE_YES.steps.length - 1).map((line) => line.heard).join(' ');
+    expect(thanks).toMatch(/Did I get all that right\?|Is that all right\?|right\?$/);
+    expect(call.finalContext.detailsConfirmed).toBe(true);
+    expect(call.lead).not.toBeNull();
   });
 });
 

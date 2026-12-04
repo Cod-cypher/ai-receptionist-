@@ -418,6 +418,11 @@ class CascadeCall {
 /** A step of a machine, for a call. */
 type Timeless<E> = E extends unknown ? Omit<E, 'at'> : never;
 
+/** The read-back has been said and its yes is awaited: the clerk's plan, or the call's status, says so. */
+function awaitingYes(call: CascadeCall): boolean {
+  return call.plan?.action === 'AWAIT_CONFIRMATION' || call.state?.nextAction === 'AWAIT_CONFIRMATION' || call.state?.status === 'awaiting_confirmation';
+}
+
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -1510,11 +1515,14 @@ export class CascadeVoiceGateway {
         if (stopped || failedFirst || reply.silenced || reply.abort.signal.aborted) continue;
         // The caller heard "Got it." from the recordings: a sentence that only says it again is left out.
         if (acked && !reply.text && ACK_ONLY.test(sentence.trim())) continue;
-        if (questionsIn(sentence).length > 0) {
-          // Waiting for their yes to the read-back: the only question to put is that one, asked after the read
-          // (replayed call 7a0baa79: "Is this the best number?" here had its answer taken for the yes).
-          if (call.plan?.action === 'AWAIT_CONFIRMATION' && call.state?.readBack) {
-            call.journal?.output('cascade', 'held', { reply: reply.id, sentence, plan: 'AWAIT_CONFIRMATION', dropped: 'the read-back question is the one asked' });
+        const asked = questionsIn(sentence);
+        if (asked.length > 0) {
+          // Waiting for their yes to the read-back: no question of the model's but the read-back's own ("Is all that
+          // right?"). Replayed call 7a0baa79: "Is this the best number?" here had its answer taken for the yes; 073065aa:
+          // "Is the car in a safe spot…?". The state holds no read-back text while the yes is awaited, so the plan
+          // alone decides (the check once also asked for the text, and never fired).
+          if (awaitingYes(call) && !asked.every((question) => question.topics.length === 1 && question.topics[0] === 'details')) {
+            call.journal?.output('cascade', 'held', { reply: reply.id, sentence, plan: 'AWAIT_CONFIRMATION', dropped: 'only the read-back question is asked while its yes is awaited' });
             stopped = true;
             continue;
           }

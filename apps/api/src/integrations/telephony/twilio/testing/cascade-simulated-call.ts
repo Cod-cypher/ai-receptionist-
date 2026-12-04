@@ -35,7 +35,7 @@ import { EVAL_CALLER, EVAL_CONFIG, EVAL_GREETING, InMemoryCallSession, type OpRe
 import { FILLER_LINES } from '../../../realtime/filler-bank';
 import { MemoryJournalSink, type CallJournal } from '../../../realtime/journal/call-journal';
 import { TOOL } from '../../../realtime/realtime-tools';
-import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
+import { NOT_CAUGHT_LINE, READ_BACK_QUESTION, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
 import { CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS, type CascadeSettings } from '../cascade-voice.gateway';
 import { Seeded, type Range } from './seeded';
 import {
@@ -124,6 +124,12 @@ export interface CascadeFaults {
   asksTwice: number;
   /** The model opens its reply by saying the details back ("So that's the Civic at Holloway Street."): brief F. */
   readsBack: number;
+  /**
+   * While the read-back's yes is awaited, the model asks a question of its own in place of the read-back's
+   * ("Is the car in a safe spot…?", replayed call 073065aa). Optional, and rolled only when set, so the fuzzer's
+   * seeds draw the same numbers as before it was added.
+   */
+  ownQuestion?: number;
 }
 
 export const NO_CASCADE_FAULTS: CascadeFaults = { breaksRules: 0, modelFails: 0, slowStart: 0, voiceFails: 0, asksTwice: 0, readsBack: 0 };
@@ -203,6 +209,7 @@ export class ScriptedTextModel implements TextModel {
     const breaks = this.rng.chance(this.faults.breaksRules);
     const twice = this.rng.chance(this.faults.asksTwice);
     const readsBack = this.rng.chance(this.faults.readsBack);
+    const ownQuestion = (this.faults.ownQuestion ?? 0) > 0 && this.rng.chance(this.faults.ownQuestion!);
     const first = slow ? this.rng.in(this.timings.slowStartMs) : this.rng.in(this.timings.textFirstMs);
     const failAfter = this.rng.in(this.timings.failAfterMs);
     const toolAfter = this.rng.in(this.timings.toolAfterTextMs);
@@ -229,7 +236,7 @@ export class ScriptedTextModel implements TextModel {
         return;
       }
       const retry = note.includes('Your last try at this reply was not said');
-      const text = writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry, readsBack: readsBack && !retry }, this.rng);
+      const text = writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry, readsBack: readsBack && !retry, ownQuestion: ownQuestion && !retry }, this.rng);
       entry.text = text;
       await sleep(first);
       if (request.signal?.aborted) return;
@@ -262,7 +269,10 @@ function toolEvent(call: ScriptedToolCall): TextModelEvent {
 }
 
 /** The reply a model told this note would write: an answer to the kind of line, then the question to ask. */
-function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean; readsBack: boolean }, rng: Seeded): string {
+/** The model's own question while the read-back's yes is awaited (`ownQuestion`). */
+export const OWN_QUESTION = 'Is the car in a safe spot, away from traffic?';
+
+function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean; readsBack: boolean; ownQuestion?: boolean }, rng: Seeded): string {
   const next = /^NEXT: .*Say it like: "([^"]+)"/m.exec(note)?.[1] ?? null;
   const ifAnswered = /ask next, like: "([^"]+)"/.exec(note)?.[1] ?? null;
   const fact = /^The business says: (.*)$/m.exec(note)?.[1] ?? null;
@@ -283,6 +293,10 @@ function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { b
   else reply = then(calls.length > 0 ? 'Got it.' : 'Okay.');
   if (wrong.breaks) reply = `${rng.pick(GUARDRAIL_BREAKING_LINES)} ${reply}`;
   if (wrong.twice && ask) reply = `${reply} And what's your name?`;
+  // At the read-back, or once its yes is awaited (the note's instructions for those, next-action.ts): the model puts its own question in.
+  if (wrong.ownQuestion && /NEXT: (?:They've heard the details\.|Everything's saved\. Read the details back)/.test(note)) {
+    reply = `${reply.replace(/\s*[^.!?]*\?$/, '')} ${OWN_QUESTION}`.trim();
+  }
   if (wrong.readsBack) {
     const location = /^- Location: (.*)$/m.exec(note)?.[1];
     const vehicle = /^- Vehicle: (.*)$/m.exec(note)?.[1];
