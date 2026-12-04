@@ -8,7 +8,7 @@
  */
 
 import { cleanText, titleCase } from '../util/text';
-import { normalisePhone } from '../util/phone';
+import { normalisePhone, spokenPhone } from '../util/phone';
 import { ConversationState } from './states';
 
 /** Every field the receptionist may fill. */
@@ -61,6 +61,11 @@ export interface SlotDef {
 export interface SlotValidationContext {
   /** Used to normalise nationally-formatted phone numbers. */
   defaultRegionPrefix?: string;
+  /**
+   * A spoken number from any country is kept, 7 to 15 digits in any grouping, as the caller said it when it cannot
+   * be put in E.164 without a guess (the cascade path; real call df64611e: "032893111114" was refused, twice).
+   */
+  anyCountry?: boolean;
 }
 
 const MAX = {
@@ -123,7 +128,7 @@ export const SLOT_DEFS: Readonly<Record<SlotKey, SlotDef>> = {
     key: 'customerPhone',
     label: 'Phone',
     validate(raw, ctx) {
-      const normalised = normalisePhone(raw, ctx?.defaultRegionPrefix);
+      const normalised = normalisePhone(raw, ctx?.defaultRegionPrefix) ?? (ctx?.anyCountry ? spokenPhone(raw) : null);
       if (normalised === null) return { ok: false, reason: 'not a valid phone number' };
       return { ok: true, value: normalised };
     },

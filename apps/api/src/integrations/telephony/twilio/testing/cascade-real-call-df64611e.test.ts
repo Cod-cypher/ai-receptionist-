@@ -6,12 +6,14 @@
 
 import { describe, expect, it } from 'vitest';
 
+import { buildLeadNotes } from '../../../../conversation/lead-notes';
 import { refineLocation } from '../../../../conversation/location';
 import { endsMidPhrase } from '../../../cascade/fragments';
+import { PHONE_AGAIN_LINES, digitsSaid, phoneSaid } from '../../../cascade/phone-words';
 import { NOT_CAUGHT_LINE } from '../../../realtime/spoken-lines';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
 import { runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
-import { PLAIN_TOW, save, say, sayInParts, type Scenario } from './simulated-call';
+import { A_2016, PLAIN_TOW, confirm, save, say, sayInParts, type Scenario } from './simulated-call';
 
 const LOGS = Boolean(process.env.CASCADE_LOGS);
 
@@ -139,5 +141,72 @@ describe('real call df64611e, item 2: half answers', () => {
     expect(refineLocation(before, 'Street, Texas. And the nearby town I see is hospital.', { noRepeats: true })).toBe(`${before}, the nearby town I see is hospital`);
     expect(refineLocation(before, 'Street, Texas.', { noRepeats: true })).toBe(before);
     expect(refineLocation(before, 'Street, Texas.')).toBe(`${before}, Street, Texas.`);
+  });
+});
+
+/** Turns 17 to 20: the caller said no to the number they were calling from, then gave two numbers from abroad. */
+const BEFORE_NUMBER = [
+  say("Hi, I need a tow. My car won't start.", { calls: save({ serviceType: 'tow', vehicleCondition: "won't start" }) }),
+  say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
+  say("It's a Honda Civic.", { calls: save({ vehicleMake: 'Honda', vehicleModel: 'Civic' }) }),
+  say('My name is Ali.', { calls: save({ customerName: 'Ali' }) }),
+  A_2016,
+  say('No.', { calls: save({ callerIdConfirmed: false }) }),
+];
+const DF_NUMBERS: Scenario = {
+  name: 'df64611e-numbers',
+  steps: [...BEFORE_NUMBER, say('032893111114.', { calls: save({ customerPhone: '032893111114' }) }), say("Yes, that's right.", { calls: confirm }), { kind: 'hangup' }],
+};
+const DF_SECOND_NUMBER: Scenario = {
+  name: 'df64611e-second-number',
+  steps: [...BEFORE_NUMBER, say('I just told you. 0328 13931112.'), { kind: 'hangup' }],
+};
+const NUMBER_NOT_THROUGH: Scenario = {
+  name: 'number-not-through',
+  steps: [...BEFORE_NUMBER, say('0328 9311 1114 5555 66.'), say('0328 13931112.'), { kind: 'hangup' }],
+};
+const NO_OTHER_NUMBER: Scenario = {
+  name: 'refused-caller-id-no-other',
+  steps: [...BEFORE_NUMBER, say("I don't have another one."), say("Yes, that's right.", { calls: confirm }), { kind: 'hangup' }],
+};
+
+describe('real call df64611e, item 3: phone numbers', () => {
+  it('reads numbers in any grouping, in figures or in words', () => {
+    expect(phoneSaid('032893111114.')).toBe('032893111114');
+    expect(phoneSaid('I just told you. 0328 13931112.')).toBe('032813931112');
+    expect(phoneSaid('zero three two eight, one three nine three, double one one two')).toBe('032813931112');
+    expect(phoneSaid('plus 44 20 7946 0958')).toBe('+442079460958');
+    expect(phoneSaid('409 8408')).toBe('4098408');
+    expect(phoneSaid('0328')).toBeNull();
+    expect(phoneSaid("I don't have another one.")).toBeNull();
+    expect(digitsSaid('one two three, and the two of us')).toBe('123');
+    expect(phoneSaid('0328 9311 1114 5555 66')).toBeNull();
+    expect(digitsSaid('Oh, it is 555 0100')).toBe('5550100');
+  });
+
+  it("accepts both of the call's spoken numbers, and reads back the one the caller gave", async () => {
+    for (const [scenario, digits] of [[DF_NUMBERS, '032893111114'], [DF_SECOND_NUMBER, '032813931112']] as const) {
+      const call = await run(scenario);
+      expect(call.finalContext.values.customerPhone, scenario.name).toBe(digits);
+      expect(call.finalContext.phoneConfirmed).toBe(true);
+      const readBack = heard(call).find((line) => /right\?$/.test(line)) ?? '';
+      expect(readBack).not.toMatch(/8 1 7|817/);
+    }
+  });
+
+  it('asks again, slowly and in other words, for a number that did not come through', async () => {
+    const call = await run(NUMBER_NOT_THROUGH);
+    expect(heard(call)).toContain(PHONE_AGAIN_LINES[0]);
+    expect(call.finalContext.values.customerPhone).toBe('032813931112');
+    // Never the same question twice running, word for word.
+    const lines = heard(call);
+    for (let i = 1; i < lines.length; i += 1) expect(lines[i], `line ${i}`).not.toBe(lines[i - 1]);
+  });
+
+  it('never reads back or confirms a caller ID the caller said no to, and the lead says no number was confirmed', async () => {
+    const call = await run(NO_OTHER_NUMBER);
+    expect(call.finalContext.phoneConfirmed).toBe(false);
+    for (const line of heard(call)) expect(line).not.toMatch(/8 1 7|817|calling from/i);
+    expect(buildLeadNotes(call.finalContext) ?? '').toMatch(/NO CALLBACK NUMBER CONFIRMED/);
   });
 });

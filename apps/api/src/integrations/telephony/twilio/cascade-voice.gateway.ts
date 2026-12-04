@@ -65,6 +65,7 @@ import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
 import { restatesDetails } from '../../cascade/summary-check';
 import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase } from '../../cascade/fragments';
+import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, digitCount, phoneSaid } from '../../cascade/phone-words';
 import { locationAnswer, numberYes, serviceAnswer } from '../../cascade/known-follow-ups';
 import { CASCADE_EXTRACT_MODEL, CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent } from '../../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice, type VoiceSession } from '../../cascade/voice';
@@ -401,6 +402,8 @@ class CascadeCall {
   pricingAllowed = false;
   /** The not-caught line was said for the last turn: the next with no words is not asked about again. */
   notCaughtSaid = false;
+  /** Times a callback number did not come through: its line is said in turn, never the same twice running. */
+  phoneAgainSaid = 0;
   /** The line-cut line was said in the present stall. */
   lineCutSaid = false;
   /** The backend's operations, one at a time, in order. */
@@ -481,6 +484,11 @@ function sameWords(text: string): string {
 }
 
 /** The words the clerk saves with no model, and the call's yes or no to a question it asked. */
+/** The question on the table is about the callback number. */
+function phoneAsked(action: string | null | undefined): boolean {
+  return action === 'ASK_CALLBACK_NUMBER' || action === 'CONFIRM_CALLBACK_NUMBER';
+}
+
 function yesOrNo(words: string): 'yes' | 'no' | null {
   const answer = readYesNo(words);
   if (answer !== 'yes' && answer !== 'no') return null;
@@ -1202,8 +1210,10 @@ export class CascadeVoiceGateway {
     }
     // A line that stops mid-phrase is not an answer (item 2): nothing is read or saved from it, and the caller is given
     // a moment to go on. If they do, their next turn is read from this one's start, as one answer.
-    if (!given && endsMidPhrase(words) && !turn.fragment) {
-      this.markFragment(call, turn, from, 'stops mid-phrase', words);
+    const partNumber = phoneAsked(call.state?.nextAction) && digitCount(words) > 0 && digitCount(words) < PHONE_MIN_DIGITS;
+    if (!given && (endsMidPhrase(words) || partNumber) && !turn.fragment) {
+      // A callback number said in groups ("0328 ... 1393 ... 1112") is one answer, however many turns it takes.
+      this.markFragment(call, turn, from, partNumber ? 'part of a number' : 'stops mid-phrase', words);
       this.clearFiller(call);
       const wentOn = await this.waitToGoOn(call, turn);
       if (wentOn || !this.still(call, turn)) return;
@@ -1308,6 +1318,10 @@ export class CascadeVoiceGateway {
 
     // Lines the clerk says itself, from the words alone.
     if (action === 'HANDLE_SAFETY') return this.sayPlan(call, turn, 'fixed line');
+    // A callback number, read by the clerk itself (item 3): saved as said, from any country; one that does not come
+    // through is asked for again slowly, in other words. Real call df64611e: "032893111114." was refused after the
+    // reply had gone out, and the caller heard the same question again, word for word.
+    if (phoneAsked(askedBefore) && digitCount(words) >= 4) return this.numberSaid(call, turn, words);
     if (action === 'CONFIRM_DETAILS' && state.readBack) {
       // The last detail came in this turn's words (the clerk's readers took it), or the words are a plain answer
       // with nothing in them to reply to: the read-back, word for word. A question or a complaint goes to the model first.
@@ -1389,6 +1403,24 @@ export class CascadeVoiceGateway {
       }
     }
     await this.modelReply(call, turn, words, judged);
+  }
+
+  /** The caller said a callback number: saved, and the plan goes on; or it did not come through, and is asked for again. */
+  private async numberSaid(call: CascadeCall, turn: Turn, words: string): Promise<void> {
+    const number = phoneSaid(words);
+    const saved = number ? await this.operate(call, { kind: 'update', slots: { customerPhone: number } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words }) : null;
+    turn.times.clerkAt = Date.now();
+    if (!this.still(call, turn)) return;
+    if (saved?.ended) return this.endingAfter(call, turn, saved);
+    const refused = !saved || ((saved.output.rejected as Array<{ field: string }> | undefined) ?? []).some((one) => one.field === 'customerPhone');
+    if (refused) {
+      call.journal?.output('cascade', 'number not through', { turn: turn.turn, words, digits: digitCount(words) });
+      const line = PHONE_AGAIN_LINES[call.phoneAgainSaid % PHONE_AGAIN_LINES.length]!;
+      call.phoneAgainSaid += 1;
+      return this.sayText(call, turn, line, 'fixed line');
+    }
+    const next = this.planLine(call);
+    return this.sayText(call, turn, next ? `Got it. ${next}` : 'Got it.', 'fixed line');
   }
 
   /** The plan's own line, said word for word: the read-back, the safety advice, or the question with its sample line. */

@@ -654,7 +654,9 @@ export function readBack(ctx: ConversationContext): SummaryLine[] {
   const lines = buildSummary(ctx.values).filter((line) => READ_ALOUD.includes(line.label));
   const vehicle = lines.findIndex((line) => line.label === 'Vehicle');
   if (ctx.vehicleYear && vehicle !== -1) lines.splice(vehicle, 0, { label: 'Vehicle year', value: ctx.vehicleYear });
-  if (ctx.values.customerPhone) {
+  // A caller ID the caller said no to is never read back (real call df64611e): the lead says no number was confirmed.
+  const refused = ctx.callerIdRefused && !ctx.phoneConfirmed;
+  if (ctx.values.customerPhone && !refused) {
     // The number they are ringing from, which they have said yes to: its own
     // label, so the read-back can say "this number" rather than ten digits
     // the caller never said. A number they dictated is read
@@ -943,7 +945,10 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
 
   const numberAction = ctx.phoneNeedsCollection || !ctx.values.customerPhone ? 'ASK_CALLBACK_NUMBER' : 'CONFIRM_CALLBACK_NUMBER';
   // Asked twice with no answer: the number they called from stands, unconfirmed, and the lead says so.
-  const numberGivenUp = askedBefore(ctx, numberAction, turn) >= MAX_ASKS;
+  // Or, having said no to the number they called from, they have no other (cascade path only: `callerIdRefused`).
+  const noOtherNumber = Boolean(ctx.callerIdRefused && ctx.callerUnsure?.includes('customerPhone'));
+  const numberGivenUp = askedBefore(ctx, numberAction, turn) >= MAX_ASKS || noOtherNumber;
+  if (noOtherNumber && !ctx.phoneConfirmed) facts.push('callback number: the caller said no to the caller ID and has no other: not asked again');
   if (numberGivenUp) {
     known.add('callback_number');
     if (!ctx.phoneConfirmed) facts.push(`callback number asked ${MAX_ASKS} times without a clear answer: the caller ID stands, unconfirmed`);

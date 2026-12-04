@@ -40,9 +40,13 @@ export function buildLeadNotes(ctx: ConversationContext): string | null {
         ? `NOT CONFIRMED: these details were read back, but the caller did not confirm them${why}. Check them when you call.`
         : `NOT CONFIRMED: the call ended before these details were read back to the caller${why}. Check them when you call.`,
     );
-    if (ctx.values.customerPhone && !ctx.phoneConfirmed) {
+    if (ctx.values.customerPhone && !ctx.phoneConfirmed && !ctx.callerIdRefused) {
       notes.push('Callback number is the one they called from; the caller did not confirm it is the best one.');
     }
+  }
+  // Said plainly, whether the details were confirmed or not (cascade path only).
+  if (ctx.callerIdRefused && !ctx.phoneConfirmed) {
+    notes.push(`NO CALLBACK NUMBER CONFIRMED: the caller said the number they called from${ctx.values.customerPhone ? ` (${ctx.values.customerPhone})` : ''} is not the best one, and no other number came through.`);
   }
   if (ctx.safety?.hazard) {
     notes.push(

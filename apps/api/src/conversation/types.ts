@@ -58,6 +58,11 @@ export interface ConversationContext {
   phoneConfirmed: boolean;
   /** Set when the caller says the number they are calling from is not the best one. */
   phoneNeedsCollection: boolean;
+  /**
+   * The caller said no to the number they are calling from (cascade path only): it is never read back to them or
+   * taken as confirmed, and a lead with no other number says so plainly (real call df64611e: refused, then read back).
+   */
+  callerIdRefused?: boolean;
 
   /** Populated when the call is heading for a callback rather than a lead. */
   escalationReason: string | null;

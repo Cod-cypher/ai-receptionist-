@@ -82,6 +82,19 @@ export function normalisePhone(
 }
 
 /**
+ * A number said by a caller from any country, kept as said when it cannot be put in E.164 without guessing the
+ * country: its digits, 7 to 15 of them, with a leading '+' if one was said. Never longer or shorter: a number that
+ * lost or gained a digit is one the towing team dials and reaches nobody on.
+ */
+export function spokenPhone(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/^00/, '+');
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 15) return null;
+  return trimmed.startsWith('+') ? `+${digits}` : digits;
+}
+
+/**
  * Renders E.164 with light grouping for human display in WhatsApp and the
  * dashboard: '+923001234567' -> '+92 300 1234567'.
  *

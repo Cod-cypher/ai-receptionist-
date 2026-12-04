@@ -1698,7 +1698,7 @@ function update(
   turn: number,
   options: IntakeOptions,
 ): Step {
-  const { accepted, rejected } = validateSlots(op.slots, { defaultRegionPrefix: options.defaultRegionPrefix });
+  const { accepted, rejected } = validateSlots(op.slots, { defaultRegionPrefix: options.defaultRegionPrefix, ...(options.cascade ? { anyCountry: true } : {}) });
   const placeholders = dropPlaceholders(accepted);
   // Dropped without a word to the model: told a detail was refused, it asks
   // for it again, and there is nothing here to ask for. The trail says why.
@@ -1820,7 +1820,7 @@ function update(
     // one. Sent before the question has been put and answered, it is left out, as a yes to it is.
     const pending = next.pendingConfirmation;
     if (pending?.kind === 'callback_number' && turn > pending.callerTurn) {
-      next = { ...next, phoneConfirmed: false, phoneNeedsCollection: true, pendingConfirmation: null };
+      next = { ...next, phoneConfirmed: false, phoneNeedsCollection: true, pendingConfirmation: null, ...(options.cascade ? { callerIdRefused: true } : {}) };
     } else {
       effects.push(log(CallEventType.CONFIRMATION_REJECTED, { kind: 'callback_number', reason: 'A no to the number, sent before the caller had been asked about it: left out.' }));
     }
@@ -2288,6 +2288,7 @@ function readWords(ctx: ConversationContext, text: string, given: readonly strin
   }
   // These two close a question, and closing it twice changes nothing.
   next = callerUnsure(next, all, saidOn);
+  next = noOtherNumber(next, all, saidOn);
   next = saidAlready(next, all, saidOn);
   return { context: next, effects: [...movable.effects, ...year.effects, ...kind.effects, ...number.effects] };
 }
@@ -2316,6 +2317,21 @@ function callerUnsure(ctx: ConversationContext, readings: readonly string[], sai
   const id = heard ? UNSURE_CLOSES[heard.action] : undefined;
   if (!id || ctx.callerUnsure?.includes(id) || REQUIREMENTS_BY_ID[id].isSatisfied(ctx.values)) return ctx;
   return { ...ctx, callerUnsure: [...(ctx.callerUnsure ?? []), id] };
+}
+
+/** "I don't have another one.", "That's the only number.", "No other number." */
+const HAS_NO_OTHER_NUMBER = /\b(?:(?:don'?t|do not) have (?:an?other|any other|a different|one)|no other (?:number|phone|one)|(?:that'?s|it'?s) the only (?:one|number|phone)|only (?:have|got) (?:this|that|the) one)\b/i;
+
+/**
+ * Asked for another number after saying no to the one they called from, they have none (cascade path only: the
+ * refusal is marked there, `callerIdRefused`). The question is closed, not asked again; the lead says no number was
+ * confirmed, and the refused one is never read back.
+ */
+function noOtherNumber(ctx: ConversationContext, readings: readonly string[], saidOn: number): ConversationContext {
+  if (!ctx.callerIdRefused || ctx.phoneConfirmed || ctx.callerUnsure?.includes('customerPhone')) return ctx;
+  if (questionAnswered(ctx, saidOn)?.action !== 'ASK_CALLBACK_NUMBER') return ctx;
+  if (!readings.some((said) => HAS_NO_OTHER_NUMBER.test(said) || saysUnsure(said))) return ctx;
+  return { ...ctx, callerUnsure: [...(ctx.callerUnsure ?? []), 'customerPhone'] };
 }
 
 /**

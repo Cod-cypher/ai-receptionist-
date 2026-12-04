@@ -122,7 +122,8 @@ export function spokenDigits(e164: string): string {
     return `${spaced(n.slice(0, 3))}, ${spaced(n.slice(3, 6))}, ${spaced(n.slice(6))}`;
   }
   const groups = digits.match(/.{1,3}/g) ?? [digits];
-  return `plus ${groups.map(spaced).join(', ')}`;
+  // A number kept as the caller said it, with no country code (the cascade path, any country): no "plus" before it.
+  return `${e164.startsWith('+') ? 'plus ' : ''}${groups.map(spaced).join(', ')}`;
 }
 
 /** The question that ends every read-back. The backend, the live check and the eval wait for the answer to it. */
