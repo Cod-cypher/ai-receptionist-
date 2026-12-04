@@ -325,7 +325,6 @@ const DF_NAME: Scenario = {
     say('I need a tow.', { calls: save({ serviceType: 'tow' }) }),
     say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
     say("It's a 2027 sedan. It won't start.", { calls: save({ vehicleType: 'sedan', vehicleYear: '2027', vehicleCondition: "won't start" }) }),
-    say("No, it won't move.", { calls: save({ vehicleMovable: false }) }),
     say('Sudan.', { calls: save({ customerName: 'Sudan' }) }),
     say("No, it's Ali.", { calls: save({ customerName: 'Ali' }) }),
     { kind: 'hangup' },
