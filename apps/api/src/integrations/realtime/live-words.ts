@@ -63,7 +63,7 @@ function placeWords(words: readonly SttWord[] | undefined, origin: number): Plac
   const placed: NonNullable<Placed['words']> = [];
   for (const word of words) {
     if (typeof word.startMs !== 'number' || typeof word.endMs !== 'number') return null;
-    placed.push({ word: word.word, startMs: origin + word.startMs, endMs: origin + word.endMs });
+    placed.push({ word: word.word, startMs: origin + word.startMs, endMs: origin + word.endMs, ...(typeof word.confidence === 'number' ? { confidence: word.confidence } : {}) });
   }
   return placed;
 }
@@ -141,7 +141,7 @@ interface Placed {
   text: string;
   startMs: number;
   endMs: number;
-  words: Array<{ word: string; startMs: number; endMs: number }> | null;
+  words: Array<{ word: string; startMs: number; endMs: number; confidence?: number }> | null;
   confidence?: number;
   /** Settled: its text will not change. */
   final: boolean;
@@ -678,6 +678,23 @@ export class LiveWords {
       if (result.confidence !== undefined) confidence = Math.min(confidence ?? 1, result.confidence);
     }
     return { text: parts.map((part) => part.text).join(' ').replace(/\s+/g, ' ').trim(), final: final && parts.length > 0, ...(confidence !== undefined ? { confidence } : {}), uncertain };
+  }
+
+  /**
+   * The settled words said in a stretch of the call's audio, each with how sure the transcriber was of it (0 to 1), where
+   * it said: what a save from the stretch's words rests on (B5, `hearing.ts`). Empty when the words cannot be placed.
+   */
+  wordsWithConfidence(fromMs: number, toMs: number): Array<{ word: string; confidence?: number }> {
+    if (!this.positioned) return [];
+    const out: Array<{ word: string; confidence?: number }> = [];
+    for (const result of [...this.placed].sort((a, b) => a.startMs - b.startMs)) {
+      if (!result.final || !result.words || result.endMs <= fromMs || result.startMs >= toMs) continue;
+      for (const word of result.words) {
+        const middle = (word.startMs + word.endMs) / 2;
+        if (middle >= fromMs && middle < toMs) out.push({ word: word.word, ...(word.confidence !== undefined ? { confidence: word.confidence } : {}) });
+      }
+    }
+    return out;
   }
 
   /**

@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 
 import { MAX_ASKS } from '../../../../conversation/next-action';
 import { claimsReady, speaksAsCaller } from '../../../cascade/cascade-prompt';
+import { doubtsAbout, implausibleLocation, implausibleVehicle, MISHEARD_LINES, unsureWords } from '../../../cascade/hearing';
 import { endOfCallerId, wholeNumber } from '../../../cascade/phone-words';
 import { intonationOnly, talkedOfSomethingElse } from '../../../cascade/understanding';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
@@ -195,5 +196,52 @@ describe('the rehearsal counts a follow-up for more of the location as no repeat
       uncounted,
     );
     expect(counts.get('location')).toBe(2);
+  });
+});
+
+describe('what was probably misheard is not saved as heard (B5)', () => {
+  it('knows a place, a vehicle and a name that cannot be one', () => {
+    for (const place of ['There am I', 'Okay so', 'yeah']) expect(implausibleLocation(place), place).toBe(true);
+    for (const place of ['173rd Street and Michael Avenue', 'Dallas', 'the Walmart parking lot', 'exit 44 on I-30', 'Liberty Market']) expect(implausibleLocation(place), place).toBe(false);
+    expect(implausibleVehicle('Itzaqrola', undefined)).toBe(true);
+    expect(implausibleVehicle('Toyota', 'Corolla')).toBe(false);
+    expect(implausibleVehicle(undefined, 'Corolla')).toBe(false);
+    expect(doubtsAbout({ customerName: 'driver' }, []).map((one) => one.field)).toEqual(['customerName']);
+    expect(doubtsAbout({ customerName: 'Trevor Johnson', location: '207 7th Street' }, [])).toEqual([]);
+  });
+
+  it("holds a detail back when Deepgram was unsure of its words, and only then", () => {
+    const words = [{ word: 'Taylor', confidence: 0.41 }, { word: 'Street', confidence: 0.98 }];
+    expect(unsureWords('Taylor', words)).toEqual([{ word: 'Taylor', confidence: 0.41 }]);
+    expect(doubtsAbout({ customerName: 'Taylor' }, words)[0]?.why).toMatch(/unsure of "Taylor" \(0.41\)/);
+    expect(doubtsAbout({ customerName: 'Taylor' }, [{ word: 'Taylor', confidence: 0.9 }])).toEqual([]);
+  });
+
+  const START: Scenario['steps'] = [say('I need a tow, my Honda Civic broke down.', { calls: save({ serviceType: 'tow', vehicleMake: 'Honda', vehicleModel: 'Civic' }) })];
+  const AFTER: Scenario['steps'] = [
+    say("It won't move.", { calls: save({ vehicleMovable: false }) }),
+    say('Trevor Johnson.', { calls: save({ customerName: 'Trevor Johnson' }) }),
+    say("I don't know.", { calls: [] }),
+    say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
+  ];
+
+  it('"There am I" as the location: not saved, asked once more in other words; the place given then is saved as heard', async () => {
+    const call = await run({
+      name: 'misheard-place-then-clear',
+      steps: [...START, say('There am I.', { calls: save({ location: 'There am I' }) }), say("I'm at 207 7th Street.", { calls: save({ location: '207 7th Street' }) }), ...AFTER, say('Yes.', { calls: confirm })],
+    });
+    expect(heard(call).some((line) => line.includes(MISHEARD_LINES.location))).toBe(true);
+    expect(call.finalContext.values.location).toBe('207 7th Street');
+    expect(call.finalContext.fieldSources?.location).not.toBe('unsure');
+  });
+
+  it('a second doubtful answer is saved, marked as not clearly heard, for the read-back to check', async () => {
+    const call = await run({
+      name: 'misheard-place-twice',
+      steps: [...START, say('There am I.', { calls: save({ location: 'There am I' }) }), say('There am I.', { calls: save({ location: 'There am I' }) }), ...AFTER, say('Yes.', { calls: confirm }), say('Yes.', { calls: confirm })],
+    });
+    expect(heard(call).filter((line) => line.includes(MISHEARD_LINES.location)).length).toBe(1);
+    const marked = call.journal!.entries.filter((entry) => entry.source === 'cascade' && entry.name === 'saved as not clearly heard');
+    expect(marked.length).toBeGreaterThanOrEqual(1);
   });
 });

@@ -74,6 +74,7 @@ import {
   turnNote,
 } from '../../cascade/cascade-prompt';
 import { CascadeHistory } from '../../cascade/history';
+import { doubtsAbout, MISHEARD_LINES, type Doubt, type HeardField } from '../../cascade/hearing';
 import { cascadeKeyterms } from '../../cascade/keyterms';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
@@ -238,6 +239,7 @@ export const CLERK_LINES: readonly string[] = [
     .filter((line) => !line.includes('{')),
   ...SERVICE_WHAT_LINES,
   ...PHONE_AGAIN_LINES,
+  ...Object.values(MISHEARD_LINES),
   ETA_ANSWER,
   PRICE_ANSWER,
   READ_BACK_QUESTION,
@@ -294,6 +296,8 @@ interface Turn {
   words?: string;
   /** What `understanding` means for the plan (`meaningOf`), once worked out. */
   meaning?: Meaning;
+  /** A detail of this turn's save held back as probably misheard (B5): asked once more, in other words. */
+  misheard?: Doubt;
   /** A half answer whose words went in the transcript as heard, never read with what followed (`writeDownHalves`). */
   writtenDown?: boolean;
   /** Where it began and its last speech ended, in the call's audio (ms). */
@@ -542,6 +546,8 @@ class CascadeCall {
   readBackNos = 0;
   /** Times "what do you need help with?" followed "something else": its wordings are said in turn. */
   serviceWhatSaid = 0;
+  /** Details asked once more because they were probably misheard (B5): a second doubtful answer is saved as unsure. */
+  readonly misheardAsked = new Set<HeardField>();
   /** The line-cut line was said in the present stall. */
   lineCutSaid = false;
   /** The backend's operations, one at a time, in order. */
@@ -2168,6 +2174,36 @@ export class CascadeVoiceGateway {
     }
   }
 
+  /**
+   * The save's details that were probably misheard (`doubtsAbout`), against the turn's words and how sure Deepgram was
+   * of each: the first time for a detail, taken out of the save (`turn.misheard`, and the clerk asks again); the second,
+   * left in and returned, to be marked as not clearly heard.
+   */
+  private heldAsMisheard(call: CascadeCall, turn: Turn, args: string): { args: string; unclear: Doubt[] } {
+    let slots: Record<string, unknown>;
+    try {
+      slots = JSON.parse(args) as Record<string, unknown>;
+    } catch {
+      return { args, unclear: [] };
+    }
+    const heard = call.liveWords?.wordsWithConfidence(turn.fromMs - 200, turn.lastSpeechMs + 300) ?? [];
+    const doubts = doubtsAbout(slots, heard, (call.state?.collected ?? {}) as Record<string, unknown>);
+    if (doubts.length === 0) return { args, unclear: [] };
+    const unclear: Doubt[] = [];
+    for (const doubt of doubts) {
+      if (call.misheardAsked.has(doubt.field)) {
+        unclear.push(doubt);
+        call.journal?.output('cascade', 'saved as not clearly heard', { turn: turn.turn, ...doubt });
+        continue;
+      }
+      call.misheardAsked.add(doubt.field);
+      turn.misheard ??= doubt;
+      for (const key of doubt.keys) delete slots[key];
+      call.journal?.output('cascade', 'probably misheard', { turn: turn.turn, ...doubt });
+    }
+    return { args: JSON.stringify(slots), unclear };
+  }
+
   /** A line of the clerk's own for what a reply meant, in place of the plan's question: "What do you need help with?" after "something else", "What should I change?" after a no to the read-back. */
   private understoodLine(call: CascadeCall, turn: Turn): string | null {
     const meaning = turn.meaning;
@@ -2180,6 +2216,11 @@ export class CascadeVoiceGateway {
       return line;
     }
     if (meaning?.kind === 'read_back' && !meaning.confirmed && call.state?.nextAction === 'AWAIT_CONFIRMATION') return READ_BACK_NO_LINE;
+    // A detail probably misheard, still missing: asked once more, in other words (B5).
+    const misheard = turn.misheard;
+    const collected = call.state?.collected ?? {};
+    const missing = misheard && (misheard.field === 'vehicle' ? !collected.vehicleMake && !collected.vehicleModel : !collected[misheard.field]);
+    if (misheard && missing && !['CONFIRM_DETAILS', 'AWAIT_CONFIRMATION', 'CLOSE', 'HANDLE_SAFETY'].includes(call.state?.nextAction ?? '')) return MISHEARD_LINES[misheard.field];
     return null;
   }
 
@@ -2205,9 +2246,22 @@ export class CascadeVoiceGateway {
       call.journal?.output('cascade', 'tool set aside', { turn: turn.turn, name: event.name, why: 'the caller did not ask for it', words });
       return null;
     }
-    const op = toIntakeOperation(event.name, event.name === TOOL.UPDATE ? withoutPlaceholders(event.arguments) : event.arguments);
+    let args = event.name === TOOL.UPDATE ? withoutPlaceholders(event.arguments) : event.arguments;
+    // Probably misheard (B5): held back and asked once more in other words; still doubtful the second time, saved as
+    // not clearly heard.
+    const unclear: Doubt[] = [];
+    if (event.name === TOOL.UPDATE) {
+      const held = this.heldAsMisheard(call, turn, args);
+      args = held.args;
+      unclear.push(...held.unclear);
+    }
+    const op = toIntakeOperation(event.name, args);
     if (!op) return null;
     const result = await this.operate(call, op, { callerTurn: turn.turn, callerSaid: words });
+    if (unclear.length > 0 && result && !result.ended) {
+      const fields = unclear.flatMap((doubt) => doubt.keys) as Extract<IntakeOperation, { kind: 'heard_unclearly' }>['fields'];
+      await this.operate(call, { kind: 'heard_unclearly', fields, why: unclear.map((doubt) => doubt.why).join('; ') }, { callerTurn: turn.turn });
+    }
     if (event.name === TOOL.BUSINESS && typeof result?.output.fact === 'string' && result.output.fact.startsWith('Pricing')) call.pricingAllowed = true;
     return result;
   }

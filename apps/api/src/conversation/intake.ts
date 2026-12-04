@@ -213,7 +213,13 @@ export type IntakeOperation =
    * once, and marked on the lead if never confirmed. `readings`: the two
    * transcripts, for the trail.
    */
-  | { kind: 'heard_two_ways'; fields: SlotKey[]; readings: [string, string] };
+  | { kind: 'heard_two_ways'; fields: SlotKey[]; readings: [string, string] }
+  /**
+   * Details just saved rest on words that were probably misheard (`hearing.ts` on the cascade path), asked once more
+   * and still doubtful: kept as not clearly heard, so the read-back checks them and the lead says so. `why`: for the
+   * trail.
+   */
+  | { kind: 'heard_unclearly'; fields: SlotKey[]; why: string };
 
 /**
  * What a second transcriber made of a caller turn, beside the line the call
@@ -666,7 +672,8 @@ export function applyIntake(
     op.kind !== 'read_back_cut' &&
     op.kind !== 'ask_unheard' &&
     op.kind !== 'question_heard' &&
-    op.kind !== 'heard_two_ways';
+    op.kind !== 'heard_two_ways' &&
+    op.kind !== 'heard_unclearly';
   const described = describeIntake(step.context, plan, options.callerTurn);
   const took = op.kind === 'state' ? (step.output.tookFromWords as string[] | undefined) : undefined;
   const state: IntakeSnapshot = took && took.length > 0 ? { ...described, tookFromWords: took } : described;
@@ -1490,13 +1497,15 @@ function run(
       return { context: unask(ctx, op.action, turn), effects: [], output: {}, ended: false };
     case 'question_heard':
       return { context: heardAsked(ctx, op.topics, turn, planOptions, op.uncounted === true), effects: [], output: {}, ended: false };
-    case 'heard_two_ways': {
+    case 'heard_two_ways':
+    case 'heard_unclearly': {
       // Only what was saved as heard: a value already in doubt stays so, and the number they rang from was never heard at all.
       const fields = op.fields.filter((key) => ctx.values[key] !== undefined && (ctx.fieldSources?.[key] === 'stated' || ctx.fieldSources?.[key] === 'inferred'));
       if (fields.length === 0) return { context: ctx, effects: [], output: {}, ended: false };
       const fieldSources = { ...(ctx.fieldSources ?? {}) };
       for (const key of fields) fieldSources[key] = 'unsure';
-      const source = `not clearly heard: two transcripts of the turn disagree ("${op.readings[0]}" / "${op.readings[1]}")`;
+      const source =
+        op.kind === 'heard_two_ways' ? `not clearly heard: two transcripts of the turn disagree ("${op.readings[0]}" / "${op.readings[1]}")` : `not clearly heard: ${op.why}`;
       return {
         context: { ...ctx, fieldSources },
         effects: fields.map((key) => log(CallEventType.FIELD_EXTRACTED, { field: key, value: ctx.values[key], source })),
