@@ -166,6 +166,9 @@ export const LOCATION_RULES: Rule[] = [
       if (HEDGE.test(t)) return false;
       const target = t.match(LANDMARK_PREPOSITION)?.[1];
       if (!target || VAGUE_TARGET.test(target) || NUMBERED_ROAD.test(target)) return false;
+      // On the cascade path, "near some gas station" is near none in particular (rehearsal g1). The older paths keep their reading.
+      if (o.strict && /^(?:some|any|one|somewhere|something|whatever)$/i.test(target)) return false;
+      if (o.strict && ANY_ONE_OF_A_KIND.test(t)) return false;
       return !isKnownArea(target, o.knownAreas ?? []);
     },
   },
@@ -207,12 +210,22 @@ function strictIntersection(sentence: string): boolean {
 const NAMED_ON_ITS_OWN =
   /\b(?:walmart|target|costco|home depot|lowe'?s|mcdonald'?s|starbucks|shell|exxon|chevron|texaco|love'?s|pilot|flying j|buc-?ee'?s|qt|quiktrip|7-eleven|gas station|petrol station|service station|truck stop|rest (?:area|stop)|travel (?:center|centre|plaza)|toll (?:booth|plaza))\b/i;
 
+/** A kind of place said as any one of them: "a truck stop", "some gas station". */
+const ANY_ONE_OF_A_KIND =
+  /\b(?:some|a|an|any|one)\s+(?:gas station|petrol station|service station|truck stop|rest (?:area|stop)|travel (?:center|centre|plaza)|toll (?:booth|plaza))\b/i;
+
+/** The kinds of place in `NAMED_ON_ITS_OWN`, as against its brands. */
+const GENERIC_KIND = /^(?:gas station|petrol station|service station|truck stop|rest (?:area|stop)|travel (?:center|centre|plaza)|toll (?:booth|plaza))$/i;
+
 /**
  * A landmark a driver could find: a brand or a named place ("St. Mary's Hospital", "the Lincoln bridge"), not a kind
  * of place on its own ("is hospital", "a store").
  */
 function strictLandmark(text: string): boolean {
-  if (NAMED_ON_ITS_OWN.test(text)) return true;
+  // A kind of place said as any one of them ("near some gas station", "by a rest stop") names none: rehearsal g1 saved
+  // "on the highway near some gas station" as complete and never asked where. A brand still names one ("a Walmart").
+  const own = NAMED_ON_ITS_OWN.exec(text);
+  if (own && !(GENERIC_KIND.test(own[0]) && /\b(?:some|a|an|any|one)\s+$/i.test(text.slice(0, own.index)))) return true;
   const match = LANDMARK.exec(text);
   if (!match) return false;
   // A name before the kind of place: a capitalised word that does not open the sentence ("near Lincoln Park").

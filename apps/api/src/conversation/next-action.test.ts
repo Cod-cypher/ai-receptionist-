@@ -1050,4 +1050,16 @@ describe('what is read back', () => {
     const { vehicleMake: _make, vehicleModel: _model, ...noVehicle } = ALL;
     expect(readBack(ctx(noVehicle, { vehicleYear: '2016' })).some((line) => line.label === 'Vehicle year')).toBe(false);
   });
+
+  it('on the cascade path, reads a long place as its street address or highway spot, never ending on "at" (rehearsal a1)', () => {
+    // Rehearsal a1: "the parking lot of the Walmart at 4100 Lake June Road in Dallas" was read back as "the parking lot
+    // of the Walmart at 4100 Lake June" (cut to ten words, the road's own name cut in half): a 9.0 s read-back.
+    const place = (location: string) => readBack(ctx({ ...ALL, location }, { cascade: true, phoneConfirmed: true })).find((line) => line.label === 'Location')?.value;
+    expect(place('the parking lot of the Walmart at 4100 Lake June Road in Dallas')).toBe('4100 Lake June Road');
+    expect(place('northbound on I-95 at exit 12, on the shoulder past the big billboard')).toBe('I-95 at exit 12');
+    // Short enough already: as it was saved.
+    expect(place('4100 Lake June Road in Dallas')).toBe('4100 Lake June Road in Dallas');
+    // The older pipelines read it as before.
+    expect(readBack(ctx({ ...ALL, location: 'the parking lot of the Walmart at 4100 Lake June Road in Dallas' }, { phoneConfirmed: true })).find((line) => line.label === 'Location')?.value).toBe('the parking lot of the Walmart at 4100 Lake June Road in Dallas');
+  });
 });

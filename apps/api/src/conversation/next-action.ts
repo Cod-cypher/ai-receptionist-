@@ -672,13 +672,26 @@ export function readBack(ctx: ConversationContext): SummaryLine[] {
   return lines;
 }
 
-/** Most words of a location read back on the cascade path: the read-back is kept under eight seconds. */
-const READ_BACK_PLACE_WORDS = 10;
+/**
+ * Most words of a location read back on the cascade path: the read-back is kept under eight seconds. Ten made a
+ * 9.0 s read-back in the rehearsal ("at the parking lot of the Walmart at 4100 Lake June. We'll call you back...").
+ */
+const READ_BACK_PLACE_WORDS = 8;
+
+/** A street address: a house number, up to four words of name, and the kind of street ("4100 Lake June Road"). */
+const STREET_ADDRESS =
+  /\b\d{1,6}\s+(?:[A-Za-z0-9.'-]+\s+){0,4}?(?:street|st|road|rd|avenue|ave|boulevard|blvd|drive|dr|lane|ln|way|court|ct|place|pl|parkway|pkwy|circle|cir|trail|terrace|highway|hwy)\b\.?/i;
+/** A highway and where on it: "I-95 at exit 12", "Highway 287 at mile marker 40". */
+const HIGHWAY_SPOT =
+  /\b(?:I-?\s?\d+|interstate\s+\d+|highway\s+\d+|hwy\s+\d+|route\s+\d+|US\s+\d+|state\s+highway\s+\d+)\b[^,.;]{0,30}?\b(?:exit|mile\s*marker)\s*\d+/i;
+/** Words a cut place must not end on: "the Walmart at". */
+const DANGLING = /\s+(?:at|on|in|of|the|a|an|near|by|and|to|from|off|with)$/i;
 
 /**
  * The location as the cascade path reads it back (real call df64611e, item 5): never the caller's rambling. One the
- * rules and the judge do not call complete is read as its road, or not at all; a complete one is cut to its first
- * clause when it is long. The whole of it stays on the lead.
+ * rules and the judge do not call complete is read as its road, or not at all. A complete one that is long is read
+ * as its street address or its highway spot where it has one (what a driver goes by), else cut to its first
+ * clauses and never left ending on "at" or "the". The whole of it stays on the lead.
  */
 function shortPlace(ctx: ConversationContext, lines: SummaryLine[]): void {
   const at = lines.findIndex((line) => line.label === 'Location');
@@ -691,6 +704,11 @@ function shortPlace(ctx: ConversationContext, lines: SummaryLine[]): void {
   }
   const value = String(lines[at]!.value);
   if (value.split(/\s+/).length <= READ_BACK_PLACE_WORDS) return;
+  const spot = (STREET_ADDRESS.exec(value) ?? HIGHWAY_SPOT.exec(value))?.[0].replace(/[.,]$/, '');
+  if (spot && spot.split(/\s+/).length <= READ_BACK_PLACE_WORDS) {
+    lines[at] = { ...lines[at]!, value: spot };
+    return;
+  }
   const clauses = value.split(/(?<=[,.;])\s+/);
   let kept = clauses[0]!.replace(/[,.;]$/, '');
   for (const clause of clauses.slice(1)) {
@@ -698,7 +716,9 @@ function shortPlace(ctx: ConversationContext, lines: SummaryLine[]): void {
     if (next.split(/\s+/).length > READ_BACK_PLACE_WORDS) break;
     kept = next;
   }
-  lines[at] = { ...lines[at]!, value: kept.split(/\s+/).slice(0, READ_BACK_PLACE_WORDS).join(' ') };
+  let cut = kept.split(/\s+/).slice(0, READ_BACK_PLACE_WORDS).join(' ');
+  while (DANGLING.test(cut)) cut = cut.replace(DANGLING, '');
+  lines[at] = { ...lines[at]!, value: cut };
 }
 
 /**

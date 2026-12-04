@@ -218,13 +218,14 @@ export type VehicleReading =
  *   "Honda", "Zebra"       Honda: the make is known, the model is not one
  *   "Pizza", "Zebra"       nothing known
  */
-export function readVehicle(make: string | undefined, model: string | undefined): VehicleReading {
+export function readVehicle(make: string | undefined, model: string | undefined, options: { spoken?: boolean } = {}): VehicleReading {
   const saidMake = make?.trim() || undefined;
-  const saidModel = model?.trim() || undefined;
+  // On the cascade path a model may come as it was spoken ("c x five", "rav four"): read in its written form.
+  const saidModel = (options.spoken && model ? writtenModel(model) : model)?.trim() || undefined;
   const said = [saidMake, saidModel].filter(Boolean).join(' ');
 
   const directMake = knownMake(saidMake);
-  const directModel = knownModel(saidModel);
+  const directModel = knownModel(saidModel) ?? (options.spoken && saidModel ? knownModel(saidModel.replace(/\s+/g, '')) : null);
   if (directModel) {
     // The make as said, where it is one and the model is a name it shares ("Dodge Dakota", "Ram Dakota").
     // A make that was said, and is one, stands: "Plymouth Voyager" is not turned into a Chrysler, and a caller
@@ -248,6 +249,49 @@ export function readVehicle(make: string | undefined, model: string | undefined)
     return { known: true, make: foundMake, ...(numbered ? { model: numbered } : {}), makeGiven: true };
   }
   return { known: false, said };
+}
+
+const UNITS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen'];
+const TENS = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'];
+
+/**
+ * A model name as it is written, from the way it is said: number words as figures ("five" 5, "fifty" 50, "twenty
+ * five" 25, "oh" 0 between figures) and spelled letters run together ("c x" CX). "c x five" is "CX 5", which the
+ * list knows (rehearsal k: "2021 Mazda c x five" was refused as no model, and the vehicle asked for again). A model
+ * with no spoken parts comes back as it was.
+ */
+export function writtenModel(said: string): string {
+  const words = key(said).split(' ').filter(Boolean);
+  const out: string[] = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    const tens = TENS.indexOf(word);
+    const unit = UNITS.indexOf(word);
+    if (tens >= 2) {
+      const next = UNITS.indexOf(words[i + 1] ?? '');
+      if (next >= 1 && next <= 9) {
+        out.push(String(tens * 10 + next));
+        i += 1;
+      } else out.push(String(tens * 10));
+    } else if (unit >= 0) out.push(String(unit));
+    else if (word === 'oh' && /^\d+$/.test(out.at(-1) ?? '')) out.push('0');
+    else out.push(word);
+  }
+  // Spelled letters run together, and figures said one by one ("one five oh") run together too.
+  const joined: string[] = [];
+  /** Whether the last part was built from single spelled letters only. */
+  let spelling = false;
+  for (const part of out) {
+    const last = joined.at(-1);
+    const letter = /^[a-z]$/.test(part);
+    if (last !== undefined && ((letter && spelling) || (/^\d$/.test(part) && /^\d+$/.test(last)))) {
+      joined[joined.length - 1] = last + part;
+      continue;
+    }
+    spelling = letter;
+    joined.push(part);
+  }
+  return joined.join(' ') === key(said) ? said : joined.join(' ');
 }
 
 /** Whether `make` is listed with a model of this name. */

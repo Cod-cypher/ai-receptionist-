@@ -1,0 +1,236 @@
+/**
+ * Faults the rehearsal with a talking caller found (LONG RUN Part 6, item 24), each made into a test from the run's
+ * own turns: the caller's words as Deepgram settled them, and what the models did with them. SIMULATION ONLY, except
+ * the rules, which are tested as they are.
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { asVehicleYear } from '../../../../conversation/intake';
+import { classifyLocation } from '../../../../conversation/location';
+import { readVehicle, writtenModel } from '../../../../conversation/vehicle-names';
+import { asksForCallback, asksToEnd } from '../../../cascade/caller-intent';
+import { SentenceCutter } from '../../../cascade/sentences';
+import { TOOL } from '../../../realtime/realtime-tools';
+import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
+import { runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
+import { confirm, save, say, sayInParts, type Scenario } from './simulated-call';
+
+const LOGS = Boolean(process.env.CASCADE_LOGS);
+
+async function run(scenario: Scenario, options: Partial<CascadeSimulationOptions> = {}): Promise<CascadeSimulatedCall> {
+  const call = await runCascadeCall(scenario, { seed: 1, logs: LOGS, judge: 'rules', ...options });
+  if (LOGS) console.log(`${scenario.name}\n${cascadeTranscript(call)}`);
+  expect(checkCascadeCall(call, scenario).map(describeCascadeViolation)).toEqual([]);
+  return call;
+}
+
+const heard = (call: CascadeSimulatedCall) => call.receptionist.filter((line) => line.kind !== 'filler').map((line) => line.heard);
+const journalled = (call: CascadeSimulatedCall, name: string) => call.journal!.entries.filter((entry) => entry.source === 'cascade' && entry.name === name).map((entry) => entry.data as Record<string, unknown>);
+
+const F2_FIRST_LINE = "My rental Kia Sorento has a flat tire and the spare is flat too. It's at 300 Reunion Boulevard in Dallas in the hotel car park. And I need a tow.";
+
+describe('rehearsal f2: a call is ended only when the caller asks for it', () => {
+  it('reads ending and callback requests from the words, never from a line of details', () => {
+    expect(asksToEnd(F2_FIRST_LINE)).toBe(false);
+    expect(asksForCallback(F2_FIRST_LINE)).toBe(false);
+    for (const line of ['Okay, bye.', 'Never mind, forget it.', "I've got to go.", "I don't need the tow anymore.", "That's all I needed.", 'Cancel it.']) expect(asksToEnd(line), line).toBe(true);
+    for (const line of ['Can I speak to a real person?', 'Just have someone call me back.', 'Put me through to a manager.']) expect(asksForCallback(line), line).toBe(true);
+    for (const line of ["It's on Main Street.", 'Yes.', "I'm at the hotel.", 'Who will call me?']) {
+      expect(asksToEnd(line), line).toBe(false);
+      expect(asksForCallback(line), line).toBe(false);
+    }
+  });
+
+  it('sets aside the model\'s end_call on the first sentence, and the call goes on to a lead', async () => {
+    const scenario: Scenario = {
+      name: 'rehearsal-f2',
+      steps: [
+        say(F2_FIRST_LINE, { calls: [...save({ serviceType: 'tow', location: '300 Reunion Boulevard in Dallas in the hotel car park', vehicleMake: 'Kia', vehicleModel: 'Sorento', vehicleCondition: 'flat tire' }), { tool: TOOL.END, args: { reason: 'job details collected' } }] }),
+        say('Oliver Hart.', { calls: save({ customerName: 'Oliver Hart' }) }),
+        say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
+        say('Yes.', { calls: confirm }),
+      ],
+    };
+    const call = await run(scenario);
+    expect(journalled(call, 'tool set aside').map((one) => one.name)).toContain(TOOL.END);
+    expect(heard(call).some((line) => /Goodbye\.$/.test(line) && /call you back shortly/.test(line))).toBe(false);
+    expect(call.lead).not.toBeNull();
+  });
+});
+
+describe('rehearsals d1, e1, h1: "Yes, eight one seven…" is a yes to the number they are calling from', () => {
+  it('confirms the caller ID said out, and asks nothing more about the number', async () => {
+    const scenario: Scenario = {
+      name: 'rehearsal-d1-number',
+      steps: [
+        say("I need a tow, my car won't start.", { calls: save({ serviceType: 'tow', vehicleCondition: "won't start" }) }),
+        say("I'm at 1450 Oak Lawn Avenue in Dallas.", { calls: save({ location: '1450 Oak Lawn Avenue in Dallas' }) }),
+        say("It's a 2020 Nissan Altima.", { calls: save({ vehicleMake: 'Nissan', vehicleModel: 'Altima', vehicleYear: '2020' }) }),
+        say('Priya Nair.', { calls: save({ customerName: 'Priya Nair' }) }),
+        say('Yes. (817) 409-8408.', { liveTranscript: 'Yes. (817) 409-8408.' }),
+        say('Yes.', { calls: confirm }),
+      ],
+    };
+    const call = await run(scenario);
+    expect(journalled(call, 'number is the caller ID').length).toBe(1);
+    expect(heard(call).filter((line) => /this number, or a different one|best number/.test(line)).length).toBe(1);
+    expect(call.lead).not.toBeNull();
+  });
+});
+
+describe('rehearsal e1: the read-back is not said for ever', () => {
+  it('after three read-backs said no to, the call ends with the details to be confirmed on the call back', async () => {
+    const no = (text: string) => say(text, { calls: save({ location: '1450 Oak Lawn Avenue in Dallas, in front of the dry cleaner' }) });
+    const scenario: Scenario = {
+      name: 'rehearsal-e1',
+      steps: [
+        say("I need a tow, my car won't start.", { calls: save({ serviceType: 'tow', vehicleCondition: "won't start" }) }),
+        say("It's at 1450 Oak Lawn Avenue in Dallas, in front of the dry cleaner.", { calls: save({ location: '1450 Oak Lawn Avenue in Dallas, in front of the dry cleaner' }) }),
+        say("It's a 2020 Nissan Altima.", { calls: save({ vehicleMake: 'Nissan', vehicleModel: 'Altima', vehicleYear: '2020' }) }),
+        say('Priya Nair.', { calls: save({ customerName: 'Priya Nair' }) }),
+        say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
+        no("No, it's 1450 Oak Lawn Avenue in Dallas, in front of the dry cleaner."),
+        no("No, it's 1450 Oak Lawn Avenue in Dallas, in front of the dry cleaner."),
+        no("No, it's 1450 Oak Lawn Avenue in Dallas, in front of the dry cleaner."),
+        no("No, it's 1450 Oak Lawn Avenue in Dallas, in front of the dry cleaner."),
+        no("No, it's 1450 Oak Lawn Avenue in Dallas, in front of the dry cleaner."),
+      ],
+    };
+    const call = await run(scenario);
+    const readBacks = heard(call).filter((line) => /Did I get all that right\?$/.test(line) && line !== 'Did I get all that right?');
+    expect(readBacks.length).toBeLessThanOrEqual(3);
+    expect(journalled(call, 'read-back given up').length).toBe(1);
+    expect(heard(call).at(-1)).toMatch(/call you to confirm them\. Goodbye\.$/);
+  });
+});
+
+describe('rehearsal g1: "near some gas station" names no place', () => {
+  it('is partial on the cascade path, and as before on the older paths', () => {
+    expect(classifyLocation('on the highway near some gas station', { strict: true }).status).toBe('partial');
+    expect(classifyLocation("I'm on the highway, near a truck stop.", { strict: true }).status).toBe('partial');
+    // A brand, or "the" one, still names it.
+    expect(classifyLocation('on I-30 near the gas station', { strict: true }).status).toBe('complete');
+    expect(classifyLocation('by the Shell gas station', { strict: true }).status).toBe('complete');
+    expect(classifyLocation('Interstate 30 eastbound at exit 44, by the Exxon station in Arlington', { strict: true }).status).toBe('complete');
+    expect(classifyLocation('on the highway near some gas station').status).toBe('complete');
+  });
+});
+
+describe('rehearsals f1, c1: the caller went on before the turn was answered', () => {
+  it('says no line for the half, and the whole is answered once', async () => {
+    // Rehearsal f1: "I need a tow for my rental Kia Sorento at 300 Reunion Boulevard in Dallas." then, 0.3 s after the
+    // turn ended, "In the hotel car park." The half got "Where are you right now?", the whole "What's wrong with it?".
+    const scenario: Scenario = {
+      name: 'rehearsal-f1',
+      steps: [
+        sayInParts([
+          { text: 'I need a tow for my rental Kia Sorento at 300 Reunion Boulevard in Dallas.', calls: save({ serviceType: 'tow', location: '300 Reunion Boulevard in Dallas', vehicleMake: 'Kia', vehicleModel: 'Sorento' }) },
+          { text: 'In the hotel car park.', pause: 900, calls: save({ serviceType: 'tow', location: '300 Reunion Boulevard in Dallas, in the hotel car park', vehicleMake: 'Kia', vehicleModel: 'Sorento' }) },
+        ]),
+        { kind: 'hangup' },
+      ],
+    };
+    for (const seed of [1, 2, 3]) {
+      const call = await run(scenario, { seed });
+      expect(heard(call).filter((line) => /Where are you/.test(line)), `seed ${seed}`).toEqual([]);
+    }
+  });
+});
+
+describe('rehearsal k: a model said as it sounds', () => {
+  it('"c x five" is the CX-5 on the cascade path; the older paths read as before', () => {
+    expect(writtenModel('c x five')).toBe('cx 5');
+    expect(readVehicle('Mazda', 'c x five', { spoken: true })).toMatchObject({ make: 'Mazda', model: 'CX-5' });
+    expect(readVehicle('Ford', 'f one fifty', { spoken: true })).toMatchObject({ make: 'Ford', model: 'F-150' });
+    expect(readVehicle('Audi', 'a four', { spoken: true })).toMatchObject({ make: 'Audi', model: 'A4' });
+    expect(readVehicle('Honda', 'Civic', { spoken: true })).toMatchObject({ make: 'Honda', model: 'Civic' });
+    expect(readVehicle('Mazda', 'c x five')).not.toHaveProperty('model');
+  });
+});
+
+describe('rehearsal d1: the answer to a question is a whole sentence', () => {
+  it('is cut at a sentence end, never at a comma, when it is the only sentence said', () => {
+    const cutter = new SentenceCutter();
+    const text = 'The tow cost will depend on the truck and the distance, and the team will give you a price. More.';
+    expect(cutter.push(text, false)[0]).toBe('The tow cost will depend on the truck and the distance, and the team will give you a price.');
+  });
+});
+
+describe('rehearsal g2: a year heard as two figures with no year said', () => {
+  it('"20 team" is no year; "\'16" still is', () => {
+    expect(asVehicleYear('20')).toBe('2020');
+    const scenario: Scenario = {
+      name: 'rehearsal-g2',
+      steps: [
+        say('I need a tow.', { calls: save({ serviceType: 'tow' }) }),
+        say("It's a 20 team Jeep Cherokee.", { calls: save({ vehicleMake: 'Jeep', vehicleModel: 'Cherokee', vehicleYear: '20' }) }),
+        { kind: 'hangup' },
+      ],
+    };
+    return run(scenario).then((call) => {
+      expect(call.finalContext.vehicleYear).toBeUndefined();
+      expect(call.finalContext.values.vehicleMake).toBe('Jeep');
+    });
+  });
+});
+
+describe('rehearsals b1, k1, k2: the wait for the caller starts when the line ends', () => {
+  it('never says "Still there?" a moment after a long line, to a caller who answers 3 s after it', async () => {
+    // Rehearsal b1: the timer was set in the gap before the safety line, ran on under its six seconds, and "Still
+    // there?" came 0.7 s after it ended.
+    const scenario: Scenario = {
+      name: 'rehearsal-b1',
+      steps: [
+        say('I need a tow, my name is Mike Brennan, my Honda Civic broke down on I-95 northbound at exit 12.', {
+          calls: save({ serviceType: 'tow', customerName: 'Mike Brennan', vehicleMake: 'Honda', vehicleModel: 'Civic', location: 'I-95 northbound at exit 12' }),
+        }),
+        say('Yes.', { when: { at: 'after-reply', pauseMs: { min: 3_000, max: 3_000 } } }),
+        { kind: 'hangup' },
+      ],
+    };
+    for (const seed of [1, 2, 3]) {
+      const call = await run(scenario, { seed });
+      expect(heard(call), `seed ${seed}`).not.toContain('Still there?');
+    }
+  });
+});
+
+describe('rehearsal h2: words that end on a comma are waited on', () => {
+  it('"It\'s it\'s 207 7th Street," then, some 1.8 s after the turn ended, the rest: one answer, the house number kept', async () => {
+    const scenario: Scenario = {
+      name: 'rehearsal-h2',
+      steps: [
+        say("My car's dead and I need a tow.", { calls: save({ serviceType: 'tow', vehicleCondition: 'dead' }) }),
+        sayInParts([
+          { text: "It's it's 207 7th Street,", calls: save({ location: '207 7th Street' }) },
+          { text: 'on Michael Avenue in Saint Johns.', pause: 3_300, calls: save({ location: '207 7th Street on Michael Avenue in Saint Johns' }) },
+        ]),
+        { kind: 'hangup' },
+      ],
+    };
+    for (const seed of [1, 2, 3]) {
+      const call = await run(scenario, { seed });
+      expect(journalled(call, 'fragment').map((one) => one.why), `seed ${seed}`).toContain('stopped on a comma, then went on');
+      expect(String(call.finalContext.values.location)).toMatch(/207 7th Street,? on Michael Avenue/);
+      expect(heard(call).filter((line) => /Where on 7th Street/.test(line))).toEqual([]);
+    }
+  });
+});
+
+describe('rehearsal f1: the kind of vehicle is a kind', () => {
+  it('"rental Kia Sorento" sent as the kind saves no kind, and the read-back names the vehicle once', async () => {
+    const scenario: Scenario = {
+      name: 'rehearsal-f1-kind',
+      steps: [
+        say('I need a tow for my rental Kia Sorento at 300 Reunion Boulevard in Dallas.', {
+          calls: save({ serviceType: 'tow', location: '300 Reunion Boulevard in Dallas', vehicleMake: 'Kia', vehicleModel: 'Sorento', vehicleType: 'rental Kia Sorento' }),
+        }),
+        { kind: 'hangup' },
+      ],
+    };
+    const call = await run(scenario);
+    expect(call.finalContext.values.vehicleType).toBeUndefined();
+    expect(call.finalContext.values.vehicleModel).toBe('Sorento');
+  });
+});

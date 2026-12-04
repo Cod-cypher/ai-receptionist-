@@ -68,6 +68,7 @@ import { CascadeHistory } from '../../cascade/history';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
 import { restatesDetails } from '../../cascade/summary-check';
+import { asksForCallback, asksToEnd } from '../../cascade/caller-intent';
 import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase } from '../../cascade/fragments';
 import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, digitCount, phoneSaid, saysAYear } from '../../cascade/phone-words';
 import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../cascade/service-words';
@@ -173,6 +174,10 @@ const FRAMES_KEPT = 500;
 /** What a new transcriber connection is sent first, from the audio just before it. */
 const STALL_REPLAY_MS = 1_500;
 /** The most audio a connection opened again is sent, back to where the stalled one got to; a little before that point. */
+/** Whole read-backs a call may hear: the first, and one after each of two corrections. */
+export const READ_BACK_LIMIT = 3;
+/** Times a call is asked what to change in the read-back: a third no after two tries ends it as the limit above does. */
+export const READ_BACK_NO_LIMIT = 2;
 const STALL_REPLAY_MAX_MS = 6_000;
 const STALL_REPLAY_MARGIN_MS = 300;
 /** How often the transcriber's health is looked at, and journalled. */
@@ -201,6 +206,8 @@ const LAST_WORDS_WAIT_MS = 4_000;
  * AI_REALTIME_PATIENCE_MS=600, real call 40098d72: "I am in 70", a pause, "Second Street on Broadway Avenue").
  */
 const PATIENCE_MS = 600;
+/** From the end of a turn whose words end on a comma, how long the caller has to go on before it is answered as it is. */
+const COMMA_WAIT_MS = 2_000;
 /** A sound shorter than this written as one or two words is a click, not a word (the old path's BLIP_VOICED_MS, real call 116f03e7). */
 const BLIP_VOICED_MS = 120;
 /** Times a number that did not come through is asked for again in other words; then the plan's own question, whose asks are counted. */
@@ -283,6 +290,8 @@ interface Turn {
    * before any reply to it was heard. Nothing is saved from it; it is read with the caller's next words as one answer.
    */
   fragment?: boolean;
+  /** The caller began again before any answer to this turn was heard (`wentOn`): its own line is not said. */
+  wentOn?: boolean;
   /** Saves its read asked for once it was a fragment: dropped when the next turn reads it again, else made then. */
   held?: Array<{ event: Extract<TextModelEvent, { type: 'tool' }>; words: string }>;
 }
@@ -502,6 +511,10 @@ class CascadeCall {
   hangUpAfterTurn = false;
   /** Times a callback number did not come through: its line is said in turn, never the same twice running. */
   phoneAgainSaid = 0;
+  /** Whole read-backs said: past `READ_BACK_LIMIT`, the call ends with the details unconfirmed (rehearsal e1). */
+  readBacksSaid = 0;
+  /** Times the caller was asked what to change in the read-back: past `READ_BACK_NO_LIMIT`, the same ending. */
+  readBackNos = 0;
   /** Times "what do you need help with?" followed "something else": its wordings are said in turn. */
   serviceWhatSaid = 0;
   /** The line-cut line was said in the present stall. */
@@ -1432,6 +1445,17 @@ export class CascadeVoiceGateway {
       this.checkIdle(call);
       return;
     }
+    // Words the transcriber ended on a comma: the sentence was going on (rehearsal h2: "It's it's 207 7th Street," then,
+    // 1.7 s after the turn ended, "7th Street on Michael Avenue in Saint Johns.", read alone, and the house number was
+    // lost). A moment for them to go on; if they do, one answer.
+    if (!given && /,\s*$/.test(words)) {
+      const wentOn = await this.waitToGoOn(call, turn, COMMA_WAIT_MS);
+      if (!this.still(call, turn)) return;
+      if (wentOn) {
+        if (!turn.fragment) this.markFragment(call, turn, from, 'stopped on a comma, then went on', words);
+        return;
+      }
+    }
     // An answer people stop and think over (an address, the vehicle), not whole yet: a moment more for them to go on
     // (audit: the old path's patience). If they do, their next turn is read from this one's start, as one answer.
     if (!given && this.thinkingItOver(call, words)) {
@@ -1540,6 +1564,7 @@ export class CascadeVoiceGateway {
     if (!turn || turn.fragment || call.ending || call.closed) return;
     if (Date.now() - turn.endedAt > FRAGMENT_WAIT_MS || turn.times.firstFrameAt !== undefined) return;
     const from = call.unansweredFrom && call.unansweredFrom.turn < turn.turn ? call.unansweredFrom : turn;
+    turn.wentOn = true;
     this.markFragment(call, turn, from, 'the caller went on', turn.times.words ?? '');
   }
 
@@ -1783,6 +1808,13 @@ export class CascadeVoiceGateway {
     this.sayText(call, turn, lines.join(' '), path);
   }
 
+  /** The read-back said no to `READ_BACK_LIMIT` times: the record stands as they said it, and the team confirms it on the call back. */
+  private async endUnconfirmed(call: CascadeCall, turn: Turn): Promise<void> {
+    call.journal?.output('cascade', 'read-back given up', { turn: turn.turn, readBacks: call.readBacksSaid });
+    await this.operate(call, { kind: 'end', reason: `The caller did not confirm the details after ${call.readBacksSaid} read-backs: confirm them on the call back.` }, { callerTurn: turn.turn });
+    if (!call.closed) await this.goodbye(call, UNCONFIRMED_GOODBYE_LINE, turn);
+  }
+
   /** An acknowledgement, then the line: the acknowledgement only if none was heard on this turn (item 15). */
   private ackThen(call: CascadeCall, turn: Turn, line: string | null, path: StageTimes['path']): void {
     if (!line) return this.clerkSays(call, turn, path);
@@ -1813,6 +1845,18 @@ export class CascadeVoiceGateway {
   /** The caller said a callback number: saved, and the plan goes on; or it did not come through, and is asked for again. */
   private async numberSaid(call: CascadeCall, turn: Turn, words: string): Promise<void> {
     const number = phoneSaid(words);
+    // The number they are calling from, said out ("Yes. (817) 409-8408." to "Is this the best number?"): that is a
+    // yes to it. Saved as a new number it was "nothing new", the yes was never taken, and the same question came
+    // again (rehearsals d1, e1, h1).
+    const callerId = String(call.state?.collected?.customerPhone ?? '').replace(/\D/g, '').slice(-10);
+    if (number && callerId.length === 10 && number.replace(/\D/g, '').slice(-10) === callerId && call.state && !call.state.phoneConfirmed && yesOrNo(words) !== 'no') {
+      const confirmed = await this.operate(call, { kind: 'update', slots: {}, callerIdConfirmed: true }, { callerTurn: turn.turn, callerSaid: words });
+      turn.times.clerkAt = Date.now();
+      if (!this.still(call, turn)) return;
+      if (confirmed?.ended) return this.endingAfter(call, turn, confirmed);
+      call.journal?.output('cascade', 'number is the caller ID', { turn: turn.turn, words });
+      return this.sayPlan(call, turn, 'fixed line');
+    }
     const saved = number ? await this.operate(call, { kind: 'update', slots: { customerPhone: number } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words, refusalSaid: true }) : null;
     turn.times.clerkAt = Date.now();
     if (!this.still(call, turn)) return;
@@ -1971,6 +2015,12 @@ export class CascadeVoiceGateway {
       call.journal?.output('cascade', 'save held', { turn: turn.turn, arguments: event.arguments });
       return null;
     }
+    // Ending the call or a callback only when the caller's own words ask for it (rehearsal f2: "end_call" on a first
+    // sentence full of details, and the caller heard goodbye).
+    if ((event.name === TOOL.END && !asksToEnd(words) && !asksForCallback(words)) || (event.name === TOOL.CALLBACK && !asksForCallback(words) && !asksToEnd(words))) {
+      call.journal?.output('cascade', 'tool set aside', { turn: turn.turn, name: event.name, why: 'the caller did not ask for it', words });
+      return null;
+    }
     const op = toIntakeOperation(event.name, event.name === TOOL.UPDATE ? withoutPlaceholders(event.arguments) : event.arguments);
     if (!op) return null;
     const result = await this.operate(call, op, { callerTurn: turn.turn, callerSaid: words });
@@ -2085,7 +2135,9 @@ export class CascadeVoiceGateway {
           call.journal?.input('text', 'first', { reply: reply.id });
         }
         if (done) continue;
-        for (const sentence of cutter.push(event.text, !reply.text)) {
+        // Whole sentences only: the one sentence is all that is said, so a first clause cut at its comma was said as the
+        // answer and the rest of it lost (rehearsal d1: "The tow cost will depend on the truck and the distance,").
+        for (const sentence of cutter.push(event.text, false)) {
           if (done || reply.silenced || reply.abort.signal.aborted) break;
           // One sentence and no more: the first decides, said or refused.
           done = true;
@@ -2206,6 +2258,9 @@ export class CascadeVoiceGateway {
     const reply: Reply = { id: `r${call.replyCount}`, turn, kind, text: '', busy: true, abort: new AbortController(), ended: false, voiceRetries: 1, ...(asked ? { asked } : {}) };
     call.replies.set(reply.id, reply);
     if (kind !== 'filler') call.reply = reply;
+    // The wait for the caller starts again once this has been said (`checkIdle`): a timer set in a gap before it, while
+    // the clerk read the turn, ran on under it. Rehearsal b1: "Still there?" 0.7 s after a six-second safety line.
+    if (kind !== 'filler') this.clearSilence(call);
     call.history.replyBegun(reply.id);
     return reply;
   }
@@ -2238,6 +2293,25 @@ export class CascadeVoiceGateway {
   /** A whole line said for a turn: from the bank of recordings when it is there, else by the voice. */
   private sayText(call: CascadeCall, turn: Turn, text: string, path: StageTimes['path']): void {
     if (!this.still(call, turn) && !(path === 'goodbye')) return;
+    // The caller went on before this turn was answered: it is half of the answer the next turn reads whole, and that
+    // turn answers it. A line for the half was a question about what they were still saying (rehearsal f1).
+    if (turn.wentOn && path !== 'goodbye') {
+      call.journal?.output('cascade', 'line not said', { turn: turn.turn, text, why: 'the caller went on' });
+      return;
+    }
+    // The read-back, or "What should I change?", once more than `READ_BACK_LIMIT` times: the caller is not taken round
+    // again. Rehearsal e1 read the same details back eight times to a caller who kept saying no, and its simulation
+    // went on asking "What should I change?" and "Did I get all that right?" in turn; neither call ended.
+    const readBack = text.endsWith(READ_BACK_QUESTION) && text !== READ_BACK_QUESTION && !text.startsWith('As I was saying');
+    const whatToChange = text.includes(READ_BACK_NO_LINE);
+    if (readBack || whatToChange) {
+      if (readBack ? call.readBacksSaid >= READ_BACK_LIMIT : call.readBackNos >= READ_BACK_NO_LIMIT) {
+        void this.endUnconfirmed(call, turn);
+        return;
+      }
+      if (readBack) call.readBacksSaid += 1;
+      else call.readBackNos += 1;
+    }
     turn.times.path ??= path;
     turn.times.firstApprovedAt ??= Date.now();
     this.sayLine(call, text, 'line', turn.turn, turn.times);
@@ -2546,7 +2620,9 @@ export class CascadeVoiceGateway {
     const replyId = call.recordings.get(item.key) ?? item.key;
     call.recordings.delete(item.key);
     const reply = call.replies.get(replyId);
-    const heard = item.stopped ? heardPortion(item.text, item.bytesPlayed, item.bytesReceived) : item.text;
+    // A line the voice made no sound of was never heard, however it ended (rehearsal f1: "Where are you right now?" came
+    // back with no audio, settled as heard, and was counted as asked).
+    const heard = item.bytesReceived === 0 && !item.synthetic ? '' : item.stopped ? heardPortion(item.text, item.bytesPlayed, item.bytesReceived) : item.text;
     if (reply) {
       call.history.heard(reply.id, reply.kind === 'filler' ? '' : heard);
       if (reply.kind === 'model' && heard) call.lastHeard = heard;

@@ -760,6 +760,9 @@ const YEAR = /^(?:19|20)\d{2}$/;
  * Undefined for anything else ("not sure", "unknown"): a caller who does not
  * know the year is not asked again, and nothing is saved for it.
  */
+/** A year said in two figures as people say one: "'16", "’08", "oh eight", "an 08". */
+const SAID_AS_A_SHORT_YEAR = /['‘’]\s?\d{2}\b|\boh[\s-](?:one|two|three|four|five|six|seven|eight|nine|\d)\b|\b(?:an?|the|my)\s+0\d\b/i;
+
 export function asVehicleYear(raw: string | undefined): string | undefined {
   const text = raw?.trim();
   if (!text) return undefined;
@@ -1694,10 +1697,17 @@ function dropPlaceholders(accepted: Partial<SlotValues>): Array<{ field: string;
  */
 function vehicleByName(accepted: Partial<SlotValues>, ctx: ConversationContext): { refused: Array<{ field: string; reason: string }>; makeFilledIn: boolean } {
   const nothing = { refused: [], makeFilledIn: false };
+  // On the cascade path the kind is a kind of vehicle and nothing else: "rental Kia Sorento" and "Rental" were saved
+  // as kinds and read back as "the Kia Sorento rental kia sorento" (rehearsal f1). The kind word in it, or none.
+  if (ctx.cascade && typeof accepted.vehicleType === 'string') {
+    const kind = VEHICLE_KIND.exec(accepted.vehicleType);
+    if (kind) accepted.vehicleType = KIND_AS_SAVED[kind[1]!.toLowerCase()] ?? kind[1]!.toLowerCase();
+    else delete accepted.vehicleType;
+  }
   if (accepted.vehicleMake === undefined && accepted.vehicleModel === undefined) return nothing;
   // A make sent alone is read alone: it may be the caller putting the make right, and the model saved before
   // must not turn it back. A model sent alone is read with the make that is saved.
-  const read = readVehicle(accepted.vehicleMake ?? ctx.values.vehicleMake, accepted.vehicleModel ?? (accepted.vehicleMake === undefined ? ctx.values.vehicleModel : undefined));
+  const read = readVehicle(accepted.vehicleMake ?? ctx.values.vehicleMake, accepted.vehicleModel ?? (accepted.vehicleMake === undefined ? ctx.values.vehicleModel : undefined), { spoken: Boolean(ctx.cascade) });
   if (read.known) {
     const droppedModel = accepted.vehicleModel !== undefined && read.model === undefined ? accepted.vehicleModel : undefined;
     accepted.vehicleMake = read.make;
@@ -1739,6 +1749,11 @@ function update(
   // A name saved as it was spelled ("T-R-E-V-O-R") is the name it spells.
   if (accepted.customerName) accepted.customerName = spelledName(accepted.customerName) ?? accepted.customerName;
   const vehicleYear = yearOfVehicle(accepted, ctx, op.vehicleYear);
+  // On the cascade path a two-figure year is taken only as people say one ("'16", "oh eight", "an 08"). Rehearsal g2:
+  // "twenty seventeen" was heard as "20 team", sent as the year "20", saved as 2020 and read back.
+  if (ctx.cascade && vehicleYear.year && op.vehicleYear && !/\d{4}/.test(op.vehicleYear) && typeof options.callerSaid === 'string' && !SAID_AS_A_SHORT_YEAR.test(options.callerSaid)) {
+    vehicleYear.year = undefined;
+  }
   const named = vehicleByName(accepted, ctx);
   const notAPlace: Array<{ field: string; reason: string }> = [];
   if (accepted.location) {
