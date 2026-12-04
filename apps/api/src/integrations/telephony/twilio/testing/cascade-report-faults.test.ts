@@ -11,6 +11,7 @@ import { claimsReady, speaksAsCaller } from '../../../cascade/cascade-prompt';
 import { endOfCallerId, wholeNumber } from '../../../cascade/phone-words';
 import { intonationOnly, talkedOfSomethingElse } from '../../../cascade/understanding';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
+import { countAsks, uncountedAsks } from './cascade-rehearsal-score';
 import { runCascadeCall, understood, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { confirm, save, say, type Scenario } from './simulated-call';
 
@@ -167,5 +168,32 @@ describe('two sentences the checks let through (A3)', () => {
     const turn = (tone[0]!.data as { turn: number }).turn;
     expect(call.receptionist.filter((line) => line.kind === 'model' && line.turn === turn)).toEqual([]);
     expect(call.finalContext.values.customerName).toBe('Michael');
+  });
+});
+
+describe('the rehearsal counts a follow-up for more of the location as no repeat (A4)', () => {
+  it('persona m: "Where on 27th Street…?" after the location was saved is a detail asked for, not the location again', () => {
+    const counts = countAsks([
+      { topics: ['location'], values: {}, phoneConfirmed: false, turn: 2 },
+      { topics: ['location'], values: { location: '27th Street' }, phoneConfirmed: false, turn: 3 },
+    ]);
+    expect(counts.get('location')).toBe(1);
+    expect(counts.get('location detail')).toBe(1);
+  });
+
+  it('a question put again after a complaint, as the gateway journalled it, is no ask', () => {
+    const uncounted = uncountedAsks([
+      { source: 'cascade', name: 'asked', data: { turn: 2, topics: ['location'], uncounted: true } },
+      { source: 'cascade', name: 'asked', data: { turn: 3, topics: ['location'] } },
+    ]);
+    const counts = countAsks(
+      [
+        { topics: ['location'], values: {}, phoneConfirmed: false, turn: 1 },
+        { topics: ['location'], values: {}, phoneConfirmed: false, turn: 2 },
+        { topics: ['location'], values: {}, phoneConfirmed: false, turn: 3 },
+      ],
+      uncounted,
+    );
+    expect(counts.get('location')).toBe(2);
   });
 });

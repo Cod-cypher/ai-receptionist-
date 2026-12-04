@@ -44,6 +44,7 @@ import { createLiveWordsProvider } from '../../../realtime/live-words';
 import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
 import { TurnModels } from '../../../realtime/turn-models';
 import { CLERK_LINES, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from '../cascade-voice.gateway';
+import { countAsks, uncountedAsks, type Asked } from './cascade-rehearsal-score';
 
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, Math.max(0, ms)));
 const FRAME_BYTES = 160;
@@ -339,12 +340,6 @@ interface CallerLine {
   endedAt: number;
 }
 
-interface Asked {
-  topics: string[];
-  values: Record<string, unknown>;
-  phoneConfirmed: boolean;
-}
-
 interface Score {
   scenario: string;
   run: number;
@@ -414,11 +409,11 @@ async function rehearse(scenario: RehearsalScenario, run: number, turnModels: Tu
     logCallEvent: (...args: Parameters<InMemoryCallSession['logCallEvent']>) => {
       // The questions the caller heard, from the words they heard, with what was saved as they heard them. A question
       // for the year is not one for the vehicle; the greeting asks nothing of its own.
-      const [, , type, payload] = args as [string, string, string, { kind?: string; heard?: string } | undefined];
+      const [, , type, payload] = args as [string, string, string, { kind?: string; heard?: string; turn?: number } | undefined];
       if (type === 'AI_RESPONSE' && payload?.heard && payload.kind !== 'filler' && payload.kind !== 'greeting') {
         for (const question of questionsIn(payload.heard)) {
           const topics = question.topics.map((topic) => (topic === 'vehicle' && /\byear\b/i.test(question.text) ? 'year' : topic));
-          if (topics.length) asked.push({ topics, values: { ...session.context.values }, phoneConfirmed: session.context.phoneConfirmed });
+          if (topics.length) asked.push({ topics, values: { ...session.context.values }, phoneConfirmed: session.context.phoneConfirmed, ...(typeof payload.turn === 'number' ? { turn: payload.turn } : {}) });
         }
       }
       return session.logCallEvent(...args);
@@ -570,8 +565,7 @@ async function rehearse(scenario: RehearsalScenario, run: number, turnModels: Tu
   const phone: Score['phone'] = !digits ? 'missing' : phoneRight && (scenario.phone.callerId ? session.context.phoneConfirmed : true) ? 'right' : 'wrong';
   if (scenario.outcome === 'lead' && phone !== 'right') failures.push(`phone ${phone}: ${digits} (confirmed ${session.context.phoneConfirmed})`);
 
-  const counts = new Map<string, number>();
-  for (const one of asked) for (const topic of one.topics) if (topic !== 'details') counts.set(topic, (counts.get(topic) ?? 0) + 1);
+  const counts = countAsks(asked, uncountedAsks(sink.last?.entries ?? []));
   const askedTwice = [...counts].filter(([topic, n]) => n >= 2 && !(scenario.mayAskTwice ?? []).includes(topic)).map(([topic, n]) => `${topic} x${n}`);
   if (askedTwice.length) failures.push(`asked twice: ${askedTwice.join(', ')}`);
   // Two asks and no more, whatever the scenario allows (real call abfbb3e4: the service six times).
@@ -580,7 +574,8 @@ async function rehearse(scenario: RehearsalScenario, run: number, turnModels: Tu
   const askedKnown: string[] = [];
   for (const one of asked) {
     for (const topic of one.topics) {
-      const slot = SLOT_OF_TOPIC[topic];
+      // A question for more of a saved location asks for what is missing, not for what was saved (A4).
+      const slot = topic === 'location' && one.values.location ? undefined : SLOT_OF_TOPIC[topic];
       const pattern = slot ? scenario.expect[slot as keyof RehearsalScenario['expect']] : undefined;
       if (slot && pattern && one.values[slot] !== undefined && pattern.test(String(one.values[slot]))) askedKnown.push(`${topic} (had ${JSON.stringify(one.values[slot])})`);
       if (topic === 'callback_number' && one.phoneConfirmed) askedKnown.push('callback_number (confirmed)');
