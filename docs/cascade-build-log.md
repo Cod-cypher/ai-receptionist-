@@ -383,3 +383,50 @@ the cutter's first tests. Run again: 997 of 1,000 hold every rule. Open:
   Highway 10, near exit 42…") and confirmed so.
 
 `.env` left as it was: with the OpenAI account out of credit, the default text route gives no replies.
+
+---
+
+## LONG RUN brief (4 December 2026)
+
+### Part 1: faults from real call df64611e (done)
+
+Each item has its test in `testing/cascade-real-call-df64611e.test.ts` (24 tests), built from the call's own
+turns, plus tests beside the new modules. After each item: the changed files' tests and 200 fuzz seeds.
+
+| Item | Commit | What was done |
+|---|---|---|
+| 1 Late words | `7486ef2` | An empty turn waits while Deepgram is behind the audio (`LiveWords.caughtUpTo`); a filler covers it; "I didn't catch that" only when it has caught up and found nothing, never once the caller has the floor again. The simulated Deepgram can now run behind (`lagMs`). |
+| 2 Half answers | `65b70e7` | `cascade/fragments.ts`: words ending mid-phrase, or the caller going on within 1.5 s, make a fragment; its saves are held, the parts read as one answer; a location in pieces keeps no piece twice. A recorded "Go ahead." if they do not go on. |
+| 3 Phone numbers | `21f7815` | `cascade/phone-words.ts`: figures or words, any grouping, 7–15 digits, any country. A number that does not come through gets "That number didn't come through. Could you say it again, slowly?" (two wordings). A refused caller ID is never read back; "I don't have another" closes the question; the lead says no callback number was confirmed. |
+| 4 Service | `7130790` | `cascade/service-words.ts`: "Something else" gets "What do you need help with?"; a model question on another topic is refused while the service is open; a service named after closing is kept (`CallSessionService.recordLateDetail`). |
+| 5 Locations | `6af0349` | Strict rules on the cascade path (two roads in one sentence; a landmark needs a name); the judge lifts a rule-partial location only at 0.8; the read-back gives a partial location as its road or not at all, a complete one cut to ten words. |
+| 6 Names | `4c440b8` | `doubtfulName`: a name one letter from a vehicle word said on the call, or not name-like, is checked once by the clerk. |
+| 7 Closing | `468d474` | A question is cut and said whole or not at all; the judge closing the call says the goodbye at once; no question once closing; a yes in more words to the read-back is taken. |
+| 8 Vehicle | `7c413ba`, `4789551` | No make-and-model ask once a kind and a year are saved; at most two vehicle asks in a call. |
+| 9 call:audio | `de9b4cf` | `callerTurns` reads the cascade's own turns (`cascade/turn`) and the words it used (`cascade/words`, joined turns marked); `--transcribe` asks Deepgram alone on a cascade call. Run on df64611e: 22 turns, all wavs, transcript and decisions written. |
+
+**Left out**: nothing the items asked for.
+
+**Decisions the brief did not cover**
+
+1. **A number that cannot be put in E.164 without a guess is saved as said** (digits, with "+" if said),
+   cascade only (`SlotValidationContext.anyCountry`). The older paths still accept North American and
+   E.164 numbers only.
+2. **A late service is written onto the record that already exists**: the callback's reason or the lead's
+   notes get a line, and a `FIELD_EXTRACTED` event is logged. No new lead is made after closing.
+3. **The judge's upgrade floor is 0.8 on the cascade path only** (the call's partial location was lifted at
+   0.61). The 800 ms wait for the judge was already the save timeout; it is unchanged.
+4. **The name check is the cascade path's one clarification.** `MAX_CLARIFICATIONS_PER_CALL` stays 0 for
+   every other doubt, which is left to the read-back as before.
+5. **"car" and "bike" are not vehicle words for the name check**: "Mike" is one letter from "bike".
+6. **A yes in several sentences** is taken when the first opens with a yes-like word and every sentence
+   agrees or thanks (`agreesInFull`); `readYesNo` alone refuses multi-sentence lines.
+7. **The goodbye waits up to 4 s** for a caller who is speaking over it before hanging up, so late words are
+   read.
+8. **Statement clauses are still cut early**: only a clause that opens a question waits for its sentence. A
+   statement that then failed a check could still be cut; I kept the early cut because it is the speed of
+   most replies. Revisit if the rehearsal shows it.
+
+**Seen in the tests and left for Part 3**: the early reply asks "Where are you right now?" again after a
+partial location; "What's wrong with it?" can be asked twice; the name can be asked twice in a row in other
+words; a goodbye can be cut by barge-in.
