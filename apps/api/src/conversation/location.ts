@@ -218,10 +218,24 @@ export function assessLocation(ctx: ConversationContext, options: LocationOption
  * A later detail that only makes sense on the road already given ("exit 42"
  * after "I-95") is combined with it, so the lead says "I-95, exit 42".
  */
-export function refineLocation(previous: string | undefined, next: string): string {
+export function refineLocation(previous: string | undefined, next: string, options: { noRepeats?: boolean } = {}): string {
   if (!previous) return next;
   const before = classifyLocation(previous);
   if (before.status !== 'partial' || !before.road) return next;
   if (roadIn(next) || next.toLowerCase().includes(previous.toLowerCase())) return next;
-  return `${previous}, ${next}`;
+  if (!options.noRepeats) return `${previous}, ${next}`;
+  // The cascade path: never the same piece twice. A line said in two parts is read again whole, and its first part is
+  // in the saved location already (real call df64611e: "Street, Texas, Street, Texas. And the nearby town…").
+  const said = new Set(locationWords(previous));
+  const pieces = next.split(/(?<=[.,;!?])\s+|\s+(?=and\b)/i).filter((piece) => {
+    const words = locationWords(piece).filter((word) => word !== 'and');
+    return words.length > 0 && !words.every((word) => said.has(word));
+  });
+  if (pieces.length === 0) return previous;
+  return `${previous}, ${pieces.join(' ').replace(/^and\s+/i, '').replace(/[\s.!?,;:]+$/, '')}`;
+}
+
+/** A location's words, lower case, without marks. */
+function locationWords(text: string): string[] {
+  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(' ').filter(Boolean);
 }

@@ -124,7 +124,7 @@ export class InMemoryCallSession {
     const { judgments, asked } =
       judge === false
         ? { judgments: {}, asked: [] }
-        : await judgeForTraced(this.judge, this.context, op, { knownAreas: EVAL_FACTS.serviceAreas, defaultRegionPrefix: '+1' });
+        : await judgeForTraced(this.judge, this.context, op, { knownAreas: EVAL_FACTS.serviceAreas, defaultRegionPrefix: '+1', ...(options.cascade ? { cascade: true } : {}) });
     const result = applyIntake(this.context, op, this.config, {
       defaultRegionPrefix: '+1',
       emergencyNumber: '911',

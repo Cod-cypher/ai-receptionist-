@@ -25,6 +25,8 @@ import type { ConversationContext } from './types';
 export interface JudgeForOptions {
   knownAreas?: readonly string[];
   defaultRegionPrefix?: string;
+  /** The cascade path's own rules (`IntakeOptions.cascade`). */
+  cascade?: boolean;
 }
 
 /** The question the caller is being asked right now, if any, as they heard it. */
@@ -74,7 +76,7 @@ export async function judgeForTraced(
 
   try {
     if (op.kind === 'update') {
-      const location = previewLocation(ctx, op, options.defaultRegionPrefix);
+      const location = previewLocation(ctx, op, options.defaultRegionPrefix, options.cascade);
       const problem = previewProblemAsService(op);
       // Two requests side by side: the wait is the longer of the two, not their sum.
       const [aboutLocation, aboutService] = await Promise.all([

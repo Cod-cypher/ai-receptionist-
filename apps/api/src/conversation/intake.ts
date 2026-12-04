@@ -275,6 +275,11 @@ export interface IntakeOptions {
    * as before.
    */
   countAsksWhenHeard?: boolean;
+  /**
+   * The cascade path's own rules (VOICE_PIPELINE=cascade, December 2026): a location never takes the same piece
+   * twice, and the others named where they are read. Off on the older pipelines, which behave as before.
+   */
+  cascade?: boolean;
   emergencyNumber?: string;
   knownAreas?: readonly string[];
   /**
@@ -735,11 +740,12 @@ export function previewLocation(
   ctx: ConversationContext,
   op: Extract<IntakeOperation, { kind: 'update' }>,
   defaultRegionPrefix?: string,
+  cascade = false,
 ): string | undefined {
   const { accepted } = validateSlots(op.slots, { defaultRegionPrefix });
   // The place, without "I'm in" before it; nothing for "my car is stuck", which says where nobody is (`placeOnly`).
   const place = accepted.location ? placeOnly(accepted.location) : null;
-  return place ? refineLocation(ctx.values.location, place) : undefined;
+  return place ? refineLocation(ctx.values.location, place, { noRepeats: cascade }) : undefined;
 }
 
 /** A note that describes the caller, rather than passing on something they said. */
@@ -1705,7 +1711,7 @@ function update(
   const named = vehicleByName(accepted, ctx);
   const notAPlace: Array<{ field: string; reason: string }> = [];
   if (accepted.location) {
-    const place = previewLocation(ctx, op, options.defaultRegionPrefix);
+    const place = previewLocation(ctx, op, options.defaultRegionPrefix, options.cascade);
     if (place) accepted.location = place;
     else {
       notAPlace.push({ field: 'location', reason: `"${accepted.location}" says nothing of where they are, so it was not saved as the location. Ask where they are.` });

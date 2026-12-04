@@ -225,7 +225,8 @@ function turnAnswered(call: CascadeSimulatedCall): CascadeViolation[] {
   for (const made of turns) {
     if (!made.words) continue;
     const next = turns.find((other) => other.turn > made.turn)?.t ?? Infinity;
-    const answered = entries.find((entry) => entry.t >= made.t && isOut(entry, 'voice', 'speak'))?.t ?? Infinity;
+    // Said by the voice, or played from the recordings (a fixed line: "Go ahead." to a half answer).
+    const answered = entries.find((entry) => entry.t >= made.t && (isOut(entry, 'voice', 'speak') || isOut(entry, 'cascade', 'recorded line')))?.t ?? Infinity;
     const played = entries.find((entry) => entry.t >= made.t && isOut(entry, 'twilio', 'media'))?.t ?? Infinity;
     const by = Math.min(next, end, Math.max(answered === Infinity ? played : answered, played));
     if (by - made.t > 8_000) found.push({ rule: 'turn-left-unanswered', turn: made.turn, message: `Turn ${made.turn} ("${made.words}") had no reply for ${Math.round((Math.min(by, made.t + 60_000) - made.t) / 100) / 10} s.` });

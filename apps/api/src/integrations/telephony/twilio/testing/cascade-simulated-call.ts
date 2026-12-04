@@ -27,6 +27,7 @@ import { vi } from 'vitest';
 
 import type { ConversationContext, FlowConfig } from '../../../../conversation/types';
 import { ACK_LINES, EXTRACT_SYSTEM, FIXED_LINES } from '../../../cascade/cascade-prompt';
+import { GO_ON_LINE } from '../../../cascade/fragments';
 import type { TextModel, TextModelEvent, TextModelRequest } from '../../../cascade/text-model';
 import type { CascadeVoice, VoiceCallbacks, VoiceSession } from '../../../cascade/voice';
 import { NoopJudge } from '../../../judgment/noop.judge';
@@ -202,7 +203,11 @@ export class ScriptedTextModel implements TextModel {
       this.lastParts = parts;
     }
     const offered = new Set(request.tools.map((tool) => tool.name));
-    const calls = parts.flatMap((part) => part.calls ?? []).filter((call) => OFFERED.has(call.tool) && (replyOnly || offered.has(call.tool)));
+    // A read that ends part-way through a line takes what it has for the whole of it (`ifCut`), as the real models do:
+    // real call df64611e saved "moving, but it" from "It's moving, but it".
+    const cut = parts.at(-1);
+    const cutCalls = extract && cut && !cut.last && cut.ifCut ? cut.ifCut : [];
+    const calls = [...parts.flatMap((part) => part.calls ?? []), ...cutCalls].filter((call) => OFFERED.has(call.tool) && (replyOnly || offered.has(call.tool)));
     // Drawn for every request, in this order, whatever comes of them.
     const fails = this.rng.chance(this.faults.modelFails);
     const slow = this.rng.chance(this.faults.slowStart);
@@ -601,7 +606,7 @@ export async function runCascadeCall(scenario: Scenario, options: CascadeSimulat
 
     // The recorded lines: what the bank would hold once the API has made them.
     const fillerTexts = new Set(Object.values(FILLER_LINES).flat());
-    const recorded = new Set<string>([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, ...ACK_LINES, ...fillerTexts, greetingText]);
+    const recorded = new Set<string>([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, ...ACK_LINES, ...fillerTexts, greetingText]);
     const linesMsPerChar = seeded.fork('lines').in(cascadeTimings.voiceMsPerChar);
     const linePlays: number[] = [];
     const lines =

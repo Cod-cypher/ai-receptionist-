@@ -175,7 +175,7 @@ export class CallSessionService {
      * caller line on a live call, which is judged beside the call instead
      * (see `judgeCallerLine`) so that no reply waits for the judge.
      */
-    meta: { callerTurn?: number; judge?: boolean; callerSaid?: string; callerSaidOther?: string; callerSaidNothing?: boolean; callerSaidInterim?: boolean; callerWordsMissing?: boolean; callerWordsSoFar?: readonly string[]; evidence?: boolean; countAsksWhenHeard?: boolean } = {},
+    meta: { callerTurn?: number; judge?: boolean; callerSaid?: string; callerSaidOther?: string; callerSaidNothing?: boolean; callerSaidInterim?: boolean; callerWordsMissing?: boolean; callerWordsSoFar?: readonly string[]; evidence?: boolean; countAsksWhenHeard?: boolean; cascade?: boolean } = {},
   ): Promise<IntakeOperationResult> {
     const { config, call, context, turns } = await this.loadSession(businessId, callId);
 
@@ -200,7 +200,7 @@ export class CallSessionService {
     // Jev reads the location about to be saved, or the line just spoken,
     // before the engine decides. With no judgment the rules decide alone.
     const { judgments, asked } =
-      meta.judge === false ? { judgments: {}, asked: [] } : await judgeForTraced(this.judge, context, op, { knownAreas, defaultRegionPrefix });
+      meta.judge === false ? { judgments: {}, asked: [] } : await judgeForTraced(this.judge, context, op, { knownAreas, defaultRegionPrefix, ...(meta.cascade ? { cascade: true } : {}) });
     const result = applyIntake(context, op, config.flow, {
       defaultRegionPrefix,
       callerTurn: meta.callerTurn,
@@ -212,6 +212,7 @@ export class CallSessionService {
       callerWordsSoFar: meta.callerWordsSoFar,
       evidence: meta.evidence,
       countAsksWhenHeard: meta.countAsksWhenHeard,
+      cascade: meta.cascade,
       emergencyNumber: region?.emergencyNumber ?? FALLBACK_EMERGENCY_NUMBER,
       knownAreas,
       judgments,
