@@ -34,7 +34,7 @@ import { WebSocketServer } from 'ws';
 import { CallSessionService } from '../../../call-session/call-session.service';
 import { doubtfulName, type IntakeOperation, type IntakeSnapshot } from '../../../conversation/intake';
 import type { ConversationContext } from '../../../conversation/types';
-import { ASKED_AS_ONE, ASK_PHRASINGS, THOUGHT_OVER, type NextActionPlan, type Topic } from '../../../conversation/next-action';
+import { ASKED_AS_ONE, ASK_PHRASINGS, MAX_ASKS, THOUGHT_OVER, type NextActionPlan, type Topic } from '../../../conversation/next-action';
 import { askedAbout } from '../../../conversation/ready-answers';
 import { ETA_ANSWER, PRICE_ANSWER } from '../../../conversation/ready-answers';
 import { checkReply } from '../../../conversation/guardrails';
@@ -45,6 +45,7 @@ import {
   ACK_LINES,
   CALLBACK_GOODBYE_LINE,
   EXTRACT_SYSTEM,
+  extractMessage,
   EXTRACT_TOOLS,
   FAILURE_GOODBYE_LINE,
   FALLBACK_OPENING,
@@ -54,6 +55,9 @@ import {
   OPEN_DOOR_LINE,
   READ_BACK_NO_LINE,
   SILENCE_GOODBYE_LINE,
+  SILENCE_GOODBYE_NOTHING_LINE,
+  jobExists,
+  promisesHelp,
   TAKE_YOUR_TIME_LINE,
   TURN_LIMIT_GOODBYE_LINE,
   UNCONFIRMED_GOODBYE_LINE,
@@ -67,9 +71,10 @@ import {
 import { CascadeHistory } from '../../cascade/history';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
+import { meaningOf, parseUnderstanding, questionIn, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
 import { restatesDetails } from '../../cascade/summary-check';
 import { asksForCallback, asksToEnd, saidOnce } from '../../cascade/caller-intent';
-import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase } from '../../cascade/fragments';
+import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase, withToo } from '../../cascade/fragments';
 import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, digitCount, phoneSaid, saysAYear } from '../../cascade/phone-words';
 import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../cascade/service-words';
 import { locationAnswer, numberYes, serviceAnswer } from '../../cascade/known-follow-ups';
@@ -275,6 +280,12 @@ interface Turn {
   key: string;
   /** What opened it: words from the transcriber, or a strong voice (`own-turns`). Absent on a turn made by the gateway. */
   openedBy?: OpenedBy;
+  /** What the reply means as an answer to the question asked (`understanding.ts`): the clerk's rules, or the read. */
+  understanding?: Understanding;
+  /** The question the caller was answering, as the plan had it before their words. */
+  asking?: string;
+  /** What `understanding` means for the plan (`meaningOf`), once worked out. */
+  meaning?: Meaning;
   /** A half answer whose words went in the transcript as heard, never read with what followed (`writeDownHalves`). */
   writtenDown?: boolean;
   /** Where it began and its last speech ended, in the call's audio (ms). */
@@ -469,6 +480,8 @@ class CascadeCall {
   openDoorSaid = false;
   /** What the caller last heard the receptionist say (not a filler): the read of their next line is told it. */
   lastSaid = '';
+  /** The last question the caller heard, word for word: what their next line is read as a reply to. */
+  lastQuestion = '';
   facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 'services' | 'businessHoursText'> | null = null;
 
   turnCount = 0;
@@ -1413,6 +1426,11 @@ export class CascadeVoiceGateway {
       call.journal?.output('cascade', 'said once', { turn: turn.turn, words, as: saidOnce(words) });
       words = saidOnce(words);
     }
+    // "I need that too." written "I need that to": read as the whole line it is (real call abfbb3e4).
+    if (words && withToo(words) !== words) {
+      call.journal?.output('cascade', 'too, not to', { turn: turn.turn, words });
+      words = withToo(words);
+    }
     turn.times.words = words;
     if (!this.still(call, turn)) return;
     call.journal?.output('cascade', 'words', { turn: turn.turn, words, final: this.wordsOf(call, turn, from).final, ...(from !== turn ? { fromTurn: from.turn } : {}) });
@@ -1625,6 +1643,13 @@ export class CascadeVoiceGateway {
   private async answer(call: CascadeCall, turn: Turn, words: string, judged: Promise<boolean>, read: OperationResult, askedBefore: string | null): Promise<void> {
     const state = call.state!;
     const action = state.nextAction;
+    // The question they were answering, and the clerk's fast reading of the reply where its rules are certain of it.
+    turn.asking = askedBefore ?? action;
+    const rules = understandByRules(turn.asking, call.lastQuestion || null, words);
+    if (rules) {
+      turn.understanding = rules;
+      call.journal?.output('cascade', 'understood by rules', { turn: turn.turn, ...rules });
+    }
 
     // Lines the clerk says itself, from the words alone.
     if (action === 'HANDLE_SAFETY') return this.sayPlan(call, turn, 'fixed line');
@@ -1706,6 +1731,17 @@ export class CascadeVoiceGateway {
         return this.sayPlan(call, turn, 'fixed line');
       }
     }
+    // A plain yes, no or choice the rules read, that means a detail of the question asked ("Yeah." to "Is it a tow you
+    // need, or something else?"): saved now, and the clerk's next line (real call abfbb3e4).
+    if (rules && (rules.answer === 'yes' || rules.answer === 'no' || rules.answer === 'option')) {
+      const done = await this.applyMeaning(call, turn, words, rules, turn.asking);
+      if (done) {
+        turn.times.clerkAt = Date.now();
+        if (!this.still(call, turn)) return;
+        if (done.ended) return this.endingAfter(call, turn, done);
+        return this.clerkSays(call, turn, 'known line');
+      }
+    }
     // THE CLERK LEADS (LONG RUN Part 3). Only a question, a complaint or small talk goes to the reply model, which
     // answers in one sentence and asks nothing (item 13); the clerk's own line follows it. Anything else (an answer, a
     // detail, an acknowledgement) is the clerk's: its line is chosen after the turn's details are saved (item 12).
@@ -1760,10 +1796,16 @@ export class CascadeVoiceGateway {
     // was: not an answer, so not met with the question again bare. The model answers it in one sentence, the clerk's
     // line after it (the read is in: it is not made again).
     const savedNothing = results !== null && !(results as ReadResult[]).some((one) => Object.keys((one.result?.output.saved as Record<string, unknown> | undefined) ?? {}).length > 0);
-    if (!fast && kind === 'unknown' && savedNothing && call.state?.nextAction === action && !yesOrNo(words) && !isBackchannel(words)) {
-      call.journal?.output('cascade', 'not an answer', { turn: turn.turn, words });
+    // The read's understanding, where it has one: they also asked, complained or made small talk, so the model answers
+    // that in one sentence and the clerk's line follows (whatever was saved). Without one, the words' kind decides.
+    const understood = turn.understanding;
+    const answerThem = understood ? understood.also !== 'none' : kind === 'unknown' && savedNothing && call.state?.nextAction === action && !yesOrNo(words) && !isBackchannel(words);
+    if (!fast && answerThem) {
+      call.journal?.output('cascade', 'not an answer', { turn: turn.turn, words, ...(understood ? { also: understood.also } : {}) });
       return this.modelReply(call, turn, words, judged);
     }
+    const own = this.understoodLine(call, turn);
+    if (own) return this.sayText(call, turn, own, 'fixed line');
     return this.clerkSays(call, turn, 'known line');
   }
 
@@ -1791,6 +1833,13 @@ export class CascadeVoiceGateway {
   private clerkLine(call: CascadeCall): string | null {
     const state = call.state;
     if (!state) return null;
+    // A question about a topic the plan has marked done is never put again (real call abfbb3e4: the service six times).
+    // The plan moves on after MAX_ASKS (`determineNextAction`); this stops the clerk's own fallback wordings too.
+    const asks = state.topic ? state.needed?.find((one) => one.topic === state.topic)?.asked ?? 0 : 0;
+    if (state.nextAction.startsWith('ASK_') && asks >= MAX_ASKS) {
+      call.journal?.output('cascade', 'question marked done', { plan: state.nextAction, topic: state.topic, asks });
+      return null;
+    }
     let line = this.planLine(call);
     if (!line) {
       if (state.nextAction === 'AWAIT_CONFIRMATION') line = call.lastClerkLine === READ_BACK_NO_LINE ? READ_BACK_QUESTION : READ_BACK_NO_LINE;
@@ -1984,10 +2033,11 @@ export class CascadeVoiceGateway {
    * words, as any other. The next turn waits for it, at most 1.5 s.
    */
   private extract(call: CascadeCall, turn: Turn, words: string, action: string): Promise<ReadResult[]> {
-    const said = call.lastSaid ? `\nThe receptionist had just said: "${call.lastSaid}"` : '';
+    // The question asked, word for word, and what it is about (the understanding step): a yes means what it offered.
+    const asking = turn.asking ?? action;
     const request = {
       system: EXTRACT_SYSTEM,
-      messages: [{ role: 'user' as const, content: `The question they were answering: ${action}.${said}\nWhat they said: "${words}"` }],
+      messages: [{ role: 'user' as const, content: extractMessage(call.lastQuestion || null, topicOf(asking), call.lastSaid || null, words) }],
       tools: [...EXTRACT_TOOLS],
       maxTokens: 160,
     };
@@ -2000,6 +2050,17 @@ export class CascadeVoiceGateway {
         for await (const event of this.extractModel.stream(request)) {
           this.counted(call, event);
           if (event.type === 'text') text += event.text;
+          if (event.type === 'tool' && event.name === UNDERSTAND_TOOL) {
+            const understood = parseUnderstanding(event.arguments);
+            call.journal?.input('text', 'understood', { turn: turn.turn, ...(understood ?? { unreadable: event.arguments }) });
+            // The clerk's rules read it first, for certain: the read's own understanding is kept beside, not over it.
+            if (understood && !turn.understanding) {
+              turn.understanding = understood;
+              const done = await this.applyMeaning(call, turn, words, understood, asking);
+              if (done) results.push({ name: UNDERSTAND_TOOL, result: done });
+            }
+            continue;
+          }
           if (event.type === 'tool') results.push({ name: event.name, result: await this.toolCall(call, turn, event, words) });
         }
       } catch (error) {
@@ -2027,6 +2088,54 @@ export class CascadeVoiceGateway {
     });
     turn.reading = done;
     return done;
+  }
+
+  /**
+   * What a reply means as the answer to the question asked, done (`meaningOf`): a yes to "Is it a tow you need, or
+   * something else?" saves a tow, a yes to the number confirms it, a yes to the read-back makes the record, "don't know"
+   * closes the question. Real call abfbb3e4: "Yeah." and "I need that too." were no detail, three times. Null when the
+   * answer is a detail the read saves in the caller's own words, or nothing.
+   */
+  private async applyMeaning(call: CascadeCall, turn: Turn, words: string, understood: Understanding, asking: string): Promise<OperationResult | null> {
+    const question = call.lastQuestion || null;
+    const meaning = meaningOf(asking, question, understood);
+    if (!meaning) return null;
+    turn.meaning = meaning;
+    call.journal?.output('cascade', 'meaning', { turn: turn.turn, by: understood.by, ...meaning });
+    // A half answer saves nothing: it is read again, whole, with what follows (item 2).
+    if (turn.fragment) return null;
+    const options = { callerTurn: turn.turn, callerSaid: words };
+    switch (meaning.kind) {
+      case 'save':
+        return this.operate(call, { kind: 'update', slots: meaning.slots, meant: { keys: meaning.keys, question: question ?? asking } } as IntakeOperation, options);
+      case 'number':
+        return this.operate(call, { kind: 'update', slots: {}, callerIdConfirmed: meaning.confirmed }, options);
+      case 'read_back':
+        // Made only on a plain yes: a yes with a question in it is answered first, and the read-back asked again.
+        if (!meaning.confirmed || understood.also !== 'none' || call.state?.nextAction !== 'AWAIT_CONFIRMATION') return null;
+        return this.operate(call, { kind: 'complete', callerConfirmed: true }, options);
+      case 'dont_know':
+        return this.operate(call, { kind: 'understood', answer: 'dont_know' }, { callerTurn: turn.turn });
+      case 'no_more':
+        return this.operate(call, { kind: 'understood', answer: 'no_more' }, { callerTurn: turn.turn });
+      default:
+        return null;
+    }
+  }
+
+  /** A line of the clerk's own for what a reply meant, in place of the plan's question: "What do you need help with?" after "something else", "What should I change?" after a no to the read-back. */
+  private understoodLine(call: CascadeCall, turn: Turn): string | null {
+    const meaning = turn.meaning;
+    // "Something else" opens the question, it does not leave it unanswered: what they need is asked, once, even when
+    // the plan has used its two asks and moved on; while the plan still asks it, in turn with its other wordings.
+    const serviceOpen = !call.state?.collected?.serviceType && (call.state?.nextAction === 'ASK_SERVICE_TYPE' || call.serviceWhatSaid === 0);
+    if (meaning?.kind === 'something_else' && serviceOpen) {
+      const line = SERVICE_WHAT_LINES[call.serviceWhatSaid % SERVICE_WHAT_LINES.length]!;
+      call.serviceWhatSaid += 1;
+      return line;
+    }
+    if (meaning?.kind === 'read_back' && !meaning.confirmed && call.state?.nextAction === 'AWAIT_CONFIRMATION') return READ_BACK_NO_LINE;
+    return null;
   }
 
   private counted(call: CascadeCall, event: TextModelEvent): void {
@@ -2136,7 +2245,9 @@ export class CascadeVoiceGateway {
       const summary = restatesDetails(sentence, call.state);
       // Sorry at most once a call (audit: the old path's `saidSorry`).
       const apology = call.saidSorry && APOLOGY.test(sentence);
-      if (violations.length === 0 && !asks && !repeated && !summary && !apology) {
+      // No promise of a call, or of help under way, before a lead or a call back exists (real call abfbb3e4).
+      const promise = !jobExists(call.state) && promisesHelp(sentence);
+      if (violations.length === 0 && !asks && !repeated && !summary && !apology && !promise) {
         turn.times.firstApprovedAt ??= Date.now();
         this.speak(call, reply, sentence);
         return true;
@@ -2145,7 +2256,9 @@ export class CascadeVoiceGateway {
         violations[0]?.detail ??
         (asks
           ? 'asked a question: only answer them, the receptionist asks the next thing after your sentence'
-          : apology
+          : promise
+            ? 'promised a call or help under way, and nothing has gone to the towing team yet: say you just need a couple of details first'
+            : apology
             ? 'said sorry again: the caller has had an apology already; own it in a few words with no apology'
             : repeated
               ? 'said again what your last reply said'
@@ -2227,7 +2340,7 @@ export class CascadeVoiceGateway {
       return this.sayClerk(call, turn, [FALLBACK_OPENING, line ?? ''], 'model');
     }
     // The clerk's line after the sentence, voiced with it (the sentence is playing while it is made).
-    const line = this.clerkLine(call);
+    const line = this.understoodLine(call, turn) ?? this.clerkLine(call);
     if (call.state?.nextAction === 'CLOSE') {
       this.endReply(call, reply);
       return this.goodbye(call, confirmedGoodbyeLine(call.state), turn);
@@ -2658,6 +2771,7 @@ export class CascadeVoiceGateway {
       if (reply.kind === 'model' && heard) call.lastHeard = heard;
       if (heard && APOLOGY.test(heard)) call.saidSorry = true;
       if (reply.kind !== 'filler' && heard) call.lastSaid = heard;
+      if (reply.kind !== 'filler' && heard && questionIn(heard)) call.lastQuestion = questionIn(heard)!;
       call.replies.delete(replyId);
       if (call.reply === reply) call.reply = null;
       if (item.stopped === 'stale' && reply.text) call.unheard ||= reply.text;
@@ -2752,11 +2866,13 @@ export class CascadeVoiceGateway {
     const turns = call.turnCount;
     const result = await this.operate(call, { kind: 'silence' });
     if (call.closed || call.ending) return;
-    if (result?.ended) return this.goodbye(call, SILENCE_GOODBYE_LINE);
+    // A call is promised only if the end made a lead or a call back (real call abfbb3e4: promised with nothing made).
+    const made = result?.output.leadCreated === true || result?.output.callbackCreated === true || jobExists(call.state);
+    if (result?.ended) return this.goodbye(call, made ? SILENCE_GOODBYE_LINE : SILENCE_GOODBYE_NOTHING_LINE);
     // They spoke while the intake counted the quiet: no check-in over them (audit).
     if (call.turnCount !== turns || isCallerSpeaking(call.floor) || isSounding(call.floor)) return;
     // The intake could not count it: the call counts for itself, and lets a quiet caller go (audit).
-    if (!result && ++call.silenceChecks > SILENCE_CHECKS_WITHOUT_INTAKE) return this.goodbye(call, SILENCE_GOODBYE_LINE);
+    if (!result && ++call.silenceChecks > SILENCE_CHECKS_WITHOUT_INTAKE) return this.goodbye(call, jobExists(call.state) ? SILENCE_GOODBYE_LINE : SILENCE_GOODBYE_NOTHING_LINE);
     this.sayLine(call, SILENCE_CHECK_LINE, 'line', call.turnCount);
   }
 

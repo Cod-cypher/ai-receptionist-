@@ -45,7 +45,29 @@ export function endsMidPhrase(text: string): boolean {
   if (last === 'like' && /^(?:looks|look|feel|feels|sound|sounds|is|it's|what)$/.test(before)) return false;
   if (last === 'so' && /^(?:think|guess|hope|believe|said)$/.test(before)) return false;
   if (last === 'that' && /^(?:like|is|about)$/.test(before)) return false;
+  if (tooHeardAsTo(text)) return false;
   return DANGLING.has(last);
+}
+
+/** Verbs that take a thing or a person somewhere: "Tow it to", "Take me to" are half a line, not "too". */
+const TAKES_TO = /^(?:take|takes|taking|took|tow|towed|towing|bring|brought|send|sent|get|got|move|moved|drive|drove|push|pushed|haul|drag|carry|ship|talk|said|say|it|go|went|come|came)$/;
+
+/**
+ * "I need that too." written "I need that to" (real call abfbb3e4): heard as a half line, and "Go ahead." said over
+ * the caller. "to" after "that", "this" or "me" at the end of a line is "too", unless a verb before them takes it
+ * somewhere ("Tow that to", "Take me to").
+ */
+export function tooHeardAsTo(text: string): boolean {
+  const words = tokensOf(text);
+  if (words.at(-1) !== 'to') return false;
+  const before = words.at(-2) ?? '';
+  if (!/^(?:that|this|me)$/.test(before)) return false;
+  return !TAKES_TO.test(words.at(-3) ?? '');
+}
+
+/** The line with a final "to" that is "too" written as such (`tooHeardAsTo`); the line as it was otherwise. */
+export function withToo(text: string): string {
+  return tooHeardAsTo(text) ? text.replace(/\bto(\W*)$/i, 'too$1') : text;
 }
 
 /** How long a fragment is held for the caller to go on, from the end of their turn; and the window in which a caller who speaks again after any turn makes it one. */

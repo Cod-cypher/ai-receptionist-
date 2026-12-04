@@ -32,6 +32,7 @@ import {
 } from '../realtime/caller-words';
 import { REALTIME_TOOLS, TOOL } from '../realtime/realtime-tools';
 import type { ToolSpec } from './text-model';
+import { UNDERSTAND_SPEC, UNDERSTAND_TOOL } from './understanding';
 
 /** The tools the model may call in a reply: never forced to call one. */
 const OFFERED = [TOOL.UPDATE, TOOL.BUSINESS, TOOL.CALLBACK, TOOL.END] as const;
@@ -62,23 +63,41 @@ export const CASCADE_TOOLS: readonly ToolSpec[] = OFFERED.map((name) => {
  * examples use other values than the test lines.
  */
 export const EXTRACT_SYSTEM = [
-  'You read one line a caller said to a towing company and save the details of the job in it.',
-  `Save every detail the line gives with ${TOOL.UPDATE}, whether or not it answers the question they were asked: callers often answer an earlier question, or add something. The question and the receptionist's last words are there only to read short answers ("Michael." to "Who am I speaking with?").`,
+  'You read one line a caller said to a towing company: their reply to the question the receptionist just asked.',
+  `First call ${UNDERSTAND_TOOL}, every time, once: what the line means as an answer to that question, and whether they also asked something, complained or made small talk.`,
+  '- yes / no: a yes or a no to a yes-or-no question, in any words ("Yep", "Sure, that one", "I need that", "That\'s right", "Nope", "Not really"). A yes to a question that offers something ("Is it a tow you need, or something else?") is yes.',
+  '- option: the question offered choices and they picked one. Give it in the question\'s words ("a tow", "dead").',
+  '- detail: they gave the detail asked for (a place, a name, the vehicle, what is wrong).',
+  '- dont_know: they do not know, or are not sure.',
+  '- none: the line does not answer the question (a question back, a complaint, a greeting, an unrelated remark).',
+  '- also: question if they asked anything at all ("What?", "Why do you need that?", "How long will it be?"); complaint if they are unhappy with the call, the wait or the questions; small_talk for greetings and chat ("How are you doing?"); otherwise none. A line can answer and ask at once: "Yep. How long will this take?" is yes, also question.',
+  `Then save every detail of the job the line gives with ${TOOL.UPDATE}, whether or not it answers the question asked: callers often answer an earlier question, or add something. A bare yes or no is not a detail: ${UNDERSTAND_TOOL} carries it.`,
   'What is wrong with the vehicle, in their words ("not moving", "won\'t start", "flat tire"), is the vehicleCondition.',
   'Save the details in the caller\'s words. List in inferredFields only a value they did not say themselves (they said "Corolla", you filled in "Toyota"); never one they said.',
   `If they ask for a person, or to be called back, call ${TOOL.CALLBACK}. If they clearly want to end the call, call ${TOOL.END}.`,
-  'Never save a guess, a detail they did not say in this line, or an empty value. If the line gives no detail, reply with the single word: none.',
+  `Never save a guess, a detail they did not say in this line, or an empty value. If the line gives no detail, call only ${UNDERSTAND_TOOL}.`,
   '',
-  'Examples (the receptionist had asked something else each time; the detail is saved all the same):',
-  '- After "What year is it?": "Elm Street by the school." -> location "Elm Street by the school"',
-  '- After "Where are you?": "Mazda Three." -> vehicleMake "Mazda", vehicleModel "Three" (as heard: never correct it)',
-  '- After "What happened?": "Sarah." -> customerName "Sarah"',
-  '- After "Where are you?": "It just won\'t start." -> vehicleCondition "won\'t start"',
-  '- After "What\'s your name?": "Why do you need that?" -> none',
+  'Examples:',
+  '- Asked "Should I put you down for a tow?": "Yep, please." -> understand_reply yes, also none',
+  '- Asked "Is it a tow you need, or something else?": "Sure, I need one. How long does it take?" -> understand_reply yes, also question',
+  '- Asked "Does it run, or is it stuck where it is?": "Stuck." -> understand_reply option "stuck where it is", also none',
+  '- Asked "What year is it?": "Elm Street by the school." -> understand_reply none, also none; location "Elm Street by the school"',
+  '- Asked "Where are you?": "Mazda Three." -> understand_reply none, also none; vehicleMake "Mazda", vehicleModel "Three" (as heard: never correct it)',
+  '- Asked "Who am I speaking with?": "Sarah." -> understand_reply detail, also none; customerName "Sarah"',
+  '- Asked "What year is it?": "No clue, it belongs to my brother." -> understand_reply dont_know, also none',
+  '- Asked "What\'s your name?": "Why do you need that?" -> understand_reply none, also question',
+  '- Asked "Where are you right now?": "Ugh, this is taking forever." -> understand_reply none, also complaint',
 ].join('\n');
 
-/** The tools of that read: saves, a callback, the end of the call. No business lookup: the reply model has the business's facts. */
-export const EXTRACT_TOOLS: readonly ToolSpec[] = CASCADE_TOOLS.filter((tool) => tool.name === TOOL.UPDATE || tool.name === TOOL.CALLBACK || tool.name === TOOL.END);
+/** The message of that read: the question asked, word for word, what it is about, and the caller's line. */
+export function extractMessage(question: string | null, topic: string | null, lastSaid: string | null, words: string): string {
+  const asked = question ? `The receptionist asked: "${question}"${topic ? ` (about ${topic})` : ''}` : `The receptionist had just said: "${lastSaid ?? ''}"${topic ? ` (the next thing to ask is ${topic})` : ''}`;
+  const whole = question && lastSaid && lastSaid.trim() !== question ? `\nTheir whole line was: "${lastSaid}"` : '';
+  return `${asked}${whole}\nWhat the caller said: "${words}"`;
+}
+
+/** The tools of that read: what the reply means, saves, a callback, the end of the call. No business lookup: the reply model has the business's facts. */
+export const EXTRACT_TOOLS: readonly ToolSpec[] = [UNDERSTAND_SPEC, ...CASCADE_TOOLS.filter((tool) => tool.name === TOOL.UPDATE || tool.name === TOOL.CALLBACK || tool.name === TOOL.END)];
 
 /** The acknowledgements played from the recordings as soon as a detail turn's words are in (LONG RUN item 15), in turn: never the same twice running. */
 export const ACK_LINES: readonly string[] = ['Okay.', 'Got it.', 'Alright.', 'Right.'];
@@ -100,7 +119,7 @@ export function cascadeReplyPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceA
     '- If they said something that needs an answer (a question, a complaint, small talk), answer it first in a few words, then ask the next thing.',
     '- Ask one question, about one thing.',
     '- Never say their details back to them, and never sum up what you have. The read-back is done for you.',
-    "- Never promise a price, an arrival time, that a truck is free or on its way, or anything the business hasn't said. Say the team will call them about it.",
+    "- Never promise a price, an arrival time, that a truck is free or on its way, or anything the business hasn't said. Say the team can tell them once you have their details.",
     "- Never say sorry more than once in a call. When they complain, own it in a few words (\"You're right.\") and carry on.",
     '- If they ask why you need something, give the reason first, in a few words, then ask.',
     '',
@@ -128,7 +147,7 @@ export function cascadeSystemPrompt(facts: Pick<BusinessFacts, 'name' | 'service
     '- Ask one question per reply, about one thing.',
     '- When they give details, save them with update_call_information in the same reply, and go on to the next thing.',
     '- Never say a detail back unless the note tells you to. The read-back is done for you.',
-    "- Never promise a price, an arrival time, that a truck is free or on its way, or anything the business hasn't said. Say the team will call them about it.",
+    "- Never promise a price, an arrival time, that a truck is free or on its way, or anything the business hasn't said. Say the team can tell them once you have their details.",
     "- Never say sorry more than once in a call. When they complain, own it in a few words (\"You're right.\") and carry on.",
     '- If they ask why you need something, give the reason first, in a few words, then ask.',
     "- If you couldn't make out what they said, ask the next thing in a few plain words. Don't guess at a detail.",
@@ -258,6 +277,15 @@ function answerNote(state: IntakeSnapshot, extras: TurnNoteExtras, then: string 
   if (why) lines.push(`They asked why you need it. Give the reason in your own words (it's ${why}).`);
   else if ((kind === 'question' || kind === 'complaint') && saysAskedAlready(words)) lines.push('They say they already told you. Say you have it, in a few words, without listing it back.');
   else lines.push(ANSWER_RULE[kind] ?? (words.includes('?') ? ANSWER_RULE.question! : 'Answer what they said, in a few words.'));
+  // Real call abfbb3e4: "the towing team will give you a call" to a caller with nothing sent, and "What's the holdup?"
+  // answered as if help were on its way.
+  if (!jobExists(state)) {
+    lines.push(
+      'Nothing has gone to the towing team yet: never say they will call, that help is on the way, or that anything is being handled.',
+      'If they ask what the holdup is, or why it is taking so long, say you just need a couple of details first.',
+      'For a live fact (how long, how much), say the team can tell them once you have the details.',
+    );
+  }
   lines.push(
     '',
     'WRITE ONE SHORT SENTENCE that answers them, and nothing else. Never ask a question. Never ask for a detail or bring up another topic. Never say their details back.',
@@ -265,6 +293,22 @@ function answerNote(state: IntakeSnapshot, extras: TurnNoteExtras, then: string 
   );
   if (extras.retryBecause) lines.push('', `Your last try at this reply was not said: it ${extras.retryBecause}. Write it again without that.`);
   return lines.join('\n');
+}
+
+/** A lead has been made or a call back raised: only then may the caller be told the towing team will call. */
+export function jobExists(state: Pick<IntakeSnapshot, 'status' | 'callbackRaised'> | null | undefined): boolean {
+  return !!state && (state.status === 'submitted' || state.callbackRaised);
+}
+
+/**
+ * A sentence that tells the caller the towing team will call, or that help or work is under way: "The towing team
+ * will give you a call", "Someone's on the way", "We're getting that sorted". True only of such a promise.
+ */
+export function promisesHelp(sentence: string): boolean {
+  return (
+    /\b(?:team|they|someone|somebody|a driver|the driver|we)(?:'ll| will| are going to| is going to|'re going to|'s going to)\s+(?:give you a call|call|ring|reach out|be in touch|get back to you|contact you|be there|come|send)\b/i.test(sentence) ||
+    /\b(?:on (?:the|their|its|his|her) way|help is coming|(?:being|been|getting) (?:handled|sorted|dispatched|sent)|already (?:working|dispatched|sent)|working on (?:it|that|getting)|dispatch(?:ed|ing)?|(?:when|once) (?:they|the team|someone) calls?)\b/i.test(sentence)
+  );
 }
 
 /** Topics whose reason a caller is given when they ask why (`REASON_FOR`), kept here so the prompt and the clerk agree. */
@@ -300,6 +344,8 @@ export function ackFor(action: string, words: string): string {
 
 /** Said when the caller has gone quiet through the check-ins, and the call ends. */
 export const SILENCE_GOODBYE_LINE = "I haven't heard anything, so I'll let you go. The towing team will give you a call. Goodbye.";
+/** Said when the caller has gone quiet and nothing went to the towing team: no call is promised (real call abfbb3e4). */
+export const SILENCE_GOODBYE_NOTHING_LINE = "I haven't heard anything, so I'll let you go. Call us back any time you need help. Goodbye.";
 /** Said when the read-back was never confirmed and the call ends. */
 export const UNCONFIRMED_GOODBYE_LINE = "I've passed your details to the towing team, and they'll call you to confirm them. Goodbye.";
 /** Said when the call has run too long. */
@@ -324,6 +370,7 @@ export const FALLBACK_OPENING = 'Okay.';
 /** Every line above that is always the same words: made once in the call's voice and kept (`LineBank`). */
 export const FIXED_LINES: readonly string[] = [
   SILENCE_GOODBYE_LINE,
+  SILENCE_GOODBYE_NOTHING_LINE,
   UNCONFIRMED_GOODBYE_LINE,
   TURN_LIMIT_GOODBYE_LINE,
   FAILURE_GOODBYE_LINE,

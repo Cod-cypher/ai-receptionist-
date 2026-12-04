@@ -971,7 +971,10 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
         // they need help. Moving on would ask someone who is only talking
         // where they are (real call 8b6ae0a9: "I want to talk about life",
         // then "Where are you right now?"). The door is left open instead.
-        if (requirement.id === 'serviceType' && nothingAboutAJob(ctx.values)) {
+        // Not on the cascade path: there the two asks are used and the next
+        // topic is asked (real call abfbb3e4: the service asked six times, and
+        // nothing else, of a caller who had said yes to a tow three times).
+        if (requirement.id === 'serviceType' && nothingAboutAJob(ctx.values) && !ctx.cascade) {
           return plan('ASK_SERVICE_TYPE', 'service', OPEN_DOOR_ASK, `no job described after ${times} asks: not asked again, and nothing else is asked until one is`);
         }
         known.add(TOPIC_OF_REQUIREMENT[requirement.id]);

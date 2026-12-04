@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { CALLBACK_GOODBYE_LINE, FAILURE_GOODBYE_LINE, LINE_CUT_LINE, SILENCE_GOODBYE_LINE } from '../../../cascade/cascade-prompt';
+import { CALLBACK_GOODBYE_LINE, FAILURE_GOODBYE_LINE, LINE_CUT_LINE, SILENCE_GOODBYE_LINE, SILENCE_GOODBYE_NOTHING_LINE } from '../../../cascade/cascade-prompt';
 import { ETA_ANSWER } from '../../../../conversation/ready-answers';
 import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
 import { withoutPlaceholders } from '../cascade-voice.gateway';
@@ -118,10 +118,11 @@ describe('the cascade path, simulated: stage 3, the hard cases', () => {
     expect(call.finalContext.detailsConfirmed).toBe(true);
   });
 
-  it('checks on a silent line, then says goodbye', async () => {
+  it('checks on a silent line, then says goodbye, promising no call when nothing went to the team (real call abfbb3e4)', async () => {
     const call = await run(NO_ANSWER);
     expect(heard(call)).toContain(SILENCE_CHECK_LINE);
-    expect(heard(call)).toContain(SILENCE_GOODBYE_LINE);
+    expect(heard(call)).toContain(SILENCE_GOODBYE_NOTHING_LINE);
+    expect(heard(call)).not.toContain(SILENCE_GOODBYE_LINE);
     expect(call.endedBy).toBe('receptionist');
   });
 

@@ -29,6 +29,7 @@ import type { ConversationContext, FlowConfig } from '../../../../conversation/t
 import { ACK_LINES, EXTRACT_SYSTEM, FIXED_LINES } from '../../../cascade/cascade-prompt';
 import { GO_ON_LINE } from '../../../cascade/fragments';
 import type { TextModel, TextModelEvent, TextModelRequest } from '../../../cascade/text-model';
+import { UNDERSTAND_TOOL, type AlsoKind, type AnswerKind } from '../../../cascade/understanding';
 import type { CascadeVoice, VoiceCallbacks, VoiceSession } from '../../../cascade/voice';
 import { NoopJudge } from '../../../judgment/noop.judge';
 import { RulesJudge } from '../../../judgment/rules.judge';
@@ -165,7 +166,15 @@ export interface TextRequestLog {
   failed?: boolean;
 }
 
-const OFFERED = new Set<string>([TOOL.UPDATE, TOOL.BUSINESS, TOOL.CALLBACK, TOOL.END]);
+const OFFERED = new Set<string>([TOOL.UPDATE, TOOL.BUSINESS, TOOL.CALLBACK, TOOL.END, UNDERSTAND_TOOL]);
+
+/**
+ * What the read makes of the line as a reply to the question asked (`understand_reply`), scripted: the real read calls
+ * it first, once, on every line. A part without it is read as before the understanding step.
+ */
+export const understood = (answer: AnswerKind, also: AlsoKind = 'none', option?: string): ScriptedToolCall[] => [
+  { tool: UNDERSTAND_TOOL, args: { answer, also, ...(option ? { option } : {}) } },
+];
 
 /**
  * The text model, scripted: it saves what the script says the caller's words
@@ -202,7 +211,7 @@ export class ScriptedTextModel implements TextModel {
     const replyOnly = !extract && request.tools.length === 0;
     const note = String(request.messages.at(-1)?.content ?? '');
     // The words of the turn: a second request for the same words (a retry, a reply after a lookup) is given them again.
-    const said = extract ? /What they said: "(.*)"/.exec(note)?.[1] : /THE CALLER JUST SAID: "(.*)"$/m.exec(note)?.[1];
+    const said = extract ? /What (?:they|the caller) said: "(.*)"/.exec(note)?.[1] : /THE CALLER JUST SAID: "(.*)"$/m.exec(note)?.[1];
     let fresh: HeardPart[] = [];
     let parts: HeardPart[];
     if (replyOnly) parts = this.heard.length > 0 ? [...this.heard] : said !== undefined && said === this.lastSaid ? this.lastParts : [];
@@ -221,7 +230,10 @@ export class ScriptedTextModel implements TextModel {
     // real call df64611e saved "moving, but it" from "It's moving, but it".
     const cut = parts.at(-1);
     const cutCalls = extract && cut && !cut.last && cut.ifCut ? cut.ifCut : [];
-    const calls = [...parts.flatMap((part) => part.calls ?? []), ...cutCalls].filter((call) => OFFERED.has(call.tool) && (replyOnly || offered.has(call.tool)));
+    // The understanding is the read's own, given first and once (the last part's, for a joined line); a reply never has it.
+    const all = [...parts.flatMap((part) => part.calls ?? []), ...cutCalls].filter((call) => OFFERED.has(call.tool) && (replyOnly || offered.has(call.tool)));
+    const understanding = extract ? all.filter((call) => call.tool === UNDERSTAND_TOOL).slice(-1) : [];
+    const calls = [...understanding, ...all.filter((call) => call.tool !== UNDERSTAND_TOOL)];
     // Drawn for every request, in this order, whatever comes of them.
     const fails = this.rng.chance(this.faults.modelFails);
     const slow = this.rng.chance(this.faults.slowStart);
@@ -311,7 +323,8 @@ function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { b
   else if (/They asked why you need it/.test(note)) reply = then('So the team can get to you.');
   else if (/did not catch what you said/.test(note)) reply = ask ?? 'Sorry, could you say that again?';
   else if (/already told you/.test(note)) reply = then('You did, sorry.');
-  else if (/That is a question/.test(note)) reply = then('The team will go over that when they call.');
+  // Before anything has gone to the team, no call is promised (real call abfbb3e4): the note says so.
+  else if (/That is a question/.test(note)) reply = then(/Nothing has gone to the towing team yet/.test(note) ? 'I just need a couple of details first.' : 'The team will go over that when they call.');
   else if (/That is a complaint/.test(note)) reply = then("You're right.");
   else if (/checking the line/.test(note)) reply = then('Yes, I can hear you.');
   else if (/small talk/.test(note)) reply = then('Thanks.');

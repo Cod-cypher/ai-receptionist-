@@ -1,0 +1,206 @@
+/**
+ * Understanding in context, and the five fixes from real call abfbb3e4 (4 December 2026): "Yeah." and "I need that
+ * too." to "Is it a tow you need, or something else?" were read as no detail, three times; the service was asked six
+ * times and nothing else; the model told a caller with nothing sent that "the towing team will call you"; "I need that
+ * too" written "I need that to" was taken for half a line and "Go ahead." said over the caller. SIMULATION ONLY, except
+ * the rules, which are tested as they are.
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { describeIntake } from '../../../../conversation/intake';
+import { determineNextAction, MAX_ASKS } from '../../../../conversation/next-action';
+import { initialContext } from '../../../../conversation/types';
+import { extractMessage, jobExists, promisesHelp, turnNote } from '../../../cascade/cascade-prompt';
+import { endsMidPhrase, GO_ON_LINE, tooHeardAsTo, withToo } from '../../../cascade/fragments';
+import { SERVICE_WHAT_LINES } from '../../../cascade/service-words';
+import { meaningOf, parseUnderstanding, questionIn, understandByRules, yesNoQuestion } from '../../../cascade/understanding';
+import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
+import { runCascadeCall, understood, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
+import { confirm, save, say, type Scenario } from './simulated-call';
+
+const LOGS = Boolean(process.env.CASCADE_LOGS);
+
+async function run(scenario: Scenario, options: Partial<CascadeSimulationOptions> = {}): Promise<CascadeSimulatedCall> {
+  const call = await runCascadeCall(scenario, { seed: 1, logs: LOGS, judge: 'rules', ...options });
+  if (LOGS) console.log(`${scenario.name}\n${cascadeTranscript(call)}`);
+  expect(checkCascadeCall(call, scenario).map(describeCascadeViolation)).toEqual([]);
+  return call;
+}
+
+const heard = (call: CascadeSimulatedCall) => call.receptionist.filter((line) => line.kind !== 'filler').map((line) => line.heard);
+const journalled = (call: CascadeSimulatedCall, name: string) => call.journal!.entries.filter((entry) => entry.source === 'cascade' && entry.name === name).map((entry) => entry.data as Record<string, unknown>);
+/** Lines that ask what help they need, in any of its wordings. */
+const serviceAsks = (call: CascadeSimulatedCall) => heard(call).filter((line) => /going on with the car|tow you need|what do you need help with|what kind of help/i.test(line));
+const asksWhere = (line: string) => /where (?:are you|is the (?:car|vehicle))|location|address/i.test(line);
+
+const SERVICE_QUESTION = 'Going well, thanks. Is it a tow you need, or something else? Not sure is fine too.';
+const REST: Scenario['steps'] = [
+  say("I'm at 1450 Oak Lawn Avenue in Dallas.", { calls: save({ location: '1450 Oak Lawn Avenue in Dallas' }) }),
+  say("It's a 2020 Nissan Altima, it won't start.", { calls: save({ vehicleMake: 'Nissan', vehicleModel: 'Altima', vehicleYear: '2020', vehicleCondition: "won't start" }) }),
+  say('Priya Nair.', { calls: save({ customerName: 'Priya Nair' }) }),
+  say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
+  say('Yes.', { calls: confirm }),
+];
+
+describe('understanding a reply with the question asked (item 1)', () => {
+  it('finds the question in the line the caller heard', () => {
+    expect(questionIn(SERVICE_QUESTION)).toBe('Is it a tow you need, or something else?');
+    expect(questionIn('Got it. Where is the car right now?')).toBe('Where is the car right now?');
+    expect(questionIn('Okay.')).toBeNull();
+  });
+
+  it('knows a question a yes or a no answers', () => {
+    for (const q of ['Is it a tow you need, or something else?', 'Is this the best number to reach you?', 'Okay, does it still drive?', 'Can you see a street sign?']) expect(yesNoQuestion(q), q).toBe(true);
+    for (const q of ["What's going on with the car?", 'Where is the car right now?', 'Who am I speaking with?']) expect(yesNoQuestion(q), q).toBe(false);
+  });
+
+  it('reads a bare yes, a bare no and "I don\'t know" by its rules; a line with a question in it is for the model', () => {
+    const q = 'Is it a tow you need, or something else?';
+    expect(understandByRules('ASK_SERVICE_TYPE', q, 'Yeah.')).toMatchObject({ answer: 'yes', also: 'none', by: 'rules' });
+    expect(understandByRules('ASK_SERVICE_TYPE', q, 'Nope.')).toMatchObject({ answer: 'no' });
+    expect(understandByRules('ASK_SERVICE_TYPE', q, "I don't know.")).toMatchObject({ answer: 'dont_know' });
+    expect(understandByRules('ASK_SERVICE_TYPE', q, 'Something else.')).toMatchObject({ answer: 'option', option: 'something else' });
+    expect(understandByRules('ASK_SERVICE_TYPE', q, "Yeah. How's it going?")).toBeNull();
+    expect(understandByRules('ASK_SERVICE_TYPE', q, 'Yeah. So what\'s the holdup?')).toBeNull();
+    // "Yes" to a question no yes answers is no answer the rules can read.
+    expect(understandByRules('ASK_LOCATION', 'Where is the car right now?', 'Yes.')).toBeNull();
+  });
+
+  it('reads the model\'s understand_reply, and nothing that is not one', () => {
+    expect(parseUnderstanding('{"answer":"yes","also":"complaint"}')).toEqual({ answer: 'yes', also: 'complaint', by: 'model' });
+    expect(parseUnderstanding('{"answer":"option","option":" a tow ","also":"none"}')).toEqual({ answer: 'option', option: 'a tow', also: 'none', by: 'model' });
+    expect(parseUnderstanding('{"answer":"maybe","also":"none"}')).toBeNull();
+    expect(parseUnderstanding('not json')).toBeNull();
+  });
+
+  it('works out what a yes, a no or a choice means for the question asked', () => {
+    const q = 'Is it a tow you need, or something else?';
+    expect(meaningOf('ASK_SERVICE_TYPE', q, { answer: 'yes', also: 'none', by: 'model' })).toEqual({ kind: 'save', slots: { serviceType: 'tow' }, keys: ['serviceType'] });
+    expect(meaningOf('ASK_SERVICE_TYPE', q, { answer: 'no', also: 'none', by: 'model' })).toEqual({ kind: 'something_else' });
+    expect(meaningOf('ASK_SERVICE_TYPE', q, { answer: 'option', option: 'a jump start', also: 'none', by: 'model' })).toMatchObject({ kind: 'save', slots: { serviceType: 'jump start' } });
+    expect(meaningOf('ASK_SERVICE_TYPE', "What's going on with the car?", { answer: 'yes', also: 'none', by: 'model' })).toBeNull();
+    expect(meaningOf('CONFIRM_CALLBACK_NUMBER', 'Is this the best number?', { answer: 'yes', also: 'none', by: 'model' })).toEqual({ kind: 'number', confirmed: true });
+    expect(meaningOf('AWAIT_CONFIRMATION', 'Is all that right?', { answer: 'no', also: 'none', by: 'model' })).toEqual({ kind: 'read_back', confirmed: false });
+    expect(meaningOf('ASK_VEHICLE_MOVABLE', 'Does it still drive, or is it dead?', { answer: 'option', option: 'dead', also: 'none', by: 'model' })).toMatchObject({ slots: { vehicleMovable: false } });
+    expect(meaningOf('ASK_LOCATION_DETAIL', 'Anything nearby?', { answer: 'no', also: 'none', by: 'model' })).toEqual({ kind: 'no_more' });
+    expect(meaningOf('ASK_LOCATION', 'Where is the car?', { answer: 'dont_know', also: 'none', by: 'model' })).toEqual({ kind: 'dont_know' });
+  });
+
+  it('gives the read the question word for word, with what it is about', () => {
+    const message = extractMessage('Is it a tow you need, or something else?', 'what help they need', SERVICE_QUESTION, 'Yeah.');
+    expect(message).toContain('The receptionist asked: "Is it a tow you need, or something else?" (about what help they need)');
+    expect(message).toContain(`Their whole line was: "${SERVICE_QUESTION}"`);
+    expect(message).toContain('What the caller said: "Yeah."');
+  });
+
+  it('call abfbb3e4: "Yeah." to the tow question saves a tow, and the next thing asked is where the car is', async () => {
+    const call = await run({
+      name: 'abfbb3e4-yeah',
+      steps: [say("Yeah. How's it going?", { calls: understood('none', 'small_talk') }), say('Yeah.', { calls: understood('yes') }), ...REST],
+    });
+    const lines = heard(call);
+    const yes = lines.findIndex((line) => /tow you need/.test(line));
+    expect(yes).toBeGreaterThanOrEqual(0);
+    expect(asksWhere(lines[yes + 1]!)).toBe(true);
+    expect(call.finalContext.values.serviceType).toBe('tow');
+    expect(serviceAsks(call).length).toBeLessThanOrEqual(MAX_ASKS);
+    expect(call.lead).not.toBeNull();
+  });
+
+  it('call abfbb3e4: "I need that to." is "too", a whole line: a tow, and no "Go ahead."', async () => {
+    const call = await run({
+      name: 'abfbb3e4-need-that-to',
+      steps: [say("Yeah. How's it going?", { calls: understood('none', 'small_talk') }), say('Yeah. I need that to.', { calls: understood('yes') }), ...REST],
+    });
+    expect(heard(call)).not.toContain(GO_ON_LINE);
+    expect(journalled(call, 'too, not to').length).toBe(1);
+    expect(call.finalContext.values.serviceType).toBe('tow');
+    expect(call.lead).not.toBeNull();
+  });
+
+  it('call abfbb3e4: "Yeah. So what\'s the holdup?" saves a tow, answers with no promise, and asks where the car is', async () => {
+    const call = await run({
+      name: 'abfbb3e4-holdup',
+      steps: [say("Yeah. How's it going?", { calls: understood('none', 'small_talk') }), say("Yeah. So what's the holdup?", { calls: understood('yes', 'complaint') }), ...REST],
+    });
+    const lines = heard(call);
+    const holdup = lines.findIndex((line, i) => i > 0 && /couple of details first/.test(line));
+    expect(holdup).toBeGreaterThan(0);
+    expect(asksWhere(lines[holdup]!) || asksWhere(lines[holdup + 1] ?? '')).toBe(true);
+    expect(call.finalContext.values.serviceType).toBe('tow');
+    expect(serviceAsks(call).length).toBeLessThanOrEqual(MAX_ASKS);
+  });
+
+  it('"don\'t know" from the read closes the question; "something else" from the read asks what they need', async () => {
+    const unsure = await run({
+      name: 'model-dont-know',
+      steps: [say("Yeah. How's it going?", { calls: understood('none', 'small_talk') }), say('Honestly, beats me what I need.', { calls: understood('dont_know') }), ...REST],
+    });
+    expect(unsure.finalContext.callerUnsure).toContain('serviceType');
+    expect(serviceAsks(unsure).length).toBeLessThanOrEqual(MAX_ASKS);
+
+    const other = await run({
+      name: 'model-something-else',
+      steps: [
+        say("Yeah. How's it going?", { calls: understood('none', 'small_talk') }),
+        say("It's for a different thing really.", { calls: understood('option', 'none', 'something else') }),
+        say('My keys are locked inside.', { calls: save({ serviceType: 'lockout' }) }),
+        ...REST,
+      ],
+    });
+    expect(heard(other).some((line) => (SERVICE_WHAT_LINES as readonly string[]).includes(line))).toBe(true);
+    expect(other.finalContext.values.serviceType).toBe('lockout');
+  });
+});
+
+describe('after two asks, the clerk moves on (item 2)', () => {
+  it('the plan asks the next topic on the cascade path, and keeps the open door on the older path', () => {
+    const base = { ...initialContext(), turnCount: 3, asked: { ASK_SERVICE_TYPE: { count: MAX_ASKS, turn: 2 } } };
+    expect(determineNextAction({ ...base, cascade: true }, { callerTurn: 3 }).action).toBe('ASK_LOCATION');
+    expect(determineNextAction(base, { callerTurn: 3 }).action).toBe('ASK_SERVICE_TYPE');
+  });
+
+  it('a caller who never says what they need is asked twice, then where they are, never a third time', async () => {
+    const call = await run({
+      name: 'two-asks-then-on',
+      steps: [
+        say("Hi. How's your day going?", { calls: understood('none', 'small_talk') }),
+        say("Oh it's been a long one, you know how it is.", { calls: understood('none', 'small_talk') }),
+        say('Ha, yeah, Mondays.', { calls: understood('none', 'small_talk') }),
+        ...REST,
+      ],
+    });
+    expect(serviceAsks(call).length).toBeLessThanOrEqual(MAX_ASKS);
+    expect(heard(call).some(asksWhere)).toBe(true);
+  });
+});
+
+describe('no promises before a lead or a call back (fix c)', () => {
+  it('knows a promise of a call or of help under way', () => {
+    for (const line of ["We're getting it handled, and the towing team will call you about the next step.", 'Someone is on the way.', "They'll give you a call shortly.", 'The team will go over that when they call.']) expect(promisesHelp(line), line).toBe(true);
+    for (const line of ['I just need a couple of details first.', 'Going well, thanks.', "You're right.", 'The team can tell you once I have your details.']) expect(promisesHelp(line), line).toBe(false);
+  });
+
+  it('tells the model, before a lead or a call back, to promise nothing and answer "what\'s the holdup" with the details', () => {
+    const state = describeIntake({ ...initialContext(), cascade: true });
+    expect(jobExists(state)).toBe(false);
+    const note = turnNote(state, { words: "What's the holdup?", answerOnly: { then: null } });
+    expect(note).toContain('Nothing has gone to the towing team yet');
+    expect(note).toContain('you just need a couple of details first');
+    const made = turnNote({ ...state, status: 'submitted' }, { words: "What's the holdup?", answerOnly: { then: null } });
+    expect(made).not.toContain('Nothing has gone to the towing team yet');
+  });
+});
+
+describe('"to" heard for "too" (fix d)', () => {
+  it('reads "that to", "this to", "me to" at the end of a line as "too", unless something is taken somewhere', () => {
+    for (const line of ['Yeah. I need that to.', 'I want this to', 'Me to.']) {
+      expect(tooHeardAsTo(line), line).toBe(true);
+      expect(endsMidPhrase(line), line).toBe(false);
+    }
+    for (const line of ['Can you tow that to', 'Take me to', 'I need to']) expect(tooHeardAsTo(line), line).toBe(false);
+    expect(endsMidPhrase('Can you tow that to')).toBe(true);
+    expect(withToo('Yeah. I need that to.')).toBe('Yeah. I need that too.');
+  });
+});

@@ -141,6 +141,12 @@ export type IntakeOperation =
       inferred?: SlotKey[];
       /** Fields the model is not sure it heard correctly. */
       unsure?: SlotKey[];
+      /**
+       * Fields whose values are what the caller's answer means to the question they were asked, not their words: "Yeah."
+       * to "Is it a tow you need, or something else?" is a tow (the cascade path's understanding of a reply). Held to the
+       * question, not to the words: never refused for not being said.
+       */
+      meant?: { keys: SlotKey[]; question: string };
     }
   | { kind: 'state' }
   | { kind: 'business_info'; topic: FaqTopic | null; question: string }
@@ -151,6 +157,12 @@ export type IntakeOperation =
    */
   | { kind: 'complete'; callerConfirmed: boolean; disputed?: true }
   | { kind: 'callback'; reason: string }
+  /**
+   * The cascade path's understanding of a reply, where it closes the question asked the way the clerk's word rules do
+   * for the words they know: "don't know" (`callerUnsure`), and no more of where they are (`locationDetailDeclined`).
+   * "Not a clue, it's my wife's car." is read by the model, not the rules.
+   */
+  | { kind: 'understood'; answer: 'dont_know' | 'no_more' }
   | { kind: 'end'; reason?: string }
   | { kind: 'silence' }
   /**
@@ -1111,6 +1123,7 @@ function unfoundedService(
   saidNow?: string,
 ): Array<{ field: string; reason: string }> {
   if (!accepted.serviceType || ctx.values.serviceType) return [];
+  if (op.meant?.keys.includes('serviceType')) return [];
   const said = ctx.judgments?.move;
   const line = saidNow?.trim() || (said && said.callerTurn === turn ? said.text : undefined);
   if (!line) return [];
@@ -1434,6 +1447,13 @@ function run(
       return callback(ctx, op.reason);
     case 'end':
       return finishCall(ctx, op.reason);
+    case 'understood': {
+      // The plainest words of that answer, through the same rules.
+      const said = op.answer === 'dont_know' ? "I don't know." : "No, that's all.";
+      let next = op.answer === 'dont_know' ? vehicleNotKnown(callerUnsure(ctx, [said], turn), said, turn) : ctx;
+      next = locationDetailDeclined(next, [said], turn);
+      return { context: next, effects: [], output: next !== ctx ? { closed: true } : {}, ended: false };
+    }
     case 'silence':
       return silence(ctx, config);
     case 'caller_speech':
@@ -1793,7 +1813,7 @@ function update(
     ...(movable ? (['vehicleMovable'] as const) : []),
   ];
   // What is sent as said, held to what the caller has said on the call.
-  const stated = unfoundedStated(accepted, ctx, op.slots as Readonly<Record<string, unknown>>, [...inferred, ...(op.unsure ?? [])], turn, options);
+  const stated = unfoundedStated(accepted, ctx, op.slots as Readonly<Record<string, unknown>>, [...inferred, ...(op.unsure ?? []), ...(op.meant?.keys ?? [])], turn, options);
   // A name that is a vehicle word, or no name at all, is checked with the caller once before it is kept (cascade path).
   const nameDoubted = Boolean(options.cascade && accepted.customerName && !ctx.nameChecked && doubtfulName(accepted.customerName, ctx, accepted));
   if (nameDoubted && !stated.unsure.includes('customerName')) stated.unsure.push('customerName');
@@ -1814,6 +1834,7 @@ function update(
   if (service.inferred) sourceOf.serviceType = 'inferred: the problem described was saved as the help needed';
   if (movable) sourceOf.vehicleMovable = `inferred from the condition "${accepted.vehicleCondition ?? ctx.values.vehicleCondition}"`;
   if (towed) sourceOf.serviceType = 'inferred: asked whether it can move or needs to be towed, the caller said it cannot move';
+  for (const key of op.meant?.keys ?? []) sourceOf[key] = `meant by the caller's answer to "${op.meant!.question}"`;
   for (const key of op.unsure ?? []) sourceOf[key] = 'not clearly heard';
   for (const key of stated.unsure) sourceOf[key] = "not clearly heard: the caller's words on the call do not have it";
   const effects = withSources(merged.effects, sourceOf);
