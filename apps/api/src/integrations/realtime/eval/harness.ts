@@ -172,6 +172,17 @@ export class InMemoryCallSession {
 
   async appendAiTranscriptLine(): Promise<void> {}
 
+  /** As CallSessionService does: a detail given after the call's record was made is kept with it (here, on the context). */
+  async recordLateDetail(_businessId: string, _callId: string, words: string, slots: Record<string, string>): Promise<boolean> {
+    if (!this.ended) {
+      const result = await this.applyIntakeOperation('', '', { kind: 'update', slots } as IntakeOperation, { callerSaid: words, cascade: true } as never);
+      return Object.keys((result.output as { saved?: object }).saved ?? {}).length > 0;
+    }
+    this.context = { ...this.context, values: { ...this.context.values, ...slots } };
+    this.events.push({ type: 'FIELD_EXTRACTED', payload: { ...slots, source: 'said after the call was closed', words }, turn: this.turn() });
+    return true;
+  }
+
   async logCallEvent(_b: string, _c: string, type: string, payload?: unknown): Promise<void> {
     this.events.push({ type, payload, turn: this.turn() });
   }

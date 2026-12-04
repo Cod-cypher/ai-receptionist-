@@ -33,7 +33,7 @@ import { WebSocketServer } from 'ws';
 
 import { CallSessionService } from '../../../call-session/call-session.service';
 import type { IntakeOperation, IntakeSnapshot } from '../../../conversation/intake';
-import { ASK_PHRASINGS, type NextActionPlan } from '../../../conversation/next-action';
+import { ASKED_AS_ONE, ASK_PHRASINGS, type NextActionPlan } from '../../../conversation/next-action';
 import { askedAbout } from '../../../conversation/ready-answers';
 import { ETA_ANSWER, PRICE_ANSWER } from '../../../conversation/ready-answers';
 import { checkReply } from '../../../conversation/guardrails';
@@ -66,6 +66,7 @@ import { SentenceCutter } from '../../cascade/sentences';
 import { restatesDetails } from '../../cascade/summary-check';
 import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase } from '../../cascade/fragments';
 import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, digitCount, phoneSaid } from '../../cascade/phone-words';
+import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../cascade/service-words';
 import { locationAnswer, numberYes, serviceAnswer } from '../../cascade/known-follow-ups';
 import { CASCADE_EXTRACT_MODEL, CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent } from '../../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice, type VoiceSession } from '../../cascade/voice';
@@ -185,9 +186,12 @@ const SPEECH_ENDS_KEPT_MS = 15_000;
 const LATE_WORDS_MAX_MS = 2_500;
 /** How often the wait for late words looks again at how far Deepgram has got (its empty results move it on, and wake nothing). */
 const LATE_WORDS_POLL_MS = 100;
+/** How long the line is kept open after a goodbye the caller spoke over, for their last words to be read. */
+const LAST_WORDS_WAIT_MS = 4_000;
 
 type Collaborators = {
-  callSession: Pick<CallSessionService, 'applyIntakeOperation' | 'logCallEvent' | 'appendAiTranscriptLine' | 'handleEvent' | 'judgeCallerLine'>;
+  callSession: Pick<CallSessionService, 'applyIntakeOperation' | 'logCallEvent' | 'appendAiTranscriptLine' | 'handleEvent' | 'judgeCallerLine'> &
+    Partial<Pick<CallSessionService, 'recordLateDetail'>>;
   businessConfig: Pick<BusinessConfigService, 'load'>;
   gate?: Pick<StreamGate, 'admit'>;
 };
@@ -402,8 +406,12 @@ class CascadeCall {
   pricingAllowed = false;
   /** The not-caught line was said for the last turn: the next with no words is not asked about again. */
   notCaughtSaid = false;
+  /** The goodbye ended over the caller: the line is put down once their turn has been read. */
+  hangUpAfterTurn = false;
   /** Times a callback number did not come through: its line is said in turn, never the same twice running. */
   phoneAgainSaid = 0;
+  /** Times "what do you need help with?" followed "something else": its wordings are said in turn. */
+  serviceWhatSaid = 0;
   /** The line-cut line was said in the present stall. */
   lineCutSaid = false;
   /** The backend's operations, one at a time, in order. */
@@ -580,6 +588,9 @@ export class CascadeVoiceGateway {
         appendAiTranscriptLine: (...a) => watched('callSession.appendAiTranscriptLine', { text: a[2] }, () => callSession.appendAiTranscriptLine(...a)),
         handleEvent: (...a) => watched('callSession.handleEvent', { input: a[2], options: a[3] }, () => callSession.handleEvent(...a)),
         judgeCallerLine: (...a) => watched('callSession.judgeCallerLine', { text: a[2] }, () => callSession.judgeCallerLine(...a)),
+        ...(callSession.recordLateDetail
+          ? { recordLateDetail: (...a: Parameters<CallSessionService['recordLateDetail']>) => watched('callSession.recordLateDetail', { words: a[2], slots: a[3] }, () => callSession.recordLateDetail!(...a)) }
+          : {}),
       },
       businessConfig: { load: (...a) => watched('businessConfig.load', {}, () => businessConfig.load(...a)) },
       ...(gate ? { gate: { admit: (...a) => watched('gate.admit', { callSid: a[0].callSid }, () => gate.admit(...a)) } } : {}),
@@ -1131,7 +1142,14 @@ export class CascadeVoiceGateway {
    * `given`: the words, when they are known already (a turn said over a reply).
    */
   private async runTurn(call: CascadeCall, turn: Turn, given?: string): Promise<void> {
-    if (call.closed || call.ending) return;
+    if (call.closed) return;
+    if (call.ending) {
+      // The goodbye is going out: nothing more is said, but a detail the call lacks is still kept (item 4).
+      const words = given ?? (await this.waitForWords(call, turn, LATE_WORDS_MAX_MS));
+      if (words) await this.lateDetail(call, words, null);
+      if (call.hangUpAfterTurn) this.hangUp(call);
+      return;
+    }
     call.current = turn;
     this.clearSilence(call);
     // A reply still being worked out, none of which has played, answers less than the caller has now said: it is dropped.
@@ -1241,7 +1259,10 @@ export class CascadeVoiceGateway {
     // The judge reads the line beside the turn; its verdict is used if it is back before the reply is approved.
     const judged = this.judge(call, words);
     if (!read || read.ended) {
-      if (read?.ended) await this.endingAfter(call, turn, read);
+      if (read?.ended) {
+        await this.lateDetail(call, words, read);
+        await this.endingAfter(call, turn, read);
+      }
       return;
     }
     await this.answer(call, turn, words, judged, read, askedBefore);
@@ -1322,6 +1343,13 @@ export class CascadeVoiceGateway {
     // through is asked for again slowly, in other words. Real call df64611e: "032893111114." was refused after the
     // reply had gone out, and the caller heard the same question again, word for word.
     if (phoneAsked(askedBefore) && digitCount(words) >= 4) return this.numberSaid(call, turn, words);
+    // "Something else." to the question of what help they need: asked what, in plain words (item 4). Real call
+    // df64611e heard "What's your vehicle location?" here, and the help was never settled.
+    if (action === 'ASK_SERVICE_TYPE' && askedBefore === 'ASK_SERVICE_TYPE' && saysSomethingElse(words)) {
+      const line = SERVICE_WHAT_LINES[call.serviceWhatSaid % SERVICE_WHAT_LINES.length]!;
+      call.serviceWhatSaid += 1;
+      return this.sayText(call, turn, line, 'fixed line');
+    }
     if (action === 'CONFIRM_DETAILS' && state.readBack) {
       // The last detail came in this turn's words (the clerk's readers took it), or the words are a plain answer
       // with nothing in them to reply to: the read-back, word for word. A question or a complaint goes to the model first.
@@ -1403,6 +1431,18 @@ export class CascadeVoiceGateway {
       }
     }
     await this.modelReply(call, turn, words, judged);
+  }
+
+  /**
+   * The call's record was made before these words (item 4): the help they need, named now, is kept with the record,
+   * never lost. Real call df64611e: "I need help with the towing, obviously." came after the callback had gone in.
+   */
+  private async lateDetail(call: CascadeCall, words: string, read: OperationResult | null): Promise<void> {
+    const service = serviceNamed(words);
+    const had = (read?.output.state as { collected?: Record<string, unknown> } | undefined)?.collected?.serviceType ?? call.state?.collected?.serviceType;
+    if (!service || had || !call.businessId || !call.callId || !call.services.callSession.recordLateDetail) return;
+    call.journal?.output('cascade', 'late detail', { words, serviceType: service });
+    await call.services.callSession.recordLateDetail(call.businessId, call.callId, words, { serviceType: service }).catch(() => false);
   }
 
   /** The caller said a callback number: saved, and the plan goes on; or it did not come through, and is asked for again. */
@@ -1646,14 +1686,20 @@ export class CascadeVoiceGateway {
       const repeated = sentence.split(/\s+/).length > 4 && sameWords(call.lastHeard).includes(sameWords(sentence));
       // Brief F: only the clerk's read-back says the details back.
       const summary = restatesDetails(sentence, call.state);
-      if (violations.length === 0 && !deviation && !asking && !repeated && !summary) {
+      // While the help they need is open, no other question (item 4): its asks are used before anything else is asked.
+      const pinned = plan?.action === 'ASK_SERVICE_TYPE' ? questionsIn(sentence).find((q) => q.topics.length > 0 && !q.topics.some((topic) => topic === 'service' || topic === ASKED_AS_ONE.service)) : undefined;
+      if (violations.length === 0 && !deviation && !asking && !repeated && !summary && !pinned) {
         if (!reply.text) turn.times.firstApprovedAt ??= Date.now();
         this.speak(call, reply, sentence);
         return true;
       }
       const why =
         violations[0]?.detail ??
-        (deviation ? `asked about ${deviation.asked}, which is settled or must wait` : repeated ? 'said again what your last reply said' : summary ? `said their details back (${summary})` : 'asked a second question');
+        (deviation
+          ? `asked about ${deviation.asked}, which is settled or must wait`
+          : pinned
+            ? `asked about ${pinned.topics[0]} while what help they need is still open: ask that first`
+            : repeated ? 'said again what your last reply said' : summary ? `said their details back (${summary})` : 'asked a second question');
       call.journal?.output('cascade', 'refused', { reply: reply.id, sentence, why });
       void this.logEvent(call, CallEventType.GUARDRAIL_TRIPPED, { pipeline: 'cascade', sentence, why, first: !reply.text });
       if (!reply.text) failedFirst = why;
@@ -2151,6 +2197,14 @@ export class CascadeVoiceGateway {
     }
     if (reply?.times && reply.turn > 0) this.recordTiming(call, reply);
     if (reply?.kind === 'goodbye') {
+      // The caller is still talking as the goodbye ends: their line is waited for (a few seconds at most) and read for
+      // a detail the call lacks before the line is put down (item 4).
+      if (!call.closed && (isCallerSpeaking(call.floor) || isSounding(call.floor))) {
+        call.journal?.output('cascade', 'goodbye over the caller', { waitMs: LAST_WORDS_WAIT_MS });
+        call.hangUpAfterTurn = true;
+        call.goodbyeTimer = this.timer(call, 'last words', LAST_WORDS_WAIT_MS, () => this.hangUp(call));
+        return;
+      }
       this.hangUp(call);
       return;
     }

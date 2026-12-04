@@ -278,6 +278,37 @@ export class CallSessionService {
     }
   }
 
+  /**
+   * A detail the caller gave after the call's record was made (the cascade path; real call df64611e: "I need help with
+   * the towing, obviously." after the callback had gone in). Added to the callback's reason, or to the lead's notes, in
+   * the caller's words, and recorded as an event. While the call is still in progress (its goodbye going out), saved
+   * as any other detail.
+   */
+  async recordLateDetail(businessId: string, callId: string, words: string, slots: Record<string, string>): Promise<boolean> {
+    const { call } = await this.loadSession(businessId, callId);
+    if (call.status === 'in_progress') {
+      const saved = await this.applyIntakeOperation(businessId, callId, { kind: 'update', slots } as IntakeOperation, { callerSaid: words, cascade: true, evidence: true });
+      return Object.keys((saved.output as { saved?: object }).saved ?? {}).length > 0;
+    }
+    const detail = Object.entries(slots).map(([key, value]) => `${key}: ${value}`).join(', ');
+    const note = `After the call was closed the caller said: "${words}"${detail ? ` (${detail})` : ''}.`;
+    await this.database.withTenant(businessId, async (tx) => {
+      if (call.outcome === CallOutcome.CALLBACK_CREATED) {
+        await tx
+          .update(callbackRequests)
+          .set({ reason: sql`${callbackRequests.reason} || ${'\n' + note}`, updatedAt: new Date() })
+          .where(eq(callbackRequests.callId, callId));
+      } else if (call.outcome === CallOutcome.LEAD_CREATED) {
+        await tx
+          .update(leads)
+          .set({ additionalNotes: sql`coalesce(${leads.additionalNotes} || ${'\n'}, '') || ${note}` })
+          .where(eq(leads.callId, callId));
+      }
+    });
+    await this.recordEvent(businessId, callId, CallEventType.FIELD_EXTRACTED, { ...slots, source: 'said after the call was closed', words });
+    return true;
+  }
+
   /** Records a call event raised outside a turn, e.g. by a voice gateway. */
   async logCallEvent(
     businessId: string,

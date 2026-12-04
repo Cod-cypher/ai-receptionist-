@@ -10,9 +10,11 @@ import { buildLeadNotes } from '../../../../conversation/lead-notes';
 import { refineLocation } from '../../../../conversation/location';
 import { endsMidPhrase } from '../../../cascade/fragments';
 import { PHONE_AGAIN_LINES, digitsSaid, phoneSaid } from '../../../cascade/phone-words';
+import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../../cascade/service-words';
+import { questionsIn } from '../../../../conversation/response-check';
 import { NOT_CAUGHT_LINE } from '../../../realtime/spoken-lines';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
-import { runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
+import { JUMPED_AHEAD, runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { A_2016, PLAIN_TOW, confirm, save, say, sayInParts, type Scenario } from './simulated-call';
 
 const LOGS = Boolean(process.env.CASCADE_LOGS);
@@ -208,5 +210,58 @@ describe('real call df64611e, item 3: phone numbers', () => {
     expect(call.finalContext.phoneConfirmed).toBe(false);
     for (const line of heard(call)) expect(line).not.toMatch(/8 1 7|817|calling from/i);
     expect(buildLeadNotes(call.finalContext) ?? '').toMatch(/NO CALLBACK NUMBER CONFIRMED/);
+  });
+});
+
+/** Turns 6 to 8: "Something else." to "Is it a tow you need, or something else?", then the location asked with the help still open. */
+const DF_SOMETHING_ELSE: Scenario = {
+  name: 'df64611e-something-else',
+  steps: [
+    say('Something else.'),
+    say('I need a jump start, my battery is dead.', { calls: save({ serviceType: 'jump start', vehicleCondition: 'battery is dead' }) }),
+    say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
+    { kind: 'hangup' },
+  ],
+};
+
+/**
+ * Turn 22: "I need help with the towing, obviously.", said once the call had closed (there, after the callback was
+ * made; here, over the goodbye of a call at its time limit). The help is kept with the record, never lost.
+ */
+const DF_LATE_SERVICE: Scenario = {
+  name: 'df64611e-late-service',
+  steps: [
+    say("Hi. How's it going?"),
+    say('I need help with the towing, obviously.', { when: { at: 'over-reply', intoMs: { min: 600, max: 600 } } }),
+    { kind: 'hangup' },
+  ],
+};
+
+describe('real call df64611e, item 4: the service question', () => {
+  it('knows "something else" and a service named in words', () => {
+    for (const line of ['Something else.', 'Something else. Yeah.', "It's something else.", 'Not a tow.', 'Neither.']) expect(saysSomethingElse(line), line).toBe(true);
+    for (const line of ['I need a tow.', 'Something else is wrong with the engine.', 'Yes.']) expect(saysSomethingElse(line), line).toBe(false);
+    expect(serviceNamed('I need help with the towing, obviously.')).toBe('tow');
+    expect(serviceNamed('Just a jump start.')).toBe('jump start');
+    expect(serviceNamed("I don't need a tow.")).toBeNull();
+  });
+
+  it('asks what they need after "something else", and asks nothing else while the help is open', async () => {
+    for (const seed of [1, 2, 3]) {
+      const call = await run(DF_SOMETHING_ELSE, { seed, faults: { breaksRules: 0, modelFails: 0, slowStart: 0, voiceFails: 0, asksTwice: 0, readsBack: 0, jumpsAhead: 1 } });
+      const lines = heard(call);
+      expect(lines).toContain(SERVICE_WHAT_LINES[0]);
+      expect(lines.some((line) => line.includes(JUMPED_AHEAD) || /vehicle location/.test(line))).toBe(false);
+      // Until the help was saved, every question was about the help.
+      const savedAt = lines.findIndex((line) => /where are you/i.test(line));
+      for (const line of lines.slice(1, savedAt === -1 ? undefined : savedAt)) for (const q of questionsIn(line)) expect(q.topics.filter((t) => t !== 'service' && t !== 'condition'), line).toEqual([]);
+      expect(call.finalContext.values.serviceType).toMatch(/jump/i);
+    }
+  });
+
+  it("keeps the help named after the call has closed, with the record", async () => {
+    const call = await run(DF_LATE_SERVICE, { maxCallSeconds: 6 });
+    expect(journalled(call, 'late detail').map((one) => one.serviceType)).toEqual(['tow']);
+    expect(call.finalContext.values.serviceType).toBe('tow');
   });
 });
