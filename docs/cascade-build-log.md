@@ -430,3 +430,71 @@ turns, plus tests beside the new modules. After each item: the changed files' te
 **Seen in the tests and left for Part 3**: the early reply asks "Where are you right now?" again after a
 partial location; "What's wrong with it?" can be asked twice; the name can be asked twice in a row in other
 words; a goodbye can be cut by barge-in.
+
+### Part 2: safeguards lost in the rewrite (done)
+
+**Audit (item 10).** Two read-only passes: one over the old gateway (`realtime-voice.gateway.ts`), its reply
+machine (`kernel/reply.ts`), the floor and the action note; one over the 103 commits since 16 November. The
+cascade shares `conversation/*`, the floor, own turns, playback, live words and the caller-words readers, so
+anything living there is in both paths unless gated. 38 behaviours that protect a caller:
+
+| Behaviour | Where it lived | In the new path? | Ported now, or why not |
+|---|---|---|---|
+| Late words are not empty words | gateway `wordsWaitOver`, reply.ts | yes | item 1 (`waitForLateWords`) |
+| No "didn't catch that" over a caller speaking; once only; a noise gets nothing | gateway `notCaught`, `wordless` | yes | `noWords` |
+| Waiting on a sentence broken off | `waitForMore` 'broke off' | yes | item 2 (`endsMidPhrase`, "Go ahead.") |
+| Patience for answers people think over (an address) | `waitForMore` 'thinking it over', AI_REALTIME_PATIENCE_MS | partly | **ported**: 600 ms more for a non-whole answer to a `THOUGHT_OVER` question (`thinkingItOver`) |
+| Spelling a name | `spellingName` | no | not ported: off in .env (AI_REALTIME_SPELL_NAME=off); item 6's name check covers the doubtful name |
+| Words carried over a dropped reply | `unansweredWords`, `carried` | yes | `unansweredFrom`, `wordsOf(turn, from)` |
+| Stale reply dropped when the caller takes the floor; history keeps only what was heard | floor, reply.ts `dropUnheard` | yes | `dropUnheard`, `history.heard`, `unheard` in the note |
+| Questions never heard not counted | floor `ask.unheard` → `unask` | yes | counted when heard (`question_heard`) |
+| Unheard read-back question not counted | `COUNTED_ASK` + `unask` | no | **ported**: `ask.unheard` for AWAIT_CONFIRMATION sent to the intake |
+| Safety advice given again if talked over | floor `ADVICE_TAIL_MS` → `unask` | no | **ported**: `ask.unheard` for HANDLE_SAFETY; line replies now carry the plan they put |
+| A cut read-back is finished from where they stopped hearing | floor `read_back_cut` | **no (broken)** | **fixed**: the stopped reply was looked up after stopping had removed it, so `read_back_cut` never fired on the cascade |
+| Two-ask limit | next-action `MAX_ASKS` | yes (shared) | — |
+| "What?" is not a try; the question put again plainly | intake `notCaught` | partly | **ported**: the "said again" check no longer refuses the question after "What?" |
+| "I don't know" / "I already told you" closes a question | intake `callerUnsure`, `saidAlready` | yes (shared) | — |
+| Complaint owned with no apology; sorry once a call | action note, `saidSorry` | partly (prompt only) | **ported**: apologies heard are tracked; a second is refused before it is said; "no apology" in the complaint rule |
+| Asked why, the reason first | `reasonFor` | yes | turn note |
+| Longer wait after "hold on" | `isPatient` → 25 s | yes | `checkIdle` |
+| A refused save's reason reaches the next line | `runTools` | partly | **ported**: every save's refusal (the clerk's own too) goes into the next note, except a number already told to the caller |
+| Silence check-in; caller let go even if the backend fails | `handleSilence` | partly | **ported**: no "Still there?" if they spoke meanwhile; own count when the intake fails |
+| A failed state read says nothing | — | no | **ported**: the question on the table (or the not-caught line) instead of silence |
+| Never greet twice | `greetingSaid` | yes | `start()` |
+| A few senseless words over the greeting get "How can I help?" | `overGreeting` | no | **ported** (`GREETING_AGAIN_LINE`, recorded) |
+| A click written as one or two words is noise | `isBlip`, 120 ms | no | **ported** (yes, no, okay kept) |
+| The receptionist's own words come back as the caller's | `isEcho` | no | **ported** (4+ words found in the last heard reply) |
+| "Hello?" said over a reply is answered by the reply | `isPresenceCheck` in overlap | partly | **ported** |
+| Filler fits the line ("Let me see." to a question) | `fillerKind` | partly | **ported** (question or turn by the words so far) |
+| Ack never two turns running; a reply that only acked is followed by the question | `ackAtTurnEnd`, `followBareAck` | yes | `plannedAck`, end of `modelReply` |
+| Price and arrival-time guardrails; second question | `checkGuardrails`, `stopStrayQuestion` | yes | `take()` |
+| Callback number asks limited | `MAX_ASKS` | partly | **ported**: "say it again slowly" twice at most, then the counted question |
+| A read-back correction may ask which detail | next-action `anyQuestion` | partly | **ported**: the hold on questions while the yes is awaited lets them through during a correction |
+| Goodbye rules; nothing asked once ending | reply.ts `beginEnding` | yes | item 7 |
+| Hang-up loses nothing | `teardown` | yes | `releaseHeld`, `lateDetail` |
+| Max call length | `callTooLong` | yes | `limitTimer` |
+| Reply stall and model failure | `REPLY_STALL_MS` | yes | `armStall`, `modelFailed` |
+| Transcriber stall and reconnect | `liveStalled` | yes | `armHealth`, `cannotHear` |
+| Saves held to the caller's words; no detail from a complaint | intake `unfoundedStated` | yes (shared) | — |
+| Location and read-back wording rules | location.ts, spoken-lines | yes (shared) | — |
+| Disputed transcripts kept as not clearly heard | `hearingOfTurn` (two transcribers) | no | not ported: one transcriber. Deepgram's confidence is journalled only; the read-back is the check. Revisit if the rehearsal shows misheard details kept |
+
+Headline: of 38, **15 were missing or partly there**; **14 are ported now** (one of them a fault in the
+cascade's own wiring), **2 are left out** with the reasons above (spelling a name, two transcripts).
+
+**Tests (item 11)**: `testing/cascade-safeguards.test.ts` (8 calls): safety advice talked over is given again in
+other words; an address said with a pause is read as one answer; sorry once; a number that never came through is
+asked for again twice at most; "Hello?" over a reply; senseless words over the greeting; a quiet caller let go
+with the intake failing; a plain call unchanged. 453 cascade, kernel and line tests and 200 fuzz seeds pass.
+
+**Decisions the brief did not cover**
+
+1. **Patience is 600 ms from the turn's end**, the old path's setting, measured from the turn end so the wait for
+   settled words counts toward it. Only for answers that are not whole (`completeAnswer`).
+2. **Echo needs four words or more** that the caller heard in the last model reply; shorter matches are common
+   words.
+3. **A reply's `asked` is the clerk's state when it was made**, not the plan field: the judge moves the state
+   without always sending a plan.
+4. **Found, not fixed here**: the early reply is begun on the plan from before the turn, so on the danger call
+   the model said the safety advice a second time to a caller who had heard it. Part 3 takes the questions
+   away from the model, which removes this route.

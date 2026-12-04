@@ -146,7 +146,7 @@ export function sampleOf(ask: string): string | null {
 /** How each kind of caller line is to be met, for the note. */
 const RULE: Partial<Record<CallerWordsKind, string>> = {
   question: 'That is a question. Answer it in one sentence (never make up a live fact: say the team will tell them), then ask the next thing.',
-  complaint: "That is a complaint. Own it in a few words (\"You're right.\", \"Fair enough.\"), then ask the next thing. Don't explain.",
+  complaint: "That is a complaint. Own it in a few words (\"You're right.\", \"Fair enough.\"), with no apology, then ask the next thing. Don't explain.",
   line_check: 'They are checking the line. Say you can hear them, then ask the next thing.',
   small_talk: 'That is small talk. Answer like a person in a few words, then ask the next thing.',
   unfinished: 'They were cut off mid-sentence. Ask them to go on, and nothing else.',
@@ -262,6 +262,8 @@ export const FAILURE_GOODBYE_LINE = "Sorry, I'm having trouble on my end. The to
 export const CALLBACK_GOODBYE_LINE = "Okay. Someone from the towing team will call you back shortly. Goodbye.";
 /** Said once, when the caller spoke and the transcriber made out nothing because it was not there. */
 export const LINE_CUT_LINE = 'Sorry, the line cut out for a second. Could you say that again?';
+/** Said when a few words that mean nothing were said over the greeting and cut it short: the end of the greeting again. */
+export const GREETING_AGAIN_LINE = 'How can I help?';
 /** Said to a bare no to the read-back. */
 export const READ_BACK_NO_LINE = 'Okay. What should I change?';
 /** Said in place of a first sentence that failed its check twice: the question on the table follows it. */
@@ -276,4 +278,5 @@ export const FIXED_LINES: readonly string[] = [
   CALLBACK_GOODBYE_LINE,
   LINE_CUT_LINE,
   READ_BACK_NO_LINE,
+  GREETING_AGAIN_LINE,
 ];
