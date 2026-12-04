@@ -8,6 +8,8 @@
  *   CASCADE_FUZZ_SEED=123 ...     the one call a failure named, with its transcript
  */
 
+import { appendFileSync } from 'node:fs';
+
 import { describe, expect, it } from 'vitest';
 
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
@@ -48,6 +50,9 @@ describe('the cascade fuzzer', () => {
     const failures: string[] = [];
     const seeds = ONE !== null ? [ONE] : Array.from({ length: SEEDS }, (_, i) => i + 1);
     for (const seed of seeds) {
+      // CASCADE_FUZZ_PROGRESS=<file>: each seed written as it starts, so a seed that never ends is named (it shows nothing else).
+      if (process.env.CASCADE_FUZZ_PROGRESS) appendFileSync(process.env.CASCADE_FUZZ_PROGRESS, `${seed}
+`);
       const { scenario, options } = fuzzCase(seed);
       const call = await runCascadeCall(scenario, { ...options, logs: ONE !== null && Boolean(process.env.CASCADE_LOGS) });
       // A scenario whose right answer only a second transcriber heard: on this path Deepgram is the only one, so what the lead

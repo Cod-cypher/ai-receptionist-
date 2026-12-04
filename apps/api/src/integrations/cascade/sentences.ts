@@ -14,19 +14,22 @@ export class SentenceCutter {
   push(text: string, first = false): string[] {
     this.buffer += text;
     const out: string[] = [];
-    for (;;) {
-      const match = /^(.*?[.!?]["')\]]*)(\s+)/s.exec(this.buffer);
-      if (!match) break;
-      const sentence = match[1]!.trim();
-      this.buffer = this.buffer.slice(match[0].length);
-      // "St. Louis", "Mr. Smith", "3.5": not the end of a sentence.
-      if (/\b(?:St|Mr|Mrs|Ms|Dr|No|approx)\.$/i.test(sentence) || /\d\.$/.test(sentence)) {
-        this.buffer = `${sentence} ${this.buffer}`;
-        if (!/[.!?]["')\]]*\s/.test(this.buffer.slice(sentence.length + 1))) break;
-        continue;
-      }
+    // Each end of a sentence in turn: a stop, ! or ?, with any closing quote or bracket, then a space. The search
+    // goes on from past an end that is not one ("St. Louis"), never back to the start: searching again from the
+    // start found the same false end for ever, and a reply with "Highway 10. A driver…" in it stopped the whole
+    // process (cascade fuzz seed 229, 4 December 2026). A number before a stop ends a sentence like any word;
+    // "3.5" is never cut, as no space follows its stop.
+    const end = /[.!?]["')\]]*\s+/g;
+    let cut = 0;
+    for (let match = end.exec(this.buffer); match; match = end.exec(this.buffer)) {
+      const stop = match.index + match[0].trimEnd().length;
+      const sentence = this.buffer.slice(cut, stop).trim();
+      // "St. Louis", "Mr. Smith": not the end of a sentence; look on from here.
+      if (/\b(?:St|Mr|Mrs|Ms|Dr|No|approx)\.$/i.test(sentence)) continue;
       if (sentence) out.push(sentence);
+      cut = match.index + match[0].length;
     }
+    this.buffer = this.buffer.slice(cut);
     if (first && out.length === 0) {
       const comma = /^(.*?,)(\s+)/s.exec(this.buffer);
       if (comma && comma[1]!.trim().split(/\s+/).length >= CLAUSE_WORDS) {
