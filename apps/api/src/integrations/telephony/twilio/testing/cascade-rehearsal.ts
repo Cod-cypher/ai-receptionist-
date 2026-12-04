@@ -669,7 +669,8 @@ async function main(): Promise<void> {
   const runs = runsAt >= 0 ? Number(args[runsAt + 1]) : 2;
   const parallelAt = args.indexOf('--parallel');
   const parallel = parallelAt >= 0 ? Number(args[parallelAt + 1]) : 2;
-  const ids = args.filter((arg, i) => !arg.startsWith('--') && i !== runsAt + 1 && i !== parallelAt + 1);
+  // A value's place is skipped only when its flag was given: with no --parallel, the first name was dropped ("m n o" ran n and o).
+  const ids = args.filter((arg, i) => !arg.startsWith('--') && !(runsAt >= 0 && i === runsAt + 1) && !(parallelAt >= 0 && i === parallelAt + 1));
   const chosen = ids.length ? SCENARIOS.filter((one) => ids.includes(one.id)) : SCENARIOS;
   const env = process.env;
   if (!env.OPENROUTER_API_KEY || !env.DEEPGRAM_API_KEY) throw new Error('The rehearsal needs OPENROUTER_API_KEY and DEEPGRAM_API_KEY in .env.');
