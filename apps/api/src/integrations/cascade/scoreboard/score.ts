@@ -1,0 +1,135 @@
+/**
+ * The scoreboard of the understanding step: every caller line of the real calls (`lines.json`, from `collect.ts`),
+ * labelled with what it should mean as a reply to the question it followed, and the reading of it by the read as it
+ * was before the understanding step and as it is now.
+ *
+ * A line is labelled with the answers that are right for it (more than one where they mean the same: "It's stuck." to
+ * "Does it roll and steer, or is it stuck where it is?" is the option, a no or a detail), what the caller also did
+ * (asked, complained, made small talk, or none), and, where the answer is a choice, what it means: a yes to "Is it a
+ * tow you need, or something else?" means a tow. Lines whose meaning is not clear from their words carry `unsure`.
+ *
+ * Scoring:
+ *  - answer: a line with a meaning is right only when that meaning was saved (the tow, the vehicle that cannot move);
+ *    "none", where the label allows it, is right when nothing was saved. Any other line is right when the reading's
+ *    answer is one of the label's.
+ *  - also: the reading's is one of the label's.
+ */
+
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { classifyCallerWords, readYesNo, saysDoesNotKnow, saysUnsure } from '../../realtime/caller-words';
+import { saysSomethingElse, serviceNamed } from '../service-words';
+import { meaningOf, type AlsoKind, type AnswerKind, type Understanding } from '../understanding';
+
+export interface ScoreLine {
+  id: number;
+  call: string;
+  /** What the receptionist had said last; empty when the greeting was not journalled. */
+  after: string;
+  /** The last question the caller heard. */
+  question: string | null;
+  /** The plan's question at the time (`NextAction`). */
+  action: string;
+  said: string;
+  expect: {
+    answer: AnswerKind[];
+    also: AlsoKind[];
+    /** What the answer means, when it is a choice: `{ serviceType: 'tow' }`, `{ vehicleMovable: false }`, `{ somethingElse: true }`. */
+    means?: Record<string, unknown>;
+  };
+  /** Why the label is not certain, for the person to check. */
+  unsure?: string;
+}
+
+/** What a read made of a line. */
+export interface Reading {
+  answer: AnswerKind;
+  option?: string;
+  also: AlsoKind;
+  /** What was saved from it, the meaning of a yes or a choice included; `somethingElse` for "something else". */
+  slots: Record<string, unknown>;
+  by: 'rules' | 'model' | 'words';
+}
+
+/** The labelled lines (`lines.json`). */
+export function loadLines(): ScoreLine[] {
+  return JSON.parse(readFileSync(join(__dirname, 'lines.json'), 'utf8')) as ScoreLine[];
+}
+
+function meansMatch(means: Record<string, unknown>, slots: Record<string, unknown>): boolean {
+  return Object.entries(means).every(([key, value]) => {
+    const got = slots[key];
+    if (key === 'serviceType' && typeof got === 'string') return got === value || serviceNamed(got) === value;
+    return got === value;
+  });
+}
+
+export function answerRight(line: ScoreLine, reading: Reading): boolean {
+  const { means, answer } = line.expect;
+  if (means) return meansMatch(means, reading.slots) || (answer.includes('none') && reading.answer === 'none' && Object.keys(reading.slots).length === 0);
+  return answer.includes(reading.answer);
+}
+
+export function alsoRight(line: ScoreLine, reading: Reading): boolean {
+  return line.expect.also.includes(reading.also);
+}
+
+export interface Tally {
+  lines: number;
+  answer: number;
+  also: number;
+  both: number;
+}
+
+export function tally(lines: readonly ScoreLine[], readings: ReadonlyMap<number, Reading>): Tally {
+  const scored = lines.filter((line) => readings.has(line.id));
+  const right = (test: (line: ScoreLine, reading: Reading) => boolean) => scored.filter((line) => test(line, readings.get(line.id)!)).length;
+  return {
+    lines: scored.length,
+    answer: right(answerRight),
+    also: right(alsoRight),
+    both: right((line, reading) => answerRight(line, reading) && alsoRight(line, reading)),
+  };
+}
+
+export const percent = (part: number, whole: number) => (whole === 0 ? '-' : `${((100 * part) / whole).toFixed(1)}%`);
+
+/** What else the caller did, by the old word classes (`classifyCallerWords`): a line check is a question. */
+export function alsoByWords(words: string): AlsoKind {
+  const kind = classifyCallerWords(words);
+  if (kind === 'question' || kind === 'line_check') return 'question';
+  if (kind === 'complaint') return 'complaint';
+  if (kind === 'small_talk') return 'small_talk';
+  return 'none';
+}
+
+/**
+ * The reading before the understanding step (commit 5cdc480): the read saved details in the caller's words, and the
+ * clerk's word rules read "I don't know", "something else", and a yes or a no to every question but the one of what
+ * help they need (real call abfbb3e4: a yes to "Is it a tow you need, or something else?" was nothing).
+ */
+export function readingBefore(line: ScoreLine, saved: Record<string, unknown>): Reading {
+  const words = line.said;
+  const also = alsoByWords(words);
+  const yesNo = readYesNo(words);
+  if (Object.keys(saved).length > 0) return { answer: 'detail', also, slots: { ...saved }, by: 'words' };
+  if (saysDoesNotKnow(words) || saysUnsure(words)) return { answer: 'dont_know', also, slots: {}, by: 'words' };
+  if (line.action === 'ASK_SERVICE_TYPE' && saysSomethingElse(words)) return { answer: 'option', option: 'something else', also, slots: { somethingElse: true }, by: 'words' };
+  if ((yesNo === 'yes' || yesNo === 'no') && line.action !== 'ASK_SERVICE_TYPE') {
+    // The yes or no as the old clerk took it: the number, the read-back, the vehicle moving, no more of the location.
+    const slots: Record<string, unknown> = line.action === 'ASK_VEHICLE_MOVABLE' ? { vehicleMovable: yesNo === 'yes' } : {};
+    return { answer: yesNo, also, slots, by: 'words' };
+  }
+  return { answer: 'none', also, slots: {}, by: 'words' };
+}
+
+/** The reading now: the clerk's rules where they are certain, else the read's `understand_reply`, with what it saved and what the answer means. */
+export function readingAfter(line: ScoreLine, understood: Understanding | null, saved: Record<string, unknown>): Reading {
+  const reading: Understanding = understood ?? { answer: Object.keys(saved).length > 0 ? 'detail' : 'none', also: 'none', by: 'model' };
+  const slots: Record<string, unknown> = { ...saved };
+  const meaning = meaningOf(line.action, line.question, reading);
+  if (meaning?.kind === 'save') Object.assign(slots, meaning.slots);
+  if (meaning?.kind === 'something_else') slots.somethingElse = true;
+  return { answer: reading.answer, ...(reading.option ? { option: reading.option } : {}), also: reading.also, slots, by: reading.by };
+}

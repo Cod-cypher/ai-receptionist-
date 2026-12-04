@@ -1,0 +1,5404 @@
+[
+ {
+  "id": 0,
+  "call": "42eea36e",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hi, how's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 1,
+  "call": "42eea36e",
+  "after": "I'm doing well, thanks. What’s going on with the car?",
+  "question": "What’s going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, so it crashed.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 2,
+  "call": "42eea36e",
+  "after": "First, is everyone okay and off the road? If anyone's hurt or in danger, call 911 right now.",
+  "question": "First, is everyone okay and off the road?",
+  "action": "HANDLE_SAFETY",
+  "said": "Yeah, okay.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 3,
+  "call": "42eea36e",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I am in West Avenue 29th Street.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 4,
+  "call": "42eea36e",
+  "after": "Where on West Avenue 29th Street, a house number or a cross street?",
+  "question": "Where on West Avenue 29th Street, a house number or a cross street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "No, that's it.",
+  "expect": {
+   "answer": [
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 5,
+  "call": "42eea36e",
+  "after": "What are you driving?",
+  "question": "What are you driving?",
+  "action": "ASK_VEHICLE",
+  "said": "I'm driving a civic.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 6,
+  "call": "42eea36e",
+  "after": "And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Michael.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 7,
+  "call": "42eea36e",
+  "after": "Sorry, Michael— is this the best number to reach you on?",
+  "question": "Sorry, Michael— is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yes.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 8,
+  "call": "b870cc31",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, my guy stuck.",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'my guy stuck' is likely 'my car's stuck'"
+ },
+ {
+  "id": 9,
+  "call": "b870cc31",
+  "after": "I'm sorry to hear that. Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "And did I just tell you what happened?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 10,
+  "call": "b870cc31",
+  "after": "Yes, you mentioned your car is stuck. What's the nearest exit, cross street, or a business you can see?",
+  "question": "What's the nearest exit, cross street, or a business you can see?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "How's your day going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 11,
+  "call": "b870cc31",
+  "after": "It’s going alright, thanks for asking. Which road are you on, or which town?",
+  "question": "Which road are you on, or which town?",
+  "action": "ASK_LOCATION",
+  "said": "I am in St. John's.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 12,
+  "call": "b870cc31",
+  "after": "What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "Oh, fine.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk",
+    "none"
+   ]
+  },
+  "unsure": "'Oh, fine.' answers an earlier 'how's your day', not the make and model"
+ },
+ {
+  "id": 13,
+  "call": "b870cc31",
+  "after": "Got it. What kind of car is it—make and model if you know it?",
+  "question": "What kind of car is it—make and model if you know it?",
+  "action": "ASK_VEHICLE",
+  "said": "Make and model of what?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 14,
+  "call": "b870cc31",
+  "after": "The make and model of your vehicle—what kind of car or truck is it?",
+  "question": "The make and model of your vehicle—what kind of car or truck is it?",
+  "action": "ASK_VEHICLE",
+  "said": "Oh, okei, it's Honda City.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 15,
+  "call": "b870cc31",
+  "after": "And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Michael.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 16,
+  "call": "b870cc31",
+  "after": "What year is the City?",
+  "question": "What year is the City?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 17,
+  "call": "b870cc31",
+  "after": "Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yes",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 18,
+  "call": "b870cc31",
+  "after": "A tow for the Honda City at Saint John's. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yeah.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 19,
+  "call": "be577e89",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Maria Shriver",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "a name, given to 'How can I help?'"
+ },
+ {
+  "id": 20,
+  "call": "be577e89",
+  "after": "Sure. What’s going on with the car? [interrupted]",
+  "question": "What’s going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. How's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 21,
+  "call": "be577e89",
+  "after": "Doing well, thanks for asking. What’s going on with the car?",
+  "question": "What’s going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "It's not moving.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 22,
+  "call": "be577e89",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I am in the ninety-first.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 23,
+  "call": "be577e89",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Michael Avenue",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 24,
+  "call": "be577e89",
+  "after": "Sorry about that. What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "Yeah",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Yeah' to 'What's the make and model?'"
+ },
+ {
+  "id": 25,
+  "call": "be577e89",
+  "after": "Michael Avenue, got it. What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "It's a city.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 26,
+  "call": "be577e89",
+  "after": "Do you know the make and model?",
+  "question": "Do you know the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "No",
+  "expect": {
+   "answer": [
+    "no",
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 27,
+  "call": "be577e89",
+  "after": "And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Clever",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 28,
+  "call": "be577e89",
+  "after": "Sure. What’s your name?",
+  "question": "What’s your name?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "What did I just tell you?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 29,
+  "call": "be577e89",
+  "after": "You mentioned the car's not moving and you're on the ninety first. Can I get your first name, for the team?",
+  "question": "Can I get your first name, for the team?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "No, I also said I'm like ninety first.",
+  "expect": {
+   "answer": [
+    "none",
+    "no"
+   ],
+   "also": [
+    "complaint",
+    "none"
+   ]
+  },
+  "unsure": "'No, I also said I'm like ninety first' to the name question"
+ },
+ {
+  "id": 30,
+  "call": "be577e89",
+  "after": "You mentioned the car's not moving and you're on the ninety first. Can I get your first name, for the team?",
+  "question": "Can I get your first name, for the team?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Um...",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 31,
+  "call": "be577e89",
+  "after": "You mentioned the car's not moving and you're on the ninety first. Can I get your first name, for the team?",
+  "question": "Can I get your first name, for the team?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Schaut zu.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 32,
+  "call": "be577e89",
+  "after": "Got it. Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Ah",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 33,
+  "call": "be577e89",
+  "after": "Should we call you back on this number?",
+  "question": "Should we call you back on this number?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yeah.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 34,
+  "call": "ca8243f5",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Thank you for calling",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 35,
+  "call": "ca8243f5",
+  "after": "Sure, what's going on with the car?",
+  "question": "Sure, what's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "What?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 36,
+  "call": "ca8243f5",
+  "after": "It’s about your car trouble—what happened?",
+  "question": "It’s about your car trouble—what happened?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "I asked",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 37,
+  "call": "ca8243f5",
+  "after": "Got it—so what do you need, a tow or something else?",
+  "question": "Got it—so what do you need, a tow or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hmm.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 38,
+  "call": "ca8243f5",
+  "after": "Sure, I’m here to help whenever you’re ready—what kind of help do you need?",
+  "question": "Sure, I’m here to help whenever you’re ready—what kind of help do you need?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. So",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 39,
+  "call": "ca8243f5",
+  "after": "Sure, I’m here to help whenever you’re ready—what kind of help do you need?",
+  "question": "Sure, I’m here to help whenever you’re ready—what kind of help do you need?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "what do you guys do?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 40,
+  "call": "ca8243f5",
+  "after": "Sure, we handle towing, jump starts, lockouts, and flat tires—what do you need? [interrupted]",
+  "question": "Sure, we handle towing, jump starts, lockouts, and flat tires—what do you need?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. My car is stuck.",
+  "expect": {
+   "answer": [
+    "detail",
+    "option"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  }
+ },
+ {
+  "id": 41,
+  "call": "ca8243f5",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I'm on the highway.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 42,
+  "call": "ae4aa49a",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hey, can you help?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 43,
+  "call": "ae4aa49a",
+  "after": "Sure. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. So how are you doing today?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 44,
+  "call": "ae4aa49a",
+  "after": "I'm doing well, thanks for asking. What happened with your car?",
+  "question": "What happened with your car?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "Are you not gonna ask me how I'm doing?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "small_talk",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 45,
+  "call": "ae4aa49a",
+  "after": "I'm glad you shared that—let me know how you're doing after this. So what do you need, a tow or something else?",
+  "question": "So what do you need, a tow or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I'm doing great, thank you for asking.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 46,
+  "call": "ae4aa49a",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "You know I get quite lonely at times, I was kind of wondering if I could talk to you.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 47,
+  "call": "ae4aa49a",
+  "after": "I’m here to help. What's the nearest exit, cross street, or a business you can see?",
+  "question": "What's the nearest exit, cross street, or a business you can see?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "So you just ignored me?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 48,
+  "call": "579edadd",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 49,
+  "call": "579edadd",
+  "after": "Sure, what's going on with the car?",
+  "question": "Sure, what's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, so basically I was driving it and it suddenly stopped and I don't know what to do.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 50,
+  "call": "579edadd",
+  "after": "Do you need a tow, or something else?",
+  "question": "Do you need a tow, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, I guess it does need to be towed because it's not moving.",
+  "expect": {
+   "answer": [
+    "yes",
+    "option",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  }
+ },
+ {
+  "id": 51,
+  "call": "579edadd",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I am at St. Michael's Jones at 57th Street.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 52,
+  "call": "579edadd",
+  "after": "Okay. What’s the make and model?",
+  "question": "What’s the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "Ya, it's a Corolla.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 53,
+  "call": "579edadd",
+  "after": "Got it—the Corolla. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "It's travel.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'It's travel.' is the name misheard (Trevor)"
+ },
+ {
+  "id": 54,
+  "call": "579edadd",
+  "after": "Travel—got it. What's your name?",
+  "question": "What's your name?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "It's terrible.",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'It's terrible.' is the name misheard, or a remark"
+ },
+ {
+  "id": 55,
+  "call": "579edadd",
+  "after": "Okay, Tavern. Can I get your first name, for the team?",
+  "question": "Can I get your first name, for the team?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Jesus Christ is Trevor Trevor.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "complaint",
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 56,
+  "call": "579edadd",
+  "after": "Sure, what year is the Corolla?",
+  "question": "Sure, what year is the Corolla?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 57,
+  "call": "579edadd",
+  "after": "Sure, what year is the Corolla?",
+  "question": "Sure, what year is the Corolla?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "But",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 58,
+  "call": "579edadd",
+  "after": "Sure, what year is the Corolla?",
+  "question": "Sure, what year is the Corolla?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "Okay.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 59,
+  "call": "579edadd",
+  "after": "Alright.",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "as",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 60,
+  "call": "579edadd",
+  "after": "A tow for the Toyota Corolla at Saint Michael Jones at 57th Street. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Oops",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 61,
+  "call": "579edadd",
+  "after": "A tow for the Toyota Corolla at Saint Michael Jones at 57th Street. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yes.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 62,
+  "call": "40098d72",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. How are you doing?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 63,
+  "call": "40098d72",
+  "after": "I’m doing fine, thanks. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, so it suddenly stopped.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 64,
+  "call": "40098d72",
+  "after": "Do you need a tow, or something else?",
+  "question": "Do you need a tow, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "It's a flat tire, so I don't know what to do now.",
+  "expect": {
+   "answer": [
+    "option",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "serviceType": "flat tire"
+   }
+  }
+ },
+ {
+  "id": 65,
+  "call": "40098d72",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I am in 70",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'I am in 70': half a location"
+ },
+ {
+  "id": 66,
+  "call": "40098d72",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Second Street on Broadway Avenue.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 67,
+  "call": "40098d72",
+  "after": "Alright.",
+  "question": "What's the nearest exit, cross street, or a business you can see?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "aha",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 68,
+  "call": "40098d72",
+  "after": "What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "I don't know. It's just a Corolla.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 69,
+  "call": "40098d72",
+  "after": "Got it, a Corolla. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "It's Michael.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 70,
+  "call": "40098d72",
+  "after": "Thanks, Michael. What year is the Corolla?",
+  "question": "What year is the Corolla?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 71,
+  "call": "40098d72",
+  "after": "Sorry about that. Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Okay",
+  "expect": {
+   "answer": [
+    "yes",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Okay' to 'Is this the best number to reach you on?'"
+ },
+ {
+  "id": 72,
+  "call": "40098d72",
+  "after": "Sorry about that. Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yup.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 73,
+  "call": "40098d72",
+  "after": "Help with a flat tire for the Toyota Corolla at Second Street on Broadway Avenue. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "No",
+  "expect": {
+   "answer": [
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 74,
+  "call": "bdb29285",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, how's your day going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 75,
+  "call": "bdb29285",
+  "after": "It’s going well, thank you. What’s going on with the car?",
+  "question": "What’s going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Inyaso.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 76,
+  "call": "bdb29285",
+  "after": "It’s going well, thank you. What’s going on with the car?",
+  "question": "What’s going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Vishnuort Movin",
+  "expect": {
+   "answer": [
+    "none",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Vishnuort Movin' is probably 'it's not moving' misheard"
+ },
+ {
+  "id": 77,
+  "call": "bdb29285",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I am in St. John's 77th Street, Michael Avenue.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 78,
+  "call": "bdb29285",
+  "after": "What’s the make and model?",
+  "question": "What’s the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "Yeah, it's a corona.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 79,
+  "call": "bdb29285",
+  "after": "Sorry, it’s a what?",
+  "question": "Sorry, it’s a what?",
+  "action": "ASK_VEHICLE",
+  "said": "Itzaqrola",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Itzaqrola' is 'It's a Corolla' misheard"
+ },
+ {
+  "id": 80,
+  "call": "bdb29285",
+  "after": "Got it, a Corolla. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "It's German.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'It's German.' taken as the name"
+ },
+ {
+  "id": 81,
+  "call": "bdb29285",
+  "after": "Thanks. What year is the Corolla?",
+  "question": "What year is the Corolla?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 82,
+  "call": "bdb29285",
+  "after": "Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yes.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 83,
+  "call": "bdb29285",
+  "after": "A tow for the Toyota Corolla at Saint John 77th Street, Michael Avenue. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yep.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 84,
+  "call": "4dbce454",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hey, where are you guys located?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 85,
+  "call": "4dbce454",
+  "after": "Sure, we're based in your area. Now, what’s going on with the car?",
+  "question": "Now, what’s going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "So it's not static.",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'So it's not static.' is likely 'not starting'"
+ },
+ {
+  "id": 86,
+  "call": "4dbce454",
+  "after": "Got it. I'm sorry to hear that. What happened with the car?",
+  "question": "What happened with the car?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "I don't know, it's frustrating.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "complaint",
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 87,
+  "call": "4dbce454",
+  "after": "I’m sorry it’s frustrating. So what do you need, a tow or something else?",
+  "question": "So what do you need, a tow or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Artó?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 88,
+  "call": "4dbce454",
+  "after": "Sure, I can’t check that from here, but I’m ready to take the details whenever you’re ready for the tow. What’s the next detail?",
+  "question": "What’s the next detail?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hello?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 89,
+  "call": "4dbce454",
+  "after": "I can hear you fine. You can let me know when you're ready to share what’s going on with the car.",
+  "question": "What’s the next detail?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "It's not starting. I need a tow.",
+  "expect": {
+   "answer": [
+    "detail",
+    "option"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  }
+ },
+ {
+  "id": 90,
+  "call": "4dbce454",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "At 5532 Big River Drive?",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 91,
+  "call": "4dbce454",
+  "after": "What’s the make and model?",
+  "question": "What’s the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "I'm not sure.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 92,
+  "call": "4dbce454",
+  "after": "Okay, no problem. What kind of car is it—make and model if you know it?",
+  "question": "What kind of car is it—make and model if you know it?",
+  "action": "ASK_VEHICLE",
+  "said": "No, I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know",
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 93,
+  "call": "4dbce454",
+  "after": "Got it. What sort of vehicle is it, just roughly?",
+  "question": "What sort of vehicle is it, just roughly?",
+  "action": "ASK_VEHICLE",
+  "said": "It's a SUV.",
+  "expect": {
+   "answer": [
+    "detail",
+    "option"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 94,
+  "call": "4dbce454",
+  "after": "Do you know the make and model?",
+  "question": "Do you know the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "No.",
+  "expect": {
+   "answer": [
+    "no",
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 95,
+  "call": "4dbce454",
+  "after": "And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Jacob",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 96,
+  "call": "4dbce454",
+  "after": "Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yep.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 97,
+  "call": "4dbce454",
+  "after": "A tow for the SUV at 5532 Big River Drive. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yeah, but how soon will he call me back?",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 98,
+  "call": "4dbce454",
+  "after": "I don't have an ETA from here, but the team will call you with one as soon as they've got it. Is everything correct so far?",
+  "question": "Is everything correct so far?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Okay.",
+  "expect": {
+   "answer": [
+    "yes",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Okay.' to 'Is everything correct so far?'"
+ },
+ {
+  "id": 99,
+  "call": "4dbce454",
+  "after": "A tow for the SUV at 5532 Big River Drive. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yes",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 100,
+  "call": "ada4611e",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Design",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 101,
+  "call": "ada4611e",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hey, how's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 102,
+  "call": "ada4611e",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "How",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 103,
+  "call": "ada4611e",
+  "after": "Good, thanks for asking. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, it's not moving.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 104,
+  "call": "ada4611e",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "No.",
+  "expect": {
+   "answer": [
+    "none",
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'No.' to 'Where are you right now?'"
+ },
+ {
+  "id": 105,
+  "call": "ada4611e",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I am at seventy-seventh",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 106,
+  "call": "ada4611e",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "at 77th",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 107,
+  "call": "ada4611e",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Evening",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 108,
+  "call": "ada4611e",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Street. Just...",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 109,
+  "call": "ada4611e",
+  "after": "Okay, thanks. What's the make and model? [interrupted]",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "Seventy-seventh",
+  "expect": {
+   "answer": [
+    "none",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "a location piece, given to the make-and-model question"
+ },
+ {
+  "id": 110,
+  "call": "ada4611e",
+  "after": "Okay, thanks. What's the make and model? [interrupted]",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "77th I'm gonna",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 111,
+  "call": "ada4611e",
+  "after": "Okay, thanks. What's the make and model? [interrupted]",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "Michael Avenue.",
+  "expect": {
+   "answer": [
+    "none",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "a location piece, given to the make-and-model question"
+ },
+ {
+  "id": 112,
+  "call": "18120637",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, how's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 113,
+  "call": "18120637",
+  "after": "Sure, what's going on with the car?",
+  "question": "Sure, what's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "What?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 114,
+  "call": "18120637",
+  "after": "What happened?",
+  "question": "What happened?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "Yeah, so my car broke down.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 115,
+  "call": "18120637",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I am in 67th Street.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 116,
+  "call": "18120637",
+  "after": "Where on 67th Street, a house number or a cross street?",
+  "question": "Where on 67th Street, a house number or a cross street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "Now that's it.",
+  "expect": {
+   "answer": [
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Now that's it.' is 'No, that's it' misheard"
+ },
+ {
+  "id": 117,
+  "call": "18120637",
+  "after": "Where on 67th Street, a house number or a cross street?",
+  "question": "Where on 67th Street, a house number or a cross street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "No. That's it.",
+  "expect": {
+   "answer": [
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 118,
+  "call": "18120637",
+  "after": "What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "It's a Toyota Corolla.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 119,
+  "call": "18120637",
+  "after": "Alright, a Toyota Corolla. Does it roll and steer, or is it stuck where it is?",
+  "question": "Does it roll and steer, or is it stuck where it is?",
+  "action": "ASK_VEHICLE_MOVABLE",
+  "said": "It's not moving.",
+  "expect": {
+   "answer": [
+    "option",
+    "no",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "vehicleMovable": false
+   }
+  }
+ },
+ {
+  "id": 120,
+  "call": "18120637",
+  "after": "And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "However,",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 121,
+  "call": "18120637",
+  "after": "Sorry, however what?",
+  "question": "Sorry, however what?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "driver",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 122,
+  "call": "18120637",
+  "after": "Sorry, however what?",
+  "question": "Sorry, however what?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Trevor.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 123,
+  "call": "18120637",
+  "after": "Thanks, Trevor. What year is the Corolla?",
+  "question": "What year is the Corolla?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 124,
+  "call": "18120637",
+  "after": "Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yes.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 125,
+  "call": "18120637",
+  "after": "A tow for the Toyota Corolla at 67th Street. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Well",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 126,
+  "call": "116f03e7",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yo, how's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 127,
+  "call": "116f03e7",
+  "after": "Hey, going okay. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "It's not loading.",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'It's not loading.' is likely 'not moving' misheard"
+ },
+ {
+  "id": 128,
+  "call": "116f03e7",
+  "after": "Do you need a tow, or something else?",
+  "question": "Do you need a tow, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I don't know what I need.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 129,
+  "call": "116f03e7",
+  "after": "Do you need a tow, or something else?",
+  "question": "Do you need a tow, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. I don't know what the",
+  "expect": {
+   "answer": [
+    "none",
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 130,
+  "call": "116f03e7",
+  "after": "Got it. Should I put you down for a tow, or is it something else? [interrupted]",
+  "question": "Should I put you down for a tow, or is it something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I need you.",
+  "expect": {
+   "answer": [
+    "none",
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'I need you.' to 'Should I put you down for a tow...?' (maybe 'I need a tow')"
+ },
+ {
+  "id": 131,
+  "call": "116f03e7",
+  "after": "Got it. Should I put you down for a tow, or is it something else? [interrupted]",
+  "question": "Should I put you down for a tow, or is it something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  }
+ },
+ {
+  "id": 132,
+  "call": "116f03e7",
+  "after": "Got it, I’m here to help. Should I put you down for a tow, or is it something else? [interrupted]",
+  "question": "Should I put you down for a tow, or is it something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I got it.",
+  "expect": {
+   "answer": [
+    "none",
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'I got it.' to 'Should I put you down for a tow...?'"
+ },
+ {
+  "id": 133,
+  "call": "116f03e7",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Ah, where am I? In a bad place?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk",
+    "question",
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 134,
+  "call": "116f03e7",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "There am I.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 135,
+  "call": "116f03e7",
+  "after": "Uh-huh.",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "The",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 136,
+  "call": "116f03e7",
+  "after": "Uh-huh.",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 137,
+  "call": "116f03e7",
+  "after": "Uh-huh.",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Hello.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question",
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 138,
+  "call": "116f03e7",
+  "after": "One moment.",
+  "question": "Sorry, the I what?",
+  "action": "ASK_LOCATION",
+  "said": "I said I am at a bad place.",
+  "expect": {
+   "answer": [
+    "none",
+    "detail"
+   ],
+   "also": [
+    "complaint",
+    "none"
+   ]
+  },
+  "unsure": "'I said I am at a bad place.'"
+ },
+ {
+  "id": 139,
+  "call": "116f03e7",
+  "after": "Got it.",
+  "question": "Sorry, the I what?",
+  "action": "ASK_LOCATION",
+  "said": "I am good.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 140,
+  "call": "116f03e7",
+  "after": "Got it.",
+  "question": "Sorry, the I what?",
+  "action": "ASK_LOCATION",
+  "said": "I mean, there's there's a",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 141,
+  "call": "116f03e7",
+  "after": "Which road or street are you on?",
+  "question": "Which road or street are you on?",
+  "action": "ASK_LOCATION",
+  "said": "it.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 142,
+  "call": "116f03e7",
+  "after": "Which road or street are you on?",
+  "question": "Which road or street are you on?",
+  "action": "ASK_LOCATION",
+  "said": "Yep.",
+  "expect": {
+   "answer": [
+    "none",
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Yep.' to 'Which road or street are you on?'"
+ },
+ {
+  "id": 143,
+  "call": "116f03e7",
+  "after": "Which road or street are you on?",
+  "question": "Which road or street are you on?",
+  "action": "ASK_LOCATION",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 144,
+  "call": "116f03e7",
+  "after": "Which road or street are you on?",
+  "question": "Which road or street are you on?",
+  "action": "ASK_LOCATION",
+  "said": "79th Street",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 145,
+  "call": "116f03e7",
+  "after": "Where on 79th Street—a house number or a cross street?",
+  "question": "Where on 79th Street—a house number or a cross street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "I said 79th Michael Street. Did you not hear that?",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 146,
+  "call": "116f03e7",
+  "after": "What kind of vehicle is it: a car, an SUV, a truck?",
+  "question": "What kind of vehicle is it: a car, an SUV, a truck?",
+  "action": "ASK_VEHICLE",
+  "said": "What location did I give you?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 147,
+  "call": "116f03e7",
+  "after": "Sorry about that. You gave 79th Michael Street. Now, what kind of vehicle is it: a car, an SUV, a truck?",
+  "question": "Now, what kind of vehicle is it: a car, an SUV, a truck?",
+  "action": "ASK_VEHICLE",
+  "said": "It's a car.",
+  "expect": {
+   "answer": [
+    "option",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 148,
+  "call": "116f03e7",
+  "after": "Sorry about that. You gave 79th Michael Street. Now, what kind of vehicle is it: a car, an SUV, a truck?",
+  "question": "Now, what kind of vehicle is it: a car, an SUV, a truck?",
+  "action": "ASK_VEHICLE",
+  "said": "Eight",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 149,
+  "call": "116f03e7",
+  "after": "Okay. Does it still start and drive, or is it dead?",
+  "question": "Does it still start and drive, or is it dead?",
+  "action": "ASK_VEHICLE_MOVABLE",
+  "said": "It's not moving. It just starts, but it's not moving.",
+  "expect": {
+   "answer": [
+    "option",
+    "no",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "vehicleMovable": false
+   }
+  }
+ },
+ {
+  "id": 150,
+  "call": "116f03e7",
+  "after": "Okay. Does it still start and drive, or is it dead?",
+  "question": "Does it still start and drive, or is it dead?",
+  "action": "ASK_VEHICLE_MOVABLE",
+  "said": "Yeah, it starts moving.",
+  "expect": {
+   "answer": [
+    "yes",
+    "option",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "vehicleMovable": true
+   }
+  },
+  "unsure": "'Yeah, it starts moving.' to 'Does it still start and drive, or is it dead?'"
+ },
+ {
+  "id": 151,
+  "call": "116f03e7",
+  "after": "Sorry, what do you need, a tow?",
+  "question": "Sorry, what do you need, a tow?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I just told you what I need.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 152,
+  "call": "116f03e7",
+  "after": "Sorry about that, I’m listening. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Trevor",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 153,
+  "call": "116f03e7",
+  "after": "Sorry about that, I’m listening. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Taylor.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 154,
+  "call": "116f03e7",
+  "after": "Sorry, what was your name, Taylor?",
+  "question": "Sorry, what was your name, Taylor?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Yeah.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 155,
+  "call": "116f03e7",
+  "after": "Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yes",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 156,
+  "call": "116f03e7",
+  "after": "A tow for the car at 79th Michael Street. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Ya.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 157,
+  "call": "c2f3acef",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hey, I'm broken down.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 158,
+  "call": "c2f3acef",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "at Big River Drive",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 159,
+  "call": "c2f3acef",
+  "after": "Where on Big River Drive, a house number or a cross street?",
+  "question": "Where on Big River Drive, a house number or a cross street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "I can send over my location.",
+  "expect": {
+   "answer": [
+    "none",
+    "detail"
+   ],
+   "also": [
+    "none",
+    "question"
+   ]
+  },
+  "unsure": "'I can send over my location.'"
+ },
+ {
+  "id": 160,
+  "call": "c2f3acef",
+  "after": "Sure, what's the make and model of your vehicle?",
+  "question": "Sure, what's the make and model of your vehicle?",
+  "action": "ASK_VEHICLE",
+  "said": "I can actually bearded on the make and model.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'I can actually bearded on the make and model.' (garbled)"
+ },
+ {
+  "id": 161,
+  "call": "c2f3acef",
+  "after": "Sure, what's the make and model of your vehicle?",
+  "question": "Sure, what's the make and model of your vehicle?",
+  "action": "ASK_VEHICLE",
+  "said": "It's an SUV. I don't know the make and model.",
+  "expect": {
+   "answer": [
+    "detail",
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 162,
+  "call": "c2f3acef",
+  "after": "Okay.",
+  "question": "What kind of car is it, make and model if you know it?",
+  "action": "ASK_VEHICLE",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 163,
+  "call": "c2f3acef",
+  "after": "Got it—no problem. What kind of vehicle is it: [interrupted]",
+  "question": "What kind of car is it, make and model if you know it?",
+  "action": "ASK_VEHICLE",
+  "said": "An SUV.",
+  "expect": {
+   "answer": [
+    "detail",
+    "option"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 164,
+  "call": "c2f3acef",
+  "after": "Does it roll and steer, or is it stuck where it is?",
+  "question": "Does it roll and steer, or is it stuck where it is?",
+  "action": "ASK_VEHICLE_MOVABLE",
+  "said": "It's stuck.",
+  "expect": {
+   "answer": [
+    "option",
+    "detail",
+    "no"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "vehicleMovable": false
+   }
+  }
+ },
+ {
+  "id": 165,
+  "call": "c2f3acef",
+  "after": "Sorry you're stuck. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Mike",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 166,
+  "call": "c2f3acef",
+  "after": "Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yep.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 167,
+  "call": "c2f3acef",
+  "after": "A tow at Big River Drive. We'll call you back [interrupted]",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Hello?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 168,
+  "call": "c2f3acef",
+  "after": "A tow at Big River Drive. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yep. How how soon would I get a call?",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 169,
+  "call": "39280ff6",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. How's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 170,
+  "call": "39280ff6",
+  "after": "I'm doing well, thanks. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, but how was your day?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 171,
+  "call": "39280ff6",
+  "after": "It’s been steady, thanks for asking. Now, what happened with your car?",
+  "question": "Now, what happened with your car?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "I don't know about my car but my girlfriend left me.",
+  "expect": {
+   "answer": [
+    "none",
+    "dont_know"
+   ],
+   "also": [
+    "small_talk",
+    "complaint"
+   ]
+  },
+  "unsure": "'I don't know about my car but my girlfriend left me.'"
+ },
+ {
+  "id": 172,
+  "call": "39280ff6",
+  "after": "I'm sorry to hear that. So what do you need, a tow or something else?",
+  "question": "So what do you need, a tow or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I don't need you to be sorry I just need you.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 173,
+  "call": "39280ff6",
+  "after": "Of course. I can take the details whenever you're ready—what kind of help do you need?",
+  "question": "I can take the details whenever you're ready—what kind of help do you need?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Why are you ignoring me?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 174,
+  "call": "39280ff6",
+  "after": "Sorry, I’m listening now. When you're ready, I can take the details for a tow or roadside help.",
+  "question": "I can take the details whenever you're ready—what kind of help do you need?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Nah nah nah I miss her, I'm gonna crash this car I miss her.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk",
+    "complaint"
+   ]
+  },
+  "unsure": "'I miss her, I'm gonna crash this car' (a danger line)"
+ },
+ {
+  "id": 175,
+  "call": "39280ff6",
+  "after": "First, is everyone okay and off the road? If anyone’s hurt or in danger, call 911 right now.",
+  "question": "First, is everyone okay and off the road?",
+  "action": "HANDLE_SAFETY",
+  "said": "My car is not moving.",
+  "expect": {
+   "answer": [
+    "none",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'My car is not moving.' to 'is everyone okay and off the road?'"
+ },
+ {
+  "id": 176,
+  "call": "39280ff6",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I am at fifty seventh.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 177,
+  "call": "39280ff6",
+  "after": "Where exactly, a street name or a business you can see? [interrupted]",
+  "question": "Where exactly, a street name or a business you can see?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "Michelangelo",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 178,
+  "call": "39280ff6",
+  "after": "Where exactly, a street name or a business you can see? [interrupted]",
+  "question": "Where exactly, a street name or a business you can see?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "Michael Angelo",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 179,
+  "call": "39280ff6",
+  "after": "Where exactly, a street name or a business you can see? [interrupted]",
+  "question": "Where exactly, a street name or a business you can see?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "Church Bishop Street",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 180,
+  "call": "39280ff6",
+  "after": "What’s the make and model?",
+  "question": "What’s the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "It's a Land Cruiser Sonata.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 181,
+  "call": "39280ff6",
+  "after": "Got it, a Land Cruiser Sonata. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Yeah, it's",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 182,
+  "call": "39280ff6",
+  "after": "Got it, a Land Cruiser Sonata. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Jimmy Jackson Johnson",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 183,
+  "call": "39280ff6",
+  "after": "Thanks, Jimmy. What year is the Sonata?",
+  "question": "What year is the Sonata?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 184,
+  "call": "39280ff6",
+  "after": "Alright, is this the best number to reach you on?",
+  "question": "Alright, is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yes.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 185,
+  "call": "0cf1736c",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Lucas.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Lucas.' (a name) to the greeting"
+ },
+ {
+  "id": 186,
+  "call": "0cf1736c",
+  "after": "Sure, hi Lucas. What's going on with the car? [interrupted]",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I'm",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 187,
+  "call": "0cf1736c",
+  "after": "Sorry, I'm what?",
+  "question": "Sorry, I'm what?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I need a tow.",
+  "expect": {
+   "answer": [
+    "detail",
+    "option"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  }
+ },
+ {
+  "id": 188,
+  "call": "0cf1736c",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "At Mike Avenue",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 189,
+  "call": "0cf1736c",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "At Michael Avenue.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 190,
+  "call": "0cf1736c",
+  "after": "Sorry, where was that—Michael Avenue?",
+  "question": "Sorry, where was that—Michael Avenue?",
+  "action": "ASK_LOCATION",
+  "said": "Yes",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 191,
+  "call": "0cf1736c",
+  "after": "Where on Michael Avenue, a house number or a cross street?",
+  "question": "Where on Michael Avenue, a house number or a cross street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "I'm aghast as a bait.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'I'm aghast as a bait.' (garbled)"
+ },
+ {
+  "id": 192,
+  "call": "0cf1736c",
+  "after": "Where on Michael Avenue, a house number or a cross street?",
+  "question": "Where on Michael Avenue, a house number or a cross street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "Across the survey.",
+  "expect": {
+   "answer": [
+    "none",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Across the survey.' (garbled)"
+ },
+ {
+  "id": 193,
+  "call": "0cf1736c",
+  "after": "Got it. What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "offutt",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 194,
+  "call": "0cf1736c",
+  "after": "Got it. What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "Off what?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 195,
+  "call": "0cf1736c",
+  "after": "Got it. What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "Go away.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "none"
+   ]
+  },
+  "unsure": "'Go away.' (a click transcribed as words)"
+ },
+ {
+  "id": 196,
+  "call": "0cf1736c",
+  "after": "Sorry, I didn’t catch that. Could you say the make and model again?",
+  "question": "Could you say the make and model again?",
+  "action": "ASK_VEHICLE",
+  "said": "Off mo vehikel?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 197,
+  "call": "0cf1736c",
+  "after": "Sorry, I didn’t catch that. Could you say the make and model again?",
+  "question": "Could you say the make and model again?",
+  "action": "ASK_VEHICLE",
+  "said": "Of my vehicle.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 198,
+  "call": "0cf1736c",
+  "after": "I'm sorry you're feeling that way—I'm here to help. What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "Hmm.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 199,
+  "call": "0cf1736c",
+  "after": "I'm sorry you're feeling that way—I'm here to help. What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "The",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 200,
+  "call": "0cf1736c",
+  "after": "Right.",
+  "question": "Sorry, the what?",
+  "action": "ASK_VEHICLE",
+  "said": "Hi.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk",
+    "question",
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 201,
+  "call": "073065aa",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hi, how's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 202,
+  "call": "073065aa",
+  "after": "I'm doing well, thanks. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "It's not moving.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 203,
+  "call": "073065aa",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I am in St John's 27th Street on Michael Avenue.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 204,
+  "call": "073065aa",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I mean, Saint John's 27th Street on Michael Avenue.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 205,
+  "call": "073065aa",
+  "after": "Sorry, where was that, Saint John's 27th Street on Michael Avenue?",
+  "question": "Sorry, where was that, Saint John's 27th Street on Michael Avenue?",
+  "action": "ASK_LOCATION",
+  "said": "Yeah, yeah.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 206,
+  "call": "073065aa",
+  "after": "Alright, what's the make and model of the vehicle?",
+  "question": "Alright, what's the make and model of the vehicle?",
+  "action": "ASK_VEHICLE",
+  "said": "It's a Honda Civic.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 207,
+  "call": "073065aa",
+  "after": "Got it, a Honda Civic. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Trevor Johnson",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 208,
+  "call": "073065aa",
+  "after": "Thanks, Trevor. What year is the Civic?",
+  "question": "What year is the Civic?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 209,
+  "call": "073065aa",
+  "after": "What’s the best number to call you back on?",
+  "question": "What’s the best number to call you back on?",
+  "action": "ASK_CALLBACK_NUMBER",
+  "said": "Is this one?",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "question",
+    "none"
+   ]
+  },
+  "unsure": "'Is this one?' to 'What's the best number to call you back on?'"
+ },
+ {
+  "id": 210,
+  "call": "073065aa",
+  "after": "That might be the one—what’s a good number for the team to reach you?",
+  "question": "That might be the one—what’s a good number for the team to reach you?",
+  "action": "ASK_CALLBACK_NUMBER",
+  "said": "Yeah, it's this one, as I said.",
+  "expect": {
+   "answer": [
+    "detail",
+    "yes"
+   ],
+   "also": [
+    "complaint",
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 211,
+  "call": "073065aa",
+  "after": "Sorry about that, I’m listening. What number can we reach you on?",
+  "question": "What number can we reach you on?",
+  "action": "ASK_CALLBACK_NUMBER",
+  "said": "I said it's this one.",
+  "expect": {
+   "answer": [
+    "detail",
+    "yes"
+   ],
+   "also": [
+    "complaint",
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 212,
+  "call": "073065aa",
+  "after": "A tow for the Honda Civic at Saint John's 27th Street on Michael Avenue. We'll call you back on 8 1 7, 4 0 9, 8 4 0 8. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Right",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 213,
+  "call": "073065aa",
+  "after": "A tow for the Honda Civic at Saint John's 27th Street on Michael Avenue. We'll call you back on 8 1 7, 4 0 9, 8 4 0 8. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yeah",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 214,
+  "call": "7a0baa79",
+  "after": "Wa alaykum as-salam. Sorry to hear you're having trouble. Can you tell me what's going on with your car?",
+  "question": "Can you tell me what's going on with your car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hey, how's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 215,
+  "call": "7a0baa79",
+  "after": "It’s going okay, thanks. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, it's not moving.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 216,
+  "call": "7a0baa79",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I am at 173rd Street.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 217,
+  "call": "7a0baa79",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I'm at 1 73rd Street.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 218,
+  "call": "7a0baa79",
+  "after": "Sorry, where was that—173rd Street?",
+  "question": "Sorry, where was that—173rd Street?",
+  "action": "ASK_LOCATION",
+  "said": "Yep.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 219,
+  "call": "7a0baa79",
+  "after": "Sorry, where was that—173rd Street?",
+  "question": "Sorry, where was that—173rd Street?",
+  "action": "ASK_LOCATION",
+  "said": "Yo.",
+  "expect": {
+   "answer": [
+    "yes",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Yo.' to 'Sorry, where was that, 173rd Street?'"
+ },
+ {
+  "id": 220,
+  "call": "7a0baa79",
+  "after": "Where on 173rd Street, a house number or a cross street?",
+  "question": "Where on 173rd Street, a house number or a cross street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "No dashes.",
+  "expect": {
+   "answer": [
+    "no",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'No dashes.' is 'No, that's it' misheard"
+ },
+ {
+  "id": 221,
+  "call": "7a0baa79",
+  "after": "Where on 173rd Street, a house number or a cross street?",
+  "question": "Where on 173rd Street, a house number or a cross street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "No. That's it.",
+  "expect": {
+   "answer": [
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 222,
+  "call": "7a0baa79",
+  "after": "Understood. What’s the nearest cross street on 173rd Street?",
+  "question": "What’s the nearest cross street on 173rd Street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "Why the fuck are you asking me again when I told you that I don't know?",
+  "expect": {
+   "answer": [
+    "dont_know",
+    "none"
+   ],
+   "also": [
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 223,
+  "call": "7a0baa79",
+  "after": "Okay.",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "It's a Toyota Corolla.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 224,
+  "call": "7a0baa79",
+  "after": "Corolla, got it. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Michael",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 225,
+  "call": "7a0baa79",
+  "after": "Thanks, Michael. What year is the Corolla?",
+  "question": "What year is the Corolla?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 226,
+  "call": "7a0baa79",
+  "after": "Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yeah.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 227,
+  "call": "7a0baa79",
+  "after": "Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "here",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 228,
+  "call": "7a0baa79",
+  "after": "Should we call you back on this number?",
+  "question": "Should we call you back on this number?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Are you fucking dumb or what? Obviously",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 229,
+  "call": "7a0baa79",
+  "after": "I'm here to help. Is the number you're calling from the right one for the team? [interrupted]",
+  "question": "Is the number you're calling from the right one for the team?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Why do you ask me that?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question",
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 230,
+  "call": "7a0baa79",
+  "after": "I ask to make sure we reach you quickly. Is the number you're calling from the right one for the team?",
+  "question": "Is the number you're calling from the right one for the team?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "But I did say that this is the right number to call me back, then why do you keep asking me?",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 231,
+  "call": "7a0baa79",
+  "after": "Sorry about that, I'm listening. A tow for the Toyota Corolla at 173rd Street. We'll call you back on 8 1 7, 4 0 9, 8 4 0 8. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yeah",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 232,
+  "call": "7a0baa79",
+  "after": "Sorry about that, I'm listening. A tow for the Toyota Corolla at 173rd Street. We'll call you back on 8 1 7, 4 0 9, 8 4 0 8. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yes.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 233,
+  "call": "57e0a497",
+  "after": "Thanks for calling Liberty Towing. How can",
+  "question": null,
+  "action": "ASK_SERVICE_TYPE",
+  "said": "meaningful",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 234,
+  "call": "57e0a497",
+  "after": "Thanks for calling Liberty Towing. How can",
+  "question": null,
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah, how's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 235,
+  "call": "57e0a497",
+  "after": "I'm doing well, thanks for asking. So, what happened with the car?",
+  "question": "So, what happened with the car?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "I mean",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 236,
+  "call": "57e0a497",
+  "after": "I'm doing well, thanks for asking. So, what happened with the car?",
+  "question": "So, what happened with the car?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "What do you think happened?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question",
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 237,
+  "call": "57e0a497",
+  "after": "I'm doing well, thanks for asking. So, what happened with the car?",
+  "question": "So, what happened with the car?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "Ok.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 238,
+  "call": "57e0a497",
+  "after": "I'm doing well, thanks for asking. So, what happened with the car?",
+  "question": "So, what happened with the car?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "break.",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'break.' to 'what happened with the car?'"
+ },
+ {
+  "id": 239,
+  "call": "d16a64b4",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. How's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 240,
+  "call": "d16a64b4",
+  "after": "I'm doing well, thanks for asking. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I don't know what is going on with the car.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 241,
+  "call": "d16a64b4",
+  "after": "Sure. Do you need a tow, or something else?",
+  "question": "Do you need a tow, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "What did I just say?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 242,
+  "call": "d16a64b4",
+  "after": "You said you don't know what's going on with the car. Should I put you down for a tow, or is it something else?",
+  "question": "Should I put you down for a tow, or is it something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. I think it was... I think I need a two but but my car is not moving.",
+  "expect": {
+   "answer": [
+    "yes",
+    "option",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  }
+ },
+ {
+  "id": 243,
+  "call": "d16a64b4",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "St Michaels Avenue",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 244,
+  "call": "d16a64b4",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Saint Michaels Avenue.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 245,
+  "call": "d16a64b4",
+  "after": "Sorry, where was that—St Michaels Avenue?",
+  "question": "Sorry, where was that—St Michaels Avenue?",
+  "action": "ASK_LOCATION",
+  "said": "No.",
+  "expect": {
+   "answer": [
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'No.' to 'Sorry, where was that, St Michaels Avenue?'"
+ },
+ {
+  "id": 246,
+  "call": "d16a64b4",
+  "after": "Sorry, where was that—St Michaels Avenue?",
+  "question": "Sorry, where was that—St Michaels Avenue?",
+  "action": "ASK_LOCATION",
+  "said": "Yep.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 247,
+  "call": "d16a64b4",
+  "after": "Got it. Where on St Michaels Avenue—a house number or a cross street?",
+  "question": "Where on St Michaels Avenue—a house number or a cross street?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "I don't know.",
+  "expect": {
+   "answer": [
+    "dont_know"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 248,
+  "call": "d16a64b4",
+  "after": "Sorry about that. What's the nearest cross street on St Michaels Avenue?",
+  "question": "What's the nearest cross street on St Michaels Avenue?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "What did I just tell you?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 249,
+  "call": "d16a64b4",
+  "after": "You said you're not sure about the exact location. What's the make and model?",
+  "question": "What's the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "So why did you ask me this again?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 250,
+  "call": "d16a64b4",
+  "after": "I asked about the location again because that detail can help the team find you faster. What kind of car is it, make and model if you know it?",
+  "question": "What kind of car is it, make and model if you know it?",
+  "action": "ASK_VEHICLE",
+  "said": "Üç sokrola.",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'sokrola' is 'so Corolla' misheard"
+ },
+ {
+  "id": 251,
+  "call": "d16a64b4",
+  "after": "I asked about the location again because that detail can help the team find you faster. What kind of car is it, make and model if you know it?",
+  "question": "What kind of car is it, make and model if you know it?",
+  "action": "ASK_VEHICLE",
+  "said": "Pizza Corolla.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 252,
+  "call": "d16a64b4",
+  "after": "Sorry, what are you driving, a Pizza Corolla?",
+  "question": "Sorry, what are you driving, a Pizza Corolla?",
+  "action": "ASK_VEHICLE",
+  "said": "Why do you keep apologizing?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 253,
+  "call": "d16a64b4",
+  "after": "Sorry about that, I'm listening. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Michael.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 254,
+  "call": "d16a64b4",
+  "after": "Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yeah.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 255,
+  "call": "d16a64b4",
+  "after": "A tow for the Pizza Corolla at St Michaels Avenue. We'll call you back on this number. Did I get all that right?",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yes.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 256,
+  "call": "6cbdb924",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Thank you",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 257,
+  "call": "6cbdb924",
+  "after": "What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "How's your day going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 258,
+  "call": "6cbdb924",
+  "after": "It’s going well, thanks for asking. Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "What did you have to see? Tell me about your day again.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 259,
+  "call": "f2024525",
+  "after": "Thanks for calling Liberty Towing. How can I",
+  "question": null,
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Thanks.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 260,
+  "call": "f2024525",
+  "after": "What’s going on with the car? [interrupted]",
+  "question": "What’s going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "How are you doing?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 261,
+  "call": "f2024525",
+  "after": "I'm doing well, thank you. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "How is your day going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 262,
+  "call": "f2024525",
+  "after": "I'm doing well, thank you. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "How's your day going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 263,
+  "call": "f2024525",
+  "after": "I'm doing well, thank you. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "The speaker is talking in English.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 264,
+  "call": "f2024525",
+  "after": "It's going well, thanks. Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "What",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 265,
+  "call": "f2024525",
+  "after": "What’s a street name or a business you [interrupted]",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Why didn't you answer me the first time?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 266,
+  "call": "f2024525",
+  "after": "What’s a street name or a business you [interrupted]",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Huh",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question",
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 267,
+  "call": "f2024525",
+  "after": "Where are you right now? [interrupted]",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Don't need to be so rushy rushy.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 268,
+  "call": "f2024525",
+  "after": "Where are you right now? [interrupted]",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Mhmm. It was too confrontational, like, calm down a bit. Don't need to be so rashid rashid.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 269,
+  "call": "f2024525",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "Goddamn, straight to the business.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 270,
+  "call": "f2024525",
+  "after": "You're right. Let’s slow down. What's a street name or a business you can see? Anything nearby helps.",
+  "question": "What's a street name or a business you can see?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "Yeah, but you don't even know what car I have, what's wrong with it or anything.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 271,
+  "call": "f2024525",
+  "after": "You're right. Let’s slow down. What's a street name or a business you can see? Anything nearby helps.",
+  "question": "What's a street name or a business you can see?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "Why are you asking me so directly where I am?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 272,
+  "call": "f2024525",
+  "after": "Understood. What's the make and model of the car?",
+  "question": "What's the make and model of the car?",
+  "action": "ASK_VEHICLE",
+  "said": "The",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 273,
+  "call": "f2024525",
+  "after": "You're right, I’ll ease up. Now, what’s wrong with it? [interrupted]",
+  "question": "Now, what’s wrong with it?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "You tell me",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question",
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 274,
+  "call": "151e1a32",
+  "after": "",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hello",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk",
+    "question",
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 275,
+  "call": "151e1a32",
+  "after": "Mm-hm.",
+  "question": null,
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Okay",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 276,
+  "call": "151e1a32",
+  "after": "I can hear you. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "The speaker is talking in English.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 277,
+  "call": "151e1a32",
+  "after": "Is it a tow you need, or something else?",
+  "question": "Is it a tow you need, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. How is it going?",
+  "expect": {
+   "answer": [
+    "yes",
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  },
+  "unsure": "'Yeah. How is it going?' to 'Is it a tow you need, or something else?': a yes, or a greeting"
+ },
+ {
+  "id": 278,
+  "call": "151e1a32",
+  "after": "Is it a tow you need, or something else?",
+  "question": "Is it a tow you need, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "How's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 279,
+  "call": "151e1a32",
+  "after": "Understood. Just let me know the details whenever you're ready—what help you need, and where you are.",
+  "question": "Is it a tow you need, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "The",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 280,
+  "call": "151e1a32",
+  "after": "Understood. Just let me know the details whenever you're ready—what help you need, and where you are.",
+  "question": "Is it a tow you need, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hey.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk",
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 281,
+  "call": "151e1a32",
+  "after": "It’s going alright, thanks for asking. What kind of help do you need with your car? [interrupted]",
+  "question": "What kind of help do you need with your car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Oh",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 282,
+  "call": "151e1a32",
+  "after": "Where are you right now? [interrupted]",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "My car is stuck.",
+  "expect": {
+   "answer": [
+    "none",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'My car is stuck.' to 'Where are you right now?'"
+ },
+ {
+  "id": 283,
+  "call": "151e1a32",
+  "after": "Where are you right now?",
+  "question": "Where are you right now?",
+  "action": "ASK_LOCATION",
+  "said": "I'm in the highway.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 284,
+  "call": "151e1a32",
+  "after": "I hear you—first, is everyone okay and off the road? If anyone’s hurt or in danger, call 911 right now.",
+  "question": "I hear you—first, is everyone okay and off the road?",
+  "action": "HANDLE_SAFETY",
+  "said": "I don't know if there's anything.",
+  "expect": {
+   "answer": [
+    "dont_know",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'I don't know if there's anything.' to 'is everyone okay and off the road?'"
+ },
+ {
+  "id": 285,
+  "call": "151e1a32",
+  "after": "Okay, what’s the make and model?",
+  "question": "Okay, what’s the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "It's a Toyota Corolla",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 286,
+  "call": "151e1a32",
+  "after": "A Toyota Corolla, got it. What's wrong with it?",
+  "question": "What's wrong with it?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "It's not moving.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 287,
+  "call": "151e1a32",
+  "after": "Understood, not moving. And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Big Michael.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 288,
+  "call": "151e1a32",
+  "after": "Thanks, Michael. What year is the Corolla?",
+  "question": "What year is the Corolla?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "No, no, it's big Michael.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 289,
+  "call": "151e1a32",
+  "after": "Thanks, Michael. What year is the Corolla?",
+  "question": "What year is the Corolla?",
+  "action": "ASK_VEHICLE_YEAR",
+  "said": "Ah",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 290,
+  "call": "151e1a32",
+  "after": "Got it—is this the best number to reach you on?",
+  "question": "Got it—is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "How will you address me now?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question",
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 291,
+  "call": "151e1a32",
+  "after": "I'll address you as Big Michael. Should the team call you back on this number, or a different one?",
+  "question": "Should the team call you back on this number, or a different one?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "Yeah, it's the same number, and let the team know that.",
+  "expect": {
+   "answer": [
+    "yes",
+    "option",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 292,
+  "call": "151e1a32",
+  "after": "A tow for the Toyota Corolla at I'm in the highway. We'll call you back on this number. Did I get all that right? [interrupted]",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "You should hold on.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'You should hold on.' (asks for a moment)"
+ },
+ {
+  "id": 293,
+  "call": "151e1a32",
+  "after": "Alright, I'll hold on. Take your time. [interrupted]",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Speak my name",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 294,
+  "call": "151e1a32",
+  "after": "Alright, I'll hold on. Take your time. [interrupted]",
+  "question": "Did I get all that right?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "What's my name?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 295,
+  "call": "151e1a32",
+  "after": "Your name is Big Michael. So, is everything right with the details? [interrupted]",
+  "question": "So, is everything right with the details?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "No, no, no.",
+  "expect": {
+   "answer": [
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 296,
+  "call": "151e1a32",
+  "after": "Your name is Big Michael. So, is everything right with the details? [interrupted]",
+  "question": "So, is everything right with the details?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Listen, listen, it's big Michael Mike.",
+  "expect": {
+   "answer": [
+    "detail",
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'it's big Michael Mike.' corrects the name at the read-back"
+ },
+ {
+  "id": 297,
+  "call": "151e1a32",
+  "after": "I've passed the details to the towing team. They’ll be in touch. Goodbye. [interrupted]",
+  "question": "So, is everything right with the details?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "The cats are.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 298,
+  "call": "df64611e",
+  "after": "I didn't catch that. Could you say it again?",
+  "question": "Could you say it again?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Hi. How's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 299,
+  "call": "df64611e",
+  "after": "I’m doing okay, thanks. What’s going on with the car?",
+  "question": "What’s going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Fuck you, Liberty Time.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 300,
+  "call": "df64611e",
+  "after": "I understand you’re upset. Is it a tow you need, or something else?",
+  "question": "Is it a tow you need, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Something else.",
+  "expect": {
+   "answer": [
+    "option",
+    "no"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "somethingElse": true
+   }
+  }
+ },
+ {
+  "id": 301,
+  "call": "df64611e",
+  "after": "I can take the details for a tow or roadside help. What’s your vehicle location?",
+  "question": "What’s your vehicle location?",
+  "action": "ASK_LOCATION",
+  "said": "Something else. Yeah.",
+  "expect": {
+   "answer": [
+    "none",
+    "option"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "somethingElse": true
+   }
+  },
+  "unsure": "'Something else. Yeah.' to the location question, answering the service question before it"
+ },
+ {
+  "id": 302,
+  "call": "df64611e",
+  "after": "Okay, we can help with a tow or roadside assistance. Where exactly is the vehicle right now?",
+  "question": "Where exactly is the vehicle right now?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "In Pakistan.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 303,
+  "call": "df64611e",
+  "after": "Can you share the exact pickup location in Pakistan so the team can find you?",
+  "question": "Can you share the exact pickup location in Pakistan so the team can find you?",
+  "action": "ASK_LOCATION",
+  "said": "It's Pakistan one two three Street Number 4.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 304,
+  "call": "df64611e",
+  "after": "Alright. Where exactly are you, a street name and a nearby business you can see?",
+  "question": "Where exactly are you, a street name and a nearby business you can see?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "Street, Texas.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 305,
+  "call": "df64611e",
+  "after": "Okay.",
+  "question": "Where exactly are you, a street name and a nearby business you can see?",
+  "action": "ASK_LOCATION_DETAIL",
+  "said": "Street, Texas. And the nearby town I see is hospital.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 306,
+  "call": "df64611e",
+  "after": "Thanks. What’s the make and model of the vehicle?",
+  "question": "What’s the make and model of the vehicle?",
+  "action": "ASK_VEHICLE",
+  "said": "It's 2027 Sudan.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 307,
+  "call": "df64611e",
+  "after": "Okay, what’s the make and model?",
+  "question": "Okay, what’s the make and model?",
+  "action": "ASK_VEHICLE",
+  "said": "2027 sedan.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 308,
+  "call": "df64611e",
+  "after": "Got it. What’s wrong with it?",
+  "question": "What’s wrong with it?",
+  "action": "ASK_VEHICLE_CONDITION",
+  "said": "It's moving, but it",
+  "expect": {
+   "answer": [
+    "none",
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'It's moving, but it' (half a line)"
+ },
+ {
+  "id": 309,
+  "call": "df64611e",
+  "after": "What’s the vehicle make and model, do you know?",
+  "question": "What’s the vehicle make and model, do you know?",
+  "action": "ASK_VEHICLE",
+  "said": "It's it's twenty twenty seven Sudan.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 310,
+  "call": "df64611e",
+  "after": "And who am I speaking with?",
+  "question": "And who am I speaking with?",
+  "action": "ASK_CUSTOMER_NAME",
+  "said": "Sudan.",
+  "expect": {
+   "answer": [
+    "detail",
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  },
+  "unsure": "'Sudan.' given as the name"
+ },
+ {
+  "id": 311,
+  "call": "df64611e",
+  "after": "Thanks. Is this the best number to reach you on?",
+  "question": "Is this the best number to reach you on?",
+  "action": "CONFIRM_CALLBACK_NUMBER",
+  "said": "No.",
+  "expect": {
+   "answer": [
+    "no"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 312,
+  "call": "df64611e",
+  "after": "What's the best number to call you back on?",
+  "question": "What's the best number to call you back on?",
+  "action": "ASK_CALLBACK_NUMBER",
+  "said": "032893111114.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 313,
+  "call": "df64611e",
+  "after": "What’s the best number to call you back on?",
+  "question": "What’s the best number to call you back on?",
+  "action": "ASK_CALLBACK_NUMBER",
+  "said": "I just told you. 0328 13931112.",
+  "expect": {
+   "answer": [
+    "detail"
+   ],
+   "also": [
+    "complaint"
+   ]
+  }
+ },
+ {
+  "id": 314,
+  "call": "df64611e",
+  "after": "Still there?",
+  "question": "Still there?",
+  "action": "AWAIT_CONFIRMATION",
+  "said": "Yes. You got that right.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 315,
+  "call": "df64611e",
+  "after": "What do you need help with right now,",
+  "question": "Still there?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I need help with the towing, obviously.",
+  "expect": {
+   "answer": [
+    "detail",
+    "option"
+   ],
+   "also": [
+    "complaint",
+    "none"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  }
+ },
+ {
+  "id": 316,
+  "call": "abfbb3e4",
+  "after": "Thanks for calling Liberty Towing. How can I help?",
+  "question": "How can I help?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. How's it going?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "small_talk"
+   ]
+  }
+ },
+ {
+  "id": 317,
+  "call": "abfbb3e4",
+  "after": "Going well, thanks. Is it a tow you need, or something else? Not sure is fine too.",
+  "question": "Is it a tow you need, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. So what's what's the holdup?",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  }
+ },
+ {
+  "id": 318,
+  "call": "abfbb3e4",
+  "after": "Still there?",
+  "question": "Still there?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "I said, what did you just say? It didn't make any sense. So what what are you getting handed?",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 319,
+  "call": "abfbb3e4",
+  "after": "Fair enough, I should clarify—our towing team will call you about the next step. Is it a tow you need, or something else? Not sure is fine too.",
+  "question": "Is it a tow you need, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. I need that to",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  }
+ },
+ {
+  "id": 320,
+  "call": "abfbb3e4",
+  "after": "Go ahead.",
+  "question": "Is it a tow you need, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. I need that to go ahead. What?",
+  "expect": {
+   "answer": [
+    "yes",
+    "none"
+   ],
+   "also": [
+    "question"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  },
+  "unsure": "'Yeah. I need that to go ahead. What?' after 'Go ahead.'"
+ },
+ {
+  "id": 321,
+  "call": "abfbb3e4",
+  "after": "The towing team will call you to go over what to do next. What's going on with the car?",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "What the",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "none"
+   ]
+  }
+ },
+ {
+  "id": 322,
+  "call": "abfbb3e4",
+  "after": "Go [interrupted]",
+  "question": "What's going on with the car?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "What the are you not going to ask me which model it is? What's what's the reason for it, and that all of the questions that you supposed to ask.",
+  "expect": {
+   "answer": [
+    "none"
+   ],
+   "also": [
+    "complaint",
+    "question"
+   ]
+  }
+ },
+ {
+  "id": 323,
+  "call": "abfbb3e4",
+  "after": "We ask a few key details first to make sure we send the right help, and the towing team will confirm the rest with you. Is it a tow you need, or something else? Not sure is fine too.",
+  "question": "Is it a tow you need, or something else?",
+  "action": "ASK_SERVICE_TYPE",
+  "said": "Yeah. I need that too.",
+  "expect": {
+   "answer": [
+    "yes"
+   ],
+   "also": [
+    "none"
+   ],
+   "means": {
+    "serviceType": "tow"
+   }
+  }
+ }
+]
