@@ -93,6 +93,33 @@ export function tally(lines: readonly ScoreLine[], readings: ReadonlyMap<number,
   };
 }
 
+/**
+ * The check set (D11, 5 December 2026): the lines of the six most recent journals on this machine at the time, set
+ * aside and never used for tuning. Reported apart from the rest (the tuning set); the wrong lines listed for tuning are
+ * the tuning set's only. A fixed list: lines of later calls join the tuning set. Note: the round of 4 December tuned on
+ * all the lines, these included, before they were set aside.
+ */
+export const CHECK_SET_CALLS: readonly string[] = ['abfbb3e4', 'df64611e', '151e1a32', 'f2024525', '6cbdb924', 'd16a64b4'];
+
+/** Whether a line is in the check set. */
+export const inCheckSet = (line: Pick<ScoreLine, 'call'>) => CHECK_SET_CALLS.includes(line.call);
+
+/** One line of the unsure labels' file, for the person to correct (D12): a CSV field, quoted. */
+export const csvField = (value: string) => `"${value.replace(/"/g, '""')}"`;
+
+/** The labels marked unsure, as a CSV to correct: the line, the question it followed, the label, why, and a blank. */
+export function unsureCsv(lines: readonly ScoreLine[]): string {
+  const rows = [['id', 'call', 'set', 'question it followed', 'caller said', 'my label: answer', 'my label: also', 'my label: means', 'why unsure', 'your correction'].map(csvField).join(',')];
+  for (const line of lines.filter((one) => one.unsure)) {
+    rows.push(
+      [String(line.id), line.call, inCheckSet(line) ? 'check' : 'tuning', line.question ?? '', line.said, line.expect.answer.join(' | '), line.expect.also.join(' | '), line.expect.means ? JSON.stringify(line.expect.means) : '', line.unsure ?? '', '']
+        .map(csvField)
+        .join(','),
+    );
+  }
+  return `${rows.join('\r\n')}\r\n`;
+}
+
 export const percent = (part: number, whole: number) => (whole === 0 ? '-' : `${((100 * part) / whole).toFixed(1)}%`);
 
 /** What else the caller did, by the old word classes (`classifyCallerWords`): a line check is a question. */

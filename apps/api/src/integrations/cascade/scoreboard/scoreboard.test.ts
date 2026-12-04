@@ -118,3 +118,18 @@ describe('the collector', () => {
     ]);
   });
 });
+
+describe('the check set and the unsure labels (D11, D12)', () => {
+  it('sets the six most recent journals aside, and writes every unsure label to a CSV with a blank to correct', async () => {
+    const { CHECK_SET_CALLS, inCheckSet, unsureCsv, loadLines: load } = await import('./score');
+    const lines = load();
+    expect(CHECK_SET_CALLS).toHaveLength(6);
+    const check = lines.filter(inCheckSet);
+    expect(check.length).toBeGreaterThan(0);
+    expect(check.length).toBeLessThan(lines.length);
+    const csv = unsureCsv(lines).trim().split('\r\n');
+    expect(csv.length - 1).toBe(lines.filter((line) => line.unsure).length);
+    expect(csv[0]).toContain('"your correction"');
+    expect(csv[1]!.endsWith(',""')).toBe(true);
+  });
+});
