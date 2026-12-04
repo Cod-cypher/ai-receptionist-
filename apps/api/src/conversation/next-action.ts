@@ -525,6 +525,10 @@ function makeAndModelDue(ctx: ConversationContext, turn: number | undefined): As
   if ((vehicleMake && vehicleModel) || askedBefore(ctx, 'ASK_VEHICLE_DETAIL', turn) > 0) return null;
   // They have said they do not know what it is: the kind they then gave is all there is to have.
   if ((ctx.vehicleNotKnown ?? 0) > 0) return null;
+  // The cascade path (real call df64611e, item 8): a kind and a year ("2027 sedan") is enough to move on, and the
+  // make and model are never asked for more than twice in a call, however the asks were put.
+  if (ctx.cascade && ctx.vehicleYear && vehicleType) return null;
+  if (ctx.cascade && (ctx.asked?.ASK_VEHICLE?.count ?? 0) + (ctx.asked?.ASK_VEHICLE_DETAIL?.count ?? 0) >= 2) return null;
   // Asked "what's the make and model?" already, and answered with the kind: other words for it.
   const heardItAsked = ctx.asked?.ASK_VEHICLE !== undefined;
   return {

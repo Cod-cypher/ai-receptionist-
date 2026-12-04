@@ -376,3 +376,46 @@ describe('real call df64611e, item 7: closing', () => {
     expect(call.receptionist.at(-1)?.kind).toBe('goodbye');
   });
 });
+
+/** Turns 12 and 13: "2027 sedan." saved, then "Do you know the make and model?" anyway. */
+const DF_VEHICLE: Scenario = {
+  name: 'df64611e-vehicle',
+  steps: [
+    say('I need a tow.', { calls: save({ serviceType: 'tow' }) }),
+    say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
+    say("It's a 2027 sedan.", { calls: save({ vehicleType: 'sedan', vehicleYear: '2027' }) }),
+    say("It won't start.", { calls: save({ vehicleCondition: "won't start" }) }),
+    say("No, it won't move.", { calls: save({ vehicleMovable: false }) }),
+    { kind: 'hangup' },
+  ],
+};
+/** A caller who cannot name it: "a pickup", then "I'm not sure" to the make and model. */
+const PICKUP_NOT_SURE: Scenario = {
+  name: 'pickup-not-sure',
+  steps: [
+    say('I need a tow.', { calls: save({ serviceType: 'tow' }) }),
+    say("I'm at 3114 Holloway Street.", { calls: save({ location: '3114 Holloway Street' }) }),
+    say("It's a pickup.", { calls: save({ vehicleType: 'pickup' }) }),
+    say("I'm not sure.", { calls: save({}) }),
+    say("It won't start.", { calls: save({ vehicleCondition: "won't start" }) }),
+    say("No, it won't move.", { calls: save({ vehicleMovable: false }) }),
+    { kind: 'hangup' },
+  ],
+};
+
+describe('real call df64611e, item 8: the vehicle', () => {
+  const makeAsks = (call: CascadeSimulatedCall) => heard(call).filter((line) => /make and model/i.test(line)).length;
+
+  it('moves on from "2027 sedan" without asking the make and model again', async () => {
+    for (const seed of [1, 2, 3]) {
+      const call = await run(DF_VEHICLE, { seed });
+      const after = heard(call).slice(heard(call).findIndex((line) => /make and model/i.test(line)) + 1);
+      expect(after.some((line) => /make and model/i.test(line)), after.join(' | ')).toBe(false);
+      expect(makeAsks(call)).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it('never asks for the make and model more than twice in a call', async () => {
+    for (const seed of [1, 2, 3]) expect(makeAsks(await run(PICKUP_NOT_SURE, { seed }))).toBeLessThanOrEqual(2);
+  });
+});
