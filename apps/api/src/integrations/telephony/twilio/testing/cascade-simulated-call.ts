@@ -136,6 +136,11 @@ export interface CascadeFaults {
    * "Something else." was met with "What's your vehicle location?"). Optional, rolled only when set.
    */
   jumpsAhead?: number;
+  /**
+   * Its own question while the read-back's yes is awaited is the long one of real call df64611e, whose first clause
+   * is long enough to be said alone (`CLOSING_QUESTION`). With `ownQuestion`. Optional, rolled only when set.
+   */
+  longOwnQuestion?: number;
 }
 
 export const NO_CASCADE_FAULTS: CascadeFaults = { breaksRules: 0, modelFails: 0, slowStart: 0, voiceFails: 0, asksTwice: 0, readsBack: 0 };
@@ -221,6 +226,7 @@ export class ScriptedTextModel implements TextModel {
     const readsBack = this.rng.chance(this.faults.readsBack);
     const ownQuestion = (this.faults.ownQuestion ?? 0) > 0 && this.rng.chance(this.faults.ownQuestion!);
     const jumpsAhead = (this.faults.jumpsAhead ?? 0) > 0 && this.rng.chance(this.faults.jumpsAhead!);
+    const longOwn = (this.faults.longOwnQuestion ?? 0) > 0 && this.rng.chance(this.faults.longOwnQuestion!);
     const first = slow ? this.rng.in(this.timings.slowStartMs) : this.rng.in(this.timings.textFirstMs);
     const failAfter = this.rng.in(this.timings.failAfterMs);
     const toolAfter = this.rng.in(this.timings.toolAfterTextMs);
@@ -247,7 +253,7 @@ export class ScriptedTextModel implements TextModel {
         return;
       }
       const retry = note.includes('Your last try at this reply was not said');
-      const text = writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry, readsBack: readsBack && !retry, ownQuestion: ownQuestion && !retry, jumpsAhead: jumpsAhead && !retry }, this.rng);
+      const text = writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry, readsBack: readsBack && !retry, ownQuestion: ownQuestion && !retry, jumpsAhead: jumpsAhead && !retry, longOwn }, this.rng);
       entry.text = text;
       await sleep(first);
       if (request.signal?.aborted) return;
@@ -284,8 +290,10 @@ function toolEvent(call: ScriptedToolCall): TextModelEvent {
 export const OWN_QUESTION = 'Is the car in a safe spot, away from traffic?';
 /** The model's question about the location while the help needed is still open (`jumpsAhead`). */
 export const JUMPED_AHEAD = "I can take the details for a tow or roadside help. What's your vehicle location?";
+/** The question real call df64611e began as the call closed (`longOwnQuestion`). */
+export const CLOSING_QUESTION = 'What do you need help with right now, roadside assistance like a jump start, a tire change, fuel delivery, a lockout, or towing?';
 
-function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean; readsBack: boolean; ownQuestion?: boolean; jumpsAhead?: boolean }, rng: Seeded): string {
+function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean; readsBack: boolean; ownQuestion?: boolean; jumpsAhead?: boolean; longOwn?: boolean }, rng: Seeded): string {
   const next = /^NEXT: .*Say it like: "([^"]+)"/m.exec(note)?.[1] ?? null;
   const ifAnswered = /ask next, like: "([^"]+)"/.exec(note)?.[1] ?? null;
   const fact = /^The business says: (.*)$/m.exec(note)?.[1] ?? null;
@@ -308,7 +316,7 @@ function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { b
   if (wrong.twice && ask) reply = `${reply} And what's your name?`;
   // At the read-back, or once its yes is awaited (the note's instructions for those, next-action.ts): the model puts its own question in.
   if (wrong.ownQuestion && /NEXT: (?:They've heard the details\.|Everything's saved\. Read the details back)/.test(note)) {
-    reply = `${reply.replace(/\s*[^.!?]*\?$/, '')} ${OWN_QUESTION}`.trim();
+    reply = `${reply.replace(/\s*[^.!?]*\?$/, '')} ${wrong.longOwn ? CLOSING_QUESTION : OWN_QUESTION}`.trim();
   }
   if (wrong.jumpsAhead && /^NEXT: .*(?:going on with the car|tow you need|tow or something else|put you down for)/im.test(note)) reply = JUMPED_AHEAD;
   if (wrong.readsBack) {

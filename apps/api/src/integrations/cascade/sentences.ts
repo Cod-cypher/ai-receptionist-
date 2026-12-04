@@ -6,6 +6,12 @@
 
 /** A clause this long, ended with a comma, may be said before its sentence ends: the first audio comes sooner. */
 const CLAUSE_WORDS = 8;
+/**
+ * A clause that opens a question is never said before its sentence ends: a question is checked whole, and one that
+ * fails its check is not said at all. Real call df64611e: "What do you need help with right now," went out alone, the
+ * rest was refused, and the caller heard half a question as the call closed.
+ */
+const OPENS_A_QUESTION = /^(?:so,?\s+|and\s+|okay,?\s+|alright,?\s+)?(?:what|what's|where|where's|when|who|who's|how|how's|which|why|do|does|did|is|are|was|were|can|could|would|will|should|may|have|has|any)\b/i;
 
 export class SentenceCutter {
   private buffer = '';
@@ -32,7 +38,7 @@ export class SentenceCutter {
     this.buffer = this.buffer.slice(cut);
     if (first && out.length === 0) {
       const comma = /^(.*?,)(\s+)/s.exec(this.buffer);
-      if (comma && comma[1]!.trim().split(/\s+/).length >= CLAUSE_WORDS) {
+      if (comma && comma[1]!.trim().split(/\s+/).length >= CLAUSE_WORDS && !OPENS_A_QUESTION.test(comma[1]!.trim())) {
         out.push(comma[1]!.trim());
         this.buffer = this.buffer.slice(comma[0].length);
       }

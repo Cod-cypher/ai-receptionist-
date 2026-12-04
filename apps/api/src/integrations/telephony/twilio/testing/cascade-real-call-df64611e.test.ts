@@ -11,12 +11,13 @@ import { buildLeadNotes } from '../../../../conversation/lead-notes';
 import { assessLocation, classifyLocation, refineLocation } from '../../../../conversation/location';
 import { initialContext } from '../../../../conversation/types';
 import { endsMidPhrase } from '../../../cascade/fragments';
+import { SentenceCutter } from '../../../cascade/sentences';
 import { PHONE_AGAIN_LINES, digitsSaid, phoneSaid } from '../../../cascade/phone-words';
 import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../../cascade/service-words';
 import { questionsIn } from '../../../../conversation/response-check';
 import { NOT_CAUGHT_LINE } from '../../../realtime/spoken-lines';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
-import { JUMPED_AHEAD, runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
+import { CLOSING_QUESTION, JUMPED_AHEAD, NO_CASCADE_FAULTS, runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { A_2016, PLAIN_TOW, confirm, save, say, sayInParts, type Scenario } from './simulated-call';
 
 const LOGS = Boolean(process.env.CASCADE_LOGS);
@@ -343,5 +344,35 @@ describe('real call df64611e, item 6: names', () => {
     const checks = heard(call).filter((line) => /your name, Sudan\?/i.test(line));
     expect(checks).toHaveLength(1);
     expect(call.finalContext.values.customerName).toBe('Ali');
+  });
+});
+
+describe('real call df64611e, item 7: closing', () => {
+  it('never says the first clause of a question before the question is whole', () => {
+    const cutter = new SentenceCutter();
+    expect(cutter.push('What do you need help with right now, roadside', true)).toEqual([]);
+    expect(cutter.push(' assistance like a jump start, or towing? ')).toEqual(['What do you need help with right now, roadside assistance like a jump start, or towing?']);
+    // A long first clause that is no question still goes ahead of its sentence, for a sooner first sound.
+    expect(new SentenceCutter().push('I can take the details for a tow or roadside help, and then', true)).toEqual(['I can take the details for a tow or roadside help,']);
+  });
+
+  it("asks nothing once the read-back's yes is in, and never says half a sentence (turn 21)", async () => {
+    for (const seed of [1, 2, 3]) {
+      const scenario: Scenario = { name: 'df64611e-closing', steps: [...PLAIN_TOW.steps.slice(0, -1), say("Thanks, you've been really helpful."), say('Yes. You got that right.', { calls: confirm })] };
+      const call = await run(scenario, { seed, faults: { ...NO_CASCADE_FAULTS, ownQuestion: 1, longOwnQuestion: 1 } });
+      // The model did begin its question here (the fault fired), and none of it was heard.
+      expect(journalled(call, 'held').length + journalled(call, 'refused').length).toBeGreaterThan(0);
+      const lines = call.receptionist.filter((line) => line.kind !== 'filler');
+      for (const line of lines) expect(line.heard, line.heard).not.toMatch(/,$/);
+      expect(lines.some((line) => line.heard.includes(CLOSING_QUESTION.slice(0, 30)))).toBe(false);
+      expect(call.lead).not.toBeNull();
+    }
+  });
+
+  it('takes "Yes. You got that right." for the yes, and says goodbye', async () => {
+    const scenario: Scenario = { name: 'df64611e-yes', steps: [...PLAIN_TOW.steps.slice(0, -1), say('Yes. You got that right. Thanks a lot.', { calls: confirm })] };
+    const call = await run(scenario);
+    expect(call.finalContext.detailsConfirmed).toBe(true);
+    expect(call.receptionist.at(-1)?.kind).toBe('goodbye');
   });
 });

@@ -507,6 +507,20 @@ function yesOrNo(words: string): 'yes' | 'no' | null {
   return words.trim().split(/\s+/).length <= 4 ? answer : null;
 }
 
+/** A sentence that only says yes, or thanks: "You got that right.", "That's correct.", "Thanks a lot." */
+const ONLY_AGREES =
+  /^(?:yes|yeah|yep|yup|correct|exactly|right|perfect|great|good|all good|sounds good|that'?s (?:right|correct|it|all|good|perfect)|you got (?:that|it|all that|everything) right|you got it|all (?:of that is |that'?s )?(?:right|correct)|thanks?(?: you)?(?: (?:a lot|so much|very much))?|thank you(?: so much| very much)?)[\s,.!]*$/i;
+
+/**
+ * A yes to the read-back in more words than a bare one: every sentence of it agrees or thanks, and nothing in it puts
+ * a detail right. Real call df64611e: "Yes. You got that right." went to the model, which asked a question of its own.
+ */
+function agreesInFull(words: string): boolean {
+  if (words.includes('?') || !/^\s*(?:yes|yeah|yep|yup|correct|exactly|that'?s (?:right|correct)|you got (?:that|it))\b/i.test(words)) return false;
+  const sentences = words.split(/(?<=[.!])\s+/).map((one) => one.trim()).filter(Boolean);
+  return sentences.length > 0 && sentences.every((one) => ONLY_AGREES.test(one) || ONLY_AGREES.test(one.replace(/^(?:yes|yeah|yep)[,\s]+/i, '')));
+}
+
 @Injectable()
 export class CascadeVoiceGateway {
   private readonly logger = new Logger('CascadeVoice');
@@ -1329,7 +1343,14 @@ export class CascadeVoiceGateway {
       .judgeCallerLine(businessId, callId, words)
       .then(async (op) => {
         if (!op || call.closed) return false;
-        await this.operate(call, op);
+        const result = await this.operate(call, op);
+        // The judge's reading closed the call (a yes to the read-back that made the record): the goodbye now, and
+        // nothing more is asked (item 7; real call df64611e asked "What do you need help with right now," here).
+        if (result?.ended && !call.ending && !call.closed) {
+          call.journal?.output('cascade', 'closed by the judge', { words });
+          void this.endingAfter(call, call.current as Turn, result);
+          return false;
+        }
         return call.plan?.action === 'HANDLE_SAFETY';
       })
       .catch(() => false);
@@ -1377,7 +1398,7 @@ export class CascadeVoiceGateway {
       if (state.tookFromWords?.length || yesOrNo(words) || ((kind === 'detail' || kind === 'backchannel') && !words.includes('?'))) return this.sayPlan(call, turn, 'fixed line');
     }
     if (action === 'AWAIT_CONFIRMATION' || action === 'CONFIRM_DETAILS') {
-      const answer = yesOrNo(words);
+      const answer = yesOrNo(words) ?? (action === 'AWAIT_CONFIRMATION' && agreesInFull(words) ? 'yes' : null);
       if (answer === 'yes' && action === 'AWAIT_CONFIRMATION') {
         const done = await this.operate(call, { kind: 'complete', callerConfirmed: true }, { callerTurn: turn.turn, callerSaid: words });
         turn.times.clerkAt = Date.now();
@@ -1722,9 +1743,11 @@ export class CascadeVoiceGateway {
       const repeated = sentence.split(/\s+/).length > 4 && sameWords(call.lastHeard).includes(sameWords(sentence));
       // Brief F: only the clerk's read-back says the details back.
       const summary = restatesDetails(sentence, call.state);
+      // Once the call is closing, nothing is asked (item 7).
+      const closing = (call.plan?.action === 'CLOSE' || call.ending) && questionsIn(sentence).length > 0;
       // While the help they need is open, no other question (item 4): its asks are used before anything else is asked.
       const pinned = plan?.action === 'ASK_SERVICE_TYPE' ? questionsIn(sentence).find((q) => q.topics.length > 0 && !q.topics.some((topic) => topic === 'service' || topic === ASKED_AS_ONE.service)) : undefined;
-      if (violations.length === 0 && !deviation && !asking && !repeated && !summary && !pinned) {
+      if (violations.length === 0 && !deviation && !asking && !repeated && !summary && !pinned && !closing) {
         if (!reply.text) turn.times.firstApprovedAt ??= Date.now();
         this.speak(call, reply, sentence);
         return true;
@@ -1733,7 +1756,9 @@ export class CascadeVoiceGateway {
         violations[0]?.detail ??
         (deviation
           ? `asked about ${deviation.asked}, which is settled or must wait`
-          : pinned
+          : closing
+            ? 'asked a question while the call is closing'
+            : pinned
             ? `asked about ${pinned.topics[0]} while what help they need is still open: ask that first`
             : repeated ? 'said again what your last reply said' : summary ? `said their details back (${summary})` : 'asked a second question');
       call.journal?.output('cascade', 'refused', { reply: reply.id, sentence, why });
