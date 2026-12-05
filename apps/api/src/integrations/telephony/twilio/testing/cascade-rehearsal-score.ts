@@ -41,3 +41,13 @@ export function uncountedAsks(entries: ReadonlyArray<{ source: string; name: str
   }
   return out;
 }
+
+/**
+ * Whether a line asking about the details is a read-back: it says something besides the question. Rehearsal o,
+ * 5 December 2026: after "Yeah, but how soon will he call me back?" the read-back was asked again as "Is all that
+ * right?", and that, the last, was judged as the read-back: wrong, for naming neither place nor vehicle.
+ */
+export function readsDetailsBack(text: string): boolean {
+  const statements = text.split(/(?<=[.!?])\s+/).filter((sentence) => sentence.trim() && !sentence.trim().endsWith('?'));
+  return statements.join(' ').trim().length > 0 || text.trim().length > 40;
+}

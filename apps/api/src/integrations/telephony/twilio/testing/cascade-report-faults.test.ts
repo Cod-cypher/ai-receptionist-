@@ -7,12 +7,14 @@
 import { describe, expect, it } from 'vitest';
 
 import { MAX_ASKS } from '../../../../conversation/next-action';
+import { finish } from '../../../../conversation/state-machine';
+import { initialContext } from '../../../../conversation/types';
 import { claimsReady, speaksAsCaller } from '../../../cascade/cascade-prompt';
 import { doubtsAbout, implausibleLocation, implausibleVehicle, MISHEARD_LINES, unsureWords } from '../../../cascade/hearing';
 import { endOfCallerId, wholeNumber } from '../../../cascade/phone-words';
 import { intonationOnly, talkedOfSomethingElse } from '../../../cascade/understanding';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
-import { countAsks, uncountedAsks } from './cascade-rehearsal-score';
+import { countAsks, readsDetailsBack, uncountedAsks } from './cascade-rehearsal-score';
 import { runCascadeCall, understood, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { confirm, save, say, type Scenario } from './simulated-call';
 
@@ -58,6 +60,27 @@ describe('a line that only complains or asks back is no answer, and the question
     expect(call.finalContext.values.location).toMatch(/173rd/);
     expect(call.finalContext.talkedOver?.ASK_LOCATION).toBe(2);
     expect(call.finalContext.asked?.ASK_LOCATION?.count).toBeLessThanOrEqual(MAX_ASKS);
+    expect(call.lead).not.toBeNull();
+  });
+
+  it('rehearsal p, 5 December: "What did I just tell you?" before any place was given is a question back: the location is asked again, and the lead made', async () => {
+    const call = await run({
+      name: 'p-told-you',
+      steps: [
+        say('My Toyota Corolla broke down and I need a tow.', { calls: save({ serviceType: 'tow', vehicleMake: 'Toyota', vehicleModel: 'Corolla' }) }),
+        say('Goddamn. Straight to the business.', { calls: understood('none', 'complaint') }),
+        say('What did I just tell you?', { calls: understood('none', 'question') }),
+        say('173rd Street and Michael Avenue.', { calls: save({ location: '173rd Street and Michael Avenue' }) }),
+        say('It is not moving.', { calls: save({ vehicleMovable: false, vehicleCondition: 'not moving' }) }),
+        say('Trevor Johnson.', { calls: save({ customerName: 'Trevor Johnson' }) }),
+        say("I don't know.", { calls: [] }),
+        say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
+        say('Yes.', { calls: confirm }),
+      ],
+    });
+    // Before the fix the plan took the location as given up at "What did I just tell you?" and asked whether the car moves.
+    expect(heard(call).filter(asksWhere).length).toBeGreaterThanOrEqual(3);
+    expect(call.finalContext.values.location).toMatch(/173rd/);
     expect(call.lead).not.toBeNull();
   });
 
@@ -243,5 +266,42 @@ describe('what was probably misheard is not saved as heard (B5)', () => {
     expect(heard(call).filter((line) => line.includes(MISHEARD_LINES.location)).length).toBe(1);
     const marked = call.journal!.entries.filter((entry) => entry.source === 'cascade' && entry.name === 'saved as not clearly heard');
     expect(marked.length).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('a vehicle detail the caller does not know does not stop the lead (rehearsal k, 5 December)', () => {
+  const values = { serviceType: 'lockout', location: '9 Pine Court in Irving', customerName: 'Sam Patel', vehicleMake: 'Mazda', vehicleModel: 'CX-5', vehicleCondition: 'keys locked in', customerPhone: '+18174098408' };
+
+  it("on the cascade path: 'I don't know' whether it drives, the read-back confirmed, a lead, not a callback", () => {
+    const ctx = { ...initialContext(values), cascade: true, callerUnsure: ['vehicleMovable' as const] };
+    expect(finish(ctx, { spoken: true }).effects.map((one) => one.type)).toContain('CREATE_LEAD');
+    // Not known where the vehicle is: still a callback.
+    const noPlace = { ...initialContext({ ...values, location: undefined }), cascade: true, callerUnsure: ['vehicleMovable' as const, 'location' as const] };
+    expect(finish(noPlace, { spoken: true }).effects.map((one) => one.type)).not.toContain('CREATE_LEAD');
+    // The older pipelines as they were.
+    expect(finish({ ...ctx, cascade: false }, { spoken: true }).effects.map((one) => one.type)).not.toContain('CREATE_LEAD');
+  });
+
+  it("persona k end to end: a lockout, name and address at once, 'I don't know' to whether it drives", async () => {
+    const call = await run({
+      name: 'k-lockout',
+      steps: [
+        say("Hi, I locked my keys in my car, my name is Sam Patel and I'm at 9 Pine Court in Irving.", { calls: save({ serviceType: 'lockout', location: '9 Pine Court in Irving', customerName: 'Sam Patel', vehicleCondition: 'keys locked in' }) }),
+        say("It's a 2021 Mazda CX-5.", { calls: save({ vehicleMake: 'Mazda', vehicleModel: 'CX-5' }) }),
+        say("I don't know.", { calls: [] }),
+        say('Yes.', { calls: save({ callerIdConfirmed: true }) }),
+        say('Yes.', { calls: confirm }),
+      ],
+    });
+    expect(call.lead).not.toBeNull();
+    expect(call.finalContext.values.vehicleMovable).toBeUndefined();
+  });
+});
+
+describe('the rehearsal judges the read-back, not a question asked again after it (rehearsal o, 5 December)', () => {
+  it('takes a line as a read-back only when it says something besides the question', () => {
+    expect(readsDetailsBack('A tow for the Honda Civic at 5532 Big River Drive. Did I get all that right?')).toBe(true);
+    expect(readsDetailsBack('Is all that right?')).toBe(false);
+    expect(readsDetailsBack("So that's a tow for the Honda Civic at 5532 Big River Drive, right?")).toBe(true);
   });
 });

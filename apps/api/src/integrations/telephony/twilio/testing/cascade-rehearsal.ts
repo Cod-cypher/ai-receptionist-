@@ -45,7 +45,7 @@ import { createLiveWordsProvider } from '../../../realtime/live-words';
 import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
 import { TurnModels } from '../../../realtime/turn-models';
 import { CLERK_LINES, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from '../cascade-voice.gateway';
-import { countAsks, uncountedAsks, type Asked } from './cascade-rehearsal-score';
+import { countAsks, readsDetailsBack, uncountedAsks, type Asked } from './cascade-rehearsal-score';
 
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, Math.max(0, ms)));
 const FRAME_BYTES = 160;
@@ -609,7 +609,7 @@ async function rehearse(scenario: RehearsalScenario, run: number, turnModels: Tu
   // Every read-back heard: the last is judged for what it says (a caller who corrects a detail hears it read again), the
   // longest for how long it takes.
   const readBacks = heard.filter(
-    (one) => (questionsIn(one.text).some((q) => q.topics.includes('details')) || /did i get all that right/i.test(one.text)) && one.text.replace(/did i get all that right\??/i, '').trim().length > 0,
+    (one) => (questionsIn(one.text).some((q) => q.topics.includes('details')) || /did i get all that right/i.test(one.text)) && readsDetailsBack(one.text),
   );
   const readBackLine = readBacks.at(-1);
   const longestReadBackMs = readBacks.reduce<number | null>((most, one) => (one.audioMs !== null && one.audioMs !== undefined && (most === null || one.audioMs > most) ? one.audioMs : most), null);

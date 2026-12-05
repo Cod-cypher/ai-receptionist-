@@ -145,6 +145,21 @@ function withHeardName(ctx: ConversationContext): { context: ConversationContext
 /*  Terminal transitions                                                      */
 /* -------------------------------------------------------------------------- */
 
+/** Details of the vehicle the towing team can find out at the scene: one the caller said they do not know does not stop a lead. */
+const KNOWN_AT_THE_SCENE: ReadonlySet<string> = new Set(['vehicleMovable', 'vehicleCondition']);
+
+/**
+ * On the cascade path, everything still missing is a vehicle detail the caller said they do not know (`callerUnsure`):
+ * an answer, and the lead is made, with it noted as unknown. Rehearsal k, 5 December 2026: a lockout, "I don't know"
+ * whether the car drives, the read-back confirmed, and a callback instead of the lead. A location, a name or the help
+ * needed, not known, still is no lead.
+ */
+function answeredUnknown(ctx: ConversationContext): boolean {
+  if (!ctx.cascade) return false;
+  const missing = outstandingRequirements(ctx.values);
+  return missing.length > 0 && missing.every((id) => KNOWN_AT_THE_SCENE.has(id) && (ctx.callerUnsure ?? []).includes(id));
+}
+
 /**
  * Finish the call, choosing the strongest record the collected data supports.
  *
@@ -170,7 +185,7 @@ export function finish(
   const effects: Effect[] = [...named.effects];
   let outcome: CallOutcome;
 
-  const complete = isIntakeComplete(ctx.values);
+  const complete = isIntakeComplete(ctx.values) || answeredUnknown(ctx);
 
   if (complete && !opts.preferCallback) {
     effects.push({ type: 'CREATE_LEAD' }, log(CallEventType.LEAD_CREATED));

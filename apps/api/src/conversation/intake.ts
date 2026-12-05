@@ -2477,6 +2477,10 @@ function noOtherNumber(ctx: ConversationContext, readings: readonly string[], sa
  * towing team asks.
  */
 function saidAlready(ctx: ConversationContext, readings: readonly string[], saidOn: number): ConversationContext {
+  // Not on the cascade path: there "What did I just tell you?" is a question back, not an answer (A1; rehearsal p,
+  // 5 December 2026: the location, never given, was given up on at it, and the call ended as a callback). The question
+  // stays, put again uncounted (`talkedOfSomethingElse`), with a word on why it is asked again.
+  if (ctx.cascade) return ctx;
   if (!readings.some((said) => saysAskedAlready(said))) return ctx;
   const heard = questionAnswered(ctx, saidOn);
   if (!heard || !/^(?:ASK_|CONFIRM_CALLBACK_NUMBER$)/.test(heard.action)) return ctx;
