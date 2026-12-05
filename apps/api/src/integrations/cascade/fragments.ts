@@ -72,17 +72,14 @@ export function withToo(text: string): string {
 
 /**
  * A street number Deepgram's formatting split in two (hearing scoreboard, 5 December 2026): "twenty-seventh" written
- * "20 7th", "fifty seventh" as "50 seventh", "one seventy-third" as "1 73rd". Joined: "27th", "57th", "173rd". Only a
- * round ten before a single ordinal digit, or one digit before a two-digit ordinal: "20 7th" is never twenty and
- * seventh.
+ * "20 7th", "one seventy-third" as "1 73rd". Joined: "27th", "173rd". Only a round ten before a single ordinal digit,
+ * or one digit before a two-digit ordinal, both in figures: that is the formatter's split of one number. Not a number
+ * before an ordinal in words: "I am in 70 ... Second Street" (real call 40098d72) is a house on Second Street, and so
+ * may "50 seventh" be; those stay as heard, for the read-back to check.
  */
 export function joinSplitOrdinals(text: string): string {
-  const UNIT: Record<string, string> = { first: '1st', second: '2nd', third: '3rd', fourth: '4th', fifth: '5th', sixth: '6th', seventh: '7th', eighth: '8th', ninth: '9th' };
   return text
-    .replace(/\b([2-9]0) (?:([1-9])(st|nd|rd|th)|(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth))\b/gi, (_all, tens: string, digit?: string, suffix?: string, word?: string) => {
-      const unit = digit ? `${digit}${suffix}` : UNIT[word!.toLowerCase()]!;
-      return `${Number(tens) + Number(unit[0])}${unit.slice(1)}`;
-    })
+    .replace(/\b([2-9]0) ([1-9])(st|nd|rd|th)\b/gi, (_all, tens: string, digit: string, suffix: string) => `${Number(tens) + Number(digit)}${suffix}`)
     .replace(/\b([1-9]) ([1-9]\d)(st|nd|rd|th)\b/g, '$1$2$3');
 }
 

@@ -28,8 +28,9 @@ describe('street numbers split by the transcriber (hearing scoreboard, 5 Decembe
   it('joins "20 7th", "50 seventh" and "1 73rd", and leaves numbers that are two', async () => {
     const { joinSplitOrdinals } = await import('../fragments');
     expect(joinSplitOrdinals("I'm in Saint John's 20 7th Street on Michael Avenue.")).toBe("I'm in Saint John's 27th Street on Michael Avenue.");
-    expect(joinSplitOrdinals('I am at 50 seventh.')).toBe('I am at 57th.');
-    expect(joinSplitOrdinals("I'm at 70 seventh")).toBe("I'm at 77th");
+    // An ordinal in words after a number may be a house on that street (real call 40098d72: "I am in 70 ... Second Street"): kept.
+    expect(joinSplitOrdinals('I am at 50 seventh.')).toBe('I am at 50 seventh.');
+    expect(joinSplitOrdinals('I am in 70 Second Street on Broadway Avenue.')).toBe('I am in 70 Second Street on Broadway Avenue.');
     expect(joinSplitOrdinals("I'm at 1 73rd Street.")).toBe("I'm at 173rd Street.");
     expect(joinSplitOrdinals('It is 25 7th Street')).toBe('It is 25 7th Street');
     expect(joinSplitOrdinals('a 2019 Camry')).toBe('a 2019 Camry');

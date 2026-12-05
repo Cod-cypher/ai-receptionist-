@@ -121,10 +121,11 @@ export function endOfCallerId(digits: string, callerId: string): boolean {
 }
 
 /**
- * Said when a number did not come through: never the question again word for word, and never "sorry" (the call's
- * one apology is kept for a complaint).
+ * Said when part of a number came through, not all of it: never the question again word for word, never "sorry" (the
+ * call's one apology is kept for a complaint), and never that nothing was heard when most of it was (rehearsal d,
+ * 5 December 2026: "That number didn't come through." to nine figures).
  */
 export const PHONE_AGAIN_LINES = [
-  "That number didn't come through. Could you say it again, slowly?",
+  'I only got part of that number. Could you say the whole number again, slowly?',
   "I didn't get all of that number. Could you say it once more, slowly?",
 ] as const;
