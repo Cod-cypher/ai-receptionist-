@@ -28,6 +28,7 @@ import { join, resolve } from 'node:path';
 import { Logger } from '@nestjs/common';
 
 import { questionsIn } from '../../../../conversation/response-check';
+import { loadCallTests, type CallTest } from '../../../cascade/call-to-test';
 import { ACK_LINES, FIXED_LINES, promisesHelp } from '../../../cascade/cascade-prompt';
 import { GO_ON_LINE } from '../../../cascade/fragments';
 import { LineBank, lineVoiceOf } from '../../../cascade/line-bank';
@@ -95,6 +96,14 @@ interface RehearsalScenario {
 }
 
 const COMMON_FACTS = `The number you are calling from is (817) 409-8408.`;
+
+/** The real calls kept as tests (C9, `call-to-test.ts`), as scenarios: `call-<call>`. */
+export function callScenarios(tests: readonly CallTest[] = loadCallTests()): RehearsalScenario[] {
+  return tests.map(({ persona }) => ({
+    ...persona,
+    expect: Object.fromEntries(Object.entries(persona.expect).map(([field, pattern]) => [field, new RegExp(pattern, 'i')])) as RehearsalScenario['expect'],
+  }));
+}
 
 export const SCENARIOS: RehearsalScenario[] = [
   {
@@ -666,7 +675,9 @@ async function main(): Promise<void> {
   const parallel = parallelAt >= 0 ? Number(args[parallelAt + 1]) : 2;
   // A value's place is skipped only when its flag was given: with no --parallel, the first name was dropped ("m n o" ran n and o).
   const ids = args.filter((arg, i) => !arg.startsWith('--') && !(runsAt >= 0 && i === runsAt + 1) && !(parallelAt >= 0 && i === parallelAt + 1));
-  const chosen = ids.length ? SCENARIOS.filter((one) => ids.includes(one.id)) : SCENARIOS;
+  // The real calls kept as tests run when named (call-<call>), or all of them with --calls.
+  const calls = callScenarios();
+  const chosen = [...(ids.length ? [...SCENARIOS, ...calls].filter((one) => ids.includes(one.id)) : SCENARIOS), ...(args.includes('--calls') ? calls.filter((one) => !ids.includes(one.id)) : [])];
   const env = process.env;
   if (!env.OPENROUTER_API_KEY || !env.DEEPGRAM_API_KEY) throw new Error('The rehearsal needs OPENROUTER_API_KEY and DEEPGRAM_API_KEY in .env.');
 

@@ -1,0 +1,21 @@
+{
+ "call": "abfbb3e4",
+ "why": "no lead: abandoned",
+ "made": "2026-12-05T00:06:50.399Z",
+ "lines": [],
+ "persona": {
+  "id": "call-abfbb3e4",
+  "name": "real call abfbb3e4 (no lead: abandoned)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Yeah. How's it going?\"\n2. \"Yeah. So what's what's the holdup?\"\n3. \"I said, what did you just say? It didn't make any sense. So what what are you getting handed?\"\n4. \"Yeah. I need that to go ahead. What?\"\n5. \"What the are you not going to ask me\"\n6. \"What the are you not going to ask me which model it is? What's\"\n7. \"What the are you not going to ask me which model it is? What's what's the reason for it, and that all of the questions that you supposed to ask.\"\n8. \"Yeah. I need that too.\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "You need: tow. The number you are calling from is 8174098408. That number is fine to call back on.",
+  "expect": {
+   "serviceType": "tow"
+  },
+  "phone": {
+   "digits": "8174098408",
+   "callerId": true
+  },
+  "outcome": "callback",
+  "readBack": false
+ }
+}

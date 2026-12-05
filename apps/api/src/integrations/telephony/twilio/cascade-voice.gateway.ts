@@ -26,6 +26,7 @@
  */
 
 import type { IncomingMessage } from 'node:http';
+import { join } from 'node:path';
 
 import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { CallEventType, type BusinessFacts } from '@towai/shared';
@@ -91,6 +92,8 @@ import { CASCADE_VOICE, type CascadeVoice, type VoiceSession } from '../../casca
 import { NEEDS_REPLY, asksToHearAgain, classifyCallerWords, completeAnswer, isAskingForTime, isBackchannel, isNoise, isPresenceCheck, nameIn, readYesNo } from '../../realtime/caller-words';
 import { CallerAudio } from '../../realtime/journal/caller-audio';
 import { CALL_JOURNAL_SINK, CallJournal, type JournalInputSource, type JournalSink } from '../../realtime/journal/call-journal';
+import { defaultJournalFileName, FileJournalSink } from '../../realtime/journal/file-sink';
+import { keepCallTest } from '../../cascade/call-to-test';
 import {
   isCallerSpeaking,
   isCallerTalking,
@@ -3118,9 +3121,27 @@ export class CascadeVoiceGateway {
       call.callerAudio = null;
       call.sentAudio = null;
       const written = this.journalSink.write(journal, audio && audio.bytes > 0 ? audio.mulaw() : undefined, sent && sent.bytes > 0 ? sent.mulaw() : undefined);
-      if (written) written.catch((error: unknown) => this.logger.error(`Call ${call.callId}: its journal could not be kept: ${describe(error)}`));
+      if (written) {
+        written
+          .then(() => this.keepAsTest(call, journal))
+          .catch((error: unknown) => this.logger.error(`Call ${call.callId}: its journal could not be kept: ${describe(error)}`));
+      }
     } catch (error) {
       this.logger.error(`Call ${call.callId}: its journal could not be kept: ${describe(error)}`);
+    }
+  }
+
+  /**
+   * Every real call becomes a test (C9, `call-to-test.ts`): one that ended without a lead is kept, from its journal, as
+   * scoreboard lines and a rehearsal persona. Only from a journal kept on disk; off with CASCADE_CALL_TESTS=off.
+   */
+  private keepAsTest(call: CascadeCall, journal: CallJournal): void {
+    if (!(this.journalSink instanceof FileJournalSink) || process.env.CASCADE_CALL_TESTS === 'off') return;
+    try {
+      const kept = keepCallTest(join(this.journalSink.dir, defaultJournalFileName(journal)));
+      if (kept) this.logger.log(`Call ${call.callId}: kept as a test, ${kept}`);
+    } catch (error) {
+      this.logger.warn(`Call ${call.callId}: could not be kept as a test: ${describe(error)}`);
     }
   }
 

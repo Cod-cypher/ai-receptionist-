@@ -1,0 +1,19 @@
+{
+ "call": "57e0a497",
+ "why": "no lead: abandoned",
+ "made": "2026-12-05T00:06:47.583Z",
+ "lines": [],
+ "persona": {
+  "id": "call-57e0a497",
+  "name": "real call 57e0a497 (no lead: abandoned)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"meaningful\"\n2. \"Yeah, how's it going?\"\n3. \"I mean\"\n4. \"What do you think happened?\"\n5. \"Ok.\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "The number you are calling from is 8174098408. That number is fine to call back on.",
+  "expect": {},
+  "phone": {
+   "digits": "8174098408",
+   "callerId": true
+  },
+  "outcome": "callback",
+  "readBack": false
+ }
+}

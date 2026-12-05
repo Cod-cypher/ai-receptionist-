@@ -104,6 +104,12 @@ export const CHECK_SET_CALLS: readonly string[] = ['abfbb3e4', 'df64611e', '151e
 /** Whether a line is in the check set. */
 export const inCheckSet = (line: Pick<ScoreLine, 'call'>) => CHECK_SET_CALLS.includes(line.call);
 
+/** Lines kept from calls since (C9, `call-to-test.ts`) are numbered from here: a set of their own, their labels unchecked. */
+export const CALL_LINE_IDS_FROM = 100_000;
+
+/** Which set a line is in: tuning, check, or calls (kept from a real call, labels not yet checked). */
+export const setOf = (line: Pick<ScoreLine, 'id' | 'call'>): 'tuning' | 'check' | 'calls' => (line.id >= CALL_LINE_IDS_FROM ? 'calls' : inCheckSet(line) ? 'check' : 'tuning');
+
 /** One line of the unsure labels' file, for the person to correct (D12): a CSV field, quoted. */
 export const csvField = (value: string) => `"${value.replace(/"/g, '""')}"`;
 
@@ -112,7 +118,7 @@ export function unsureCsv(lines: readonly ScoreLine[]): string {
   const rows = [['id', 'call', 'set', 'question it followed', 'caller said', 'my label: answer', 'my label: also', 'my label: means', 'why unsure', 'your correction'].map(csvField).join(',')];
   for (const line of lines.filter((one) => one.unsure)) {
     rows.push(
-      [String(line.id), line.call, inCheckSet(line) ? 'check' : 'tuning', line.question ?? '', line.said, line.expect.answer.join(' | '), line.expect.also.join(' | '), line.expect.means ? JSON.stringify(line.expect.means) : '', line.unsure ?? '', '']
+      [String(line.id), line.call, setOf(line), line.question ?? '', line.said, line.expect.answer.join(' | '), line.expect.also.join(' | '), line.expect.means ? JSON.stringify(line.expect.means) : '', line.unsure ?? '', '']
         .map(csvField)
         .join(','),
     );

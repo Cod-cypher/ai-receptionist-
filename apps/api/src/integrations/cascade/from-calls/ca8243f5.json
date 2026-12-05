@@ -1,0 +1,22 @@
+{
+ "call": "ca8243f5",
+ "why": "no lead: callback_created",
+ "made": "2026-12-05T00:06:59.203Z",
+ "lines": [],
+ "persona": {
+  "id": "call-ca8243f5",
+  "name": "real call ca8243f5 (no lead: callback_created)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Thank you for calling\"\n2. \"What?\"\n3. \"What?\"\n4. \"I asked\"\n5. \"Hmm.\"\n6. \"Hmm.\"\n7. \"Yeah. So\"\n8. \"what do you guys do?\"\n9. \"Yeah. My car is stuck.\"\n10. \"I'm on the highway.\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "The vehicle is at on the highway. It cannot move. The number you are calling from is 8174098408. That number is fine to call back on.",
+  "expect": {
+   "location": "highway",
+   "vehicleMovable": "^false$"
+  },
+  "phone": {
+   "digits": "8174098408",
+   "callerId": true
+  },
+  "outcome": "lead",
+  "readBack": true
+ }
+}

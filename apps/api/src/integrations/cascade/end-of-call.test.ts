@@ -23,6 +23,8 @@ describe('end-of-call pass (C8)', () => {
     const parsed = parseFinalDetails(JSON.stringify({ details: [{ field: 'location', value: '27th Street', words: 'x', sure: true }, { field: 'location', value: '37th Street', words: 'y', sure: true }, { field: 'shoeSize', value: '9', words: 'z' }] }));
     expect(parsed).toEqual([detail('location', '37th Street', 'y')]);
     expect(parseFinalDetails('not json')).toBeNull();
+    // A body style is never the make or the model.
+    expect(parseFinalDetails(JSON.stringify({ details: [{ field: 'vehicleModel', value: 'sedan', words: '2027 sedan', sure: true }] }))).toEqual([]);
   });
 
   it('takes words as quoted only when they are in one line, or a line and the next (a read-back and its yes)', () => {

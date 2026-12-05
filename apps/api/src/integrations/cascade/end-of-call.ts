@@ -98,6 +98,8 @@ export function endOfCallMessage(lines: readonly TranscriptLine[], callerId: str
   return `${callerId ? `Caller ID: ${callerId}\n\n` : ''}Transcript:\n${transcript}`;
 }
 
+const BODY_STYLE = /^(?:car|sedan|suv|pickup|pickup truck|truck|van|minivan|coupe|hatchback|wagon|motorcycle|bike)$/i;
+
 /** The tool's arguments, as final details; null if unreadable. A detail without a known field or a value is left out. */
 export function parseFinalDetails(args: string): FinalDetail[] | null {
   try {
@@ -108,6 +110,8 @@ export function parseFinalDetails(args: string): FinalDetail[] | null {
       const field = raw?.field as FinalField;
       const value = typeof raw?.value === 'string' ? raw.value.trim() : '';
       if (!FINAL_FIELDS.includes(field) || !value) continue;
+      // A body style given as the make or the model (end-of-call run: "2027 sedan." as both): it is the vehicle's type.
+      if ((field === 'vehicleMake' || field === 'vehicleModel') && BODY_STYLE.test(value)) continue;
       // The last of a field stands: a model that gave one twice settled on the second.
       const at = out.findIndex((one) => one.field === field);
       const detail = { field, value, words: typeof raw.words === 'string' ? raw.words.trim() : '', sure: raw.sure !== false };

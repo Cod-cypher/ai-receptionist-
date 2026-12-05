@@ -28,7 +28,8 @@ import { createTextModel, DEFAULT_EXTRACT_MODEL } from '../text-model.factory';
 import type { TextModel, TextModelRequest } from '../text-model';
 import { parseUnderstanding, settleUnderstanding, topicOf, understandByRules, UNDERSTAND_TOOL, type Understanding } from '../understanding';
 import { EXTRACT_SYSTEM_BEFORE, extractMessageBefore } from './extract-before';
-import { alsoRight, answerRight, inCheckSet, loadLines, percent, readingAfter, readingBefore, tally, unsureCsv, type Reading, type ScoreLine } from './score';
+import { callTestLines } from '../call-to-test';
+import { alsoRight, answerRight, loadLines, percent, readingAfter, readingBefore, setOf, tally, unsureCsv, type Reading, type ScoreLine } from './score';
 
 const GREETING = 'Thanks for calling Liberty Towing. How can I help?';
 /** The tools the read had before the understanding step. */
@@ -112,7 +113,10 @@ async function keyUsage(apiKey: string): Promise<number | null> {
 
 function report(name: string, lines: readonly ScoreLine[], readings: Map<number, Reading>): void {
   // The tuning set and the check set apart (D11), and all of them.
-  for (const [set, some] of [['tuning', lines.filter((line) => !inCheckSet(line))], ['check', lines.filter(inCheckSet)], ['all', lines]] as const) {
+  // And the lines kept from calls since (C9), labelled by the call itself: apart, and not in "all".
+  const sets = [['tuning', lines.filter((line) => setOf(line) === 'tuning')], ['check', lines.filter((line) => setOf(line) === 'check')], ['calls', lines.filter((line) => setOf(line) === 'calls')], ['all', lines.filter((line) => setOf(line) !== 'calls')]] as const;
+  for (const [set, some] of sets) {
+    if (some.length === 0) continue;
     const t = tally(some, readings);
     const c = tally(some.filter((line) => !line.unsure), readings);
     console.log(`${name.padEnd(7)}${set.padEnd(7)} ${String(t.lines).padStart(3)} lines  answer ${percent(t.answer, t.lines).padStart(6)}  also ${percent(t.also, t.lines).padStart(6)}  both ${percent(t.both, t.lines).padStart(6)}   (certain labels only: both ${percent(c.both, c.lines)} of ${c.lines})`);
@@ -121,7 +125,7 @@ function report(name: string, lines: readonly ScoreLine[], readings: Map<number,
 
 function wrong(lines: readonly ScoreLine[], readings: Map<number, Reading>, limit: number): void {
   // The tuning set's only: the check set is not looked at for tuning (--show-check to see it anyway).
-  const shown = process.argv.includes('--show-check') ? lines : lines.filter((line) => !inCheckSet(line));
+  const shown = process.argv.includes('--show-check') ? lines : lines.filter((line) => setOf(line) !== 'check');
   const misses = shown.filter((line) => {
     const r = readings.get(line.id);
     return r && !(answerRight(line, r) && alsoRight(line, r));
@@ -136,12 +140,15 @@ function wrong(lines: readonly ScoreLine[], readings: Map<number, Reading>, limi
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const lines = loadLines();
+  // The labelled lines, and those kept from calls since that have a label (C9); every kept line goes in the CSV to correct.
+  const kept = callTestLines();
+  const lines = [...loadLines(), ...kept.filter((line) => line.expect.answer.length > 0)];
   const outAt = argv.indexOf('--out');
   const csvAt = argv.indexOf('--unsure-csv');
   if (csvAt >= 0) {
-    writeFileSync(argv[csvAt + 1]!, unsureCsv(lines));
-    console.log(`${lines.filter((one) => one.unsure).length} unsure labels written to ${argv[csvAt + 1]}`);
+    const all = [...loadLines(), ...kept];
+    writeFileSync(argv[csvAt + 1]!, unsureCsv(all));
+    console.log(`${all.filter((one) => one.unsure).length} unsure labels written to ${argv[csvAt + 1]}`);
     return;
   }
   if (argv.includes('--unsure')) {

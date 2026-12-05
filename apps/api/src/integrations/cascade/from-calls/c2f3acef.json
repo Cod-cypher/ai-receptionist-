@@ -1,0 +1,25 @@
+{
+ "call": "c2f3acef",
+ "why": "no lead: callback_created",
+ "made": "2026-12-05T00:06:57.089Z",
+ "lines": [],
+ "persona": {
+  "id": "call-c2f3acef",
+  "name": "real call c2f3acef (no lead: callback_created)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Hey, I'm broken down.\"\n2. \"at Big River Drive\"\n3. \"I can send over my location.\"\n4. \"I can actually bearded on the make and model.\"\n5. \"I don't know.\"\n6. \"I don't know.\"\n7. \"An SUV.\"\n8. \"It's stuck.\"\n9. \"Mike\"\n10. \"Yep.\"\n11. \"Hello?\"\n12. \"How soon would I get a call?\"\n13. \"Yep.\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "You need: tow. Your name is Mike. The vehicle is at Big River Drive. It is a SUV. It cannot move. The number you are calling from is 8174098408. That number is fine to call back on.",
+  "expect": {
+   "serviceType": "tow",
+   "customerName": "mike",
+   "location": "big",
+   "vehicleType": "suv",
+   "vehicleMovable": "^false$"
+  },
+  "phone": {
+   "digits": "8174098408",
+   "callerId": true
+  },
+  "outcome": "lead",
+  "readBack": true
+ }
+}
