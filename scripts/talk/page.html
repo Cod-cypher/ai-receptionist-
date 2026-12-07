@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Talk to the receptionist</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: light dark; --accent: #2563eb; --muted: #6b7280; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.lead { color: var(--muted); margin: 0 0 24px; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  button { font: inherit; padding: 10px 22px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; }
+  #call { background: #16a34a; color: white; }
+  #hangup { background: #dc2626; color: white; }
+  #mute { background: transparent; border-color: var(--muted); }
+  button:disabled { opacity: .4; cursor: default; }
+  #status { margin: 18px 0 8px; font-weight: 600; }
+  .meters { display: grid; grid-template-columns: 110px 1fr; gap: 6px 12px; align-items: center; margin: 12px 0 20px; font-size: 14px; color: var(--muted); }
+  .meter { height: 10px; background: color-mix(in srgb, var(--muted) 25%, transparent); border-radius: 5px; overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: var(--accent); transition: width 60ms linear; }
+  #note { font-size: 14px; color: var(--muted); }
+  pre { white-space: pre-wrap; font: 13px/1.5 ui-monospace, Consolas, monospace; padding: 14px; border-radius: 8px; background: color-mix(in srgb, var(--muted) 12%, transparent); }
+</style>
+</head>
+<body>
+<h1>Talk to the receptionist</h1>
+<p class="lead">A call through your local API, the same way a phone call goes, but from this laptop. No phone and no Twilio charges.
+  The AI parts (hearing, replies, voice) are billed as on a phone call.</p>
+
+<div class="row">
+  <button id="call">Call</button>
+  <button id="hangup" disabled>Hang up</button>
+  <button id="mute" disabled>Mute</button>
+</div>
+<div id="status">Ready.</div>
+<div class="meters">
+  <span>You</span><div class="meter"><div id="micLevel"></div></div>
+  <span>Receptionist</span><div class="meter"><div id="botLevel"></div></div>
+</div>
+<p id="note">Use headphones. Through the laptop's speakers, the microphone hears the receptionist and it may take its own voice for yours.
+  The microphone is cut to phone quality (8 kHz), as a call would be.</p>
+<div id="after"></div>
+
+<script type="module">
+import { encodeFloats, decodeBytes, bytesToBase64, base64ToBytes } from './mulaw.mjs';
+
+const FRAME = 160; // 20 ms at 8 kHz, as Twilio sends
+
+// The microphone, cut into 20 ms frames on the audio thread.
+const MIC_WORKLET = `
+class Mic extends AudioWorkletProcessor {
+  constructor() { super(); this.buffer = new Float32Array(${FRAME}); this.filled = 0; }
+  process(inputs) {
+    const input = inputs[0] && inputs[0][0];
+    const samples = input || new Float32Array(128);
+    for (let i = 0; i < samples.length; i++) {
+      this.buffer[this.filled++] = samples[i];
+      if (this.filled === ${FRAME}) { this.port.postMessage(this.buffer.slice()); this.filled = 0; }
+    }
+    return true;
+  }
+}
+registerProcessor('mic', Mic);`;
+
+// The receptionist's audio, played in order; a mark is sent back when the audio before it has played, and a clear
+// drops what is buffered and sends back every mark in it, as Twilio does.
+const SPEAKER_WORKLET = `
+class Speaker extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.queue = []; this.offset = 0; this.wasPlaying = false;
+    this.port.onmessage = ({ data }) => {
+      if (data.type === 'audio') this.queue.push({ audio: data.samples });
+      else if (data.type === 'mark') this.queue.push({ mark: data.name });
+      else if (data.type === 'clear') {
+        const names = this.queue.filter((item) => item.mark).map((item) => item.mark);
+        this.queue = []; this.offset = 0;
+        if (names.length) this.port.postMessage({ type: 'marks', names });
+      }
+    };
+  }
+  process(inputs, outputs) {
+    const out = outputs[0][0];
+    let written = 0;
+    const names = [];
+    while (this.queue.length) {
+      const head = this.queue[0];
+      if (head.mark !== undefined) { names.push(head.mark); this.queue.shift(); continue; }
+      if (written === out.length) break;
+      const n = Math.min(out.length - written, head.audio.length - this.offset);
+      out.set(head.audio.subarray(this.offset, this.offset + n), written);
+      written += n; this.offset += n;
+      if (this.offset === head.audio.length) { this.queue.shift(); this.offset = 0; }
+    }
+    out.fill(0, written);
+    if (names.length) this.port.postMessage({ type: 'marks', names });
+    const playing = written > 0;
+    if (playing !== this.wasPlaying) { this.wasPlaying = playing; this.port.postMessage({ type: 'playing', playing }); }
+    return true;
+  }
+}
+registerProcessor('speaker', Speaker);`;
+
+const $ = (id) => document.getElementById(id);
+const status = (text) => ($('status').textContent = text);
+let ctx = null, stream = null, socket = null, mic = null, speaker = null, muted = false;
+let micPeak = 0, botPeak = 0;
+
+function level(samples) {
+  let peak = 0;
+  for (const s of samples) peak = Math.max(peak, Math.abs(s));
+  return peak;
+}
+
+function draw() {
+  $('micLevel').style.width = `${Math.min(100, micPeak * 160)}%`;
+  $('botLevel').style.width = `${Math.min(100, botPeak * 160)}%`;
+  micPeak *= 0.85; botPeak *= 0.85;
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+function setButtons(inCall) {
+  $('call').disabled = inCall;
+  $('hangup').disabled = !inCall;
+  $('mute').disabled = !inCall;
+}
+
+async function startAudio() {
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  // The whole graph at the phone's rate: the browser resamples the microphone down and the speaker up.
+  ctx = new AudioContext({ sampleRate: 8000 });
+  const url = (code) => URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+  await ctx.audioWorklet.addModule(url(MIC_WORKLET));
+  await ctx.audioWorklet.addModule(url(SPEAKER_WORKLET));
+  mic = new AudioWorkletNode(ctx, 'mic');
+  speaker = new AudioWorkletNode(ctx, 'speaker', { outputChannelCount: [1] });
+  ctx.createMediaStreamSource(stream).connect(mic);
+  // The microphone node must reach the output to be run; it writes nothing to it.
+  const sink = ctx.createGain();
+  sink.gain.value = 0;
+  mic.connect(sink).connect(ctx.destination);
+  speaker.connect(ctx.destination);
+  mic.port.onmessage = ({ data }) => {
+    const frame = muted ? new Float32Array(FRAME) : data;
+    micPeak = Math.max(micPeak, level(frame));
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'media', payload: bytesToBase64(encodeFloats(frame)) }));
+  };
+  speaker.port.onmessage = ({ data }) => {
+    if (data.type === 'marks') for (const name of data.names) socket?.readyState === WebSocket.OPEN && socket.send(JSON.stringify({ type: 'mark', name }));
+    if (data.type === 'playing' && inCall) status(data.playing ? 'Receptionist speaking…' : 'In the call. Talk.');
+  };
+}
+
+function stopAudio() {
+  stream?.getTracks().forEach((track) => track.stop());
+  void ctx?.close();
+  ctx = stream = mic = speaker = null;
+}
+
+let inCall = false;
+
+/** The call is over; the line stays open for the transcript the bridge sends after it. */
+function endCall(text) {
+  inCall = false;
+  setButtons(false);
+  stopAudio();
+  status(text);
+}
+
+$('call').onclick = async () => {
+  $('after').innerHTML = '';
+  setButtons(true);
+  muted = false;
+  $('mute').textContent = 'Mute';
+  status('Starting the microphone…');
+  try {
+    await startAudio();
+  } catch (error) {
+    endCall(`No microphone: ${error.message}`);
+    return;
+  }
+  status('Calling…');
+  socket?.close();
+  inCall = true;
+  const line = new WebSocket(`ws://${location.host}/call`);
+  socket = line;
+  line.onmessage = ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.type === 'status') status(message.text);
+    else if (!inCall && (message.type === 'media' || message.type === 'mark' || message.type === 'clear')) return;
+    else if (message.type === 'media') {
+      const samples = decodeBytes(base64ToBytes(message.payload));
+      botPeak = Math.max(botPeak, level(samples));
+      speaker?.port.postMessage({ type: 'audio', samples }, [samples.buffer]);
+    } else if (message.type === 'mark') speaker?.port.postMessage({ type: 'mark', name: message.name });
+    else if (message.type === 'clear') speaker?.port.postMessage({ type: 'clear' });
+    else if (message.type === 'ended') endCall(message.text);
+    else if (message.type === 'transcript') {
+      const pre = document.createElement('pre');
+      pre.textContent = message.text;
+      const heading = document.createElement('p');
+      heading.innerHTML = `<b>${message.title}</b><br><small>${message.path}</small>`;
+      $('after').append(heading, pre);
+    }
+  };
+  line.onclose = () => {
+    if (socket === line && inCall) endCall('The line closed.');
+  };
+};
+
+$('hangup').onclick = () => {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'hangup' }));
+  endCall('You hung up. Waiting for the transcript…');
+};
+
+$('mute').onclick = () => {
+  muted = !muted;
+  $('mute').textContent = muted ? 'Unmute' : 'Mute';
+};
+</script>
+</body>
+</html>

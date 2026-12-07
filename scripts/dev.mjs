@@ -18,7 +18,11 @@
  *
  * Ctrl+C stops everything it started, including the tunnel.
  *
- * Flags: --no-tunnel  --no-dashboard  --no-twilio  --no-docker
+ * Flags: --no-tunnel  --no-dashboard  --no-twilio  --no-docker  --talk
+ *
+ * --talk (npm run dev:localcall): once the API is up, the talk page
+ * (scripts/talk.mjs): a call from this laptop's microphone instead of a phone.
+ * With the API already running on the port, it talks to that one.
  */
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -39,6 +43,7 @@ const WANT_TUNNEL = !off('tunnel');
 const WANT_DASHBOARD = !off('dashboard');
 const WANT_TWILIO = !off('twilio');
 const WANT_DOCKER = !off('docker');
+const WANT_TALK = args.includes('--talk');
 // Launching Docker Desktop is opt-in: on a machine where it is unstable, a dev
 // command that starts it is a dev command that can take the machine down.
 const WANT_DOCKER_LAUNCH = args.includes('--start-docker');
@@ -48,7 +53,7 @@ const WANT_DOCKER_LAUNCH = args.includes('--start-docker');
 // ---------------------------------------------------------------------------
 
 const COLOR = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
-const PAINT = { dev: 36, api: 32, web: 35, tunnel: 33, docker: 34, twilio: 31 };
+const PAINT = { dev: 36, api: 32, web: 35, tunnel: 33, docker: 34, twilio: 31, talk: 92 };
 const paint = (tag, text) => (COLOR ? `\u001b[${PAINT[tag] ?? 37}m${text}\u001b[0m` : text);
 const WIDTH = 6;
 
@@ -526,6 +531,11 @@ async function main() {
   const port = Number(process.env.PORT ?? env.PORT ?? 3000);
 
   if (!(await portFree(port))) {
+    if (WANT_TALK && !(await waitForHealth(`http://127.0.0.1:${port}`, 3_000))) {
+      step(`the API is already running on port ${port}: talking to it (restart it to pick up code changes)`);
+      startTalk(port);
+      return;
+    }
     log('dev', `port ${port} is already in use by ${portOwner(port)}`);
     log('dev', 'stop it, or set PORT in .env to something free');
     process.exit(1);
@@ -597,6 +607,11 @@ async function main() {
   }
   if (shuttingDown) return;
 
+  if (WANT_TALK) {
+    if (!failure) startTalk(port);
+    return;
+  }
+
   if (WANT_DASHBOARD) {
     if (await portFree(4200)) {
       step('starting the dashboard');
@@ -620,6 +635,15 @@ async function main() {
     '',
   ].filter((line) => line !== null);
   process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+/** The talk page (scripts/talk.mjs), opened in the browser; its end ends nothing else. */
+function startTalk(port) {
+  const talk = spawnChild(process.execPath, ['scripts/talk.mjs', '--port', String(port), '--open'], { env: { TALK_TAGGED: '1' } });
+  pipeTagged(talk, 'talk');
+  talk.on('exit', (code) => {
+    if (!shuttingDown && code) log('talk', `stopped (${code}); the API is still running`);
+  });
 }
 
 main().catch((error) => {

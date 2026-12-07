@@ -22,6 +22,8 @@
     "seed": "npm run seed -w @towai/api",
     "dev": "node scripts/dev.mjs",
     "dev:local": "node scripts/dev.mjs --no-tunnel --no-twilio",
+    "dev:localcall": "node scripts/dev.mjs --no-tunnel --no-twilio --no-dashboard --talk",
+    "talk": "node scripts/talk.mjs --open",
     "dev:api": "npm run start:dev -w @towai/api",
     "dev:dashboard": "npm run start -w @towai/dashboard",
     "simulate:call": "npm run simulate:call -w @towai/api",
