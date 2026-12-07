@@ -1,0 +1,156 @@
+{
+ "call": "f26a19dd",
+ "why": "flagged, callback_created",
+ "made": "2026-12-07T22:26:17.023Z",
+ "lines": [
+  {
+   "call": "f26a19dd",
+   "after": "Thanks for calling Liberty Towing. How can I help?",
+   "question": "How can I help?",
+   "said": "How can I help you?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "f26a19dd",
+   "after": "Just tell me what’s going on with the car. Is it a tow you need, or something else? Not sure is fine too.",
+   "question": "Is it a tow you need, or something else?",
+   "said": "Yeah. How's it going?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "yes"
+    ],
+    "also": [
+     "small_talk"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "f26a19dd",
+   "after": "I’m doing well, thanks. Where are you right now?",
+   "question": "Where are you right now?",
+   "said": "I don't know.",
+   "action": "ASK_LOCATION",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  },
+  {
+   "call": "f26a19dd",
+   "after": "What's the make and model?",
+   "question": "What's the make and model?",
+   "said": "If you want to install the recommended extensions from Microsoft for it.",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "f26a19dd",
+   "after": "Okay.",
+   "question": "What's the make and model?",
+   "said": "If you want to install the recommended extensions from Microsoft for it. Should I do that? Should I do that?",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "f26a19dd",
+   "after": "I can’t say for sure over the phone, the team can advise once you tell us what vehicle it is. What kind of vehicle is it? Just car, SUV or truck is fine.",
+   "question": "What kind of vehicle is it?",
+   "said": "It's not moving.",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "f26a19dd",
+   "after": "What's the make and model?",
+   "question": "What's the make and model?",
+   "said": "You tell me.",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "complaint"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "f26a19dd",
+   "after": "Fair enough, we’ll get you sorted as soon as I have a couple details. And who am I speaking with?",
+   "question": "And who am I speaking with?",
+   "said": "Deep Michael Michael.",
+   "action": "ASK_CUSTOMER_NAME",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  },
+  {
+   "call": "f26a19dd",
+   "after": "Right.",
+   "question": "What was your name, Deep Michael?",
+   "said": "The appoint I just told you it's",
+   "action": "CLARIFY_FIELD",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  }
+ ],
+ "persona": {
+  "id": "call-f26a19dd",
+  "name": "real call f26a19dd (flagged, callback_created)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"How can I help you?\"\n2. \"Yeah. How's it going?\"\n3. \"I don't know.\"\n4. \"If you want to install the recommended extensions from Microsoft for it.\"\n5. \"If you want to install the recommended extensions from Microsoft for it. Should I do that?\"\n6. \"If you want to install the recommended extensions from Microsoft for it. Should I do that? Should I do that?\"\n7. \"It's not moving.\"\n8. \"You tell me.\"\n9. \"Deep Michael Michael.\"\n10. \"The appoint I just told you it's\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "You need: tow. Your name is Deep Michael Michael. It cannot move. The number you are calling from is 8174098408. That number is fine to call back on.",
+  "expect": {
+   "serviceType": "tow",
+   "customerName": "deep",
+   "vehicleMovable": "^false$"
+  },
+  "phone": {
+   "digits": "8174098408",
+   "callerId": true
+  },
+  "outcome": "callback",
+  "readBack": false
+ }
+}
