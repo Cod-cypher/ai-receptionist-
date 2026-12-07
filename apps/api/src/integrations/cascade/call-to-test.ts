@@ -16,10 +16,10 @@ import { join } from 'node:path';
 import { quoted, type FinalDetail } from './end-of-call';
 import { readJournalCall } from './journal-call';
 import { linesOfJournal } from './scoreboard/collect';
-import { CALL_LINE_IDS_FROM, loadLines, type ScoreLine } from './scoreboard/score';
+import { CALL_LINE_IDS_FROM, loadLines, sourceDir, type ScoreLine } from './scoreboard/score';
 import type { AlsoKind, AnswerKind } from './understanding';
 
-export const callTestsDir = (): string => process.env.CASCADE_CALL_TESTS_DIR || join(__dirname, 'from-calls');
+export const callTestsDir = (): string => process.env.CASCADE_CALL_TESTS_DIR || join(sourceDir(__dirname), 'from-calls');
 
 export const EXPECTED_FIELDS = ['serviceType', 'customerName', 'location', 'vehicleMake', 'vehicleModel', 'vehicleType', 'vehicleMovable'] as const;
 export type ExpectedField = (typeof EXPECTED_FIELDS)[number];

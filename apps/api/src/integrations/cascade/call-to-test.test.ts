@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { callTestLines, keepCallTest, loadCallTests } from './call-to-test';
-import { CALL_LINE_IDS_FROM, setOf } from './scoreboard/score';
+import { CALL_LINE_IDS_FROM, setOf, sourceDir } from './scoreboard/score';
 
 const made: string[] = [];
 afterEach(() => {
@@ -108,5 +108,13 @@ describe('every real call becomes a test (C9)', () => {
     writeFileSync(kept, readFileSync(kept, 'utf8').replace('"why": "flagged"', '"why": "flagged, corrected"'));
     keepCallTest(file, { dir: tests, flagged: true });
     expect(loadCallTests(tests)[0]!.why).toBe('flagged, corrected');
+  });
+});
+
+describe('kept beside the source when the API runs from dist (real call f26a19dd)', () => {
+  it('maps a compiled folder to its source folder', () => {
+    expect(sourceDir(String.raw`C:\app\apps\api\dist\integrations\cascade`)).toBe(String.raw`C:\app\apps\api\src\integrations\cascade`);
+    expect(sourceDir('/app/apps/api/dist/integrations/cascade/scoreboard')).toBe('/app/apps/api/src/integrations/cascade/scoreboard');
+    expect(sourceDir('/app/apps/api/src/integrations/cascade')).toBe('/app/apps/api/src/integrations/cascade');
   });
 });

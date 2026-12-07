@@ -4,12 +4,13 @@
  * through, and doubtful hearing saved as fact. SIMULATION ONLY, except the rules, which are tested as they are.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { MAX_ASKS } from '../../../../conversation/next-action';
 import { finish } from '../../../../conversation/state-machine';
 import { initialContext } from '../../../../conversation/types';
 import { claimsReady, speaksAsCaller } from '../../../cascade/cascade-prompt';
+import { RulesJudge } from '../../../judgment/rules.judge';
 import { doubtsAbout, implausibleLocation, implausibleVehicle, MISHEARD_LINES, unsureWords } from '../../../cascade/hearing';
 import { endOfCallerId, wholeNumber } from '../../../cascade/phone-words';
 import { intonationOnly, talkedOfSomethingElse } from '../../../cascade/understanding';
@@ -303,5 +304,29 @@ describe('the rehearsal judges the read-back, not a question asked again after i
     expect(readsDetailsBack('A tow for the Honda Civic at 5532 Big River Drive. Did I get all that right?')).toBe(true);
     expect(readsDetailsBack('Is all that right?')).toBe(false);
     expect(readsDetailsBack("So that's a tow for the Honda Civic at 5532 Big River Drive, right?")).toBe(true);
+  });
+});
+
+describe('Jev reads each caller line once (real call f26a19dd, 8 December)', () => {
+  it('judges a line beside the call only, not again inside the save of the line', async () => {
+    const judged = vi.spyOn(RulesJudge.prototype, 'judgeSpeech');
+    try {
+      await run({
+        name: 'judged-once',
+        steps: [
+          say('My Toyota Corolla broke down and I need a tow.', { calls: save({ serviceType: 'tow', vehicleMake: 'Toyota', vehicleModel: 'Corolla' }) }),
+          say('I am at 173rd Street and Michael Avenue.', { calls: save({ location: '173rd Street and Michael Avenue' }) }),
+          say('It is not moving.', { calls: save({ vehicleMovable: false, vehicleCondition: 'not moving' }) }),
+          { kind: 'hangup' },
+        ],
+      });
+      const times = new Map<string, number>();
+      for (const [text] of judged.mock.calls) times.set(text, (times.get(text) ?? 0) + 1);
+      expect(times.size).toBeGreaterThan(0);
+      // Before: every line twice, once beside the call and once inside its caller_speech save.
+      expect([...times].filter(([, count]) => count > 1)).toEqual([]);
+    } finally {
+      judged.mockRestore();
+    }
   });
 });

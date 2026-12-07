@@ -52,9 +52,17 @@ export interface Reading {
   by: 'rules' | 'model' | 'words';
 }
 
+/**
+ * The source folder of a compiled file's folder: the API runs from `dist/`, where the JSON kept beside the code is not
+ * copied (real call f26a19dd, 8 December 2026: the call was not kept as a test, for want of `lines.json` in `dist/`).
+ */
+export function sourceDir(dir: string): string {
+  return dir.replace(/([\\/])dist([\\/])/, '$1src$2');
+}
+
 /** The labelled lines (`lines.json`). */
 export function loadLines(): ScoreLine[] {
-  return JSON.parse(readFileSync(join(__dirname, 'lines.json'), 'utf8')) as ScoreLine[];
+  return JSON.parse(readFileSync(join(sourceDir(__dirname), 'lines.json'), 'utf8')) as ScoreLine[];
 }
 
 function meansMatch(means: Record<string, unknown>, slots: Record<string, unknown>): boolean {

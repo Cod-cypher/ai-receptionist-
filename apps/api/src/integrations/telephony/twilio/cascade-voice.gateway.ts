@@ -1551,8 +1551,10 @@ export class CascadeVoiceGateway {
     }
     // The question they were answering: what the clerk planned before their words.
     const askedBefore = call.state?.nextAction ?? null;
-    // The caller's line, and the clerk's reading of it: the plan for this turn.
-    void this.operate(call, { kind: 'caller_speech', text: words }, { callerTurn: turn.turn });
+    // The caller's line, and the clerk's reading of it: the plan for this turn. Not judged here: the judge reads the line
+    // beside the call (`judge`), and judging it again in the save made two requests to Jev a line, the second in the
+    // turn's way (real call f26a19dd: every line judged twice, ~0.35 s each).
+    void this.operate(call, { kind: 'caller_speech', text: words }, { callerTurn: turn.turn, judge: false });
     const read = await this.operate(call, { kind: 'state' }, { callerTurn: turn.turn, callerSaid: words });
     turn.times.clerkAt = Date.now();
     if (!this.still(call, turn)) return;
@@ -1594,7 +1596,7 @@ export class CascadeVoiceGateway {
       earlier.writtenDown = true;
       call.journal?.output('cascade', 'half written down', { turn: earlier.turn, words: earlier.times.words });
       call.history.caller(earlier.times.words);
-      void this.operate(call, { kind: 'caller_speech', text: earlier.times.words }, { callerTurn: earlier.turn });
+      void this.operate(call, { kind: 'caller_speech', text: earlier.times.words }, { callerTurn: earlier.turn, judge: false });
     }
     if (call.unansweredFrom && call.unansweredFrom.turn <= turn.turn) call.unansweredFrom = null;
   }
