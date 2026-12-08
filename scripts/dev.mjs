@@ -608,7 +608,13 @@ async function main() {
   if (shuttingDown) return;
 
   if (WANT_TALK) {
-    if (!failure) startTalk(port);
+    // A cold compile can outlast the wait above: the page is the point of --talk, so it waits on for the API.
+    if (failure) {
+      log('talk', 'the page opens once the API is up');
+      if (await waitForHealth(local, 15 * 60_000)) return;
+      step('API is up');
+    }
+    startTalk(port);
     return;
   }
 
