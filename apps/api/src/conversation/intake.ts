@@ -207,6 +207,11 @@ export type IntakeOperation =
    */
   | { kind: 'question_heard'; topics: Topic[]; uncounted?: boolean }
   /**
+   * The caller complained of being asked the same thing, or of the pace (cascade path): the question on the table is
+   * set aside, a different one is asked, and this one is picked up once more before the read-back.
+   */
+  | { kind: 'set_aside' }
+  /**
    * Details saved on the caller's latest turn turned out to rest on a turn
    * two settled transcripts disagree on (the second came after the save).
    * They are kept as not clearly heard from here: checked with the caller
@@ -1495,6 +1500,12 @@ function run(
     }
     case 'ask_unheard':
       return { context: unask(ctx, op.action, turn), effects: [], output: {}, ended: false };
+    case 'set_aside': {
+      const plan = determineNextAction(ctx, planOptions);
+      const id = (Object.keys(TOPIC_OF_REQUIREMENT) as RequirementId[]).find((one) => TOPIC_OF_REQUIREMENT[one] === plan.topic);
+      if (!id || id === 'customerPhone' || !plan.action.startsWith('ASK_') || ctx.setAside?.includes(id)) return { context: ctx, effects: [], output: {}, ended: false };
+      return { context: { ...ctx, setAside: [...(ctx.setAside ?? []), id] }, effects: [], output: { setAside: id }, ended: false };
+    }
     case 'question_heard':
       return { context: heardAsked(ctx, op.topics, turn, planOptions, op.uncounted === true), effects: [], output: {}, ended: false };
     case 'heard_two_ways':

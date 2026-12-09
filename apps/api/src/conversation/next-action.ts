@@ -321,6 +321,26 @@ export const ASK_PHRASINGS: Record<string, readonly string[]> = {
   CLARIFY_FIELD: ['Did you say {value}?'],
 };
 
+/**
+ * The short form a question is put in when the caller has heard it once and then asked, complained or said something
+ * else instead of answering (cascade path, 9 December 2026: real call 6ab9104e heard "What's the make and model?"
+ * word for word after every question of its own). Each is told apart by `questionsIn` as its topic's question.
+ */
+export const SHORT_ASKS: Readonly<Record<string, string>> = {
+  ASK_SERVICE_TYPE: 'So, a tow, or something else?',
+  ASK_LOCATION: 'And where are you?',
+  ASK_LOCATION_DETAIL: 'And where exactly?',
+  ASK_VEHICLE: 'And the vehicle?',
+  ASK_VEHICLE_CONDITION: "And what's wrong with it?",
+  ASK_VEHICLE_MOVABLE: 'And can it move?',
+  ASK_CUSTOMER_NAME: 'And your name?',
+  CONFIRM_CALLBACK_NUMBER: 'And is this number okay?',
+  ASK_CALLBACK_NUMBER: 'And the best number?',
+};
+
+/** Times a caller hears one question on the cascade path, however they were put: then it is left for the towing team. */
+export const MAX_HEARD = 3;
+
 /** The sample for `key` at `attempt` (clamped to the last one), with its placeholders filled. Empty for an unknown key. */
 export function askPhrasing(key: string, attempt: number, fill: Readonly<Record<string, string>> = {}): string {
   const samples = ASK_PHRASINGS[key];
@@ -948,6 +968,22 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
     );
   }
 
+  // Cascade path: questions heard twice with no answer, or set aside after a complaint, wait here; the next field is
+  // asked, and each of these is picked up once more before the read-back (items 12 and 13, 9 December 2026).
+  const deferred: Array<Exclude<RequirementId, 'customerPhone'>> = [];
+  const lastChance = (id: Exclude<RequirementId, 'customerPhone'>): Decision | null => {
+    const action = ASK_ACTION[id];
+    const heard = heardBefore(ctx, action, turn);
+    if (heard >= MAX_HEARD) {
+      known.add(TOPIC_OF_REQUIREMENT[id]);
+      facts.push(`${id} heard ${heard} times without an answer: left for the towing team`);
+      return null;
+    }
+    const question = askFor(id, ctx);
+    const line = wordingFor(question.key, heard, question.fill);
+    return plan(action, TOPIC_OF_REQUIREMENT[id], `${ASK_AGAIN}${sayLine(question.instruction, line)}${line ? '' : OWN_WORDS}`, `${id} still missing: picked up once more before the read-back`, {}, line || undefined);
+  };
+
   for (const requirement of [...REQUIREMENTS].filter((r) => r.required).sort((a, b) => a.order - b.order)) {
     if (requirement.id === 'customerPhone') continue;
     if (!requirement.isSatisfied(ctx.values)) {
@@ -984,6 +1020,10 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
       const question = askFor(requirement.id, ctx);
       const offered = question.key === 'ASK_SERVICE_TYPE:offer';
       const heard = heardBefore(ctx, ASK_ACTION[requirement.id], turn);
+      if (ctx.cascade && (heard >= 2 || (heard >= 1 && ctx.setAside?.includes(requirement.id)))) {
+        deferred.push(requirement.id);
+        continue;
+      }
       // What kind of vehicle it is, asked of a caller who does not know the make and model, is another
       // question than the one they have heard: its own first wording, though the vehicle was asked about before.
       const line = wordingFor(question.key, question.key === 'ASK_VEHICLE:kind' ? Math.max(0, heard - 1) : heard, question.fill);
@@ -1048,6 +1088,11 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
         : "Ask whether the number they're calling from is the best one to reach them. Do not read the number out.";
     const line = wordingFor('CONFIRM_CALLBACK_NUMBER', heardBefore(ctx, 'CONFIRM_CALLBACK_NUMBER', turn));
     return plan('CONFIRM_CALLBACK_NUMBER', 'callback_number', `${sayLine(ask, line)}${line ? '' : OWN_WORDS}`, numberWhy, {}, line || undefined);
+  }
+
+  for (const id of deferred) {
+    const again = lastChance(id);
+    if (again) return again;
   }
 
   const summary = readBack(ctx);

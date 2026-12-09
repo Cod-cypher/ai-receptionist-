@@ -198,6 +198,12 @@ export interface ConversationContext {
    * a question is never put twice in the same words.
    */
   talkedOver?: Record<string, number>;
+  /**
+   * Details whose question was set aside (cascade path, 9 December 2026): the caller complained of being asked the
+   * same thing, or of the pace, so a different question is asked, and this one is picked up once more before the
+   * read-back (`set_aside` in intake.ts).
+   */
+  setAside?: RequirementId[];
   /** The caller turn `talkedOver` was last counted on: once a turn, however often its state is read. */
   talkedOverTurn?: number;
   /**
