@@ -73,6 +73,8 @@ export interface RunResult {
   replies: Array<{ turn: number; words: string; said: string; waitMs: number | null }>;
   pass?: boolean;
   failures?: string[];
+  score?: Record<string, unknown>;
+  run?: number;
 }
 
 /** The cascade calls with caller audio kept: their journals. */
@@ -250,10 +252,10 @@ async function main(): Promise<void> {
     if (levels.some((level) => level > 0)) sources.tv = await new OpenRouterVoice({ apiKey: env.OPENROUTER_API_KEY!, model: env.CASCADE_VOICE_MODEL || undefined, voice: 'eric' }).synthesize(TV_TEXT);
     const interrupt = args.includes('--interrupt') ? { text: INTERRUPT_TEXT, audio: await callerVoice.synthesize(INTERRUPT_TEXT) } : undefined;
     scenarios.forEach((scenario, i) => {
-      for (const level of levels) {
+      for (const level of levels) for (let run = 1; run <= Math.max(1, Number(valueOf("--runs") ?? 1)); run += 1) {
         const bed = BEDS[(i + level) % BEDS.length]!;
         jobs.push(async () => {
-          const score = await rehearse(scenario, 1, turnModels, bank, callerModel, callerVoice, {
+          const score = await rehearse(scenario, run, turnModels, bank, callerModel, callerVoice, {
             ...(level > 0 ? { noise: { plan: { level, bed, bursts: true }, sources } } : {}),
             ...(interrupt ? { interrupt } : {}),
             judge: judge(),
@@ -261,9 +263,9 @@ async function main(): Promise<void> {
             ...(labelModel ? { labelModel } : {}),
             grader,
           });
-          if (out) writeFileSync(join(out, `rehearsal-${scenario.id}1-n${level}-transcript.txt`), score.transcript.join('\n'));
-          const entries = out ? readEntries(readFileSync(join(out, `rehearsal-${scenario.id}1-n${level}.jsonl`), 'utf8')) : [];
-          return { name: scenario.id, source: 'persona' as const, noise: { level, bed: level > 0 ? bed : 'none' }, counts: score.counts!, checks: score.checks, replies: repliesOf(entries), pass: score.pass, failures: score.failures };
+          if (out) writeFileSync(join(out, `rehearsal-${scenario.id}${run}-n${level}-transcript.txt`), score.transcript.join('\n'));
+          const entries = out ? readEntries(readFileSync(join(out, `rehearsal-${scenario.id}${run}-n${level}.jsonl`), 'utf8')) : [];
+          return { name: scenario.id, source: 'persona' as const, noise: { level, bed: level > 0 ? bed : 'none' }, counts: score.counts!, checks: score.checks, replies: repliesOf(entries), pass: score.pass, failures: score.failures, run, score: { ...score, transcript: undefined, counts: undefined, checks: undefined, values: undefined } };
         });
       }
     });

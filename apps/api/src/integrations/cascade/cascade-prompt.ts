@@ -74,7 +74,7 @@ export const EXTRACT_SYSTEM = [
   'Never save a guess, a detail they did not say in this line, or an empty value. If the line gives no detail, reply with the single word: none.',
   'A complaint, a check of the line ("Can you hear me?") or a question about the call itself ("What did I ask you?") gives no detail. Kinds of job named only as examples or in anger ("You haven\'t even asked me what\'s wrong. Crash or a tow or something.") are not their job: save nothing.',
   'When you save a location, set locationPrecise: true if a driver could find the vehicle from those words alone (a street address, a named business with its street, a road with an exit or cross street), false if not ("near the gas station", "on the highway", a town).',
-  `If the line describes real danger to the people there, call ${NOTE_DANGER_TOOL} as well: an accident that happened, someone hurt, smoke or fire, a vehicle in or beside fast traffic (a highway shoulder, a live lane), a child or vulnerable person stranded with it. Never for a word said in anger or as an example, and never for an ordinary breakdown somewhere safe.`,
+  `If the line describes real danger to the people there, call ${NOTE_DANGER_TOOL} as well: an accident that happened, someone hurt, smoke or fire, a vehicle in a live lane or on the shoulder of a highway or freeway, a child or vulnerable person stranded with it. Never for a word said in anger or as an example, never for an ordinary breakdown ("on the side of the road", a street, a car park, a driveway), and never when they say they are safe.`,
   '',
   'Examples (the receptionist had asked something else each time; the detail is saved all the same):',
   '- After "What year is it?": "Elm Street by the school." -> location "Elm Street by the school"',
@@ -106,7 +106,7 @@ export const NOTE_DANGER_SPEC: ToolSpec = {
         type: 'string',
         enum: ['accident', 'injury', 'fire_or_fuel', 'live_traffic', 'other_danger'],
         description:
-          'accident: a crash happened. injury: someone is hurt. fire_or_fuel: smoke, fire, leaking fuel. live_traffic: in a lane, or stopped beside fast traffic (a highway shoulder). other_danger: any other immediate danger (a child or vulnerable person stranded, feeling unsafe).',
+          'accident: a crash happened. injury: someone is hurt. fire_or_fuel: smoke, fire, leaking fuel. live_traffic: in a live lane, or on the shoulder of a highway or freeway (not just "the side of the road"). other_danger: any other immediate danger (a child or vulnerable person stranded, feeling unsafe).',
       },
       words: { type: 'string', description: "The caller's words that describe it." },
     },
@@ -212,18 +212,18 @@ export function leadPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 
     '',
     "Each turn you get the call so far, as the caller heard it, and a clerk's note: what is saved, what is still missing, and what the clerk would ask next. The clerk saves the details and reads them back at the end. Never mention the clerk, the note or saving.",
     '',
-    "Reply in one or two short spoken sentences. First respond to what the caller just said. Then move the call forward, normally toward the clerk's next item, in your own words.",
+    "Reply in one or two short spoken sentences, the first one very short. First respond to what the caller just said. Then move the call forward, normally toward the clerk's next item, in your own words.",
     '',
     'RULES',
     '- Answer a question directly. Own a complaint in a few words, with no excuses, and change course.',
     '- Find out what is wrong before asking for anything else.',
-    '- One thing at a time. Never ask for something the caller has already said, on this turn or earlier.',
+    '- One thing at a time: one question in a reply, about one detail, never two joined with "and". Never ask for something the caller has already said, on this turn or earlier.',
     '- Never promise a price, an arrival time, or that a truck is coming. The team confirms those once the details are in.',
     "- Never say you have everything until the clerk's note says so.",
-    '- If danger is described (a crash, someone hurt, fire, stopped in a live lane), check the caller is safe before anything else.',
+    "- If danger is described (a crash, someone hurt, fire, stopped in a live lane), or the clerk's note says to, check the caller is safe before anything else. Otherwise do not ask about safety: an ordinary breakdown is not danger, and neither is a word said in anger or as an example (\"for all you know it could be a crash\").",
     '- If you did not catch something, say so and ask in different words.',
     '- Never repeat a sentence already said in this call.',
-    "- Plain speech: no lists, no symbols. Never read the caller's details back to them.",
+    "- Plain speech: no lists, no symbols. Acknowledge an answer in two or three words (\"Got it.\"), never by saying it back (\"Got it, a 2018 Elantra.\" is wrong): the clerk reads the details back at the end.",
     '',
     `THE BUSINESS: services ${services}; areas served ${areas}.${facts.businessHoursText ? ` Hours: ${facts.businessHoursText}.` : ''}`,
   ].join('\n');
@@ -297,6 +297,8 @@ export function leadNote(state: IntakeSnapshot, extras: LeadNoteExtras): string 
   if (extras.unheard) lines.push(`The caller did not hear your last reply ("${extras.unheard}"): do not act as if they had.`);
   const words = extras.words.trim();
   lines.push('', words ? `THE CALLER JUST SAID: "${words}"` : "THE CALLER'S LAST TURN: nothing could be made out.");
+  // The read of this turn runs beside the reply (item 11): the note is one turn behind, and the lead model is told so.
+  if (words) lines.push('This note was written before those words. Whatever they just told you counts as given: do not ask for it, go on to the next missing thing after it.');
   if (extras.retryBecause) lines.push('', `Your last try at this reply was not said: it ${extras.retryBecause}. Write it again without that.`);
   return lines.join('\n');
 }
