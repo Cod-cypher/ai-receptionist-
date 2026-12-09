@@ -118,6 +118,7 @@ async function main(): Promise<void> {
         apiKey: process.env.TYPESAFE_API_KEY?.trim(),
         model: process.env.TYPESAFE_MODEL?.trim() || undefined,
         timeoutMs: Number(process.env.TYPESAFE_TIMEOUT_MS) || undefined,
+        enabled: process.env.TYPESAFE_ENABLED,
       },
       { log: (m: string) => console.log(m), warn: (m: string) => console.warn(m), debug: (m: string) => console.log(`  ${m}`) },
     ),

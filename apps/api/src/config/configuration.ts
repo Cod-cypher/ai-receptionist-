@@ -250,6 +250,8 @@ const EnvSchema = z
      * rules decide alone.
      */
     TYPESAFE_API_KEY: optional(trimmedString),
+    /** off: the rules judge alone even with a key set. */
+    TYPESAFE_ENABLED: z.preprocess(unsetIfBlank, z.enum(['on', 'off']).default('on')),
     TYPESAFE_MODEL: trimmedString.default('jev-latest'),
     /** Per request. A tool call waits for this, so it is short; on timeout the rules decide. */
     TYPESAFE_TIMEOUT_MS: z.coerce.number().int().min(200).max(10_000).default(1500),

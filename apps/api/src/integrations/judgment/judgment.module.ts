@@ -23,10 +23,16 @@ export interface JudgeSettings {
   apiKey?: string;
   model?: string;
   timeoutMs?: number;
+  /** 'off' turns Jev off with the key still set. Default on. */
+  enabled?: string;
 }
 
 /** Shared by the Nest module and the eval scripts, so both judge the same way. */
 export function createCallJudge(settings: JudgeSettings, logger: Pick<Logger, 'log' | 'warn' | 'debug'>): CallJudge {
+  if (settings.enabled?.trim().toLowerCase() === 'off') {
+    logger.warn('TYPESAFE_ENABLED=off: Jev is off; the rules judge every caller line, and location precision and danger by rules only.');
+    return new RulesJudge();
+  }
   if (!settings.apiKey) {
     logger.warn('TYPESAFE_API_KEY not set: the rules judge every caller line, and location precision and danger by rules only.');
     return new RulesJudge();
@@ -55,6 +61,7 @@ export function createCallJudge(settings: JudgeSettings, logger: Pick<Logger, 'l
             apiKey: config.get<string>('TYPESAFE_API_KEY'),
             model: config.get<string>('TYPESAFE_MODEL'),
             timeoutMs: config.get<number>('TYPESAFE_TIMEOUT_MS'),
+            enabled: config.get<string>('TYPESAFE_ENABLED'),
           },
           new Logger('CallJudge'),
         ),

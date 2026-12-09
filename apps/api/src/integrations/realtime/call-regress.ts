@@ -273,7 +273,7 @@ async function main(): Promise<void> {
     speed: 1,
     callerAudio: async (turnLabel) => audio.get(turnLabel) ?? Buffer.alloc(0),
     judge: createCallJudge(
-      { apiKey: process.env.TYPESAFE_API_KEY?.trim(), model: process.env.TYPESAFE_MODEL?.trim() || undefined, timeoutMs: Number(process.env.TYPESAFE_TIMEOUT_MS) || undefined },
+      { apiKey: process.env.TYPESAFE_API_KEY?.trim(), model: process.env.TYPESAFE_MODEL?.trim() || undefined, timeoutMs: Number(process.env.TYPESAFE_TIMEOUT_MS) || undefined, enabled: process.env.TYPESAFE_ENABLED },
       { log: () => {}, warn: (m: string) => console.warn(m), debug: () => {} },
     ),
   };
