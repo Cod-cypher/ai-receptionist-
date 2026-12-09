@@ -381,6 +381,8 @@ interface Turn {
   fragment?: boolean;
   /** The caller began again before any answer to this turn was heard (`wentOn`): its own line is not said. */
   wentOn?: boolean;
+  /** "Go ahead." was said to this half answer: the fragment rescue leaves it alone. */
+  toldToGoOn?: boolean;
   /** Saves its read asked for once it was a fragment: dropped when the next turn reads it again, else made then. */
   held?: Array<{ event: Extract<TextModelEvent, { type: 'tool' }>; words: string }>;
 }
@@ -690,6 +692,9 @@ export function withoutPlaceholders(argumentsJson: string): string {
     const kept = Object.fromEntries(
       Object.entries(args).filter(([, value]) => value !== null && !(typeof value === 'string' && /^\s*(?:|unknown|not (?:provided|given|known|sure)(?: yet)?|n\/?a|none|tbd)\s*$/i.test(value))),
     );
+    // "Something else" and "I don't know what I need" are answers about the help, not a kind of help: never saved as
+    // one (rehearsals j and q, 9 December 2026: read back as "Something else for the 2018 Subaru Outback").
+    if (typeof kept.serviceType === 'string' && !serviceNamed(kept.serviceType) && (saysSomethingElse(kept.serviceType) || /(?:don'?t|do not) know|not sure|no idea/i.test(kept.serviceType))) delete kept.serviceType;
     return JSON.stringify(kept);
   } catch {
     return argumentsJson;
@@ -1582,6 +1587,8 @@ export class CascadeVoiceGateway {
       this.clearFiller(call);
       const wentOn = await this.waitToGoOn(call, turn);
       if (wentOn || !this.still(call, turn)) return;
+      // They were told to go on: the half answer is not answered a second time by the rescue (fuzz seeds 457, 987).
+      turn.toldToGoOn = true;
       call.journal?.output('cascade', 'fragment not finished', { turn: turn.turn, words });
       return this.sayText(call, turn, GO_ON_LINE, 'fixed line');
     }
@@ -1722,7 +1729,7 @@ export class CascadeVoiceGateway {
    */
   private armFragmentRescue(call: CascadeCall, turn: Turn, tries: number): void {
     this.timer(call, 'fragment rescue', FRAGMENT_RESCUE_MS, () => {
-      if (call.current !== turn || !turn.fragment || call.closed || call.ending) return;
+      if (call.current !== turn || !turn.fragment || turn.toldToGoOn || call.closed || call.ending) return;
       if (isPlaying(call.playback) || call.reply?.busy) return;
       const gathering = call.own.open !== null || call.own.speaking;
       if ((gathering || isCallerSpeaking(call.floor)) && tries < 3) return this.armFragmentRescue(call, turn, tries + 1);
