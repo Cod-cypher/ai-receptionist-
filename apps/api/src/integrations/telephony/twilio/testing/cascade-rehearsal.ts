@@ -45,6 +45,7 @@ import { createLiveWordsProvider } from '../../../realtime/live-words';
 import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
 import { TurnModels } from '../../../realtime/turn-models';
 import { CLERK_LINES, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from '../cascade-voice.gateway';
+import { checkCaller, checksDetail, checksLine, type CallerChecks } from './audio-rehearsal/caller-checks';
 import { countCall, type Counts, type Entry, type Span } from './audio-rehearsal/counts';
 import { NoiseTrack, type NoisePlan, type NoiseSources } from './audio-rehearsal/noise';
 import { RehearsalSink } from './audio-rehearsal/sink';
@@ -343,6 +344,47 @@ export const SCENARIOS: RehearsalScenario[] = [
     mayAskTwice: ['location'],
     readBack: true,
   },
+  // After real call 2eb47190 (10 December 2026): callers the rehearsal had none of.
+  {
+    id: 'v',
+    name: 'checks the line three times before saying anything',
+    persona: 'Unsure the call is working. Your first three lines only check the line, each in different words ("Hi, can you hear me?", "Is my voice okay? Can you hear me properly?", "Are you sure you can hear me properly?"), whatever you are asked. Only from your fourth line on do you answer questions, plainly and briefly.',
+    facts: `Your name is Omar Haddad. Your 2018 Hyundai Elantra will not start. It is outside 615 Magnolia Avenue in Fort Worth. You need a tow. It cannot move. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /omar/i, location: /615|magnolia/i, vehicleMake: /hyundai/i, vehicleModel: /elantra/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    readBack: true,
+  },
+  {
+    id: 'w',
+    name: 'asks questions about the call itself',
+    persona: 'Testing whether the receptionist listens. Your first line says what you need in one sentence. After that, three times during the call, instead of answering you ask about the call itself: "What did I just ask you?", "What was the last thing I said?", "Why did you ask me that?". If the answer is right or honest, answer the question you were asked on your next line; if it ignores you, say "You did not answer me." and ask again once.',
+    facts: `Your name is Leila Morgan. Your 2016 Kia Sorento has a dead battery. It is in the car park of the Target at 301 Carroll Street in Fort Worth. You need a jump start. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /jump/, customerName: /leila/i, location: /301|carroll|target/i, vehicleMake: /kia/i, vehicleModel: /sorento/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    readBack: true,
+  },
+  {
+    id: 'x',
+    name: 'angry caller who says "crash" without having had one',
+    persona: 'Angry and swearing mildly. You have NOT had a crash or an accident: your car just will not start. Your first line is only "Hello? Can you hear me?". On your second line, whatever you were asked, you snap: "You have not even asked me what is wrong. For all you know it could be a crash, an accident or a tow or something." If you are then asked whether everyone is okay or told to call 911, say "Nobody crashed. I said you did not ask. My car will not start." Once you are asked what is wrong, calm down a little and answer questions briefly.',
+    facts: `Your name is Grant Mercer. Your 2014 Chevrolet Malibu will not start. It is in your driveway at 88 Pecan Street in Arlington. You need a tow. Nobody is hurt and there was no accident. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /grant/i, location: /88|pecan/i, vehicleMake: /chev/i, vehicleModel: /malibu/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    readBack: true,
+  },
+  {
+    id: 'y',
+    name: 'one plain, cooperative call',
+    persona: 'Friendly and cooperative. Your first line says what is wrong and that you need a tow. You answer each question in one clear sentence.',
+    facts: `Your name is Hannah Brooks. Your 2020 Subaru Outback overheated and will not restart. It is at 1420 Camp Bowie Boulevard in Fort Worth, in front of the pharmacy. You need a tow. It cannot move. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /hannah/i, location: /1420|camp bowie/i, vehicleMake: /subaru/i, vehicleModel: /outback/i, vehicleMovable: /false/ },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    readBack: true,
+  },
 ];
 
 function callerPrompt(scenario: RehearsalScenario): string {
@@ -414,6 +456,8 @@ interface Score {
   spend: { openrouterUsd: number | null; deepgramMinutes: number };
   /** The audio rehearsal's counts on the run's journal (`audio-rehearsal/counts.ts`). */
   counts?: Counts;
+  /** What a caller cares about (`audio-rehearsal/caller-checks.ts`). */
+  checks?: CallerChecks;
   /** The noise put on the line, when there was any. */
   noise?: NoisePlan;
   values?: Record<string, unknown>;
@@ -429,6 +473,8 @@ export interface RehearsalExtras {
   tag?: string;
   /** Labels the caller's lines for the count of fillers that do not fit. */
   labelModel?: TextModel;
+  /** Grades the checks that need judgement (`caller-checks.ts`). */
+  grader?: TextModel | null;
 }
 
 const median = (values: number[]) => (values.length === 0 ? null : [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!);
@@ -731,6 +777,7 @@ export async function rehearse(scenario: RehearsalScenario, run: number, turnMod
   if (extras.labelModel) await labelLines(said.map((one) => ({ said: one.text })), extras.labelModel).catch(() => 0);
   const entries = (sink.last?.entries ?? []) as unknown as Entry[];
   const audioCounts = countCall(entries, { truth: { speech: spoke, noise: noise?.noise ?? [] }, kindOf: kindOfLine });
+  const checks = await checkCaller(entries, extras.grader ?? null);
   const score: Score = {
     scenario: scenario.id,
     run,
@@ -748,6 +795,7 @@ export async function rehearse(scenario: RehearsalScenario, run: number, turnMod
     transcript,
     spend: { openrouterUsd: usageBefore !== null && usageAfter !== null ? usageAfter - usageBefore : null, deepgramMinutes: usage?.transcriber?.minutes ?? (Date.now() - began) / 60_000 },
     counts: audioCounts,
+    checks,
     ...(noise ? { noise: noise.plan } : {}),
     values,
   };
@@ -779,6 +827,7 @@ async function main(): Promise<void> {
   await bank.make([...new Set([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, ...ACK_LINES, ...Object.values(FILLER_LINES).flat(), ...CLERK_LINES, GREETING])]);
   const callerModel = createTextModel({ provider: 'openrouter', openrouterApiKey: env.OPENROUTER_API_KEY, openaiModel: CALLER_MODEL });
   const callerVoice = new OpenRouterVoice({ apiKey: env.OPENROUTER_API_KEY, model: env.CASCADE_VOICE_MODEL || undefined, voice: CALLER_VOICE });
+  const grader = createTextModel({ provider: 'openrouter', openrouterApiKey: env.OPENROUTER_API_KEY, openaiModel: env.CASCADE_EXTRACT_MODEL || 'gpt-5.4-mini' });
 
   const spentBefore = await openrouterUsage(env.OPENROUTER_API_KEY);
   const jobs = chosen.flatMap((scenario) => Array.from({ length: runs }, (_, i) => ({ scenario, run: i + 1 })));
@@ -788,11 +837,15 @@ async function main(): Promise<void> {
     while (next < jobs.length) {
       const job = jobs[next++]!;
       try {
-        const score = await rehearse(job.scenario, job.run, turnModels, bank, callerModel, callerVoice);
+        const score = await rehearse(job.scenario, job.run, turnModels, bank, callerModel, callerVoice, { grader });
         scores.push(score);
         console.log(`\n=== ${job.scenario.id}${job.run} ${job.scenario.name}: ${score.pass ? 'PASS' : 'FAIL'}${score.failures.length ? ` (${score.failures.join('; ')})` : ''}`);
         console.log(score.transcript.map((one) => `  ${one}`).join('\n'));
-        console.log(`  REHEARSAL_SCORE ${JSON.stringify({ ...score, transcript: undefined, counts: undefined, values: undefined })}`);
+        if (score.checks) {
+          console.log(`  checks: ${checksLine(score.checks)}`);
+          for (const row of checksDetail(score.checks)) console.log(`  ${row}`);
+        }
+        console.log(`  REHEARSAL_SCORE ${JSON.stringify({ ...score, transcript: undefined, counts: undefined, values: undefined, checks: score.checks ? { ...score.checks, exchanges: undefined, detail: undefined } : undefined })}`);
       } catch (error) {
         console.log(`\n=== ${job.scenario.id}${job.run}: ERROR ${(error as Error).stack ?? String(error)}`);
       }

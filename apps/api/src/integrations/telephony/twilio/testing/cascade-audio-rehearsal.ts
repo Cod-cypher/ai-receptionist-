@@ -53,6 +53,7 @@ import { CLERK_LINES, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from '../c
 import { COUNT_NAMES, countCall, countsLine, readCall, readEntries, type Counts, type Entry, type Truth } from './audio-rehearsal/counts';
 import { BEDS, TV_TEXT, realSounds, type NoiseLevel, type NoiseSources } from './audio-rehearsal/noise';
 import { RehearsalSink } from './audio-rehearsal/sink';
+import { checkCaller, checksDetail, checksLine, type CallerChecks } from './audio-rehearsal/caller-checks';
 import { kindOfLine, labelLines } from './audio-rehearsal/turn-kinds';
 import { TimedVoice } from './cascade-audio-replay';
 import { SCENARIOS, callScenarios, rehearse } from './cascade-rehearsal';
@@ -67,6 +68,7 @@ export interface RunResult {
   source: 'call' | 'persona';
   noise?: { level: NoiseLevel; bed: string };
   counts: Counts;
+  checks?: CallerChecks;
   /** Each caller turn answered: its words, what was said to it, and the wait from the caller's last sound. */
   replies: Array<{ turn: number; words: string; said: string; waitMs: number | null }>;
   pass?: boolean;
@@ -113,6 +115,7 @@ interface Rig {
   judge: () => CallJudge;
   out: string | null;
   labelModel: TextModel | null;
+  grader: TextModel | null;
 }
 
 /** One kept call's caller audio, played to the gateway as it was said. */
@@ -167,7 +170,8 @@ async function replayCall(call: { id: string; jsonl: string; wav: string }, rig:
   const entries = (sink.last?.entries ?? []) as unknown as Entry[];
   if (rig.labelModel) await labelLines(readCall(entries).turns.filter((one) => one.words).map((one) => ({ said: one.words })), rig.labelModel).catch(() => 0);
   const counts = countCall(entries, { truth, kindOf: kindOfLine });
-  return { name: call.id, source: 'call', counts, replies: repliesOf(entries) };
+  const checks = await checkCaller(entries, rig.grader);
+  return { name: call.id, source: 'call', counts, checks, replies: repliesOf(entries) };
 }
 
 function table(results: readonly RunResult[]): string {
@@ -223,7 +227,8 @@ async function main(): Promise<void> {
   const jev = args.includes('--jev');
   const judge = (): CallJudge => (jev ? createCallJudge({ apiKey: env.TYPESAFE_API_KEY, model: env.TYPESAFE_MODEL, timeoutMs: Number(env.TYPESAFE_TIMEOUT_MS ?? 1500), enabled: 'on' }, new Logger('CallJudge')) : new RulesJudge());
   const labelModel = args.includes('--label') && env.OPENROUTER_API_KEY ? createTextModel({ provider: 'openrouter', openrouterApiKey: env.OPENROUTER_API_KEY, openaiModel: 'gpt-5.4-mini' }) : null;
-  const rig: Rig = { turnModels, voice, bank, recorded: new Set(texts), judge, out, labelModel };
+  const grader = env.OPENROUTER_API_KEY ? createTextModel({ provider: 'openrouter', openrouterApiKey: env.OPENROUTER_API_KEY, openaiModel: env.CASCADE_EXTRACT_MODEL || 'gpt-5.4-mini' }) : null;
+  const rig: Rig = { turnModels, voice, bank, recorded: new Set(texts), judge, out, labelModel, grader };
 
   const spentBefore = await openrouterUsage();
   const jobs: Array<() => Promise<RunResult>> = [];
@@ -254,10 +259,11 @@ async function main(): Promise<void> {
             judge: judge(),
             tag: `-n${level}`,
             ...(labelModel ? { labelModel } : {}),
+            grader,
           });
           if (out) writeFileSync(join(out, `rehearsal-${scenario.id}1-n${level}-transcript.txt`), score.transcript.join('\n'));
           const entries = out ? readEntries(readFileSync(join(out, `rehearsal-${scenario.id}1-n${level}.jsonl`), 'utf8')) : [];
-          return { name: scenario.id, source: 'persona' as const, noise: { level, bed: level > 0 ? bed : 'none' }, counts: score.counts!, replies: repliesOf(entries), pass: score.pass, failures: score.failures };
+          return { name: scenario.id, source: 'persona' as const, noise: { level, bed: level > 0 ? bed : 'none' }, counts: score.counts!, checks: score.checks, replies: repliesOf(entries), pass: score.pass, failures: score.failures };
         });
       }
     });
@@ -272,6 +278,7 @@ async function main(): Promise<void> {
         const result = await job();
         results.push(result);
         console.log(`${result.name}${result.noise ? ` n${result.noise.level}` : ''}: ${countsLine(result.counts)}`);
+        if (result.checks) console.log(`${result.name}${result.noise ? ` n${result.noise.level}` : ''}: ${checksLine(result.checks)}`);
       } catch (error) {
         console.log(`ERROR ${(error as Error).stack ?? String(error)}`);
       }
@@ -290,6 +297,7 @@ async function main(): Promise<void> {
     for (const silence of d.silences) console.log(`  silence ${silence.ms} ms from ${silence.at}s, owed after ${silence.after}`);
     for (const speech of d.notStopped) console.log(`  not stopped ${speech.at}s: ${speech.overMs} ms of reply over "${speech.words}"`);
     console.log(`  topics heard: ${JSON.stringify(d.topicsHeard)}`);
+    if (one.checks) for (const row of checksDetail(one.checks)) console.log(row);
   }
   const spentAfter = await openrouterUsage();
   const minutes = results.reduce((sum, one) => sum + one.counts.replyWaitsMs.length * 0, 0);

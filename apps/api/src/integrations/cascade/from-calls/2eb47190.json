@@ -1,0 +1,102 @@
+{
+ "call": "2eb47190",
+ "why": "no lead: callback_created",
+ "made": "2026-12-09T02:24:54.641Z",
+ "lines": [
+  {
+   "call": "2eb47190",
+   "after": "Thanks for calling Liberty Towing. How can I help?",
+   "question": "How can I help?",
+   "said": "Hi. Can you hear me?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "small_talk"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "2eb47190",
+   "after": "Is it a tow you need, or something else? Not sure is fine too.",
+   "question": "Is it a tow you need, or something else?",
+   "said": "Is my voice okay? Can you hear me properly?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "2eb47190",
+   "after": "Where are you right now?",
+   "question": "Where are you right now?",
+   "said": "No. Is my voice proper? Like, can you properly hear me?",
+   "action": "ASK_LOCATION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "2eb47190",
+   "after": "And where are you?",
+   "question": "And where are you?",
+   "said": "What? What did I ask you?",
+   "action": "ASK_LOCATION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "2eb47190",
+   "after": "You asked if I can hear you properly, and yes, I can hear you fine. What's a street name or a business you can see? Anything nearby helps.",
+   "question": "What's a street name or a business you can see?",
+   "said": "What the fuck do you mean by that? You haven't even asked me what's wrong. What the hell? I haven't told you 5%. Crash or a tow or something.",
+   "action": "ASK_LOCATION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "complaint"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  }
+ ],
+ "persona": {
+  "id": "call-2eb47190",
+  "name": "real call 2eb47190 (no lead: callback_created)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Hi. Can you hear me?\"\n2. \"Is my voice okay? Can you hear me properly?\"\n3. \"No.\"\n4. \"No. Is my voice proper? Like, can you properly hear me?\"\n5. \"What?\"\n6. \"What? What did I ask you?\"\n7. \"What the fuck do you mean by that? You haven't even asked me what's wrong. What the hell? I haven't told you 5%. Crash or a tow or something.\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "You need: tow. The number you are calling from is 2145550123. That number is fine to call back on.",
+  "expect": {
+   "serviceType": "tow"
+  },
+  "phone": {
+   "digits": "2145550123",
+   "callerId": true
+  },
+  "outcome": "callback",
+  "readBack": false
+ }
+}
