@@ -29,6 +29,8 @@
     "call:echo": "tsx src/integrations/telephony/twilio/testing/call-echo.cli.ts",
     "call:gate": "tsx src/integrations/telephony/twilio/testing/call-gate.cli.ts",
     "call:stall": "tsx src/integrations/telephony/twilio/testing/call-stall.cli.ts",
+    "call:rehearse": "tsx src/integrations/telephony/twilio/testing/cascade-audio-rehearsal.ts",
+    "call:counts": "tsx src/integrations/telephony/twilio/testing/audio-rehearsal/count-journal.cli.ts",
     "cascade:collect": "tsx src/integrations/cascade/scoreboard/collect.cli.ts",
     "cascade:scoreboard": "tsx src/integrations/cascade/scoreboard/scoreboard.cli.ts",
     "cascade:hearing": "tsx src/integrations/cascade/scoreboard/hearing.cli.ts",

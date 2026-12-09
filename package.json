@@ -39,6 +39,8 @@
     "call:audio": "npm run call:audio -w @towai/api --",
     "call:timing": "npm run call:timing -w @towai/api --",
     "call:regress": "npm run call:regress -w @towai/api --",
+    "call:rehearse": "npm run call:rehearse -w @towai/api --",
+    "call:counts": "npm run call:counts -w @towai/api --",
     "typesafe:check": "npm run typesafe:check -w @towai/api --"
   },
   "devDependencies": {

@@ -36,15 +36,19 @@ import { OpenRouterVoice } from '../../../cascade/openrouter-voice';
 import { createCascadeModels, createTextModel, readTextModelProvider } from '../../../cascade/text-model.factory';
 import type { ChatMessage, TextModel } from '../../../cascade/text-model';
 import { linearToMulaw } from '../../../audio/g711';
+import type { CallJudge } from '../../../judgment/judgment.interface';
 import { RulesJudge } from '../../../judgment/rules.judge';
 import { EVAL_CONFIG, InMemoryCallSession, PlaybackSocket } from '../../../realtime/eval/harness';
 import { FILLER_LINES } from '../../../realtime/filler-bank';
-import { MemoryJournalSink } from '../../../realtime/journal/call-journal';
 import { createLineStore } from '../../../realtime/line-store';
 import { createLiveWordsProvider } from '../../../realtime/live-words';
 import { NOT_CAUGHT_LINE, SILENCE_CHECK_LINE } from '../../../realtime/spoken-lines';
 import { TurnModels } from '../../../realtime/turn-models';
 import { CLERK_LINES, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from '../cascade-voice.gateway';
+import { countCall, type Counts, type Entry, type Span } from './audio-rehearsal/counts';
+import { NoiseTrack, type NoisePlan, type NoiseSources } from './audio-rehearsal/noise';
+import { RehearsalSink } from './audio-rehearsal/sink';
+import { kindOfLine, labelLines } from './audio-rehearsal/turn-kinds';
 import { countAsks, readsDetailsBack, uncountedAsks, type Asked } from './cascade-rehearsal-score';
 
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, Math.max(0, ms)));
@@ -71,7 +75,7 @@ const DEEPGRAM_PER_MINUTE = 0.0077;
 
 type Outcome = 'lead' | 'callback';
 
-interface RehearsalScenario {
+export interface RehearsalScenario {
   id: string;
   name: string;
   /** How they talk. */
@@ -365,6 +369,23 @@ interface Score {
   failures: string[];
   transcript: string[];
   spend: { openrouterUsd: number | null; deepgramMinutes: number };
+  /** The audio rehearsal's counts on the run's journal (`audio-rehearsal/counts.ts`). */
+  counts?: Counts;
+  /** The noise put on the line, when there was any. */
+  noise?: NoisePlan;
+  values?: Record<string, unknown>;
+}
+
+/** What a run may add to the plain rehearsal: noise on the caller's side, the caller talking over a reply, another judge. */
+export interface RehearsalExtras {
+  noise?: { plan: NoisePlan; sources: NoiseSources };
+  /** The caller talks over a long reply once, with this line (mu-law), and then carries on. */
+  interrupt?: { text: string; audio: Buffer };
+  judge?: CallJudge;
+  /** Added to the run's name, so runs of one scenario do not write over each other. */
+  tag?: string;
+  /** Labels the caller's lines for the count of fillers that do not fit. */
+  labelModel?: TextModel;
 }
 
 const median = (values: number[]) => (values.length === 0 ? null : [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!);
@@ -400,10 +421,10 @@ async function openrouterUsage(apiKey: string): Promise<number | null> {
 const SLOT_OF_TOPIC: Record<string, string> = { service: 'serviceType', location: 'location', vehicle: 'vehicleMake', name: 'customerName', movable: 'vehicleMovable' };
 const NOT_CAUGHT = /didn'?t (?:catch|get|hear) that|didn'?t come through|missed (?:that|what you said)|say that again|come again|cut out/i;
 
-async function rehearse(scenario: RehearsalScenario, run: number, turnModels: TurnModels | null, bank: LineBank, callerModel: TextModel, callerVoice: OpenRouterVoice): Promise<Score> {
+export async function rehearse(scenario: RehearsalScenario, run: number, turnModels: TurnModels | null, bank: LineBank, callerModel: TextModel, callerVoice: OpenRouterVoice, extras: RehearsalExtras = {}): Promise<Score> {
   const env = process.env;
   let turn = 0;
-  const session = new InMemoryCallSession(() => turn, new RulesJudge(), EVAL_CONFIG);
+  const session = new InMemoryCallSession(() => turn, extras.judge ?? new RulesJudge(), EVAL_CONFIG);
   const asked: Asked[] = [];
   const backend = {
     applyIntakeOperation: (...args: Parameters<InMemoryCallSession['applyIntakeOperation']>) => {
@@ -433,11 +454,15 @@ async function rehearse(scenario: RehearsalScenario, run: number, turnModels: Tu
   const models = createCascadeModels({ provider: readTextModelProvider(env.CASCADE_TEXT_MODEL), openaiApiKey: env.OPENAI_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, openrouterApiKey: env.OPENROUTER_API_KEY, replyModel: env.CASCADE_REPLY_MODEL, extractModel: env.CASCADE_EXTRACT_MODEL, openaiModel: env.CASCADE_OPENAI_MODEL, anthropicModel: env.CASCADE_ANTHROPIC_MODEL });
   const voice = new OpenRouterVoice({ apiKey: env.OPENROUTER_API_KEY!, model: env.CASCADE_VOICE_MODEL || undefined, voice: env.CASCADE_VOICE_ID || undefined, primeSpeech: true });
   const transcriber = createLiveWordsProvider({ setting: 'deepgram', deepgramApiKey: env.DEEPGRAM_API_KEY, deepgramModel: env.DEEPGRAM_MODEL });
-  const sink = new MemoryJournalSink();
+  const tag = `${scenario.id}${run}${extras.tag ?? ''}`;
+  const sink = new RehearsalSink(env.CASCADE_REHEARSAL_DIR || null, `rehearsal-${tag}`);
   const gateway = new CascadeVoiceGateway(backend as never, businessConfig as never, models.reply, voice, bank as never, transcriber, null, turnModels, null, sink, DEFAULT_CASCADE_SETTINGS, models.extract);
   const line = new RehearsalLine(1);
   gateway.handleConnection(line as never);
-  const tag = `${scenario.id}${run}`;
+  const noise = extras.noise ? new NoiseTrack(extras.noise.plan, extras.noise.sources) : null;
+  /** Where the caller really spoke, in the call's audio. */
+  const spoke: Span[] = [];
+  let interrupted = false;
   line.fromTwilio({ event: 'start', streamSid: `MZrehearsal${tag}`, start: { callSid: `CArehearsal-${tag}`, customParameters: { businessId: 'rehearsal', callId: `rehearsal-${tag}`, greeting: GREETING, callerNumber: CALLER_ID } } });
 
   // ---- The caller ----
@@ -535,7 +560,26 @@ async function rehearse(scenario: RehearsalScenario, run: number, turnModels: Tu
       speech = [afterPause.shift()!.audio];
       speechOffset = 0;
     }
-    line.fromTwilio({ event: 'media', media: { payload: (frame ?? hissFrame()).toString('base64') } });
+    const atMs = (frames - 1) * FRAME_MS;
+    if (frame) {
+      const last = spoke.at(-1);
+      if (last && atMs - last.toMs <= 2 * FRAME_MS) last.toMs = atMs + FRAME_MS;
+      else spoke.push({ fromMs: atMs, toMs: atMs + FRAME_MS, text: speaking?.text ?? said.at(-1)?.text ?? '' });
+    }
+    const base = frame ?? hissFrame();
+    line.fromTwilio({ event: 'media', media: { payload: (noise ? noise.mix(base, atMs, line.speaking) : base).toString('base64') } });
+
+    // Once a call, the caller talks over a long reply (real speech must stop it), and then carries on.
+    if (extras.interrupt && !interrupted && !thinking && speaking === null && speech.length === 0 && afterPause.length === 0 && said.length >= 2 && line.speaking && line.audioUntil - Date.now() > 2_500 && Date.now() - (line.starts.at(-1) ?? 0) > 1_200 && Date.now() - (line.starts.at(-1) ?? 0) < 2_500) {
+      interrupted = true;
+      collectHeard();
+      const lineSaid: CallerLine = { text: extras.interrupt.text, startedAt: Date.now(), endedAt: Number.POSITIVE_INFINITY };
+      messages.push({ role: 'user', content: '(the receptionist was speaking, and you talked over them)' }, { role: 'assistant', content: extras.interrupt.text });
+      said.push(lineSaid);
+      speaking = lineSaid;
+      speech = [extras.interrupt.audio];
+      speechOffset = 0;
+    }
 
     // Whose turn: the caller answers once the receptionist has finished and a person's gap has passed.
     if (line.speaking) quietSince = Date.now();
@@ -640,6 +684,10 @@ async function rehearse(scenario: RehearsalScenario, run: number, turnModels: Tu
   transcript.push(`(${hungUpByCaller ? 'caller hung up' : 'receptionist ended the call'})`);
 
   const usage = session.events.find((event) => event.type === 'AI_USAGE')?.payload as { transcriber?: { minutes?: number } } | undefined;
+  // The audio rehearsal's counts, on the run's own journal, with where the caller really spoke and where the noise was.
+  if (extras.labelModel) await labelLines(said.map((one) => ({ said: one.text })), extras.labelModel).catch(() => 0);
+  const entries = (sink.last?.entries ?? []) as unknown as Entry[];
+  const audioCounts = countCall(entries, { truth: { speech: spoke, noise: noise?.noise ?? [] }, kindOf: kindOfLine });
   const score: Score = {
     scenario: scenario.id,
     run,
@@ -656,11 +704,12 @@ async function rehearse(scenario: RehearsalScenario, run: number, turnModels: Tu
     failures,
     transcript,
     spend: { openrouterUsd: usageBefore !== null && usageAfter !== null ? usageAfter - usageBefore : null, deepgramMinutes: usage?.transcriber?.minutes ?? (Date.now() - began) / 60_000 },
+    counts: audioCounts,
+    ...(noise ? { noise: noise.plan } : {}),
+    values,
   };
   if (env.CASCADE_REHEARSAL_DIR) {
     mkdirSync(env.CASCADE_REHEARSAL_DIR, { recursive: true });
-    const journal = sink.last;
-    if (journal) writeFileSync(join(env.CASCADE_REHEARSAL_DIR, `${tag}-journal.jsonl`), journal.entries.map((entry) => JSON.stringify(entry)).join('\n'));
     writeFileSync(join(env.CASCADE_REHEARSAL_DIR, `${tag}-score.json`), JSON.stringify({ ...score, values, timings }, null, 2));
   }
   return score;
@@ -700,7 +749,7 @@ async function main(): Promise<void> {
         scores.push(score);
         console.log(`\n=== ${job.scenario.id}${job.run} ${job.scenario.name}: ${score.pass ? 'PASS' : 'FAIL'}${score.failures.length ? ` (${score.failures.join('; ')})` : ''}`);
         console.log(score.transcript.map((one) => `  ${one}`).join('\n'));
-        console.log(`  REHEARSAL_SCORE ${JSON.stringify({ ...score, transcript: undefined })}`);
+        console.log(`  REHEARSAL_SCORE ${JSON.stringify({ ...score, transcript: undefined, counts: undefined, values: undefined })}`);
       } catch (error) {
         console.log(`\n=== ${job.scenario.id}${job.run}: ERROR ${(error as Error).stack ?? String(error)}`);
       }
@@ -721,7 +770,9 @@ async function main(): Promise<void> {
   process.exit(0);
 }
 
-void main().catch((error: unknown) => {
-  console.error(error);
-  process.exit(1);
-});
+if (require.main === module) {
+  void main().catch((error: unknown) => {
+    console.error(error);
+    process.exit(1);
+  });
+}

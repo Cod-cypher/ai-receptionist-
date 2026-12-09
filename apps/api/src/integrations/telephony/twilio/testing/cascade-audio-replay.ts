@@ -51,7 +51,7 @@ const JOURNALS = process.env.CALL_JOURNAL_DIR ?? 'C:/Users/mones/call-journals';
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, Math.max(0, ms)));
 
 /** The stand-in voice: its first audio 300 ms after the words, 62 ms of audio a character, arriving at three times real speed. */
-class TimedVoice implements CascadeVoice {
+export class TimedVoice implements CascadeVoice {
   readonly name = 'stand-in:timed:voice';
   characters = 0;
   open(callbacks: VoiceCallbacks): VoiceSession {
@@ -253,7 +253,9 @@ async function main(): Promise<void> {
   process.exit(0);
 }
 
-void main().catch((error: unknown) => {
-  console.error(error);
-  process.exit(1);
-});
+if (require.main === module) {
+  void main().catch((error: unknown) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
