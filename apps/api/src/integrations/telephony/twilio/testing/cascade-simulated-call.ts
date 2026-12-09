@@ -142,6 +142,8 @@ export interface CascadeFaults {
    * is long enough to be said alone (`CLOSING_QUESTION`). With `ownQuestion`. Optional, rolled only when set.
    */
   longOwnQuestion?: number;
+  /** Model-led: the lead model asks for the callback number itself, which is the clerk's to ask. Optional, rolled only when set. */
+  asksNumber?: number;
 }
 
 export const NO_CASCADE_FAULTS: CascadeFaults = { breaksRules: 0, modelFails: 0, slowStart: 0, voiceFails: 0, asksTwice: 0, readsBack: 0 };
@@ -231,6 +233,13 @@ export class ScriptedTextModel implements TextModel {
       yield* this.understand(request);
       return;
     }
+    // Model-led: the read of the whole call for a detail missing at the close. Scripted callers never said one that was not saved.
+    if (request.system === EXTRACT_SYSTEM && String(request.messages.at(-1)?.content ?? '').startsWith('The whole call so far is below')) {
+      await sleep(this.timings.textFirstMs.min);
+      yield { type: 'text', text: 'none' };
+      yield { type: 'usage', inputTokens: 400, cachedInputTokens: 0, outputTokens: 2 };
+      return;
+    }
     const extract = request.system === EXTRACT_SYSTEM;
     // A reply with no tools (brief A): it writes from the words, and the read beside it saves. It takes nothing from what was heard.
     const replyOnly = !extract && request.tools.length === 0;
@@ -266,6 +275,7 @@ export class ScriptedTextModel implements TextModel {
     const ownQuestion = (this.faults.ownQuestion ?? 0) > 0 && this.rng.chance(this.faults.ownQuestion!);
     const jumpsAhead = (this.faults.jumpsAhead ?? 0) > 0 && this.rng.chance(this.faults.jumpsAhead!);
     const longOwn = (this.faults.longOwnQuestion ?? 0) > 0 && this.rng.chance(this.faults.longOwnQuestion!);
+    const asksNumber = (this.faults.asksNumber ?? 0) > 0 && this.rng.chance(this.faults.asksNumber!);
     const first = slow ? this.rng.in(this.timings.slowStartMs) : this.rng.in(this.timings.textFirstMs);
     const failAfter = this.rng.in(this.timings.failAfterMs);
     const toolAfter = this.rng.in(this.timings.toolAfterTextMs);
@@ -292,7 +302,7 @@ export class ScriptedTextModel implements TextModel {
         return;
       }
       const retry = note.includes('Your last try at this reply was not said');
-      const text = writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry, readsBack: readsBack && !retry, ownQuestion: ownQuestion && !retry, jumpsAhead: jumpsAhead && !retry, longOwn }, this.rng);
+      const text = writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry, readsBack: readsBack && !retry, ownQuestion: ownQuestion && !retry, jumpsAhead: jumpsAhead && !retry, longOwn, asksNumber: asksNumber && !retry }, this.rng);
       entry.text = text;
       await sleep(first);
       if (request.signal?.aborted) return;
@@ -332,9 +342,29 @@ export const JUMPED_AHEAD = "I can take the details for a tow or roadside help. 
 /** The question real call df64611e began as the call closed (`longOwnQuestion`). */
 export const CLOSING_QUESTION = 'What do you need help with right now, roadside assistance like a jump start, a tire change, fuel delivery, a lockout, or towing?';
 
-function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean; readsBack: boolean; ownQuestion?: boolean; jumpsAhead?: boolean; longOwn?: boolean }, rng: Seeded): string {
+/** The scripted lead model's own wording for each missing thing, as the note names them (`leadNote`). */
+const OWN_WORDS_ASKS: Readonly<Record<string, string>> = {
+  'what help they need': 'What help do you need today?',
+  'what is wrong with the vehicle': 'What seems to be the trouble with it?',
+  'where the vehicle is': 'Whereabouts is the vehicle?',
+  'the vehicle': 'Which make and model is it?',
+  'whether the vehicle can still drive': 'Is it able to drive at all?',
+  "the caller's name": 'May I take your name?',
+};
+
+function ownWordsAsk(note: string): string | null {
+  const first = /^Still missing, most important first: (.*)$/m.exec(note)?.[1] ?? '';
+  const key = Object.keys(OWN_WORDS_ASKS).find((one) => first.startsWith(one));
+  return key ? OWN_WORDS_ASKS[key]! : null;
+}
+
+function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean; readsBack: boolean; ownQuestion?: boolean; jumpsAhead?: boolean; longOwn?: boolean; asksNumber?: boolean }, rng: Seeded): string {
   // The clerk-led note's line, or the model-led note's (`leadNote`).
-  const next = /^NEXT: .*Say it like: "([^"]+)"/m.exec(note)?.[1] ?? /^The clerk's next item: .*for reference only: "([^"]+)"/m.exec(note)?.[1] ?? null;
+  const next =
+    /^NEXT: .*Say it like: "([^"]+)"/m.exec(note)?.[1] ??
+    /^The (?:clerk's next item|call cannot close without one detail): .*for reference only: "([^"]+)"/m.exec(note)?.[1] ??
+    // A next item with no wording of the clerk's: the lead model asks for the first missing thing in its own words.
+    (/^The clerk's next item: /m.test(note) ? ownWordsAsk(note) : null);
   const ifAnswered = /ask next, like: "([^"]+)"/.exec(note)?.[1] ?? null;
   const fact = /^The business says: (.*)$/m.exec(note)?.[1] ?? null;
   const ask = calls.some((call) => call.tool === TOOL.UPDATE) ? (ifAnswered ?? next) : next;
@@ -364,6 +394,7 @@ function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { b
     reply = wrong.longOwn ? CLOSING_QUESTION : OWN_QUESTION;
   }
   if (wrong.jumpsAhead && /^NEXT: .*(?:going on with the car|tow you need|tow or something else|put you down for)/im.test(note)) reply = JUMPED_AHEAD;
+  if (wrong.asksNumber && /^CLERK'S NOTE/m.test(note)) reply = `${reply.replace(/\s*[^.!?]*\?$/, '')} And what number should we call you on?`.trim();
   if (wrong.readsBack) {
     const location = /^- Location: (.*)$/m.exec(note)?.[1];
     const vehicle = /^- Vehicle: (.*)$/m.exec(note)?.[1];

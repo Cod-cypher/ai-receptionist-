@@ -35,7 +35,7 @@ import { WebSocketServer } from 'ws';
 import { CallSessionService } from '../../../call-session/call-session.service';
 import { doubtfulName, type IntakeOperation, type IntakeSnapshot } from '../../../conversation/intake';
 import type { ConversationContext } from '../../../conversation/types';
-import { ASKED_AS_ONE, ASK_PHRASINGS, MAX_ASKS, SHORT_ASKS, THOUGHT_OVER, type NextActionPlan, type Topic } from '../../../conversation/next-action';
+import { ASKED_AS_ONE, ASK_PHRASINGS, MAX_ASKS, SHORT_ASKS, THOUGHT_OVER, TOPIC_OF_REQUIREMENT, type NextActionPlan, type Topic } from '../../../conversation/next-action';
 import { askedAbout } from '../../../conversation/ready-answers';
 import { ETA_ANSWER, PRICE_ANSWER } from '../../../conversation/ready-answers';
 import { checkReply } from '../../../conversation/guardrails';
@@ -178,6 +178,39 @@ export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { wordsWaitMs: 1_200, s
 const LEAD_LATE_MS = 2_200;
 /** Model-led: the most sentences of the lead model's that are said in one reply. */
 const LEAD_MAX_SENTENCES = 3;
+/** Model-led: a question of the lead model's about a phone number, however it is worded. Not a house, unit or exit number. */
+const ASKS_A_NUMBER = /\b(?:phone|cell|mobile|reach you|call you back|call(?:ing)? you on|(?:best|good|right|callback|call-back|contact|this|that|same|what|which|a|your|the|different|another|other) number|number (?:to|for|we|should|can|is|you))\b/i;
+const NOT_A_PHONE_NUMBER = /\b(?:house|street|building|unit|apartment|suite|exit|route|highway|mile|plate|policy|model|room|lot|space|bay) number\b|\bnumber (?:on|of) the\b/i;
+/** Whether a sentence of the lead model's asks about the callback number, which is the clerk's to ask (item 1). */
+export function asksForNumber(sentence: string): boolean {
+  return sentence.includes('?') && ASKS_A_NUMBER.test(sentence) && !NOT_A_PHONE_NUMBER.test(sentence);
+}
+/** Model-led: fair chances a caller has to give a required detail before the call may close without it. */
+const CLOSE_CHANCES = 2;
+/** Model-led: times a missing detail is asked for at the close, however the caller answers: a call does not go round for ever. */
+const CLOSE_ASKS_MAX = 3;
+/** Model-led: how long the read of the whole call for a missing detail is given, once a call. */
+const REREAD_MS = 2_500;
+/** Model-led: the question each topic is asked with, as the clerk names its asks. */
+const LEAD_ASK_OF_TOPIC: Partial<Record<Topic, string>> = { service: 'ASK_SERVICE_TYPE', condition: 'ASK_VEHICLE_CONDITION', location: 'ASK_LOCATION', vehicle: 'ASK_VEHICLE', movable: 'ASK_VEHICLE_MOVABLE', name: 'ASK_CUSTOMER_NAME' };
+/** Model-led: each required detail, as the read of the whole call is asked for it. */
+const NOTE_TOPIC_OF_REQUIREMENT: Readonly<Record<string, string>> = {
+  serviceType: 'what help they need',
+  location: 'where the vehicle is',
+  vehicle: 'the vehicle (make and model)',
+  vehicleCondition: 'what is wrong with the vehicle',
+  vehicleMovable: 'whether the vehicle can still drive',
+  customerName: "the caller's name",
+};
+/** Model-led: the details of the record each required detail is saved in. */
+const SLOTS_OF_REQUIREMENT: Readonly<Record<string, readonly string[]>> = {
+  serviceType: ['serviceType'],
+  location: ['location'],
+  vehicle: ['vehicleMake', 'vehicleModel', 'vehicleType'],
+  vehicleCondition: ['vehicleCondition'],
+  vehicleMovable: ['vehicleMovable'],
+  customerName: ['customerName'],
+};
 /** Model-led: the lead model checking the caller is safe, in its own words. */
 const SAFETY_SAID = /\b911\b|\b(?:are|is) (?:you|everyone|everybody)(?: all)? (?:okay|ok|safe|all right|alright|hurt|injured)\b|\bsomewhere safe\b|\bsafe (?:place|spot|distance)\b|\b(?:out|clear) of (?:the way of )?traffic\b|\banyone(?:'s| is) (?:hurt|injured)\b/i;
 
@@ -357,6 +390,10 @@ interface Turn {
   understanding?: Understanding;
   /** Model-led: the caller was answering a question of the lead model's that was not the clerk's item. */
   offPlan?: boolean;
+  /** Model-led: the topics of the question the caller had last heard when this turn's words came: a chance to answer them. */
+  answering?: readonly Topic[];
+  /** Model-led: the read of this turn's words is back, and what it saved is in the state. */
+  readBack?: boolean;
   /** The question the caller was answering, as the plan had it before their words. */
   asking?: string;
   /** The caller's words, as answered. */
@@ -423,6 +460,8 @@ class EarlyReply {
   done = false;
   error: unknown = null;
   firstTextAt?: number;
+  /** Model-led: the request it was begun with, whole. Kept only for a turn whose own request is the same. */
+  key?: string;
   private wake: (() => void) | null = null;
 
   constructor(
@@ -579,6 +618,15 @@ class CascadeCall {
   leadSystem = '';
   /** Model-led: replies in a row that neither asked anything nor answered a caller question. */
   leadIdle = 0;
+  /** Model-led: the topics of the last question the caller heard, and the turn it was said on. */
+  askedTopics: readonly Topic[] = [];
+  askedOnTurn = -1;
+  /** Model-led: the missing detail the close is held open for, when the caller was last asked for it. */
+  closeTopic: Topic | null = null;
+  /** Model-led: times each missing detail was asked for at the close. */
+  readonly closeAsks = new Map<Topic, number>();
+  /** Model-led: the whole call was read once for the details missing at the close. */
+  reread = false;
   /** Every sentence the caller has heard on this call, words only: none is said twice (model-led). */
   readonly saidSentences = new Set<string>();
   /** The reply begun at the latest turn's end, not yet adopted or given up (brief B). */
@@ -1201,7 +1249,10 @@ export class CascadeVoiceGateway {
     const early = call.early;
     if (early && call.current === early.turn) {
       const now = this.wordsOf(call, early.turn, early.from).text;
-      if (now && sameWords(now) !== sameWords(early.words)) this.beginEarly(call, early.turn, early.from, 'the words grew');
+      if (now && sameWords(now) !== sameWords(early.words)) {
+        if (this.settings.lead === 'model') this.beginEarlyLead(call, early.turn, early.from, 'the words grew');
+        else this.beginEarly(call, early.turn, early.from, 'the words grew');
+      }
     }
     for (const waiter of [...this.wordWaiters.get(call) ?? []]) waiter();
     if (overlapsWaiting(call.floor)) this.overlapCheck(call, false);
@@ -1516,6 +1567,9 @@ export class CascadeVoiceGateway {
     const from = call.unansweredFrom && call.unansweredFrom.turn < turn.turn ? call.unansweredFrom : turn;
     // Brief B: the reply begun now, on the words Deepgram has so far; kept if its settled words are the same.
     if (!given && !stalled && this.settings.lead !== 'model') this.beginEarly(call, turn, from);
+    // Model-led: the lead request begun now, when our detector first thinks the turn has ended, on the words so far.
+    // Kept only if the settled words and the clerk's note are the same; else given up with no audio (item 5).
+    if (!given && !stalled && this.settings.lead === 'model') this.beginEarlyLead(call, turn, from);
     try {
       await this.turnWith(call, turn, from, stalled, given);
     } finally {
@@ -1558,6 +1612,50 @@ export class CascadeVoiceGateway {
     call.early = null;
     early.abort.abort();
     call.journal?.output('cascade', 'early', { turn: early.turn.turn, kept: false, why });
+  }
+
+  /**
+   * MODEL-LED: the lead request begun at our turn end, on the words Deepgram has so far (item 5). Its text is only
+   * kept in memory: nothing is checked, voiced or counted as said until the turn's own request turns out to be the
+   * same, word for word (`leadReply`). A newer turn, words that changed, a save that changed the note: given up.
+   */
+  private beginEarlyLead(call: CascadeCall, turn: Turn, from: Turn, why = 'a newer turn'): void {
+    this.dropEarly(call, why);
+    const state = call.state;
+    if (!state || !call.leadSystem || process.env.CASCADE_LEAD_EARLY === 'off') return;
+    // The read-back, its answer and the closing are the clerk's own lines; a turn with no words yet has nothing to answer.
+    if (['CONFIRM_DETAILS', 'AWAIT_CONFIRMATION', 'CLOSE'].includes(state.nextAction)) return;
+    const words = this.wordsOf(call, turn, from).text;
+    if (!words || isNoise(words) || endsMidPhrase(words) || /,\s*$/.test(words)) return;
+    const messages = call.history.messagesIfCaller(words, this.leadNoteFor(call, words));
+    call.usage.modelRequests += 1;
+    call.journal?.output('text', 'request', { turn: turn.turn, kind: 'lead early', words });
+    const early = new EarlyReply(
+      turn,
+      from,
+      words,
+      null,
+      (signal) => this.leadModel.stream({ system: call.leadSystem, messages, tools: [], maxTokens: this.settings.maxReplyTokens, signal }),
+      (event) => this.counted(call, event),
+    );
+    early.key = JSON.stringify(messages);
+    call.early = early;
+  }
+
+  /** MODEL-LED: the clerk's note for a reply to `words`, as the call stands now. */
+  private leadNoteFor(call: CascadeCall, words: string, retryBecause?: string): string {
+    const state = call.state!;
+    const open = this.missingAtClose(call);
+    return leadNote(state, {
+      words,
+      ...(state.unsure?.length ? { unsure: state.unsure } : {}),
+      ...(call.plan?.because?.length ? { because: call.plan.because } : {}),
+      ...(call.refused.length > 0 ? { refused: [...call.refused] } : {}),
+      ...(call.unheard ? { unheard: call.unheard } : {}),
+      ...(retryBecause ? { retryBecause } : {}),
+      ...(open ? { get: { topic: open.topic, chances: open.chances, ...(this.closeLine(call, open.topic) ? { sample: this.closeLine(call, open.topic)! } : {}) } } : {}),
+      saidSorry: call.saidSorry,
+    });
   }
 
   private async turnWith(call: CascadeCall, turn: Turn, from: Turn, stalled: boolean, given: string | undefined): Promise<void> {
@@ -1676,6 +1774,8 @@ export class CascadeVoiceGateway {
     // Words came for the sound: the stop is confirmed, and the reply it cut is not said again (item 8).
     this.dropCut(call, 'words came');
     call.history.caller(words);
+    // Model-led: the question they had last heard, for the count of fair chances to answer it (`fairChances`).
+    if (this.settings.lead === 'model') turn.answering = call.askedTopics;
     // This turn's words, and the half answers read with them, are written down now: never again at hang-up.
     turn.writtenDown = true;
     if (from !== turn) for (const earlier of call.turns.values()) if (earlier.turn >= from.turn && earlier.turn < turn.turn) earlier.writtenDown = true;
@@ -1869,6 +1969,8 @@ export class CascadeVoiceGateway {
       call.journal?.output('cascade', 'understood by rules', { turn: turn.turn, ...rules });
     }
     // MODEL-LED: the last detail came in this turn's words: the clerk's read-back at once, with no wait for the understanding.
+    // MODEL-LED: no call closes with a required detail missing while the caller has not had two fair chances to give it (item 3).
+    if (this.settings.lead === 'model' && action === 'CONFIRM_DETAILS' && this.missingAtClose(call)) return this.heldOpen(call, turn, words, rules, askedBefore);
     if (this.settings.lead === 'model' && action === 'CONFIRM_DETAILS' && state.readBack && state.tookFromWords?.length) return this.sayPlan(call, turn, 'fixed line');
     // MODEL-LED: the lead model writes the reply to every turn but the read-back's and the closing's, which stay the clerk's.
     if (this.settings.lead === 'model' && !['CONFIRM_DETAILS', 'AWAIT_CONFIRMATION', 'CLOSE'].includes(action)) return this.leadAnswer(call, turn, words, rules, askedBefore);
@@ -2364,6 +2466,7 @@ export class CascadeVoiceGateway {
     // What the reply means as an answer to the question asked, beside the save; not asked when the clerk's rules read it.
     const understanding = turn.understood ?? (turn.understanding ? Promise.resolve() : this.understand(call, turn, words, asking, (turn.meant ??= [])));
     const done = Promise.all([saving, understanding]).then(() => {
+      turn.readBack = true;
       results.push(...(turn.meant ?? []));
       return results;
     });
@@ -2473,7 +2576,9 @@ export class CascadeVoiceGateway {
     if (doubts.length === 0) return { args, unclear: [] };
     const unclear: Doubt[] = [];
     for (const doubt of doubts) {
-      if (call.misheardAsked.has(doubt.field)) {
+      // Model-led: kept at once as not clearly heard. Held out of the save, the lead model was never told, and the
+      // detail was lost (rehearsals m and p, 10 December: a location said whole, then given up as never answered).
+      if (call.misheardAsked.has(doubt.field) || this.settings.lead === 'model') {
         unclear.push(doubt);
         call.journal?.output('cascade', 'saved as not clearly heard', { turn: turn.turn, ...doubt });
         continue;
@@ -2811,7 +2916,8 @@ export class CascadeVoiceGateway {
     let done: OperationResult | null = null;
     let byRules = false;
     if (!notForSaving(turn.verdict, words) && !turn.fragment) {
-      const numberAnswer = action === 'CONFIRM_CALLBACK_NUMBER' ? (yesOrNo(words) ?? (numberYes(words) ? 'yes' : null)) : null;
+      // A yes to the number only when the number was what they were asked (the lead model may have asked something else).
+      const numberAnswer = action === 'CONFIRM_CALLBACK_NUMBER' && askedBefore === action ? (yesOrNo(words) ?? (numberYes(words) ? 'yes' : null)) : null;
       if (phoneAsked(askedBefore) && digitCount(words) >= 4 && !saysAYear(words)) done = await this.numberKept(call, turn, words);
       else if (numberAnswer) {
         done = await this.operate(call, { kind: 'update', slots: {}, callerIdConfirmed: numberAnswer === 'yes' }, options);
@@ -2830,7 +2936,7 @@ export class CascadeVoiceGateway {
     const now = call.state?.nextAction;
     // The closing and the read-back stay the clerk's fixed lines (item 10).
     if (now === 'CLOSE') return void this.goodbye(call, confirmedGoodbyeLine(call.state ?? undefined), turn);
-    if (done && (now === 'CONFIRM_DETAILS' || now === 'AWAIT_CONFIRMATION')) return this.sayPlan(call, turn, 'fixed line');
+    if (done && (now === 'CONFIRM_DETAILS' || now === 'AWAIT_CONFIRMATION') && !this.missingAtClose(call)) return this.sayPlan(call, turn, 'fixed line');
     // Beside the reply, never before it: the details of the line and what it means. Not for a bare yes or no the rules read.
     if (!byRules) void this.extract(call, turn, words, asking);
     return this.leadReply(call, turn, words);
@@ -2845,10 +2951,12 @@ export class CascadeVoiceGateway {
     const planned = call.state?.nextAction ?? null;
     const question = questionIn(call.lastSaid);
     const topics = question ? questionsIn(question).flatMap((one) => one.topics) : [];
+    // The close held open for a missing detail: the caller was asked for that, not for the read-back.
+    if (planned === 'CONFIRM_DETAILS' && call.closeTopic) return topics.map((topic) => LEAD_ASK_OF_TOPIC[topic]).find(Boolean) ?? LEAD_ASK_OF_TOPIC[call.closeTopic] ?? planned;
     if (!planned || topics.length === 0 || (call.state?.topic && topics.includes(call.state.topic))) return planned;
     if (['CONFIRM_DETAILS', 'AWAIT_CONFIRMATION', 'CLOSE', 'HANDLE_SAFETY', 'CLARIFY_FIELD'].includes(planned)) return planned;
     const number = call.state?.collected?.customerPhone && !call.state.phoneConfirmed && /\b(?:this|that|same) number\b|calling from/i.test(question ?? '') ? 'CONFIRM_CALLBACK_NUMBER' : 'ASK_CALLBACK_NUMBER';
-    const asks: Partial<Record<Topic, string>> = { service: 'ASK_SERVICE_TYPE', condition: 'ASK_VEHICLE_CONDITION', location: 'ASK_LOCATION', vehicle: 'ASK_VEHICLE', movable: 'ASK_VEHICLE_MOVABLE', name: 'ASK_CUSTOMER_NAME', callback_number: number };
+    const asks: Partial<Record<Topic, string>> = { ...LEAD_ASK_OF_TOPIC, callback_number: number };
     const asked = topics.map((topic) => asks[topic]).find(Boolean);
     if (asked && asked !== planned) call.journal?.output('cascade', 'asked by the lead model', { planned, asked, question });
     return asked ?? planned;
@@ -2881,22 +2989,44 @@ export class CascadeVoiceGateway {
    * neither ask anything nor answer a caller question, and says the read-back and the closing itself.
    */
   private async leadReply(call: CascadeCall, turn: Turn, words: string, retryBecause?: string): Promise<void> {
+    // A required detail is missing with the read-back due: the whole call is read for it once, before it is asked for.
+    if (!retryBecause && this.missingAtClose(call) && !call.reread) {
+      await this.rereadMissing(call, turn);
+      if (!this.still(call, turn)) return;
+      if (call.state?.nextAction === 'CONFIRM_DETAILS' && !this.missingAtClose(call)) return this.sayPlan(call, turn, 'fixed line');
+    }
     const state = call.state!;
-    const note = leadNote(state, {
-      words,
-      ...(state.unsure?.length ? { unsure: state.unsure } : {}),
-      ...(call.plan?.because?.length ? { because: call.plan.because } : {}),
-      ...(call.refused.length > 0 ? { refused: [...call.refused] } : {}),
-      ...(call.unheard ? { unheard: call.unheard } : {}),
-      ...(retryBecause ? { retryBecause } : {}),
-      saidSorry: call.saidSorry,
-    });
+    const open = this.missingAtClose(call);
+    if (open && !retryBecause) {
+      call.closeTopic = open.topic;
+      call.closeAsks.set(open.topic, (call.closeAsks.get(open.topic) ?? 0) + 1);
+      call.journal?.output('cascade', 'close held open', { turn: turn.turn, missing: open.topic, chances: open.chances });
+    } else if (!open) call.closeTopic = null;
+    const note = this.leadNoteFor(call, words, retryBecause);
+    const messages = call.history.messagesFor(note);
+    // The request begun at our turn end (item 5): kept if it is this request, word for word, and has not failed.
+    const early = call.early?.turn === turn && !retryBecause ? call.early : null;
+    if (early) call.early = null;
+    const kept = early !== null && early.key === JSON.stringify(messages) && !(early.done && early.error) && !early.abort.signal.aborted;
+    if (early && !kept) {
+      early.abort.abort();
+      call.journal?.output('cascade', 'early', { turn: turn.turn, kept: false, why: sameWords(early.words) === sameWords(words) ? 'the note changed' : 'the settled words differ', early: early.words, settled: words });
+    }
+    if (early) turn.times.early = kept ? 'kept' : 'restarted';
     const reply = this.newReply(call, 'model', turn.turn);
     reply.times = turn.times;
     turn.times.path = 'lead';
-    call.usage.modelRequests += 1;
-    call.journal?.output('text', 'request', { turn: turn.turn, kind: retryBecause ? 'lead again' : 'lead', reply: reply.id });
-    const source = this.leadModel.stream({ system: call.leadSystem, messages: call.history.messagesFor(note), tools: [], maxTokens: this.settings.maxReplyTokens, signal: reply.abort.signal });
+    let source: AsyncIterable<TextModelEvent>;
+    if (kept) {
+      call.journal?.output('cascade', 'early', { turn: turn.turn, kept: true, reply: reply.id, ...(early!.firstTextAt !== undefined ? { firstTextBeforeMs: Date.now() - early!.firstTextAt } : {}) });
+      reply.abort.signal.addEventListener('abort', () => early!.abort.abort());
+      if (early!.firstTextAt !== undefined) turn.times.modelFirstTextAt ??= early!.firstTextAt;
+      source = early!.replay();
+    } else {
+      call.usage.modelRequests += 1;
+      call.journal?.output('text', 'request', { turn: turn.turn, kind: retryBecause ? 'lead again' : 'lead', reply: reply.id });
+      source = this.leadModel.stream({ system: call.leadSystem, messages, tools: [], maxTokens: this.settings.maxReplyTokens, signal: reply.abort.signal });
+    }
 
     // The one neutral line, only when nothing has been approved well after the turn ended (item 12).
     if (!retryBecause && !turn.filled) {
@@ -2940,6 +3070,8 @@ export class CascadeVoiceGateway {
       const ready = !jobExists(call.state) && claimsReady(sentence);
       const asCaller = speaksAsCaller(sentence, words, call.state?.collected?.customerName ? String(call.state.collected.customerName) : null);
       const asks = [...new Set(questionsIn(sentence).flatMap((question) => question.topics))].filter((topic) => topic !== 'details');
+      // The callback number has one owner, the clerk (item 1): the lead model never asks about it.
+      const number = asks.includes('callback_number') || asksForNumber(sentence);
       const known = asks.find((topic) => settled.has(topic));
       // Two details in one question ("your name, and what number can we call you on?"). What they need and what is wrong are one ask.
       const two = asks.filter((topic, i) => !asks.slice(0, i).some((earlier) => ASKED_AS_ONE[earlier] === topic)).length > 1;
@@ -2961,6 +3093,8 @@ export class CascadeVoiceGateway {
                 ? 'said sorry again: the caller has had an apology already; own it in a few words with no apology'
                 : repeated
                   ? 'said a sentence the caller has already heard on this call: say it in other words, or say something else'
+                  : number
+                    ? 'asked about the callback number, which the clerk asks itself: ask nothing about a phone number'
                   : known
                     ? `asked about ${known}, which the caller has already given`
                     : two
@@ -2985,6 +3119,7 @@ export class CascadeVoiceGateway {
     try {
       for await (const event of untilAborted(source, reply.abort.signal)) {
         this.counted(call, event);
+        if (event.type === 'usage') call.journal?.output('cascade', 'lead usage', { reply: reply.id, input: event.inputTokens, cached: event.cachedInputTokens });
         if (event.type !== 'text') continue;
         if (turn.times.modelFirstTextAt === undefined) {
           turn.times.modelFirstTextAt = Date.now();
@@ -3035,7 +3170,8 @@ export class CascadeVoiceGateway {
         return this.leadReply(call, turn, words, failedFirst);
       }
       turn.times.fallback = true;
-      return this.sayClerk(call, turn, [FALLBACK_OPENING, this.clerkLine(call) ?? ''], 'lead');
+      // The close held open: the clerk's question for the missing detail, never the read-back.
+      return this.sayClerk(call, turn, [FALLBACK_OPENING, (open ? this.closeLine(call, open.topic) : this.clerkLine(call)) ?? ''], 'lead');
     }
     call.refused = [];
     call.unheard = '';
@@ -3045,6 +3181,7 @@ export class CascadeVoiceGateway {
     call.leadIdle = reply.text.includes('?') || callerAsked ? 0 : call.leadIdle + 1;
     // A later sentence was refused and what was said asks nothing: the clerk's question now, not a turn later.
     if (laterRefused && !reply.text.includes('?')) call.leadIdle = 2;
+    let clerkAsked = false;
     if (call.leadIdle >= 2 && /^(?:ASK_|CONFIRM_CALLBACK_NUMBER$|CLARIFY_FIELD$)/.test(call.state?.nextAction ?? '')) {
       const line = this.clerkLine(call);
       if (line) {
@@ -3052,6 +3189,7 @@ export class CascadeVoiceGateway {
         call.lastClerkLine = line;
         this.speak(call, reply, line);
         call.leadIdle = 0;
+        clerkAsked = true;
       }
     }
     // The lead model checked they are safe, in its own words: the clerk's safety step is done, and not asked for again.
@@ -3079,14 +3217,159 @@ export class CascadeVoiceGateway {
       this.endReply(call, reply);
       return this.goodbye(call, confirmedGoodbyeLine(call.state), turn);
     }
-    if (call.state?.nextAction === 'CONFIRM_DETAILS' && call.state.readBack && !reply.text.includes('?')) {
-      const line = this.planLine(call);
+    // The callback number is the clerk's to ask (item 1): its own line, right after the lead model's words.
+    if (!clerkAsked && !reply.text.includes('?') && /^(?:CONFIRM|ASK)_CALLBACK_NUMBER$/.test(call.state?.nextAction ?? '')) {
+      const line = this.clerkLine(call);
+      if (line) {
+        call.journal?.output('cascade', 'clerk asks the number', { turn: turn.turn, reply: reply.id, line });
+        call.lastClerkLine = line;
+        this.speak(call, reply, line);
+        call.leadIdle = 0;
+      }
+    }
+    if (call.state?.nextAction === 'CONFIRM_DETAILS' && call.state.readBack && !reply.text.includes('?') && !clerkAsked) {
+      // Before the read-back the clerk checks the list (item 3): a required detail missing is read for in the whole
+      // call once, then asked for, and the read-back waits.
+      if (this.missingAtClose(call) && !call.reread) {
+        await this.rereadMissing(call, turn);
+        if (reply.silenced || !this.still(call, turn)) {
+          this.endReply(call, reply);
+          return;
+        }
+      }
+      const missing = call.state.nextAction === 'CONFIRM_DETAILS' ? this.missingAtClose(call) : null;
+      const line = missing ? this.closeLine(call, missing.topic) : call.state.nextAction === 'CONFIRM_DETAILS' ? this.planLine(call) : null;
+      if (missing && line) {
+        call.closeTopic = missing.topic;
+        call.closeAsks.set(missing.topic, (call.closeAsks.get(missing.topic) ?? 0) + 1);
+        call.journal?.output('cascade', 'close held open', { turn: turn.turn, missing: missing.topic, chances: missing.chances, line });
+      }
       if (line) {
         call.lastClerkLine = line;
         this.speak(call, reply, line);
       }
     }
     this.endReply(call, reply);
+  }
+
+  /**
+   * MODEL-LED (item 3): the first required detail still missing when the read-back is due, for which the caller has
+   * not yet had `CLOSE_CHANCES` fair chances. Null when nothing is missing, or every missing detail has had its
+   * chances (or been asked for `CLOSE_ASKS_MAX` times at the close): then the clerk's read-back goes ahead. The
+   * callback number is not here: it is the clerk's own question.
+   */
+  private missingAtClose(call: CascadeCall): { topic: Topic; requirement: string; chances: number } | null {
+    const state = call.state;
+    if (this.settings.lead !== 'model' || !state || state.nextAction !== 'CONFIRM_DETAILS') return null;
+    for (const requirement of state.missing ?? []) {
+      if (requirement === 'customerPhone') continue;
+      const topic = TOPIC_OF_REQUIREMENT[requirement];
+      const chances = this.fairChances(call, topic);
+      if (chances < CLOSE_CHANCES && (call.closeAsks.get(topic) ?? 0) < CLOSE_ASKS_MAX) return { topic, requirement, chances };
+    }
+    return null;
+  }
+
+  /**
+   * MODEL-LED: the caller's fair chances to give a detail so far: turns whose words came after a question about it
+   * was heard, and were not a complaint, a question back, a greeting or a check of the line (`noFairChance`).
+   */
+  private fairChances(call: CascadeCall, topic: Topic): number {
+    let chances = 0;
+    for (const turn of call.turns.values()) {
+      // The turn being answered is a chance used only once its words have been read: they may hold the detail.
+      if (turn === call.current && !turn.readBack) continue;
+      if (turn.answering?.includes(topic) && turn.words && !noFairChance(turn.verdict)) chances += 1;
+    }
+    return chances;
+  }
+
+  /** MODEL-LED: the clerk's own question for a missing detail, in a wording the caller has not heard. */
+  private closeLine(call: CascadeCall, topic: Topic): string | null {
+    const wordings = (ASK_PHRASINGS[LEAD_ASK_OF_TOPIC[topic] ?? ''] ?? []).filter((one) => !one.includes('{'));
+    return wordings.find((one) => !call.heardWordings.has(sameWords(questionIn(one) ?? one))) ?? wordings[0] ?? null;
+  }
+
+  /**
+   * MODEL-LED (item 3): the read-back is due, a required detail is missing and the caller has just spoken. They may
+   * have given it in these words: the read of the line is waited for here, the one place it stands in front of a
+   * reply, because the clerk must know whether to ask again or read the details back. Still missing: the lead model
+   * is told the single detail to get.
+   */
+  private async heldOpen(call: CascadeCall, turn: Turn, words: string, rules: Understanding | null, askedBefore: string | null): Promise<void> {
+    call.journal?.output('cascade', 'close check', { turn: turn.turn, missing: this.missingAtClose(call)?.topic });
+    if (!notForSaving(turn.verdict, words) && !turn.fragment) {
+      const asked = askedBefore ?? 'CONFIRM_DETAILS';
+      if (rules && (rules.answer === 'yes' || rules.answer === 'no' || rules.answer === 'option')) await this.applyMeaning(call, turn, words, rules, asked);
+      else if (/^ASK_LOCATION(?:_DETAIL)?$/.test(asked)) {
+        const location = locationAnswer(words);
+        if (location) await this.operate(call, { kind: 'update', slots: { location } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words, judge: false });
+      }
+      const reading = turn.reading ?? this.extract(call, turn, words, asked);
+      const left = Math.max(0, (turn.times.wordsAt ?? Date.now()) + CLERK_READ_WAIT_MS - Date.now());
+      await Promise.race([reading.catch(() => null), new Promise((resolve) => setTimeout(resolve, left))]);
+    }
+    turn.times.clerkAt = Date.now();
+    if (!this.still(call, turn)) return;
+    const now = call.state?.nextAction;
+    if (now === 'CLOSE') return void this.goodbye(call, confirmedGoodbyeLine(call.state ?? undefined), turn);
+    // They gave it: the clerk's read-back, at once.
+    if (now === 'CONFIRM_DETAILS' && !this.missingAtClose(call)) return this.sayPlan(call, turn, 'fixed line');
+    return this.leadReply(call, turn, words);
+  }
+
+  /**
+   * MODEL-LED (item 3): the whole call read once for the details missing at the close. The three leads lost on
+   * 10 December had each been told what was missing, in plain words, earlier in the call. Saves are held to the
+   * caller's own lines by the clerk, as any other; only the missing details are taken.
+   */
+  private async rereadMissing(call: CascadeCall, turn: Turn): Promise<void> {
+    call.reread = true;
+    const state = call.state;
+    const missing = (state?.missing ?? []).filter((one) => one !== 'customerPhone');
+    if (!state || missing.length === 0) return;
+    const wanted = new Set(missing.flatMap((one) => SLOTS_OF_REQUIREMENT[one] ?? []));
+    const lines = call.history.messagesFor('').map((message) => `${message.role === 'user' ? 'Caller' : 'Receptionist'}: ${message.content}`);
+    const said = call.history.messagesFor('').filter((message) => message.role === 'user').map((message) => message.content);
+    if (turn.words && said.at(-1) !== turn.words) {
+      lines.push(`Caller: ${turn.words}`);
+      said.push(turn.words);
+    }
+    const content = [
+      'The whole call so far is below. Some details were said by the caller and not saved.',
+      `Still missing: ${missing.map((one) => NOTE_TOPIC_OF_REQUIREMENT[one] ?? one).join('; ')}.`,
+      'Save only those of the missing details the caller has said in their own words somewhere in the call. Save nothing else, and nothing they did not say. If none was said, reply "none".',
+      '',
+      ...lines,
+    ].join('\n');
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), REREAD_MS);
+    const saved: string[] = [];
+    call.usage.modelRequests += 1;
+    call.journal?.output('text', 'request', { turn: turn.turn, kind: 'reread', missing });
+    try {
+      for await (const event of this.extractModel.stream({ system: EXTRACT_SYSTEM, messages: [{ role: 'user', content }], tools: [...EXTRACT_TOOLS], maxTokens: 160, signal: abort.signal })) {
+        this.counted(call, event);
+        if (event.type !== 'tool' || event.name !== TOOL.UPDATE) continue;
+        let slots: Record<string, unknown>;
+        try {
+          slots = JSON.parse(withoutPlaceholders(event.arguments)) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        const kept = Object.fromEntries(Object.entries(slots).filter(([key, value]) => wanted.has(key) && value !== null && value !== ''));
+        if (Object.keys(kept).length === 0) continue;
+        const op = toIntakeOperation(TOOL.UPDATE, JSON.stringify(kept));
+        if (!op || call.closed) continue;
+        const result = await this.operate(call, op, { callerTurn: turn.turn, callerSaid: said.join(' ') });
+        saved.push(...Object.keys((result?.output.saved as Record<string, unknown> | undefined) ?? {}));
+      }
+    } catch (error) {
+      if (!abort.signal.aborted) this.logger.warn(`Call ${call.callId}: the read of the whole call for missing details failed: ${describe(error)}`);
+    } finally {
+      clearTimeout(timer);
+    }
+    call.journal?.output('cascade', 'reread', { turn: turn.turn, missing, saved, ...(abort.signal.aborted ? { late: true } : {}) });
   }
 
   /** Whether a turn's words get a recorded acknowledgement the moment they are in (item 15). */
@@ -3670,6 +3953,11 @@ export class CascadeVoiceGateway {
         // After a line that only asked back, complained or chatted, the question put again is not one more ask (A1).
         // Heard, but no fair chance to answer was had if the turn before it asked, complained or greeted (item 11).
         const from = [...call.turns.values()].find((one) => one.turn === reply.turn);
+        // Model-led: what the caller has now been asked, for the chances they have had to answer it (`fairChances`).
+        if (this.settings.lead === 'model' && reply.kind !== 'greeting') {
+          call.askedTopics = call.askedOnTurn === reply.turn ? [...new Set([...call.askedTopics, ...topics])] : topics;
+          call.askedOnTurn = reply.turn;
+        }
         const uncounted = reply.turn > 0 && noFairChance(from?.verdict);
         // The greeting is not an ask, and a question put again after a check of the line was no chance to answer it:
         // neither is counted, as an ask or as a hearing (item 7; real call 2eb47190 gave up on what they needed after

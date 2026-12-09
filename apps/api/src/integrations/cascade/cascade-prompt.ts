@@ -212,6 +212,8 @@ export function leadPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 
     '',
     "Each turn you get the call so far, as the caller heard it, and a clerk's note: what is saved, what is still missing, and what the clerk would ask next. The clerk saves the details and reads them back at the end. Never mention the clerk, the note or saving.",
     '',
+    "The clerk's note is always written BEFORE the caller's last line. The last line wins over the note: whatever the caller just said counts as given, even if the note still lists it as missing. Never ask for it; go on to the next missing thing after it.",
+    '',
     "Reply in one or two short spoken sentences, the first one very short. First respond to what the caller just said. Then move the call forward, normally toward the clerk's next item, in your own words.",
     '',
     'RULES',
@@ -221,9 +223,10 @@ export function leadPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 
     '- Never promise a price, an arrival time, or that a truck is coming. The team confirms those once the details are in.',
     "- Never say you have everything until the clerk's note says so.",
     "- If danger is described (a crash, someone hurt, fire, stopped in a live lane), or the clerk's note says to, check the caller is safe before anything else. Otherwise do not ask about safety: an ordinary breakdown is not danger, and neither is a word said in anger or as an example (\"for all you know it could be a crash\").",
+    '- The callback number is handled by the clerk, who asks about it itself. Never ask for a phone number, and never ask whether a number is the right one to call.',
     '- If you did not catch something, say so and ask in different words.',
     '- Never repeat a sentence already said in this call.',
-    "- Plain speech: no lists, no symbols. Acknowledge an answer in two or three words (\"Got it.\"), never by saying it back (\"Got it, a 2018 Elantra.\" is wrong): the clerk reads the details back at the end.",
+    "- Plain speech: no lists, no symbols. Acknowledge an answer in a few words. You may say back one detail you have just heard (\"Got it, a Corolla.\"), and should when the note marks it as not clearly heard. Never list several details: the full read-back at the end is the clerk's.",
     '',
     `THE BUSINESS: services ${services}; areas served ${areas}.${facts.businessHoursText ? ` Hours: ${facts.businessHoursText}.` : ''}`,
   ].join('\n');
@@ -258,6 +261,11 @@ export interface LeadNoteExtras {
   retryBecause?: string;
   /** The caller has had an apology on this call. */
   saidSorry?: boolean;
+  /**
+   * The read-back is due and a required detail is missing: the single detail to get before the call can close, how
+   * often the caller has had a fair chance to give it, and the clerk's own wording for it.
+   */
+  get?: { topic: string; chances: number; sample?: string };
 }
 
 /**
@@ -277,19 +285,31 @@ export function leadNote(state: IntakeSnapshot, extras: LeadNoteExtras): string 
   if (vehicle) put(['vehicleMake', 'vehicleModel', 'vehicleType'], `vehicle: ${vehicle}`);
   if (c.vehicleMovable !== undefined) put(['vehicleMovable'], `can still drive: ${c.vehicleMovable ? 'yes' : 'no'}`);
   if (c.customerName) put(['customerName'], `name: ${c.customerName}`);
-  if (c.customerPhone) sure.push(`callback number: ${state.phoneConfirmed ? 'confirmed' : 'the number they are calling from, not confirmed yet'}`);
-  const lines: string[] = ["CLERK'S NOTE (the caller does not hear this)"];
+  const lines: string[] = ["CLERK'S NOTE (written before the caller's last line; the caller does not hear this)"];
   lines.push(`Saved: ${sure.length > 0 ? sure.join('; ') : 'nothing yet'}.`);
   if (doubted.length > 0) lines.push(`Saved, but not clearly heard: ${doubted.join('; ')}.`);
-  const needed = state.needed ?? [];
-  if (needed.length > 0) {
+  // The callback number has one owner, the clerk: it is not on the lead model's list.
+  const numberNext = state.nextAction === 'CONFIRM_CALLBACK_NUMBER' || state.nextAction === 'ASK_CALLBACK_NUMBER';
+  const needed = (state.needed ?? []).filter((need) => need.topic !== 'callback_number');
+  if (extras.get) {
+    lines.push(`Still missing: ${NOTE_TOPIC[extras.get.topic] ?? extras.get.topic}.`);
+  } else if (needed.length > 0) {
     lines.push(`Still missing, most important first: ${needed.map((need) => `${NOTE_TOPIC[need.topic] ?? need.topic}${need.asked > 0 ? ` (asked ${need.asked} time${need.asked === 1 ? '' : 's'})` : ''}`).join('; ')}.`);
-  } else if (state.status === 'collecting') lines.push('Nothing is missing.');
+  } else if (state.status === 'collecting') lines.push(numberNext || (state.needed ?? []).length > 0 ? 'Nothing is missing but the callback number, which the clerk asks itself.' : 'Nothing is missing.');
   // What the clerk would do next, without its own wording: the lead model says it in its own words.
   const next = state.ask.replace(/\s*Say it like: "[^"]*"\.?/g, '').trim();
   const why = REASON_FOR[state.nextAction] ?? extras.because?.[0];
   const sample = sampleOf(state.ask);
-  if (next) lines.push(`The clerk's next item: ${next}${why ? ` (why: ${why})` : ''}${sample ? ` The clerk's own wording, for reference only: "${sample}"` : ''}`);
+  if (extras.get) {
+    const what = NOTE_TOPIC[extras.get.topic] ?? extras.get.topic;
+    lines.push(
+      `The call cannot close without one detail: ${what}. Get that one detail now, and ask for nothing else.${
+        extras.get.chances > 0 ? ' They have been asked for it before: ask in a different, easier way, and if they said it earlier in the call, say it back and ask if it is right.' : ''
+      }${extras.get.sample ? ` The clerk's own wording, for reference only: "${extras.get.sample}"` : ''}`,
+    );
+  } else if (numberNext) {
+    lines.push("The clerk's next item is the callback number, and the clerk asks it itself, right after your words. Reply to what the caller just said in one short sentence and ask nothing.");
+  } else if (next) lines.push(`The clerk's next item: ${next}${why ? ` (why: ${why})` : ''}${sample ? ` The clerk's own wording, for reference only: "${sample}"` : ''}`);
   if (!c.serviceType && !c.vehicleCondition && state.nextAction !== 'ASK_SERVICE_TYPE') lines.push('What they need is still not known.');
   if (!jobExists(state)) lines.push('Nothing has gone to the towing team yet, and not everything is in: do not say they will call or that help is coming.');
   if (extras.saidSorry) lines.push('They have had one apology already: do not say sorry again.');
@@ -298,7 +318,7 @@ export function leadNote(state: IntakeSnapshot, extras: LeadNoteExtras): string 
   const words = extras.words.trim();
   lines.push('', words ? `THE CALLER JUST SAID: "${words}"` : "THE CALLER'S LAST TURN: nothing could be made out.");
   // The read of this turn runs beside the reply (item 11): the note is one turn behind, and the lead model is told so.
-  if (words) lines.push('This note was written before those words. Whatever they just told you counts as given: do not ask for it, go on to the next missing thing after it.');
+  if (words) lines.push('The note above was written before those words, and they win over it. Whatever they just told you counts as given: do not ask for it, go on to the next missing thing after it.');
   if (extras.retryBecause) lines.push('', `Your last try at this reply was not said: it ${extras.retryBecause}. Write it again without that.`);
   return lines.join('\n');
 }
