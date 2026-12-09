@@ -205,7 +205,7 @@ export type IntakeOperation =
    * count it (the cascade path: the model may ask something else, or the
    * reply may never play).
    */
-  | { kind: 'question_heard'; topics: Topic[]; uncounted?: boolean }
+  | { kind: 'question_heard'; topics: Topic[]; uncounted?: boolean; greeting?: boolean }
   /**
    * The caller complained of being asked the same thing, or of the pace (cascade path): the question on the table is
    * set aside, a different one is asked, and this one is picked up once more before the read-back.
@@ -304,6 +304,13 @@ export interface IntakeOptions {
    * twice, and the others named where they are read. Off on the older pipelines, which behave as before.
    */
   cascade?: boolean;
+  /** See `ConversationContext.dangerRead`. */
+  dangerRead?: boolean;
+  /**
+   * The caller's line on this turn is a complaint, a check of the line or a question about the call itself: nothing is
+   * saved from its words, and no hazard is read from them (10 December 2026, real call 2eb47190).
+   */
+  noDetails?: boolean;
   emergencyNumber?: string;
   knownAreas?: readonly string[];
   /**
@@ -654,6 +661,7 @@ export function applyIntake(
   options: IntakeOptions = {},
 ): IntakeResult {
   if (options.cascade && !ctx.cascade) ctx = { ...ctx, cascade: true };
+  if (options.dangerRead && !ctx.dangerRead) ctx = { ...ctx, dangerRead: true };
   const turn = options.callerTurn ?? ctx.turnCount;
   const planOptions: NextActionOptions = {
     emergencyNumber: options.emergencyNumber,
@@ -1459,7 +1467,7 @@ function run(
       // that has their answer in it. Read after it, "I don't know" was
       // followed by the same question (real call d16a64b4).
       const readings = [options.callerSaid, options.callerSaidOther].filter((reading): reading is string => Boolean(reading?.trim()));
-      if (readings.length === 0) return { context: ctx, effects: [], output: {}, ended: false };
+      if (readings.length === 0 || options.noDetails) return { context: ctx, effects: [], output: {}, ended: false };
       const from = withoutBlindAsk(ctx, turn);
       const read = readWords({ ...from, ...assessRisk(from, readings[0]) }, readings[0]!, readings, turn);
       // "Taken" only where it changed what comes next: the note then says the answer is saved. A detail read
@@ -1489,7 +1497,7 @@ function run(
       return silence(ctx, config);
     case 'caller_speech':
       // Without the gateway's count, the line being applied opens the next turn.
-      return callerSpeech(ctx, op.text, config, turn, options.judgments, options.callerTurn ?? ctx.turnCount + 1, op.disputed === true, op.heard);
+      return callerSpeech(ctx, op.text, config, turn, options.judgments, options.callerTurn ?? ctx.turnCount + 1, op.disputed === true, op.heard, options.noDetails === true);
     case 'judgment':
       return foldJudgment(ctx, op.text, stamped(op.judgments, turn), turn, planOptions, op.disputed);
     case 'read_back_cut': {
@@ -1507,7 +1515,7 @@ function run(
       return { context: { ...ctx, setAside: [...(ctx.setAside ?? []), id] }, effects: [], output: { setAside: id }, ended: false };
     }
     case 'question_heard':
-      return { context: heardAsked(ctx, op.topics, turn, planOptions, op.uncounted === true), effects: [], output: {}, ended: false };
+      return { context: { ...heardAsked(ctx, op.topics, turn, planOptions, op.uncounted === true), ...(op.greeting ? { greetingHeard: true } : {}) }, effects: [], output: {}, ended: false };
     case 'heard_two_ways':
     case 'heard_unclearly': {
       // Only what was saved as heard: a value already in doubt stays so, and the number they rang from was never heard at all.
@@ -2547,13 +2555,15 @@ function callerSpeech(
   saidOn: number = turn,
   disputed = false,
   heard?: TurnHeard,
+  noDetails = false,
 ): Step {
   let next: ConversationContext = withJudgments({ ...ctx, silenceStreak: 0, turnCount: ctx.turnCount + 1 }, stamped(judgments, turn));
   next = withAsked(next, askedAbout(text));
-  next = { ...next, ...assessRisk(next, text) };
-  const service = notClearlyHeard(next, serviceFromSpeech(next), disputed);
   const readings = [text, heard?.openai, heard?.live].filter((reading): reading is string => Boolean(reading?.trim()));
-  const read = readWords(service.context, text, readings, saidOn);
+  // A complaint, a check of the line or a question about the call: its words are kept, and nothing is read from them.
+  if (!noDetails) next = { ...next, ...assessRisk(next, text) };
+  const service = noDetails ? { context: next, effects: [] as Effect[] } : notClearlyHeard(next, serviceFromSpeech(next), disputed);
+  const read = noDetails ? { context: service.context, effects: [] as Effect[] } : readWords(service.context, text, readings, saidOn);
   next = withCallerLines(read.context, readings);
   const effects = [log(CallEventType.CUSTOMER_SPEECH, { transcript: text, ...(heard ? { heard } : {}) }), ...service.effects, ...read.effects];
 

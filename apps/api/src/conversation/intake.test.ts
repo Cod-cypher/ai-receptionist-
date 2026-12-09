@@ -2799,3 +2799,35 @@ describe("the caller's words, read with the turn's state (real call d16a64b4)", 
     expect(call.effects.concat(run(askedWhatIsWrong().context, [{ kind: 'state' }, 2]).effects).some((effect) => JSON.stringify(effect).includes('one last'))).toBe(false);
   });
 });
+
+describe('a turn nothing is saved from, and danger read rather than matched (10 December 2026, real call 2eb47190)', () => {
+  const angry = "What the fuck do you mean by that? You haven't even asked me what's wrong. Crash or a tow or something.";
+  const options = { defaultRegionPrefix: '+1', emergencyNumber: '911', callerTurn: 1, cascade: true };
+  it('as before, the words alone save a detail and raise the safety check', () => {
+    const said = applyIntake(fresh(), { kind: 'caller_speech', text: angry }, CONFIG, options);
+    expect(said.context.safety?.hazard).toBe('an accident');
+  });
+  it('with noDetails nothing is read from the line, and no hazard', () => {
+    const said = applyIntake(fresh(), { kind: 'caller_speech', text: angry }, CONFIG, { ...options, noDetails: true, dangerRead: true });
+    expect(said.context.safety?.hazard ?? null).toBeNull();
+    expect(said.context.values.vehicleMovable).toBeUndefined();
+    expect(said.context.values.serviceType).toBeUndefined();
+    const state = applyIntake(said.context, { kind: 'state' }, CONFIG, { ...options, callerSaid: angry, noDetails: true, dangerRead: true });
+    expect(state.context.safety?.hazard ?? null).toBeNull();
+  });
+  it('with dangerRead a single word raises nothing, and a judgment of the line does', () => {
+    const line = 'I think I crashed my diet today, anyway my car will not start.';
+    const said = applyIntake(fresh(), { kind: 'caller_speech', text: line }, CONFIG, { ...options, dangerRead: true });
+    expect(said.context.safety?.hazard ?? null).toBeNull();
+    const real = 'I hit a pole and my son is in the car.';
+    const heard = applyIntake(fresh(), { kind: 'caller_speech', text: real }, CONFIG, { ...options, dangerRead: true });
+    const judged = applyIntake(heard.context, { kind: 'judgment', text: real, judgments: { risk: { text: real, danger: 0.95, hazard: 'accident', hazardProbability: 0.95, urgent: null } } }, CONFIG, { ...options, dangerRead: true });
+    expect(judged.context.safety?.hazard).toBe('an accident');
+  });
+  it('the greeting is a hearing of what they need, not an ask: it is asked twice more', () => {
+    let ctx = applyIntake(fresh(), { kind: 'question_heard', topics: ['service'], greeting: true }, CONFIG, { ...options, callerTurn: 0, countAsksWhenHeard: true }).context;
+    ctx = applyIntake(ctx, { kind: 'question_heard', topics: ['service'] }, CONFIG, { ...options, callerTurn: 1, countAsksWhenHeard: true }).context;
+    const plan = applyIntake(ctx, { kind: 'state' }, CONFIG, { ...options, callerTurn: 2, countAsksWhenHeard: true });
+    expect((plan.output.state as { nextAction: string }).nextAction).toBe('ASK_SERVICE_TYPE');
+  });
+});

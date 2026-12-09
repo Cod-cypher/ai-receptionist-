@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { fillerFor, firstGuess, fromUnderstanding, noFairChance, restFromCut, wantsAnswer } from './verdict';
+import { fillerFor, firstGuess, fromUnderstanding, noFairChance, notForSaving, restFromCut, wantsAnswer } from './verdict';
 import type { Understanding } from './understanding';
 
 const Q = "What's the make and model?";
@@ -58,5 +58,27 @@ describe('a reply cut by a wordless sound is said again from the sentence it was
   });
   it('nothing when all of it was heard', () => {
     expect(restFromCut(text, text)).toBe('');
+  });
+});
+
+describe('nothing is saved from a complaint, a check of the line or a question about the call (real call 2eb47190)', () => {
+  const guess = (action: string, words: string) => firstGuess(action, null, words);
+  it("the call's own lines", () => {
+    const angry = "What the fuck do you mean by that? You haven't even asked me what's wrong. What the hell? I haven't told you 5%. Crash or a tow or something.";
+    expect(guess('ASK_LOCATION', angry)).toMatchObject({ kind: 'complaint' });
+    expect(notForSaving(guess('ASK_LOCATION', angry), angry)).toBe(true);
+    for (const words of ['Hi. Can you hear me?', 'Is my voice okay? Can you hear me properly?', 'No. Is my voice proper? Like, can you properly hear me?']) {
+      expect(guess('ASK_LOCATION', words)).toMatchObject({ kind: 'line_check' });
+      expect(notForSaving(guess('ASK_LOCATION', words), words)).toBe(true);
+    }
+    expect(notForSaving(guess('ASK_LOCATION', 'What? What did I ask you?'), 'What? What did I ask you?')).toBe(true);
+  });
+  it('a check of the line stays one whatever the model calls it', () => {
+    expect(fromUnderstanding(model('none', 'small_talk'), 'Hi. Can you hear me?')).toMatchObject({ kind: 'line_check' });
+    expect(noFairChance(fromUnderstanding(model('none', 'small_talk'), 'Hi. Can you hear me?'))).toBe(true);
+  });
+  it('a line that answers, or states a detail, is still saved from', () => {
+    for (const words of ["I already told you, it's on Elm Street.", 'I crashed into a pole on Main Street.', 'Why do you need that? It is a Honda Civic.']) expect(notForSaving(guess('ASK_LOCATION', words), words)).toBe(false);
+    expect(notForSaving(fromUnderstanding(model('detail', 'complaint'), "I told you, it's a Civic."), "I told you, it's a Civic.")).toBe(false);
   });
 });

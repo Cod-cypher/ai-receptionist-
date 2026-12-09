@@ -68,6 +68,18 @@ export interface ConversationContext {
    * pipelines' calls are read exactly as before.
    */
   cascade?: boolean;
+  /**
+   * Danger is read from the caller's line by the extraction request (cascade path, 10 December 2026), not by a single
+   * word of it: the hazard word list is not run on spoken words, only on what has been saved (real call 2eb47190: "Crash
+   * or a tow or something.", said in anger, was met with the safety line).
+   */
+  dangerRead?: boolean;
+  /**
+   * The caller heard the greeting's own question ("How can I help?") on the cascade path. It moves the wording of the
+   * next question on, but it is not an ask: what they need is asked twice more before it is given up or put off
+   * (10 December 2026, real call 2eb47190).
+   */
+  greetingHeard?: boolean;
   /** A doubtful name was checked with the caller (cascade path, `doubtfulName` in intake.ts): never twice. */
   nameChecked?: boolean;
 

@@ -358,6 +358,11 @@ function wordingFor(key: string, heard: number, fill: Readonly<Record<string, st
   return samples && heard < samples.length ? askPhrasing(key, heard, fill) : '';
 }
 
+/** One hearing of what they need that is not an ask: the greeting's own question, on the cascade path. */
+function greetingFree(ctx: ConversationContext, id: RequirementId): number {
+  return ctx.cascade && ctx.greetingHeard && id === 'serviceType' ? 1 : 0;
+}
+
 /** How often the caller has heard `action` put before this turn: the asks counted, and the times it was put again uncounted (`ConversationContext.talkedOver`). */
 function heardBefore(ctx: ConversationContext, action: string, turn: number | undefined): number {
   return askedBefore(ctx, action, turn) + (ctx.talkedOver?.[action] ?? 0);
@@ -974,7 +979,7 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
   const lastChance = (id: Exclude<RequirementId, 'customerPhone'>): Decision | null => {
     const action = ASK_ACTION[id];
     const heard = heardBefore(ctx, action, turn);
-    if (heard >= MAX_HEARD) {
+    if (heard >= MAX_HEARD + greetingFree(ctx, id)) {
       known.add(TOPIC_OF_REQUIREMENT[id]);
       facts.push(`${id} heard ${heard} times without an answer: left for the towing team`);
       return null;
@@ -1002,7 +1007,9 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
         facts.push('vehicle: the caller said twice that they do not know: left for the towing team');
         continue;
       }
-      if (times >= MAX_ASKS) {
+      // The greeting's own question is not an ask of what they need.
+      const free = greetingFree(ctx, requirement.id);
+      if (times >= MAX_ASKS + free) {
         // Nothing about a job has been said at all: the caller has not shown
         // they need help. Moving on would ask someone who is only talking
         // where they are (real call 8b6ae0a9: "I want to talk about life",
@@ -1020,7 +1027,7 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
       const question = askFor(requirement.id, ctx);
       const offered = question.key === 'ASK_SERVICE_TYPE:offer';
       const heard = heardBefore(ctx, ASK_ACTION[requirement.id], turn);
-      if (ctx.cascade && (heard >= 2 || (heard >= 1 && ctx.setAside?.includes(requirement.id)))) {
+      if (ctx.cascade && (heard - free >= 2 || (heard - free >= 1 && ctx.setAside?.includes(requirement.id)))) {
         deferred.push(requirement.id);
         continue;
       }

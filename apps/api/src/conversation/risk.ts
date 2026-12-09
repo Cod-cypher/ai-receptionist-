@@ -71,6 +71,11 @@ function hazardIn(values: SlotValues, spoken?: string): string | null {
   return values.location && LIVE_TRAFFIC[0].test(values.location) ? LIVE_TRAFFIC[1] : null;
 }
 
+/** The hazard the word list finds in a line alone: the backstop when danger could not be read from it by a model. */
+export function wordHazard(spoken: string): string | null {
+  return hazardIn({}, spoken);
+}
+
 /**
  * Folds anything new the caller said into the call's urgency and safety.
  * Reasons only accumulate; a hazard, once detected, stays until it is handled.
@@ -100,7 +105,7 @@ export function assessRisk(
   if (!hazard) {
     const judgedHazard = judged && judged.danger >= DANGER_FLOOR ? HAZARD_LABEL[judged.hazard] : null;
     hazard =
-      hazardIn(ctx.values, spoken) ??
+      hazardIn(ctx.values, ctx.dangerRead ? undefined : spoken) ??
       judgedHazard ??
       (onHighSpeedRoad ? HIGH_SPEED_ROAD_HAZARD : null);
   }

@@ -176,7 +176,7 @@ export class CallSessionService {
      * caller line on a live call, which is judged beside the call instead
      * (see `judgeCallerLine`) so that no reply waits for the judge.
      */
-    meta: { callerTurn?: number; judge?: boolean; callerSaid?: string; callerSaidOther?: string; callerSaidNothing?: boolean; callerSaidInterim?: boolean; callerWordsMissing?: boolean; callerWordsSoFar?: readonly string[]; evidence?: boolean; countAsksWhenHeard?: boolean; cascade?: boolean } = {},
+    meta: { callerTurn?: number; judge?: boolean; callerSaid?: string; callerSaidOther?: string; callerSaidNothing?: boolean; callerSaidInterim?: boolean; callerWordsMissing?: boolean; callerWordsSoFar?: readonly string[]; evidence?: boolean; countAsksWhenHeard?: boolean; cascade?: boolean; dangerRead?: boolean; noDetails?: boolean } = {},
   ): Promise<IntakeOperationResult> {
     const { config, call, context, turns } = await this.loadSession(businessId, callId);
 
@@ -214,6 +214,8 @@ export class CallSessionService {
       evidence: meta.evidence,
       countAsksWhenHeard: meta.countAsksWhenHeard,
       cascade: meta.cascade,
+      dangerRead: meta.dangerRead,
+      noDetails: meta.noDetails,
       emergencyNumber: region?.emergencyNumber ?? FALLBACK_EMERGENCY_NUMBER,
       knownAreas,
       judgments,

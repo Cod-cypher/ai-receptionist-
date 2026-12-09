@@ -47,6 +47,35 @@ const REPETITION = /\b(?:repeat(?:ed|ing)?|again|already|keep (?:asking|saying)|
 const PACE = /\b(?:slow(?:ly|er)?|fast(?:er)?|hurry|rush(?:ing)?|taking (?:so long|forever|ages)|hold ?up|so long|quick(?:ly|er)?|get on with it|waiting)\b/i;
 const CORRECTS = /^(?:no|nope|not)\b.{0,40}\b(?:i said|it'?s|i meant|it is)\b|\bi (?:said|meant)\b|\bnot\b[^.?!]{1,30},? (?:it'?s|but)\b|^(?:actually|sorry,? i meant)\b/i;
 
+/**
+ * A question or remark about the call itself, or about the receptionist: what was said, whether they are heard, why
+ * something was asked. Real call 2eb47190: "What did I ask you?", "You haven't even asked me what's wrong."
+ */
+const ABOUT_THE_CALL =
+  /\bwhat did (?:i|you) (?:just )?(?:ask|say|tell)\b|\bwhat (?:was|is) (?:my|the) (?:last )?(?:question|message|thing i (?:said|asked))\b|\bwhy (?:did|do|are|would) you (?:ask|say|repeat|ignor|need to ask)|\bdid you (?:even )?(?:hear|get|understand) (?:me|that|what)\b|\bare you (?:even )?listening\b|\byou (?:didn'?t|haven'?t|did not|have not|never) (?:even )?(?:ask(?:ed)?|answer(?:ed)?|respond(?:ed)?|listen(?:ed)?|acknowledge(?:d)?)\b|\bwhat (?:the \w+ )?do you mean\b|\bis my voice\b/i;
+/** Words of anger at the receptionist: with words about the call, a complaint the rules are sure of. */
+const ANGRY = /\b(?:fuck\w*|shit\w*|damn\w*|goddamn|bullshit|what the hell|stupid|idiot|useless|ridiculous)\b/i;
+
+export function aboutTheCall(words: string): boolean {
+  return ABOUT_THE_CALL.test(words.replace(/[‘’]/g, "'"));
+}
+
+/**
+ * Nothing is saved from this turn (10 December 2026): a complaint, a check of the line, or a question about the call
+ * itself, that answers nothing asked. Real call 2eb47190: "You haven't even asked me what's wrong... Crash or a tow or
+ * something." saved a tow, a vehicle that cannot move and a problem, and raised the safety line.
+ */
+export function notForSaving(verdict: Verdict | undefined, words: string): boolean {
+  if (!verdict || verdict.answered !== null) return false;
+  if (verdict.kind === 'complaint' || verdict.kind === 'line_check') return true;
+  return verdict.kind === 'question' && aboutTheCall(words);
+}
+
+/** A question whether they can be heard, in any line: "Can you hear me?", "Is my voice okay? Can you hear me properly?" */
+export function asksIfHeard(words: string): boolean {
+  return aboutHearing(words) && words.includes('?') && /\b(?:can|do|did|are|could) you\b|\bis my voice\b/i.test(words);
+}
+
 /** A greeting and nothing else. */
 export function bareGreeting(words: string): boolean {
   return GREETING_WORDS.test(words.trim());
@@ -77,6 +106,17 @@ export function firstGuess(action: string | null | undefined, question: string |
   if (!words) return { kind: 'no_words', answered: null, confidence: 1, by: 'rules' };
   if (bareGreeting(words)) return { kind: 'greeting', answered: null, confidence: 0.95, by: 'rules', bare: true };
   if (asksToHearAgain(words)) return { kind: 'question', answered: null, confidence: 0.95, by: 'rules' };
+  // A check of the line in a longer line ("No. Is my voice proper? Like, can you properly hear me?").
+  if (asksIfHeard(words)) return { kind: 'line_check', answered: null, confidence: 0.9, by: 'rules' };
+  // Words about the call itself ("What did I ask you?", "You haven't even asked me what's wrong."): a question, or with
+  // anger or no question in it a complaint, whatever job words are in it.
+  if (aboutTheCall(words)) {
+    const about = complaintAbout(words);
+    // "Why did you repeat that?" asks nothing: probably a complaint, which the understanding must confirm.
+    if (about && words.includes('?') && !ANGRY.test(words)) return { kind: 'complaint', answered: null, confidence: 0.6, by: 'rules', about };
+    if (ANGRY.test(words) || !words.includes('?')) return { kind: 'complaint', answered: null, confidence: 0.85, by: 'rules', ...(about ? { about } : {}) };
+    return { kind: 'question', answered: null, confidence: 0.85, by: 'rules' };
+  }
   const rules = action ? understandByRules(action, question, words) : null;
   if (rules) return { kind: 'answer', answered: answeredOf(rules.answer), confidence: 0.95, by: 'rules' };
   const kind = classifyCallerWords(words);
@@ -127,6 +167,9 @@ export function fromUnderstanding(understood: Understanding, said: string): Verd
   const confidence = understood.confidence ?? (understood.by === 'rules' ? 0.95 : 0.85);
   const by = understood.by;
   if (bareGreeting(words)) return { kind: 'greeting', answered: null, confidence: 0.95, by: 'rules', bare: true };
+  // A question whether they can be heard is a check of the line, whatever else the model calls it (real call 2eb47190:
+  // "Hi. Can you hear me?" was called small talk, and the question put again after it counted as heard).
+  if (answered === null && asksIfHeard(words)) return { kind: 'line_check', answered: null, confidence: 0.9, by: 'rules' };
   let kind: TurnKind;
   switch (understood.did ?? understood.also) {
     case 'question':

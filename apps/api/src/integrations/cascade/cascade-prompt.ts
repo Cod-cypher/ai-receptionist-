@@ -34,6 +34,9 @@ import { REALTIME_TOOLS, TOOL } from '../realtime/realtime-tools';
 import type { ToolSpec } from './text-model';
 import { UNDERSTAND_SPEC, UNDERSTAND_TOOL } from './understanding';
 
+/** The extraction's tool for danger described in the caller's line. */
+export const NOTE_DANGER_TOOL = 'note_danger';
+
 /** The tools the model may call in a reply: never forced to call one. */
 const OFFERED = [TOOL.UPDATE, TOOL.BUSINESS, TOOL.CALLBACK, TOOL.END] as const;
 
@@ -69,6 +72,9 @@ export const EXTRACT_SYSTEM = [
   'Save the details in the caller\'s words. List in inferredFields only a value they did not say themselves (they said "Corolla", you filled in "Toyota"); never one they said.',
   `If they ask for a person, or to be called back, call ${TOOL.CALLBACK}. If they clearly want to end the call, call ${TOOL.END}.`,
   'Never save a guess, a detail they did not say in this line, or an empty value. If the line gives no detail, reply with the single word: none.',
+  'A complaint, a check of the line ("Can you hear me?") or a question about the call itself ("What did I ask you?") gives no detail. Kinds of job named only as examples or in anger ("You haven\'t even asked me what\'s wrong. Crash or a tow or something.") are not their job: save nothing.',
+  'When you save a location, set locationPrecise: true if a driver could find the vehicle from those words alone (a street address, a named business with its street, a road with an exit or cross street), false if not ("near the gas station", "on the highway", a town).',
+  `If the line describes real danger to the people there, call ${NOTE_DANGER_TOOL} as well: an accident that happened, someone hurt, smoke or fire, a vehicle in or beside fast traffic (a highway shoulder, a live lane), a child or vulnerable person stranded with it. Never for a word said in anger or as an example, and never for an ordinary breakdown somewhere safe.`,
   '',
   'Examples (the receptionist had asked something else each time; the detail is saved all the same):',
   '- After "What year is it?": "Elm Street by the school." -> location "Elm Street by the school"',
@@ -76,6 +82,9 @@ export const EXTRACT_SYSTEM = [
   '- After "What happened?": "Sarah." -> customerName "Sarah"',
   '- After "Where are you?": "It just won\'t start." -> vehicleCondition "won\'t start"',
   '- After "What\'s your name?": "Why do you need that?" -> none',
+  `- After "Where are you?": "I\'m on the shoulder of I-30 with my little boy in the car." -> location "the shoulder of I-30", locationPrecise false, and ${NOTE_DANGER_TOOL} live_traffic`,
+  '- After "Where are you?": "I am near the gas station." -> location "near the gas station", locationPrecise false',
+  '- After "Where are you?": "You haven\'t even asked what\'s wrong. Could be a crash for all you know." -> none',
 ].join('\n');
 
 /** The message of the save: the question's name and the receptionist's last line, word for word. */
@@ -84,8 +93,44 @@ export function saveMessage(action: string, lastSaid: string | null, words: stri
   return `The question they were answering: ${action}.${said}\nWhat they said: "${words}"`;
 }
 
-/** The tools of the save: saves, a callback, the end of the call. No business lookup: the reply model has the business's facts. */
-export const EXTRACT_TOOLS: readonly ToolSpec[] = CASCADE_TOOLS.filter((tool) => tool.name === TOOL.UPDATE || tool.name === TOOL.CALLBACK || tool.name === TOOL.END);
+/** Danger described in the caller's line, as the extraction reads it (what Jev judged, before it was turned off). */
+export const NOTE_DANGER_SPEC: ToolSpec = {
+  name: NOTE_DANGER_TOOL,
+  description: "The caller's line describes real danger to the people there. Not for a word said in anger or as an example.",
+  parameters: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['hazard', 'words'],
+    properties: {
+      hazard: {
+        type: 'string',
+        enum: ['accident', 'injury', 'fire_or_fuel', 'live_traffic', 'other_danger'],
+        description:
+          'accident: a crash happened. injury: someone is hurt. fire_or_fuel: smoke, fire, leaking fuel. live_traffic: in a lane, or stopped beside fast traffic (a highway shoulder). other_danger: any other immediate danger (a child or vulnerable person stranded, feeling unsafe).',
+      },
+      words: { type: 'string', description: "The caller's words that describe it." },
+    },
+  },
+};
+
+/** The tools of the save: saves, a callback, the end of the call, and danger described. No business lookup: the reply model has the business's facts. */
+export const EXTRACT_TOOLS: readonly ToolSpec[] = [
+  ...CASCADE_TOOLS.filter((tool) => tool.name === TOOL.UPDATE || tool.name === TOOL.CALLBACK || tool.name === TOOL.END).map((tool) =>
+    tool.name !== TOOL.UPDATE
+      ? tool
+      : {
+          ...tool,
+          parameters: {
+            ...tool.parameters,
+            properties: {
+              ...((tool.parameters as { properties?: Record<string, unknown> }).properties ?? {}),
+              locationPrecise: { type: 'boolean', description: 'Only with a location: whether a driver could find the vehicle from those words alone.' },
+            },
+          },
+        },
+  ),
+  NOTE_DANGER_SPEC,
+];
 
 /**
  * The understanding of a caller's line (`understanding.ts`), a request of its own beside the save, on the same model.

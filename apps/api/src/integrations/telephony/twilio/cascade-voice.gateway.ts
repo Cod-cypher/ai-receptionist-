@@ -53,6 +53,7 @@ import {
   understandMessage,
   FAILURE_GOODBYE_LINE,
   FALLBACK_OPENING,
+  NOTE_DANGER_TOOL,
   FIXED_LINES,
   GREETING_AGAIN_LINE,
   GREETING_BACK_LINE,
@@ -86,7 +87,9 @@ import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter } from '../../cascade/sentences';
 import { intonationOnly, meaningOf, parseUnderstanding, questionIn, settleUnderstanding, topicOf, UNDERSTAND_TOOL, understandByRules, type Meaning, type Understanding } from '../../cascade/understanding';
 import { restatesDetails } from '../../cascade/summary-check';
-import { OPENS_WITH_ACK, SURE, fillerFor, firstGuess, fromUnderstanding, noFairChance, restFromCut, wantsAnswer, type Verdict } from '../../cascade/verdict';
+import { OPENS_WITH_ACK, SURE, fillerFor, firstGuess, fromUnderstanding, noFairChance, notForSaving, restFromCut, wantsAnswer, type Verdict } from '../../cascade/verdict';
+import { wordHazard } from '../../../conversation/risk';
+import { HAZARD_LABEL } from '../../judgment/typesafe-questions';
 import { endOfCallPass } from '../../cascade/end-of-call';
 import { asksForCallback, asksToEnd, saidOnce } from '../../cascade/caller-intent';
 import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase, joinSplitOrdinals, withToo } from '../../cascade/fragments';
@@ -942,7 +945,7 @@ export class CascadeVoiceGateway {
     const { businessId, callId } = call;
     // `refusalSaid`: the caller is told of a refusal by the line that follows (a number that did not come through).
     const { refusalSaid, ...options } = meta;
-    return this.enqueue(call, () => call.services.callSession.applyIntakeOperation(businessId, callId, op, { callerTurn: call.turnCount, evidence: true, countAsksWhenHeard: true, cascade: true, ...options })).then(
+    return this.enqueue(call, () => call.services.callSession.applyIntakeOperation(businessId, callId, op, { callerTurn: call.turnCount, evidence: true, countAsksWhenHeard: true, cascade: true, dangerRead: true, ...options })).then(
       (result) => {
         const state = result?.output.state as IntakeSnapshot | undefined;
         if (state) call.state = state;
@@ -1665,13 +1668,16 @@ export class CascadeVoiceGateway {
     // The caller's line, and the clerk's reading of it: the plan for this turn. Not judged here: the judge reads the line
     // beside the call (`judge`), and judging it again in the save made two requests to Jev a line, the second in the
     // turn's way (real call f26a19dd: every line judged twice, ~0.35 s each).
-    void this.operate(call, { kind: 'caller_speech', text: words }, { callerTurn: turn.turn, judge: false });
+    // A complaint, a check of the line or a question about the call itself: nothing is saved from its words (item 5).
+    const noDetails = notForSaving(turn.verdict, words);
+    if (noDetails) call.journal?.output('cascade', 'nothing saved from', { turn: turn.turn, kind: turn.verdict?.kind, words });
+    void this.operate(call, { kind: 'caller_speech', text: words }, { callerTurn: turn.turn, judge: false, ...(noDetails ? { noDetails } : {}) });
     turn.spokenNow?.();
-    const read = await this.operate(call, { kind: 'state' }, { callerTurn: turn.turn, callerSaid: words });
+    const read = await this.operate(call, { kind: 'state' }, { callerTurn: turn.turn, callerSaid: words, ...(noDetails ? { noDetails } : {}) });
     turn.times.clerkAt = Date.now();
     if (!this.still(call, turn)) return;
     // The judge reads the line beside the turn; its verdict is used if it is back before the reply is approved.
-    const judged = this.judge(call, words);
+    const judged = noDetails ? Promise.resolve(false) : this.judge(call, words);
     if (!read || read.ended) {
       if (read?.ended) {
         await this.lateDetail(call, words, read);
@@ -2049,7 +2055,8 @@ export class CascadeVoiceGateway {
     // A question about a topic the plan has marked done is never put again (real call abfbb3e4: the service six times).
     // The plan moves on after MAX_ASKS (`determineNextAction`); this stops the clerk's own fallback wordings too.
     const asks = state.topic ? state.needed?.find((one) => one.topic === state.topic)?.asked ?? 0 : 0;
-    if (state.nextAction.startsWith('ASK_') && asks >= MAX_ASKS) {
+    // What they need has one hearing that is not an ask: the greeting's own question (item 7).
+    if (state.nextAction.startsWith('ASK_') && asks >= MAX_ASKS + (state.topic === 'service' ? 1 : 0)) {
       call.journal?.output('cascade', 'question marked done', { plan: state.nextAction, topic: state.topic, asks });
       return null;
     }
@@ -2301,7 +2308,15 @@ export class CascadeVoiceGateway {
         call.journal?.output('text', 'request', { turn: turn.turn, kind: 'extract again' });
         return run();
       })
-      .catch((error: unknown) => this.logger.warn(`Call ${call.callId}: the background read of turn ${turn.turn} failed: ${describe(error)}`));
+      .catch(async (error: unknown) => {
+        this.logger.warn(`Call ${call.callId}: the background read of turn ${turn.turn} failed: ${describe(error)}`);
+        // The backstop (item 6): with no read of the line, the word list decides, and never on a complaint.
+        const found = wordHazard(words);
+        if (found && !call.closed && !notForSaving(turn.verdict, words)) {
+          const hazard = Object.entries(HAZARD_LABEL).find(([, label]) => label === found)?.[0] ?? 'other_danger';
+          await this.dangerRead(call, turn, words, JSON.stringify({ hazard }), 'the word list (the read failed)');
+        }
+      });
     // What the reply means as an answer to the question asked, beside the save; not asked when the clerk's rules read it.
     const understanding = turn.understood ?? (turn.understanding ? Promise.resolve() : this.understand(call, turn, words, asking, (turn.meant ??= [])));
     const done = Promise.all([saving, understanding]).then(() => {
@@ -2466,7 +2481,26 @@ export class CascadeVoiceGateway {
       call.journal?.output('cascade', 'tool set aside', { turn: turn.turn, name: event.name, why: 'the caller did not ask for it', words });
       return null;
     }
+    // Nothing is saved from a complaint, a check of the line or a question about the call (item 5), nor danger read from it.
+    if ((event.name === TOOL.UPDATE || event.name === NOTE_DANGER_TOOL) && notForSaving(turn.verdict, words)) {
+      call.journal?.output('cascade', 'save refused', { turn: turn.turn, name: event.name, why: `the line is a ${turn.verdict?.kind}`, arguments: event.arguments });
+      return null;
+    }
+    // Danger the line describes (item 6): folded in as a judgment of the line, as Jev's was.
+    if (event.name === NOTE_DANGER_TOOL) return this.dangerRead(call, turn, words, event.arguments);
     let args = event.name === TOOL.UPDATE ? withoutPlaceholders(event.arguments) : event.arguments;
+    // Whether the location saved is one a driver could find (item 6): not a detail of the record.
+    let locationPrecise: boolean | undefined;
+    if (event.name === TOOL.UPDATE) {
+      try {
+        const parsed = JSON.parse(args) as Record<string, unknown>;
+        if (typeof parsed.locationPrecise === 'boolean') locationPrecise = parsed.locationPrecise;
+        delete parsed.locationPrecise;
+        args = JSON.stringify(parsed);
+      } catch {
+        // Unreadable arguments are refused below, as before.
+      }
+    }
     // Probably misheard (B5): held back and asked once more in other words; still doubtful the second time, saved as
     // not clearly heard.
     const unclear: Doubt[] = [];
@@ -2483,7 +2517,28 @@ export class CascadeVoiceGateway {
       await this.operate(call, { kind: 'heard_unclearly', fields, why: unclear.map((doubt) => doubt.why).join('; ') }, { callerTurn: turn.turn });
     }
     if (event.name === TOOL.BUSINESS && typeof result?.output.fact === 'string' && result.output.fact.startsWith('Pricing')) call.pricingAllowed = true;
+    // A location the read calls too vague to find is asked about once more, as a location Jev judged partial was.
+    const location = call.state?.collected?.location;
+    if (locationPrecise === false && typeof location === 'string' && location && result && !result.ended && (result.output.saved as Record<string, unknown> | undefined)?.location !== undefined) {
+      call.journal?.output('cascade', 'location not precise', { turn: turn.turn, location });
+      const judgments = { location: { text: location, status: 'partial', confidence: 0.9, probabilities: {} } };
+      return (await this.operate(call, { kind: 'judgment', text: location, judgments, asked: [{ about: 'location', text: location, ms: 0, found: ['not precise, by the read of the line'] }] } as IntakeOperation, { callerTurn: turn.turn })) ?? result;
+    }
     return result;
+  }
+
+  /** Danger described in the caller's line, as the extraction read it: the clerk's plan is then the safety check (item 6). */
+  private dangerRead(call: CascadeCall, turn: Turn, words: string, argumentsJson: string, by = 'the read of the line'): Promise<OperationResult | null> {
+    let hazard = 'other_danger';
+    try {
+      const parsed = JSON.parse(argumentsJson) as { hazard?: string };
+      if (typeof parsed.hazard === 'string' && ['accident', 'injury', 'fire_or_fuel', 'live_traffic', 'other_danger'].includes(parsed.hazard)) hazard = parsed.hazard;
+    } catch {
+      // The kind is not known: some danger, all the same.
+    }
+    call.journal?.output('cascade', 'danger described', { turn: turn.turn, hazard, by, words });
+    const judgments = { risk: { text: words, danger: 0.95, hazard, hazardProbability: 0.95, urgent: null } };
+    return this.operate(call, { kind: 'judgment', text: words, judgments, asked: [{ about: 'speech', text: words, ms: 0, found: [`danger: ${hazard}, by ${by}`] }] } as IntakeOperation, { callerTurn: turn.turn });
   }
 
   /**
@@ -3271,15 +3326,21 @@ export class CascadeVoiceGateway {
         // Heard, but no fair chance to answer was had if the turn before it asked, complained or greeted (item 11).
         const from = [...call.turns.values()].find((one) => one.turn === reply.turn);
         const uncounted = reply.turn > 0 && noFairChance(from?.verdict);
+        // The greeting is not an ask, and a question put again after a check of the line was no chance to answer it:
+        // neither is counted, as an ask or as a hearing (item 7; real call 2eb47190 gave up on what they needed after
+        // two checks of the line).
+        const lineCheck = reply.turn > 0 && from?.verdict?.kind === 'line_check' && from.verdict.answered === null;
+        const notAnAsk = lineCheck;
         if (reply.kind !== 'greeting') for (const topic of topics) call.heardTopics.add(topic);
-        call.journal?.output('cascade', 'asked', { reply: reply.id, turn: reply.turn, topics, ...(uncounted ? { uncounted } : {}) });
-        void this.operate(call, { kind: 'question_heard', topics, ...(uncounted ? { uncounted } : {}) } as IntakeOperation, { callerTurn: reply.turn > 0 ? reply.turn : call.turnCount });
+        call.journal?.output('cascade', 'asked', { reply: reply.id, turn: reply.turn, topics, ...(uncounted ? { uncounted } : {}), ...(notAnAsk ? { notAnAsk } : {}) });
+        if (!notAnAsk) void this.operate(call, { kind: 'question_heard', topics, ...(uncounted ? { uncounted } : {}), ...(reply.kind === 'greeting' ? { greeting: true } : {}) } as IntakeOperation, { callerTurn: reply.turn > 0 ? reply.turn : call.turnCount });
       }
     }
     if (heard && call.businessId && call.callId) {
       const text = item.stopped && item.stopped !== 'stale' ? `${heard} [interrupted]` : heard;
       const { businessId, callId } = call;
-      void this.enqueue(call, () => call.services.callSession.appendAiTranscriptLine(businessId, callId, text)).catch(() => undefined);
+      // The greeting is in the transcript already, written as the call started: once (item 4).
+      if (reply?.kind !== 'greeting') void this.enqueue(call, () => call.services.callSession.appendAiTranscriptLine(businessId, callId, text)).catch(() => undefined);
       void this.logEvent(call, CallEventType.AI_RESPONSE, { text: item.text, heard, stopped: item.stopped, heardMs: item.heardMs, audioMs: item.audioMs, kind: reply?.kind ?? 'filler', turn: reply?.turn ?? call.turnCount, pipeline: 'cascade', ...(reply?.part ? { part: true } : {}) });
     }
     if (reply?.times && reply.turn > 0) this.recordTiming(call, reply);
