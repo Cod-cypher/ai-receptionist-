@@ -218,6 +218,8 @@ export interface TurnNoteExtras {
    * `then` is the clerk's line said after it, when known, so the sentence leads into it.
    */
   answerOnly?: { then: string | null };
+  /** The kind of line the turn's verdict says it is (`verdict.ts`): the note follows it, not the words' class. */
+  turnKind?: CallerWordsKind;
 }
 
 /**
@@ -299,11 +301,11 @@ function answerNote(state: IntakeSnapshot, extras: TurnNoteExtras, then: string 
   lines.push('');
   const words = extras.words.trim();
   lines.push(`THE CALLER JUST SAID: "${words}"`);
-  const kind = classifyCallerWords(words);
+  const kind = extras.turnKind ?? classifyCallerWords(words);
   const why = (kind === 'question' || kind === 'complaint') && asksWhy(words) ? reasonFor(words, state.nextAction) : undefined;
   if (why) lines.push(`They asked why you need it. Give the reason in your own words (it's ${why}).`);
   else if ((kind === 'question' || kind === 'complaint') && saysAskedAlready(words)) lines.push('They say they already told you. Say you have it, in a few words, without listing it back.');
-  else lines.push(ANSWER_RULE[kind] ?? (words.includes('?') ? ANSWER_RULE.question! : 'Answer what they said, in a few words.'));
+  else lines.push(ANSWER_RULE[kind] ?? (!extras.turnKind && words.includes('?') ? ANSWER_RULE.question! : 'Answer what they said, in a few words.'));
   // Real call abfbb3e4: "the towing team will give you a call" to a caller with nothing sent, and "What's the holdup?"
   // answered as if help were on its way.
   if (!jobExists(state)) {
@@ -422,6 +424,16 @@ export const LINE_CUT_LINE = 'Sorry, the line cut out for a second. Could you sa
 export const GREETING_AGAIN_LINE = 'How can I help?';
 /** Said when the caller asks for a moment: nothing is asked after it (item 13: the clerk's line, never the model's). */
 export const TAKE_YOUR_TIME_LINE = 'Sure, take your time.';
+/** Said back to a greeting and nothing else ("Hi."): the question on the table follows it. */
+export const GREETING_BACK_LINE = 'Hi there.';
+/** Said to a check of the line ("Can you hear me?"): the question on the table follows it. */
+export const HEAR_YOU_LINE = 'Yes, I can hear you.';
+/** Said once a call to a complaint about being asked the same thing, or about the pace: a different question follows it. */
+export const SORRY_LINE = 'Sorry about that.';
+/** Said to such a complaint once the caller has had the apology. */
+export const OWN_IT_LINE = "You're right.";
+/** Said after an answer when the clerk has no question of its own left to put: the caller is never left with nothing to answer. */
+export const GO_AHEAD_LINE = 'What else can you tell me?';
 /** Said once, when the caller has been asked twice what they need and has not said (the plan's open door). */
 export const OPEN_DOOR_LINE = 'Whenever you need a tow or roadside help, I can take the details.';
 /** Said to a bare no to the read-back. */
@@ -442,4 +454,9 @@ export const FIXED_LINES: readonly string[] = [
   GREETING_AGAIN_LINE,
   TAKE_YOUR_TIME_LINE,
   OPEN_DOOR_LINE,
+  GREETING_BACK_LINE,
+  HEAR_YOU_LINE,
+  SORRY_LINE,
+  OWN_IT_LINE,
+  GO_AHEAD_LINE,
 ];

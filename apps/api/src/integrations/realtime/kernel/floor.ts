@@ -560,8 +560,13 @@ export type FloorEvent =
    * One frame of the caller's audio: `rms` is its level, `ms` its length.
    * `playing`: there is audio the caller has not heard yet (the playback
    * machine's `isPlaying`).
+   * `voice`: what a voice model (Silero) makes of the sound now, where there
+   * is one. `false`: loud or not, it is not a voice, and it counts for
+   * nothing toward pausing or stopping a reply: a door, a truck, a cough the
+   * model does not take for speech never stops the receptionist. Absent (the
+   * realtime path, or no model): the level alone decides, as before.
    */
-  | { type: 'frame'; at: number; rms: number; ms: number; playing: boolean }
+  | { type: 'frame'; at: number; rms: number; ms: number; playing: boolean; voice?: boolean }
   /** OpenAI hears the caller begin to speak. `playing` as for a frame; `responding`: a reply is being generated. */
   | { type: 'speech.started'; at: number; playing: boolean; responding: boolean; listeningOnly?: boolean }
   /**
@@ -768,7 +773,9 @@ function frame(state: FloorState, event: Extract<FloorEvent, { type: 'frame' }>)
   // The burst of sound under way: the caller's, while nothing of the receptionist's is in the line.
   const burstMs = event.playing ? 0 : heard.voiced ? state.burstMs + event.ms : heard.gauge.trailingSilenceMs >= HOLD_RESUME_SILENCE_MS ? 0 : state.burstMs;
 
-  const overMs = !event.playing ? 0 : heard.voiced ? state.overMs + event.ms : heard.gauge.trailingSilenceMs >= HOLD_RESUME_SILENCE_MS ? 0 : state.overMs;
+  // Sound over a reply that a voice model says is no voice is not the caller's: it earns no credit toward a pause.
+  const overVoiced = heard.voiced && event.voice !== false;
+  const overMs = !event.playing ? 0 : overVoiced ? state.overMs + event.ms : heard.gauge.trailingSilenceMs >= HOLD_RESUME_SILENCE_MS ? 0 : state.overMs;
 
   const counted = heard.voiced && (state.callerSpeaking || !event.playing);
   const turnVoicedMs = counted ? state.turnVoicedMs + event.ms : state.turnVoicedMs;
@@ -789,7 +796,8 @@ function frame(state: FloorState, event: Extract<FloorEvent, { type: 'frame' }>)
 
 /** Every frame of caller audio while a hold is on: is this more than a short sound, and is it an interruption yet? */
 function judgeHold(draft: Draft, effects: FloorEffect[], before: HoldState, event: Extract<FloorEvent, { type: 'frame' }>): void {
-  const gauge = feedGauge(before.gauge, event.rms, event.ms).gauge;
+  // A sound the voice model says is no voice is quiet, as far as stopping goes: it is heard as the line's floor.
+  const gauge = feedGauge(before.gauge, event.voice === false ? Math.min(event.rms, gaugeFloor(before.gauge)) : event.rms, event.ms).gauge;
   const hold: HoldState = { ...before, gauge };
   draft.hold = hold;
 

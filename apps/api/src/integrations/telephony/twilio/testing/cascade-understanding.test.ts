@@ -70,7 +70,9 @@ describe('understanding a reply with the question asked (item 1)', () => {
     // What else they did, by the words where the words are clear: a noise on its own is nothing, a name is no question.
     expect(settleUnderstanding(model('none', 'small_talk'), 'What year is the Corolla?', 'Ah').also).toBe('none');
     expect(settleUnderstanding(model('detail', 'question'), 'And who am I speaking with?', 'Trevor').also).toBe('none');
-    expect(settleUnderstanding(model('none', 'none'), "What's going on with the car?", 'How is your day going?').also).not.toBe('none');
+    // What else they did is the model's to say (9 December 2026): the words' class no longer replaces its reading.
+    expect(settleUnderstanding(model('none', 'none'), "What's going on with the car?", 'How is your day going?').also).toBe('none');
+    expect(settleUnderstanding(model('detail', 'none'), "What's the make and model?", "I don't know. I'm in a strange place in life?").also).toBe('none');
     // The help named in the caller's words is what they chose.
     expect(meaningOf('ASK_SERVICE_TYPE', 'Do you need a tow, or something else?', model('option', 'none', 'a tow'), "It's a flat tire, so I don't know what to do now.")).toMatchObject({ slots: { serviceType: 'flat tire' } });
   });
@@ -145,9 +147,11 @@ describe('understanding a reply with the question asked (item 1)', () => {
       steps: [say("Yeah. How's it going?", { calls: understood('none', 'small_talk') }), say("Yeah. So what's the holdup?", { calls: understood('yes', 'complaint') }), ...REST],
     });
     const lines = heard(call);
-    const holdup = lines.findIndex((line, i) => i > 0 && /couple of details first/.test(line));
-    expect(holdup).toBeGreaterThan(0);
-    expect(asksWhere(lines[holdup]!) || asksWhere(lines[holdup + 1] ?? '')).toBe(true);
+    // A complaint about the pace (9 December 2026): the call's one apology, then a different question.
+    // The yes is taken (a tow), the complaint is met in one sentence, and the next thing asked is where the car is.
+    const holdup = lines.findIndex((line, i) => i > 1 && asksWhere(line));
+    expect(holdup).toBe(2);
+    expect(lines.filter((line) => /sorry/i.test(line)).length).toBeLessThanOrEqual(1);
     expect(call.finalContext.values.serviceType).toBe('tow');
     expect(serviceAsks(call).length).toBeLessThanOrEqual(MAX_ASKS);
   });
@@ -169,7 +173,8 @@ describe('understanding a reply with the question asked (item 1)', () => {
         ...REST,
       ],
     });
-    expect(heard(other).some((line) => (SERVICE_WHAT_LINES as readonly string[]).includes(line))).toBe(true);
+    // After the sound of listening the line does not open with a second acknowledgement ("Okay. What do you...").
+    expect(heard(other).some((line) => (SERVICE_WHAT_LINES as readonly string[]).some((one) => one.endsWith(line)))).toBe(true);
     expect(other.finalContext.values.serviceType).toBe('lockout');
   });
 });

@@ -109,7 +109,8 @@ describe('safeguards ported from the realtime path (LONG RUN item 11)', () => {
       steps: [say('Hmm the.', { when: { at: 'over-reply', intoMs: { min: 600, max: 900 } } }), TOW_OPENING, { kind: 'hangup' }],
     };
     const call = await run(scenario, {}, false);
-    expect(heard(call)).toContain(GREETING_AGAIN_LINE);
+    // The greeting they cut is said again from the sentence it was cut in (9 December 2026, item 9), to its question.
+    expect(heard(call).some((line) => line.endsWith(GREETING_AGAIN_LINE))).toBe(true);
   });
 
   it('lets a quiet caller go when the intake cannot count the quiet', async () => {

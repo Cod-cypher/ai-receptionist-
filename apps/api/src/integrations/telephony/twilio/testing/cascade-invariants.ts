@@ -94,8 +94,11 @@ function writings(part: HeardPart): string[] {
 /** At most one heard reply to a caller turn: a known line, or the model's reply with the clerk's line after it, is one. */
 function oneReplyPerTurn(call: CascadeSimulatedCall): CascadeViolation[] {
   const heard = new Map<number, string[]>();
+  // A reply a wordless sound cut is said again from the sentence it was cut in (9 December 2026): one reply, heard twice.
+  const again = new Set((call.journal?.entries ?? []).filter((entry) => isOut(entry, 'cascade', 'said again')).map((entry) => String(fields(entry.data).text ?? '')));
   for (const line of call.receptionist) {
     if (line.kind !== 'model' && line.kind !== 'line') continue;
+    if (again.has(line.text)) continue;
     if (line.text === SILENCE_CHECK_LINE || !line.heard || line.part) continue;
     heard.set(line.turn, [...(heard.get(line.turn) ?? []), `"${line.heard}"${line.stopped ? ` (${line.stopped})` : ''}`]);
   }

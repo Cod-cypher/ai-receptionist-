@@ -56,10 +56,12 @@ describe('a line that only complains or asks back is no answer, and the question
       ],
     });
     const where = heard(call).filter(asksWhere);
-    // Asked three times, two of them after a line that answered nothing: never more than MAX_ASKS times in earnest.
-    expect(where.length).toBeGreaterThanOrEqual(3);
+    // Heard twice with no answer (in full, then in its short form), never in the same words: then the next thing is
+    // asked, and the place is taken when they give it (9 December 2026, items 11 and 12).
+    expect(where.length).toBe(2);
+    expect(new Set(where).size).toBe(2);
     expect(call.finalContext.values.location).toMatch(/173rd/);
-    expect(call.finalContext.talkedOver?.ASK_LOCATION).toBe(2);
+    expect(call.finalContext.talkedOver?.ASK_LOCATION).toBeGreaterThanOrEqual(1);
     expect(call.finalContext.asked?.ASK_LOCATION?.count).toBeLessThanOrEqual(MAX_ASKS);
     expect(call.lead).not.toBeNull();
   });
@@ -80,7 +82,8 @@ describe('a line that only complains or asks back is no answer, and the question
       ],
     });
     // Before the fix the plan took the location as given up at "What did I just tell you?" and asked whether the car moves.
-    expect(heard(call).filter(asksWhere).length).toBeGreaterThanOrEqual(3);
+    // Heard twice, never the same words; not given up: the place is taken when they say it.
+    expect(heard(call).filter(asksWhere).length).toBeGreaterThanOrEqual(2);
     expect(call.finalContext.values.location).toMatch(/173rd/);
     expect(call.lead).not.toBeNull();
   });

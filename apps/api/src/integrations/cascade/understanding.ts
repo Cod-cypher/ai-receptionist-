@@ -20,12 +20,20 @@ import type { ToolSpec } from './text-model';
 export type AnswerKind = 'yes' | 'no' | 'option' | 'detail' | 'dont_know' | 'none';
 /** What else the caller did in the same line. */
 export type AlsoKind = 'question' | 'complaint' | 'small_talk' | 'none';
+/** What the line did, as the understanding request names it: `also`, and the kinds `verdict.ts` tells apart. */
+export type DidKind = AlsoKind | 'greeting' | 'line_check' | 'correction';
 
 export interface Understanding {
   answer: AnswerKind;
   /** The option chosen, in the question's words ("a tow", "dead"), when `answer` is `option`. */
   option?: string;
   also: AlsoKind;
+  /** What the line did, in the request's own finer kinds (a greeting, a line check, a correction): the turn's verdict is made from it. */
+  did?: DidKind;
+  /** What a complaint is about, where the request says: being asked the same thing again, or the pace of the call. */
+  about?: 'repetition' | 'pace';
+  /** How sure the request is of its reading, 0 to 1. */
+  confidence?: number;
   /** Who read it: the clerk's word rules (fast path) or the model. */
   by: 'rules' | 'model';
 }
@@ -47,16 +55,21 @@ export const UNDERSTAND_SPEC: ToolSpec = {
       option: { type: 'string', description: 'With answer "option": the option chosen, in the question\'s words.' },
       also: {
         type: 'string',
-        enum: ['question', 'complaint', 'small_talk', 'none'],
-        description: 'Besides any answer: they asked something, complained (about the call, the wait, being asked), or made small talk. none if not.',
+        enum: ['question', 'complaint', 'greeting', 'line_check', 'correction', 'small_talk', 'none'],
+        description:
+          'Besides any answer, what the line does. question: they asked something. complaint: about the call, the wait, being asked, not being listened to. greeting: "Hi", "Hello", "How is it going?". line_check: only with words about hearing or the line ("Can you hear me?", "Are you there?"); a bare "Hello?" is a greeting. correction: they put right something heard or saved wrongly ("No, I said Trevor"). small_talk: any other remark. none: nothing besides the answer. A statement is not a question because it ends with a question mark.',
       },
+      about: { type: 'string', enum: ['repetition', 'pace', 'other'], description: 'With also "complaint": repetition (asked or told the same thing again), pace (too slow, too fast, the wait), or other.' },
+      confidence: { type: 'number', description: 'How sure you are of this reading, from 0 to 1.' },
     },
     required: ['answer', 'also'],
   },
 };
 
 const ANSWERS: readonly AnswerKind[] = ['yes', 'no', 'option', 'detail', 'dont_know', 'none'];
-const ALSO: readonly AlsoKind[] = ['question', 'complaint', 'small_talk', 'none'];
+const DID: readonly DidKind[] = ['question', 'complaint', 'greeting', 'line_check', 'correction', 'small_talk', 'none'];
+/** `also` as the clerk's older readers know it: a greeting is small talk, a line check a question, a correction an answer and nothing else. */
+const ALSO_OF: Readonly<Record<DidKind, AlsoKind>> = { question: 'question', complaint: 'complaint', small_talk: 'small_talk', none: 'none', greeting: 'small_talk', line_check: 'question', correction: 'none' };
 
 /** The tool call's arguments as an understanding; null for arguments that do not parse or are not ours. */
 export function parseUnderstanding(args: string): Understanding | null {
@@ -67,10 +80,21 @@ export function parseUnderstanding(args: string): Understanding | null {
     return null;
   }
   const answer = ANSWERS.find((one) => one === raw.answer);
-  const also = ALSO.find((one) => one === raw.also) ?? 'none';
+  const did = DID.find((one) => one === raw.also) ?? 'none';
+  const also = ALSO_OF[did];
   if (!answer) return null;
   const option = typeof raw.option === 'string' && raw.option.trim() ? raw.option.trim() : undefined;
-  return { answer, also, by: 'model', ...(answer === 'option' && option ? { option } : {}) };
+  const about = raw.about === 'repetition' || raw.about === 'pace' ? raw.about : undefined;
+  const confidence = typeof raw.confidence === 'number' && raw.confidence >= 0 && raw.confidence <= 1 ? raw.confidence : undefined;
+  return {
+    answer,
+    also,
+    by: 'model',
+    ...(answer === 'option' && option ? { option } : {}),
+    ...(did !== also ? { did } : {}),
+    ...(did === 'complaint' && about ? { about } : {}),
+    ...(confidence !== undefined ? { confidence } : {}),
+  };
 }
 
 /** The question in a line the receptionist said: its last sentence that asks something; null when none does. */
@@ -136,24 +160,20 @@ export function yesNoQuestion(question: string): boolean {
 }
 
 /**
- * The model's understanding, settled with the clerk's word rules where they are certain (the scoreboard, 4 December
- * 2026: the word classes were right on what else the caller did 94% of the time, the model 87%):
- *  - what else the caller did: a question, a complaint, small talk, by the words' class when it is one of those; none
- *    for a backchannel, half a line or a request for time; for a detail with no question mark, never a question; the
- *    model's otherwise.
+ * The model's understanding, with the guard rails its saves are held to. What else the caller did (`also`) is the
+ * model's to say (Part 2, 9 December 2026: the understanding decides, and the word rules are only a first guess it
+ * overrules; before, the words' class replaced the model's reading here, and a statement the transcriber ended with a
+ * question mark was a question). What stays with the words is plain fact about them:
+ *  - a word or two with no question mark ("Ah", "Evening", "Trevor") is no question, complaint or chat;
  *  - a yes or a no to a question no yes answers ("Yeah, how are you?" to "How can I help?") is no answer, and a choice
  *    from a question that offered none is the detail asked for.
  */
 export function settleUnderstanding(understood: Understanding, question: string | null, words: string): Understanding {
   const kind = classifyCallerWords(words);
   let also = understood.also;
-  if (kind === 'question' || kind === 'line_check') also = 'question';
-  else if (kind === 'complaint') also = 'complaint';
-  else if (kind === 'small_talk') also = 'small_talk';
-  else if (kind === 'backchannel' || kind === 'unfinished' || kind === 'asking_for_time') also = 'none';
-  else if (kind === 'detail' && also === 'question' && !words.includes('?')) also = 'none';
-  // A word or a noise on its own ("Ah", "Evening", "I mean") is no question, complaint or chat.
-  else if (kind === 'unknown' && words.trim().split(/\s+/).length <= 2) also = 'none';
+  const did = understood.did;
+  const few = words.trim().split(/\s+/).length <= 2 && !words.includes('?');
+  if (also !== 'none' && few && did === undefined && (kind === 'unknown' || kind === 'detail' || kind === 'backchannel')) also = 'none';
   const offersChoice = question ? /\bor\b/i.test(question) : false;
   let answer = understood.answer;
   // A yes or a no to a question no yes answers ("Yeah, how are you?" to "How can I help?") is no answer.
