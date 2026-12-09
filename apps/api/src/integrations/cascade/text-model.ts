@@ -9,6 +9,8 @@
 export const CASCADE_TEXT_MODEL = Symbol('CASCADE_TEXT_MODEL');
 /** The text model that reads the details from the caller's words (`TextModel`): reliable, tools only, no prose. */
 export const CASCADE_EXTRACT_MODEL = Symbol('CASCADE_EXTRACT_MODEL');
+/** The lead model of the model-led mode (CASCADE_LEAD=model): it writes the whole reply on every caller turn. */
+export const CASCADE_LEAD_MODEL = Symbol('CASCADE_LEAD_MODEL');
 
 /** One entry of the conversation as the model is given it. */
 export type ChatMessage =

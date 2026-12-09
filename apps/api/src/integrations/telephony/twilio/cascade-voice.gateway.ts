@@ -53,6 +53,9 @@ import {
   understandMessage,
   FAILURE_GOODBYE_LINE,
   FALLBACK_OPENING,
+  LEAD_LATE_LINE,
+  leadNote,
+  leadPrompt,
   NOTE_DANGER_TOOL,
   FIXED_LINES,
   GREETING_AGAIN_LINE,
@@ -96,7 +99,7 @@ import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase, joinSplitOrdinals, withToo
 import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, digitCount, endOfCallerId, phoneSaid, saysAYear, wholeNumber } from '../../cascade/phone-words';
 import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../cascade/service-words';
 import { locationAnswer, numberYes, serviceAnswer } from '../../cascade/known-follow-ups';
-import { CASCADE_EXTRACT_MODEL, CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent } from '../../cascade/text-model';
+import { CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent } from '../../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice, type VoiceSession } from '../../cascade/voice';
 import { asksToHearAgain, classifyCallerWords, completeAnswer, isAskingForTime, isBackchannel, isNoise, isPresenceCheck, nameIn, readYesNo } from '../../realtime/caller-words';
 import { CallerAudio } from '../../realtime/journal/caller-audio';
@@ -162,9 +165,21 @@ export interface CascadeSettings {
   extractWaitMs: number;
   /** The most tokens a reply may run to. */
   maxReplyTokens: number;
+  /**
+   * Who leads the conversation (CASCADE_LEAD). clerk: the clerk's own lines, with a small model answering questions in
+   * one sentence. model: one lead model writes the whole reply on every caller turn, and the clerk checks it.
+   */
+  lead: 'clerk' | 'model';
 }
 
-export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160 };
+export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk' };
+
+/** Model-led: no first sentence approved this long after the turn ended, and the one neutral line is played. */
+const LEAD_LATE_MS = 2_200;
+/** Model-led: the most sentences of the lead model's that are said in one reply. */
+const LEAD_MAX_SENTENCES = 3;
+/** Model-led: the lead model checking the caller is safe, in its own words. */
+const SAFETY_SAID = /\b911\b|\b(?:are|is) (?:you|everyone|everybody)(?: all)? (?:okay|ok|safe|all right|alright|hurt|injured)\b|\bsomewhere safe\b|\bsafe (?:place|spot|distance)\b|\b(?:out|clear) of (?:the way of )?traffic\b|\banyone(?:'s| is) (?:hurt|injured)\b/i;
 
 /** No caller audio for this long, with nothing playing or on its way: "Still there?" (as on the realtime path). */
 const NO_INPUT_MS = 7_000;
@@ -470,7 +485,7 @@ interface StageTimes {
   firstApprovedAt?: number;
   voiceFirstAudioAt?: number;
   firstFrameAt?: number;
-  path?: 'model' | 'known line' | 'fixed line' | 'not caught' | 'none' | 'goodbye';
+  path?: 'model' | 'lead' | 'known line' | 'fixed line' | 'not caught' | 'none' | 'goodbye';
   regenerated?: boolean;
   fallback?: boolean;
   extractWaitMs?: number;
@@ -558,6 +573,12 @@ class CascadeCall {
   system = '';
   /** The reply model's instructions (brief A): shorter, no tools. */
   replySystem = '';
+  /** The lead model's instructions (model-led mode). */
+  leadSystem = '';
+  /** Model-led: replies in a row that neither asked anything nor answered a caller question. */
+  leadIdle = 0;
+  /** Every sentence the caller has heard on this call, words only: none is said twice (model-led). */
+  readonly saidSentences = new Set<string>();
   /** The reply begun at the latest turn's end, not yet adopted or given up (brief B). */
   early: EarlyReply | null = null;
   /** The last turn an acknowledgement was played on: never two turns running (brief C). */
@@ -789,6 +810,8 @@ export class CascadeVoiceGateway {
   private readonly settings: CascadeSettings;
   /** The model that reads the details from the caller's words: tools only, off the speech path. */
   private readonly extractModel: TextModel;
+  /** The model that leads the conversation in model-led mode (`CascadeSettings.lead`). */
+  private readonly leadModel: TextModel;
 
   constructor(
     callSession: CallSessionService,
@@ -803,9 +826,11 @@ export class CascadeVoiceGateway {
     @Optional() @Inject(CALL_JOURNAL_SINK) private readonly journalSink?: JournalSink | null,
     @Optional() @Inject(CASCADE_SETTINGS) settings?: Partial<CascadeSettings> | null,
     @Optional() @Inject(CASCADE_EXTRACT_MODEL) extractModel?: TextModel | null,
+    @Optional() @Inject(CASCADE_LEAD_MODEL) leadModel?: TextModel | null,
   ) {
     this.services = { callSession, businessConfig, ...(gate ? { gate } : {}) };
     this.extractModel = extractModel ?? model;
+    this.leadModel = leadModel ?? extractModel ?? model;
     this.settings = { ...DEFAULT_CASCADE_SETTINGS, ...(settings ?? {}) };
   }
 
@@ -1054,6 +1079,7 @@ export class CascadeVoiceGateway {
     call.facts = facts ? { name: facts.name, serviceAreas: facts.serviceAreas ?? [], services: facts.services ?? [], businessHoursText: facts.businessHoursText ?? null } : { name: 'the towing company', serviceAreas: [], services: [], businessHoursText: null };
     call.system = cascadeSystemPrompt(call.facts);
     call.replySystem = cascadeReplyPrompt(call.facts);
+    call.leadSystem = leadPrompt(call.facts);
     if (typeof config.maxCallSeconds === 'number' && config.maxCallSeconds > 0) {
       call.limitTimer = this.timer(call, 'limit', config.maxCallSeconds * 1000, () => this.goodbye(call, TURN_LIMIT_GOODBYE_LINE));
     }
@@ -1476,13 +1502,18 @@ export class CascadeVoiceGateway {
     this.clearSilence(call);
     // A reply still being worked out, none of which has played, answers less than the caller has now said: it is dropped.
     this.dropUnheard(call);
-    this.armFiller(call, turn);
+    if (this.settings.lead === 'model') {
+      // Model-led: no filler by default (item 12). Only the watch for a reply that never comes.
+      this.clearFiller(call);
+      call.stalls = 0;
+      this.armStall(call, turn);
+    } else this.armFiller(call, turn);
 
     const stalled = Boolean(call.liveWords?.isStalled);
     // Said since the oldest turn whose reply the caller never heard: those words are still owed an answer, and are read with these.
     const from = call.unansweredFrom && call.unansweredFrom.turn < turn.turn ? call.unansweredFrom : turn;
     // Brief B: the reply begun now, on the words Deepgram has so far; kept if its settled words are the same.
-    if (!given && !stalled) this.beginEarly(call, turn, from);
+    if (!given && !stalled && this.settings.lead !== 'model') this.beginEarly(call, turn, from);
     try {
       await this.turnWith(call, turn, from, stalled, given);
     } finally {
@@ -1633,7 +1664,7 @@ export class CascadeVoiceGateway {
     }
     // A detail's acknowledgement, from the recordings, the moment its words are in (item 15): the clerk's question
     // follows once the details are saved.
-    if (this.ackDue(turn, words) && !turn.acked && !turn.filled) {
+    if (this.settings.lead !== 'model' && this.ackDue(turn, words) && !turn.acked && !turn.filled) {
       const ack = this.nextAck(call);
       if (!this.playAck(call, turn, ack)) call.lastAck = '';
     }
@@ -1658,7 +1689,8 @@ export class CascadeVoiceGateway {
       turn.understood = this.understand(call, turn, words, turn.asking, turn.meant);
     }
     // The background read of the turn before, if any: what it saves is in the state this turn is planned from.
-    if (call.extraction) {
+    // Model-led: nothing waits in front of the lead model but the turn end (item 11).
+    if (call.extraction && this.settings.lead !== 'model') {
       const began = Date.now();
       await Promise.race([call.extraction, new Promise((resolve) => setTimeout(resolve, this.settings.extractWaitMs))]);
       turn.times.extractWaitMs = Date.now() - began;
@@ -1828,6 +1860,8 @@ export class CascadeVoiceGateway {
       turn.understanding = rules;
       call.journal?.output('cascade', 'understood by rules', { turn: turn.turn, ...rules });
     }
+    // MODEL-LED: the lead model writes the reply to every turn but the read-back's and the closing's, which stay the clerk's.
+    if (this.settings.lead === 'model' && !['CONFIRM_DETAILS', 'AWAIT_CONFIRMATION', 'CLOSE'].includes(action)) return this.leadAnswer(call, turn, words, rules, askedBefore);
     // The turn's verdict (Part 2). A first guess that is unsure waits for the understanding, a moment at most.
     const verdict = await this.verdictOf(call, turn, words);
     if (!this.still(call, turn)) return;
@@ -2584,7 +2618,9 @@ export class CascadeVoiceGateway {
     } else {
       call.usage.modelRequests += 1;
       call.journal?.output('text', 'request', { turn: turn.turn, kind: retryBecause ? 'again' : 'reply', reply: reply.id });
-      source = this.model.stream({ system: call.replySystem, messages: call.history.messagesFor(note), tools: [], maxTokens: this.settings.maxReplyTokens, signal: reply.abort.signal });
+      // Model-led: the one sentence that answers a question about the read-back is the lead model's too.
+      const writer = this.settings.lead === 'model' ? this.leadModel : this.model;
+      source = writer.stream({ system: call.replySystem, messages: call.history.messagesFor(note), tools: [], maxTokens: this.settings.maxReplyTokens, signal: reply.abort.signal });
     }
 
     // The turn's deadline for the model (item 17): the same for the first request and every retry.
@@ -2741,6 +2777,272 @@ export class CascadeVoiceGateway {
     if (line && !reply.text.includes(line)) {
       call.lastClerkLine = line;
       this.speak(call, reply, line);
+    }
+    this.endReply(call, reply);
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Model-led mode (CASCADE_LEAD=model)                                      */
+  /* ------------------------------------------------------------------------ */
+
+  /**
+   * MODEL-LED. A turn whose words are known: what the clerk's rules read for certain is saved at once, in the process
+   * (a yes or a no to the question asked, a callback number, a whole address), so the note is right; then the lead
+   * model writes the reply. Nothing else waits in front of it (item 11): the read of the details and the understanding
+   * of the line run beside the reply, and what they save reaches the lead model on the caller's next turn.
+   */
+  private async leadAnswer(call: CascadeCall, turn: Turn, words: string, rules: Understanding | null, askedBefore: string | null): Promise<void> {
+    const action = call.state!.nextAction;
+    const asking = askedBefore ?? action;
+    const options = { callerTurn: turn.turn, callerSaid: words };
+    let done: OperationResult | null = null;
+    let byRules = false;
+    if (!notForSaving(turn.verdict, words) && !turn.fragment) {
+      const numberAnswer = action === 'CONFIRM_CALLBACK_NUMBER' ? (yesOrNo(words) ?? (numberYes(words) ? 'yes' : null)) : null;
+      if (phoneAsked(askedBefore) && digitCount(words) >= 4 && !saysAYear(words)) done = await this.numberKept(call, turn, words);
+      else if (numberAnswer) {
+        done = await this.operate(call, { kind: 'update', slots: {}, callerIdConfirmed: numberAnswer === 'yes' }, options);
+        byRules = true;
+      } else if (rules && (rules.answer === 'yes' || rules.answer === 'no' || rules.answer === 'option')) {
+        done = await this.applyMeaning(call, turn, words, rules, asking);
+        byRules = done !== null;
+      } else if (askedBefore && /^ASK_LOCATION(?:_DETAIL)?$/.test(askedBefore) && action === askedBefore) {
+        const location = locationAnswer(words);
+        if (location) done = await this.operate(call, { kind: 'update', slots: { location } } as IntakeOperation, { ...options, judge: false });
+      }
+    }
+    turn.times.clerkAt = Date.now();
+    if (!this.still(call, turn)) return;
+    if (done?.ended) return this.endingAfter(call, turn, done);
+    const now = call.state?.nextAction;
+    // The closing and the read-back stay the clerk's fixed lines (item 10).
+    if (now === 'CLOSE') return void this.goodbye(call, confirmedGoodbyeLine(call.state ?? undefined), turn);
+    if (done && (now === 'CONFIRM_DETAILS' || now === 'AWAIT_CONFIRMATION')) return this.sayPlan(call, turn, 'fixed line');
+    // Beside the reply, never before it: the details of the line and what it means. Not for a bare yes or no the rules read.
+    if (!byRules) void this.extract(call, turn, words, asking);
+    return this.leadReply(call, turn, words);
+  }
+
+  /** MODEL-LED: a callback number in the caller's words, saved by the clerk with nothing said (`numberSaid`, without its lines). */
+  private async numberKept(call: CascadeCall, turn: Turn, words: string): Promise<OperationResult | null> {
+    const number = phoneSaid(words);
+    const callerId = String(call.state?.collected?.customerPhone ?? '').replace(/\D/g, '').slice(-10);
+    const ownNumber = number !== null && callerId.length === 10 && (number.replace(/\D/g, '').slice(-10) === callerId || (!wholeNumber(number) && endOfCallerId(number, callerId)));
+    const options = { callerTurn: turn.turn, callerSaid: words };
+    if (ownNumber && yesOrNo(words) !== 'no') {
+      call.journal?.output('cascade', 'number is the caller ID', { turn: turn.turn, words, ...(call.state?.phoneConfirmed ? { already: true } : {}) });
+      return call.state?.phoneConfirmed ? null : this.operate(call, { kind: 'update', slots: {}, callerIdConfirmed: true }, options);
+    }
+    const saved = number ? await this.operate(call, { kind: 'update', slots: { customerPhone: number } } as IntakeOperation, { ...options, refusalSaid: true }) : null;
+    const refused = !saved || ((saved.output.rejected as Array<{ field: string }> | undefined) ?? []).some((one) => one.field === 'customerPhone');
+    if (refused) {
+      call.journal?.output('cascade', 'number not through', { turn: turn.turn, words, digits: digitCount(words) });
+      call.refused.push({ field: 'callback number', reason: 'the number they said did not come through whole. Say you did not catch all of it, and ask them to say it once more, slowly.' });
+    }
+    return saved;
+  }
+
+  /**
+   * MODEL-LED. The lead model writes the whole reply (items 8, 9): one or two short sentences, streamed, each checked
+   * by the clerk's text checks before any audio and voiced as soon as it is written (items 10, 13). A first sentence
+   * that fails is written once more; then the clerk's own line stands in. No filler: one neutral line only when the
+   * first audio would otherwise be late (item 12). The clerk adds its own short question after two replies in a row that
+   * neither ask anything nor answer a caller question, and says the read-back and the closing itself.
+   */
+  private async leadReply(call: CascadeCall, turn: Turn, words: string, retryBecause?: string): Promise<void> {
+    const state = call.state!;
+    const note = leadNote(state, {
+      words,
+      ...(state.unsure?.length ? { unsure: state.unsure } : {}),
+      ...(call.plan?.because?.length ? { because: call.plan.because } : {}),
+      ...(call.refused.length > 0 ? { refused: [...call.refused] } : {}),
+      ...(call.unheard ? { unheard: call.unheard } : {}),
+      ...(retryBecause ? { retryBecause } : {}),
+      saidSorry: call.saidSorry,
+    });
+    const reply = this.newReply(call, 'model', turn.turn);
+    reply.times = turn.times;
+    turn.times.path = 'lead';
+    call.usage.modelRequests += 1;
+    call.journal?.output('text', 'request', { turn: turn.turn, kind: retryBecause ? 'lead again' : 'lead', reply: reply.id });
+    const source = this.leadModel.stream({ system: call.leadSystem, messages: call.history.messagesFor(note), tools: [], maxTokens: this.settings.maxReplyTokens, signal: reply.abort.signal });
+
+    // The one neutral line, only when nothing has been approved well after the turn ended (item 12).
+    if (!retryBecause && !turn.filled) {
+      if (call.fillerTimer) clearTimeout(call.fillerTimer);
+      call.fillerTimer = this.timer(call, 'late line', Math.max(0, turn.endedAt + LEAD_LATE_MS - Date.now()), () => {
+        call.fillerTimer = null;
+        if (call.current !== turn || turn.times.firstApprovedAt !== undefined || turn.filled) return;
+        if (call.closed || call.ending || isPlaying(call.playback) || isCallerSpeaking(call.floor) || isHeld(call.floor) || isSounding(call.floor) || call.ear.trailingSilenceMs < FILLER_QUIET_MS) return;
+        const recorded = this.lines?.get(LEAD_LATE_LINE);
+        if (!recorded) return;
+        this.toPlayback(call, { type: 'recording.played', kind: 'filler', text: LEAD_LATE_LINE, bytes: recorded.length }, recorded);
+        call.lastFiller = LEAD_LATE_LINE;
+        turn.filled = LEAD_LATE_LINE;
+        call.journal?.output('cascade', 'filler', { kind: 'late', text: LEAD_LATE_LINE });
+      });
+    }
+    let late = false;
+    const deadlineAt = (turn.times.wordsAt ?? Date.now()) + MODEL_DEADLINE_MS;
+    const deadline = this.timer(call, 'model deadline', Math.max(0, deadlineAt - Date.now()), () => {
+      if (reply.text || !reply.busy || reply.abort.signal.aborted || reply.silenced) return;
+      late = true;
+      call.journal?.output('cascade', 'model too slow', { turn: turn.turn, reply: reply.id, afterWordsMs: Date.now() - (turn.times.wordsAt ?? Date.now()) });
+      reply.abort.abort();
+    });
+
+    const settled = new Set<string>(state.doNotAsk.filter((topic) => !(state.needed ?? []).some((need) => need.topic === topic) && topic !== 'safety' && topic !== 'details'));
+    const cutter = new SentenceCutter();
+    let failedFirst: string | null = null;
+    let stop = false;
+    let said = 0;
+    // The clerk's text checks, on every sentence before any audio (item 10). A question is the lead model's to ask.
+    const take = (sentence: string): void => {
+      const guard = checkReply(sentence, { allowPricing: call.pricingAllowed });
+      const violations = guard.ok ? [] : guard.violations.filter((violation) => violation.code !== 'too_long');
+      const repeated = sentence.split(/\s+/).length > 3 && !asksToHearAgain(words) && call.saidSentences.has(sameWords(sentence));
+      const summary = restatesDetails(sentence, call.state);
+      const apology = call.saidSorry && APOLOGY.test(sentence);
+      const promise = !jobExists(call.state) && promisesHelp(sentence);
+      const ready = !jobExists(call.state) && claimsReady(sentence);
+      const asCaller = speaksAsCaller(sentence, words, call.state?.collected?.customerName ? String(call.state.collected.customerName) : null);
+      const known = questionsIn(sentence).flatMap((question) => question.topics).find((topic) => settled.has(topic));
+      // One thing at a time: a second question in a reply is left unsaid, and is not a fault of the first.
+      if (said > 0 && sentence.includes('?') && reply.text.includes('?')) {
+        call.journal?.output('cascade', 'second question left out', { reply: reply.id, sentence });
+        stop = true;
+        return;
+      }
+      const why =
+        violations[0]?.detail ??
+        (promise
+          ? 'promised a call or help under way, and nothing has gone to the towing team yet: say you just need a couple of details first'
+          : ready
+            ? 'said you have what you need, and details are still missing'
+            : asCaller
+              ? "spoke as if you were the caller: you are the receptionist, and the caller's name and car are theirs"
+              : apology
+                ? 'said sorry again: the caller has had an apology already; own it in a few words with no apology'
+                : repeated
+                  ? 'said a sentence the caller has already heard on this call: say it in other words, or say something else'
+                  : known
+                    ? `asked about ${known}, which the caller has already given`
+                    : summary
+                      ? `said their details back (${summary})`
+                      : null);
+      if (!why) {
+        turn.times.firstApprovedAt ??= Date.now();
+        this.speak(call, reply, sentence);
+        said += 1;
+        if (said >= LEAD_MAX_SENTENCES) stop = true;
+        return;
+      }
+      call.journal?.output('cascade', 'refused', { reply: reply.id, sentence, why, ...(said === 0 ? { first: true } : {}) });
+      void this.logEvent(call, CallEventType.GUARDRAIL_TRIPPED, { pipeline: 'cascade', sentence, why, first: said === 0 });
+      if (said === 0) failedFirst = why;
+      stop = true;
+    };
+
+    try {
+      for await (const event of untilAborted(source, reply.abort.signal)) {
+        this.counted(call, event);
+        if (event.type !== 'text') continue;
+        if (turn.times.modelFirstTextAt === undefined) {
+          turn.times.modelFirstTextAt = Date.now();
+          call.journal?.input('text', 'first', { reply: reply.id });
+        }
+        if (stop) continue;
+        // Each whole sentence to the voice the moment it is written (item 13).
+        for (const sentence of cutter.push(event.text, false)) {
+          if (stop || reply.silenced || reply.abort.signal.aborted) break;
+          take(sentence);
+        }
+        // A first sentence refused: the request is let go, and written again.
+        if (failedFirst) break;
+      }
+      if (!stop && !reply.silenced && !reply.abort.signal.aborted) {
+        const rest = cutter.flush();
+        if (rest) take(rest);
+      }
+    } catch (error) {
+      if (!reply.abort.signal.aborted && !late) {
+        clearTimeout(deadline);
+        this.endReply(call, reply);
+        this.logger.warn(`Call ${call.callId}: the lead model failed on turn ${turn.turn}: ${describe(error)}`);
+        void this.logEvent(call, CallEventType.PROVIDER_ERROR, { provider: this.leadModel.name, stage: 'lead', message: describe(error) });
+        if (!turn.times.regenerated && Date.now() < deadlineAt) {
+          turn.times.regenerated = true;
+          return this.leadReply(call, turn, words);
+        }
+        turn.times.fallback = true;
+        const line = this.clerkLine(call);
+        if (line) return this.sayClerk(call, turn, [FALLBACK_OPENING, line], 'fixed line');
+        await this.operate(call, { kind: 'callback', reason: 'The receptionist could not carry on the call: call them back.' });
+        return this.goodbye(call, FAILURE_GOODBYE_LINE);
+      }
+    }
+    clearTimeout(deadline);
+    call.journal?.input('text', 'done', { reply: reply.id, text: reply.text });
+    if (reply.silenced || !this.still(call, turn)) {
+      this.endReply(call, reply);
+      return;
+    }
+    if (!reply.text) {
+      // Nothing approved: written once more, then the clerk's own line stands in.
+      this.endReply(call, reply);
+      if (failedFirst && !retryBecause && !late && Date.now() < deadlineAt) {
+        turn.times.regenerated = true;
+        return this.leadReply(call, turn, words, failedFirst);
+      }
+      turn.times.fallback = true;
+      return this.sayClerk(call, turn, [FALLBACK_OPENING, this.clerkLine(call) ?? ''], 'lead');
+    }
+    call.refused = [];
+    call.unheard = '';
+
+    // THE CLERK CHECKS (item 10). Two replies in a row that neither ask anything nor answer a caller question: its own short question.
+    const callerAsked = turn.verdict?.kind === 'question' || words.includes('?');
+    call.leadIdle = reply.text.includes('?') || callerAsked ? 0 : call.leadIdle + 1;
+    if (call.leadIdle >= 2 && /^(?:ASK_|CONFIRM_CALLBACK_NUMBER$|CLARIFY_FIELD$)/.test(call.state?.nextAction ?? '')) {
+      const line = this.clerkLine(call);
+      if (line) {
+        call.journal?.output('cascade', 'clerk adds its question', { turn: turn.turn, reply: reply.id, line });
+        call.lastClerkLine = line;
+        this.speak(call, reply, line);
+        call.leadIdle = 0;
+      }
+    }
+    // The lead model checked they are safe, in its own words: the clerk's safety step is done, and not asked for again.
+    if (SAFETY_SAID.test(reply.text)) void this.operate(call, { kind: 'safety_said' } as IntakeOperation, { callerTurn: turn.turn });
+
+    // The read beside the reply, once the reply is on its way to the voice: a save that ended the call still ends it,
+    // and when it was the last detail, the clerk's read-back follows the lead model's words.
+    const reading = turn.reading;
+    let results: ReadResult[] | null = null;
+    if (reading) {
+      const left = Math.max(0, (turn.times.wordsAt ?? Date.now()) + CLERK_READ_WAIT_MS - Date.now());
+      await Promise.race([reading.then((one) => (results = one)), new Promise((resolve) => setTimeout(resolve, left))]);
+    }
+    const ending = (results as ReadResult[] | null)?.find((one) => one.result?.ended);
+    if (reply.silenced || !this.still(call, turn)) {
+      this.endReply(call, reply);
+      if (ending?.result && !call.ending && !call.closed) return this.endingAfter(call, turn, ending.result, ending.name);
+      return;
+    }
+    if (ending?.result) {
+      this.endReply(call, reply);
+      return this.endingAfter(call, turn, ending.result, ending.name);
+    }
+    if (call.state?.nextAction === 'CLOSE') {
+      this.endReply(call, reply);
+      return this.goodbye(call, confirmedGoodbyeLine(call.state), turn);
+    }
+    if (call.state?.nextAction === 'CONFIRM_DETAILS' && call.state.readBack && !reply.text.includes('?')) {
+      const line = this.planLine(call);
+      if (line) {
+        call.lastClerkLine = line;
+        this.speak(call, reply, line);
+      }
     }
     this.endReply(call, reply);
   }
@@ -3305,6 +3607,7 @@ export class CascadeVoiceGateway {
       if (reply.kind === 'model' && heard) call.lastHeard = heard;
       if (heard && APOLOGY.test(heard)) call.saidSorry = true;
       if (reply.kind !== 'filler' && heard) call.lastSaid = heard;
+      if (reply.kind !== 'filler' && heard) for (const sentence of heard.match(/[^.!?]+[.!?]+/g) ?? []) call.saidSentences.add(sameWords(sentence));
       if (reply.kind !== 'filler' && heard && questionIn(heard)) call.lastQuestion = questionIn(heard)!;
       call.replies.delete(replyId);
       if (call.reply === reply) call.reply = null;

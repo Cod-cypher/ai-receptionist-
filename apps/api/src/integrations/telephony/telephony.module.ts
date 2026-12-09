@@ -19,7 +19,7 @@ import { CALL_JOURNAL_SINK } from '../realtime/journal/call-journal';
 import { createJournalSink } from '../realtime/journal/file-sink';
 import { RealtimeVoiceGateway } from './twilio/realtime-voice.gateway';
 import { CASCADE_LINE_BANK, CASCADE_SETTINGS, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from './twilio/cascade-voice.gateway';
-import { CASCADE_EXTRACT_MODEL, CASCADE_TEXT_MODEL, type TextModel } from '../cascade/text-model';
+import { CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type TextModel } from '../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice } from '../cascade/voice';
 import { createCascadeModels, readTextModelProvider } from '../cascade/text-model.factory';
 import { ElevenLabsVoice } from '../cascade/elevenlabs-voice';
@@ -179,15 +179,22 @@ function realtimeSpeed(value: unknown): number | undefined {
           openrouterApiKey: config.get<string>('OPENROUTER_API_KEY'),
           replyModel: config.get<string>('CASCADE_REPLY_MODEL'),
           extractModel: config.get<string>('CASCADE_EXTRACT_MODEL'),
+          leadModel: config.get<string>('CASCADE_LEAD_MODEL'),
           openaiModel: config.get<string>('CASCADE_OPENAI_MODEL'),
           anthropicModel: config.get<string>('CASCADE_ANTHROPIC_MODEL'),
         });
-        new Logger('TelephonyModule').log(`Cascade replies are written by ${models.reply.name}; details are read by ${models.extract.name}.`);
+        const led = config.get<string>('CASCADE_LEAD') === 'model';
+        new Logger('TelephonyModule').log(
+          led
+            ? `Cascade is MODEL-LED: every reply is written by ${models.lead.name}, checked by the clerk; details are read by ${models.extract.name}.`
+            : `Cascade is clerk-led: replies are written by ${models.reply.name}; details are read by ${models.extract.name}.`,
+        );
         return models;
       },
     },
     { provide: CASCADE_TEXT_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { reply: TextModel } | null) => models?.reply ?? null },
     { provide: CASCADE_EXTRACT_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { extract: TextModel } | null) => models?.extract ?? null },
+    { provide: CASCADE_LEAD_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { lead: TextModel } | null) => models?.lead ?? null },
     {
       provide: CASCADE_VOICE,
       inject: [ConfigService],
@@ -217,7 +224,11 @@ function realtimeSpeed(value: unknown): number | undefined {
       useFactory: (voice: CascadeVoice | null, config: ConfigService) =>
         voice ? new LineBank(voice, createLineStore(config.get<string>('AI_REALTIME_LINES_DIR', './.cache/realtime-lines'), lineVoiceOf(voice.name))) : null,
     },
-    { provide: CASCADE_SETTINGS, useValue: DEFAULT_CASCADE_SETTINGS },
+    {
+      provide: CASCADE_SETTINGS,
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => ({ ...DEFAULT_CASCADE_SETTINGS, lead: config.get<string>('CASCADE_LEAD') === 'model' ? ('model' as const) : ('clerk' as const) }),
+    },
     CascadeVoiceGateway,
     {
       provide: REALTIME_CONVERSATION_FACTORY,

@@ -540,12 +540,12 @@ export async function rehearse(scenario: RehearsalScenario, run: number, turnMod
     handleEvent: (...args: Parameters<InMemoryCallSession['handleEvent']>) => session.handleEvent(...args),
   };
   const businessConfig = { load: async () => ({ flow: EVAL_CONFIG, defaultRegionPrefix: '+1' }) };
-  const models = createCascadeModels({ provider: readTextModelProvider(env.CASCADE_TEXT_MODEL), openaiApiKey: env.OPENAI_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, openrouterApiKey: env.OPENROUTER_API_KEY, replyModel: env.CASCADE_REPLY_MODEL, extractModel: env.CASCADE_EXTRACT_MODEL, openaiModel: env.CASCADE_OPENAI_MODEL, anthropicModel: env.CASCADE_ANTHROPIC_MODEL });
+  const models = createCascadeModels({ provider: readTextModelProvider(env.CASCADE_TEXT_MODEL), openaiApiKey: env.OPENAI_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, openrouterApiKey: env.OPENROUTER_API_KEY, replyModel: env.CASCADE_REPLY_MODEL, extractModel: env.CASCADE_EXTRACT_MODEL, leadModel: env.CASCADE_LEAD_MODEL, openaiModel: env.CASCADE_OPENAI_MODEL, anthropicModel: env.CASCADE_ANTHROPIC_MODEL });
   const voice = new OpenRouterVoice({ apiKey: env.OPENROUTER_API_KEY!, model: env.CASCADE_VOICE_MODEL || undefined, voice: env.CASCADE_VOICE_ID || undefined, primeSpeech: true });
   const transcriber = createLiveWordsProvider({ setting: 'deepgram', deepgramApiKey: env.DEEPGRAM_API_KEY, deepgramModel: env.DEEPGRAM_MODEL });
   const tag = `${scenario.id}${run}${extras.tag ?? ''}`;
   const sink = new RehearsalSink(env.CASCADE_REHEARSAL_DIR || null, `rehearsal-${tag}`);
-  const gateway = new CascadeVoiceGateway(backend as never, businessConfig as never, models.reply, voice, bank as never, transcriber, null, turnModels, null, sink, DEFAULT_CASCADE_SETTINGS, models.extract);
+  const gateway = new CascadeVoiceGateway(backend as never, businessConfig as never, models.reply, voice, bank as never, transcriber, null, turnModels, null, sink, { ...DEFAULT_CASCADE_SETTINGS, lead: env.CASCADE_LEAD === 'model' ? 'model' : 'clerk' }, models.extract, models.lead);
   const line = new RehearsalLine(1);
   gateway.handleConnection(line as never);
   const noise = extras.noise ? new NoiseTrack(extras.noise.plan, extras.noise.sources) : null;

@@ -123,6 +123,8 @@ export interface IntakeSnapshot {
    * action: a complaint about the call, a question, or a check of the line.
    */
   callerSaid?: { kind: 'complaint' | 'question' | 'line_check'; text: string };
+  /** Details saved that were not clearly heard: for the lead model's note (model-led mode). */
+  unsure?: SlotKey[];
   /**
    * The caller spoke over the read-back: this is as much of it as they
    * heard. With `readBack`, what is left of it to say.
@@ -206,6 +208,8 @@ export type IntakeOperation =
    * reply may never play).
    */
   | { kind: 'question_heard'; topics: Topic[]; uncounted?: boolean; greeting?: boolean }
+  /** Model-led mode: the lead model checked the caller is safe in its own words, on this turn. */
+  | { kind: 'safety_said' }
   /**
    * The caller complained of being asked the same thing, or of the pace (cascade path): the question on the table is
    * set aside, a different one is asked, and this one is picked up once more before the read-back.
@@ -415,6 +419,11 @@ function withAsked(ctx: ConversationContext, asked: readonly AskedAbout[]): Conv
   return fresh.length > 0 ? { ...ctx, callerAsked: [...(ctx.callerAsked ?? []), ...fresh] } : ctx;
 }
 
+/** The details saved as not clearly heard. */
+function unsureOf(ctx: ConversationContext): SlotKey[] {
+  return (Object.entries(ctx.fieldSources ?? {}) as Array<[SlotKey, FieldSource]>).filter(([key, source]) => source === 'unsure' && ctx.values[key] !== undefined).map(([key]) => key);
+}
+
 export function describeIntake(
   ctx: ConversationContext,
   plan: NextActionPlan = determineNextAction(ctx),
@@ -445,6 +454,7 @@ export function describeIntake(
     doNotAsk: plan.doNotAsk,
     ...(plan.ifAnswered ? { ifAnswered: { topic: plan.ifAnswered.topic, sample: plan.ifAnswered.sample } } : {}),
     ...(plan.summary ? { readBack: plan.summary } : {}),
+    ...(unsureOf(ctx).length > 0 ? { unsure: unsureOf(ctx) } : {}),
     ...(plan.summary && plan.action === 'AWAIT_CONFIRMATION' && ctx.pendingConfirmation?.cutAfter !== undefined
       ? { readBackHeard: ctx.pendingConfirmation.cutAfter }
       : {}),
@@ -685,6 +695,7 @@ export function applyIntake(
     op.kind !== 'read_back_cut' &&
     op.kind !== 'ask_unheard' &&
     op.kind !== 'question_heard' &&
+    op.kind !== 'safety_said' &&
     op.kind !== 'heard_two_ways' &&
     op.kind !== 'heard_unclearly';
   const described = describeIntake(step.context, plan, options.callerTurn);
@@ -1514,6 +1525,8 @@ function run(
       if (!id || id === 'customerPhone' || !plan.action.startsWith('ASK_') || ctx.setAside?.includes(id)) return { context: ctx, effects: [], output: {}, ended: false };
       return { context: { ...ctx, setAside: [...(ctx.setAside ?? []), id] }, effects: [], output: { setAside: id }, ended: false };
     }
+    case 'safety_said':
+      return { context: ctx.safety && ctx.safety.issuedAtTurn === null ? { ...ctx, safety: { ...ctx.safety, issuedAtTurn: turn } } : ctx, effects: [], output: {}, ended: false };
     case 'question_heard':
       return { context: { ...heardAsked(ctx, op.topics, turn, planOptions, op.uncounted === true), ...(op.greeting ? { greetingHeard: true } : {}) }, effects: [], output: {}, ended: false };
     case 'heard_two_ways':

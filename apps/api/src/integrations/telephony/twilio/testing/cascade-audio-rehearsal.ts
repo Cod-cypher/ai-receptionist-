@@ -143,13 +143,13 @@ async function replayCall(call: { id: string; jsonl: string; wav: string }, rig:
     handleEvent: (...args: Parameters<InMemoryCallSession['handleEvent']>) => session.handleEvent(...args),
   };
   const businessConfig = { load: async () => ({ flow: EVAL_CONFIG, defaultRegionPrefix: '+1' }) };
-  const models = createCascadeModels({ provider: readTextModelProvider(env.CASCADE_TEXT_MODEL), openaiApiKey: env.OPENAI_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, openrouterApiKey: env.OPENROUTER_API_KEY, replyModel: env.CASCADE_REPLY_MODEL, extractModel: env.CASCADE_EXTRACT_MODEL, openaiModel: env.CASCADE_OPENAI_MODEL, anthropicModel: env.CASCADE_ANTHROPIC_MODEL });
+  const models = createCascadeModels({ provider: readTextModelProvider(env.CASCADE_TEXT_MODEL), openaiApiKey: env.OPENAI_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, openrouterApiKey: env.OPENROUTER_API_KEY, replyModel: env.CASCADE_REPLY_MODEL, extractModel: env.CASCADE_EXTRACT_MODEL, leadModel: env.CASCADE_LEAD_MODEL, openaiModel: env.CASCADE_OPENAI_MODEL, anthropicModel: env.CASCADE_ANTHROPIC_MODEL });
   const lines = rig.bank ?? { get: (text: string) => (rig.recorded.has(text) ? Buffer.alloc(text.length * 62 * 8, 0xff) : null), has: (text: string) => rig.recorded.has(text), make: async () => undefined };
   const transcriber = createLiveWordsProvider({ setting: 'deepgram', deepgramApiKey: env.DEEPGRAM_API_KEY, deepgramModel: env.DEEPGRAM_MODEL });
   const name = `replay-${call.id}`;
   const sink = new RehearsalSink(rig.out, name);
   const voice = rig.voice instanceof TimedVoice ? new TimedVoice() : new OpenRouterVoice({ apiKey: env.OPENROUTER_API_KEY!, model: env.CASCADE_VOICE_MODEL || undefined, voice: env.CASCADE_VOICE_ID || undefined, primeSpeech: true });
-  const gateway = new CascadeVoiceGateway(backend as never, businessConfig as never, models.reply, voice, lines as never, transcriber, null, rig.turnModels, null, sink, DEFAULT_CASCADE_SETTINGS, models.extract);
+  const gateway = new CascadeVoiceGateway(backend as never, businessConfig as never, models.reply, voice, lines as never, transcriber, null, rig.turnModels, null, sink, { ...DEFAULT_CASCADE_SETTINGS, lead: env.CASCADE_LEAD === 'model' ? 'model' : 'clerk' }, models.extract, models.lead);
   const line = new PlaybackSocket(1);
   gateway.handleConnection(line as never);
   line.fromTwilio({ event: 'start', streamSid: `MZ${name}`, start: { callSid: `CA${name}`, customParameters: { businessId: 'replay', callId: name, greeting: GREETING, callerNumber: '+12145550123' } } });

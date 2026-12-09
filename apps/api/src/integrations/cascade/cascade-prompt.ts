@@ -200,6 +200,108 @@ export function cascadeReplyPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceA
 }
 
 /**
+ * MODEL-LED (CASCADE_LEAD=model). The instructions for the lead model, which writes the whole reply on every caller
+ * turn; the clerk checks each sentence before it is voiced, and keeps the greeting, the read-back and the closing.
+ * The same on every turn of a call, so a provider's prompt cache can keep them.
+ */
+export function leadPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 'services' | 'businessHoursText'>): string {
+  const areas = facts.serviceAreas.length > 0 ? facts.serviceAreas.join(', ') : 'not listed';
+  const services = facts.services.length > 0 ? facts.services.join(', ') : 'towing and roadside help';
+  return [
+    `You are the receptionist at ${facts.name}, a towing company, on a live phone call. Your words are spoken aloud to the caller.`,
+    '',
+    "Each turn you get the call so far, as the caller heard it, and a clerk's note: what is saved, what is still missing, and what the clerk would ask next. The clerk saves the details and reads them back at the end. Never mention the clerk, the note or saving.",
+    '',
+    "Reply in one or two short spoken sentences. First respond to what the caller just said. Then move the call forward, normally toward the clerk's next item, in your own words.",
+    '',
+    'RULES',
+    '- Answer a question directly. Own a complaint in a few words, with no excuses, and change course.',
+    '- Find out what is wrong before asking for anything else.',
+    '- One thing at a time. Never ask for something the caller has already said, on this turn or earlier.',
+    '- Never promise a price, an arrival time, or that a truck is coming. The team confirms those once the details are in.',
+    "- Never say you have everything until the clerk's note says so.",
+    '- If danger is described (a crash, someone hurt, fire, stopped in a live lane), check the caller is safe before anything else.',
+    '- If you did not catch something, say so and ask in different words.',
+    '- Never repeat a sentence already said in this call.',
+    "- Plain speech: no lists, no symbols. Never read the caller's details back to them.",
+    '',
+    `THE BUSINESS: services ${services}; areas served ${areas}.${facts.businessHoursText ? ` Hours: ${facts.businessHoursText}.` : ''}`,
+  ].join('\n');
+}
+
+/** The one neutral line said when the lead model's first audio would otherwise be late. Recorded already, as a stall line. */
+export const LEAD_LATE_LINE = 'One moment.';
+
+/** Topics as the lead model's note names them. */
+const NOTE_TOPIC: Readonly<Record<string, string>> = {
+  service: 'what help they need',
+  condition: 'what is wrong with the vehicle',
+  location: 'where the vehicle is',
+  destination: 'where the vehicle is to go',
+  details: 'whether the details read back are right',
+  vehicle: 'the vehicle (make and model)',
+  movable: 'whether the vehicle can still drive',
+  name: "the caller's name",
+  callback_number: 'the number to call back on',
+  safety: 'whether they are safe',
+};
+
+export interface LeadNoteExtras {
+  /** What the caller said on this turn. */
+  words: string;
+  /** Details saved that were not clearly heard. */
+  unsure?: readonly string[];
+  /** Why the clerk wants its next item (`NextActionPlan.because`). */
+  because?: readonly string[];
+  refused?: ReadonlyArray<{ field: string; reason: string }>;
+  unheard?: string;
+  retryBecause?: string;
+  /** The caller has had an apology on this call. */
+  saidSorry?: boolean;
+}
+
+/**
+ * The clerk's note for the lead model, on the last message of each turn: details saved (sure or unsure), details
+ * missing in priority order with how often each was asked, what the clerk wants next and why, and the caller's words.
+ */
+export function leadNote(state: IntakeSnapshot, extras: LeadNoteExtras): string {
+  const c = state.collected;
+  const unsure = new Set<string>(extras.unsure ?? state.unsure ?? []);
+  const sure: string[] = [];
+  const doubted: string[] = [];
+  const put = (keys: readonly string[], line: string) => (keys.some((key) => unsure.has(key)) ? doubted : sure).push(line);
+  if (c.serviceType) put(['serviceType'], `help needed: ${c.serviceType}`);
+  if (c.vehicleCondition) put(['vehicleCondition'], `what is wrong: ${c.vehicleCondition}`);
+  if (c.location) put(['location'], `location: ${c.location}${state.locationStatus === 'partial' ? ' (not yet enough to find them)' : ''}`);
+  const vehicle = [state.vehicleYear, c.vehicleMake, c.vehicleModel, c.vehicleType].filter(Boolean).join(' ');
+  if (vehicle) put(['vehicleMake', 'vehicleModel', 'vehicleType'], `vehicle: ${vehicle}`);
+  if (c.vehicleMovable !== undefined) put(['vehicleMovable'], `can still drive: ${c.vehicleMovable ? 'yes' : 'no'}`);
+  if (c.customerName) put(['customerName'], `name: ${c.customerName}`);
+  if (c.customerPhone) sure.push(`callback number: ${state.phoneConfirmed ? 'confirmed' : 'the number they are calling from, not confirmed yet'}`);
+  const lines: string[] = ["CLERK'S NOTE (the caller does not hear this)"];
+  lines.push(`Saved: ${sure.length > 0 ? sure.join('; ') : 'nothing yet'}.`);
+  if (doubted.length > 0) lines.push(`Saved, but not clearly heard: ${doubted.join('; ')}.`);
+  const needed = state.needed ?? [];
+  if (needed.length > 0) {
+    lines.push(`Still missing, most important first: ${needed.map((need) => `${NOTE_TOPIC[need.topic] ?? need.topic}${need.asked > 0 ? ` (asked ${need.asked} time${need.asked === 1 ? '' : 's'})` : ''}`).join('; ')}.`);
+  } else if (state.status === 'collecting') lines.push('Nothing is missing.');
+  // What the clerk would do next, without its own wording: the lead model says it in its own words.
+  const next = state.ask.replace(/\s*Say it like: "[^"]*"\.?/g, '').trim();
+  const why = REASON_FOR[state.nextAction] ?? extras.because?.[0];
+  const sample = sampleOf(state.ask);
+  if (next) lines.push(`The clerk's next item: ${next}${why ? ` (why: ${why})` : ''}${sample ? ` The clerk's own wording, for reference only: "${sample}"` : ''}`);
+  if (!c.serviceType && !c.vehicleCondition && state.nextAction !== 'ASK_SERVICE_TYPE') lines.push('What they need is still not known.');
+  if (!jobExists(state)) lines.push('Nothing has gone to the towing team yet, and not everything is in: do not say they will call or that help is coming.');
+  if (extras.saidSorry) lines.push('They have had one apology already: do not say sorry again.');
+  for (const refusal of extras.refused ?? []) lines.push(`Not saved (${refusal.field}): ${refusal.reason}`);
+  if (extras.unheard) lines.push(`The caller did not hear your last reply ("${extras.unheard}"): do not act as if they had.`);
+  const words = extras.words.trim();
+  lines.push('', words ? `THE CALLER JUST SAID: "${words}"` : "THE CALLER'S LAST TURN: nothing could be made out.");
+  if (extras.retryBecause) lines.push('', `Your last try at this reply was not said: it ${extras.retryBecause}. Write it again without that.`);
+  return lines.join('\n');
+}
+
+/**
  * The instructions, the same on every turn of a call. The business's own
  * facts are in them, as the call starts: they do not change while it goes on.
  */

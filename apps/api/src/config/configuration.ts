@@ -75,6 +75,12 @@ const EnvSchema = z
      */
     CASCADE_REPLY_MODEL: optional(trimmedString),
     CASCADE_EXTRACT_MODEL: optional(trimmedString),
+    /**
+     * VOICE_PIPELINE=cascade: who leads the conversation. clerk (default): the clerk's own lines, a small model answers
+     * questions in one sentence. model: one lead model (CASCADE_LEAD_MODEL) writes every reply and the clerk checks it.
+     */
+    CASCADE_LEAD: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['clerk', 'model']).default('clerk')),
+    CASCADE_LEAD_MODEL: optional(trimmedString),
     /** VOICE_PIPELINE=cascade: the ElevenLabs model the voice speaks with (eleven_flash_v2_5 when unset). */
     ELEVENLABS_MODEL: optional(trimmedString),
     /** VOICE_PIPELINE=cascade: who carries the voice. openrouter: ElevenLabs' models through OpenRouter, with OPENROUTER_API_KEY. */

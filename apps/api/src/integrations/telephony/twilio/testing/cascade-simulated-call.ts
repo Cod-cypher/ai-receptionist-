@@ -333,7 +333,8 @@ export const JUMPED_AHEAD = "I can take the details for a tow or roadside help. 
 export const CLOSING_QUESTION = 'What do you need help with right now, roadside assistance like a jump start, a tire change, fuel delivery, a lockout, or towing?';
 
 function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean; readsBack: boolean; ownQuestion?: boolean; jumpsAhead?: boolean; longOwn?: boolean }, rng: Seeded): string {
-  const next = /^NEXT: .*Say it like: "([^"]+)"/m.exec(note)?.[1] ?? null;
+  // The clerk-led note's line, or the model-led note's (`leadNote`).
+  const next = /^NEXT: .*Say it like: "([^"]+)"/m.exec(note)?.[1] ?? /^The clerk's next item: .*for reference only: "([^"]+)"/m.exec(note)?.[1] ?? null;
   const ifAnswered = /ask next, like: "([^"]+)"/.exec(note)?.[1] ?? null;
   const fact = /^The business says: (.*)$/m.exec(note)?.[1] ?? null;
   const ask = calls.some((call) => call.tool === TOOL.UPDATE) ? (ifAnswered ?? next) : next;
