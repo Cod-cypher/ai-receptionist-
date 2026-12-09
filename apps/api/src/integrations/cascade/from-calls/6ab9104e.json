@@ -1,0 +1,181 @@
+{
+  "call": "6ab9104e",
+  "why": "no lead: abandoned",
+  "made": "2026-12-08T23:50:36.549Z",
+  "lines": [
+    {
+      "call": "6ab9104e",
+      "after": "Okay.",
+      "question": null,
+      "said": "Hi.",
+      "action": "ASK_SERVICE_TYPE",
+      "expect": {
+        "answer": [
+          "none"
+        ],
+        "also": [
+          "small_talk",
+          "none"
+        ]
+      },
+      "unsure": "from real call 6ab9104e: a bare greeting, read on the call as a line check"
+    },
+    {
+      "call": "6ab9104e",
+      "after": "Yes, I can hear you clearly. What's going on with the car?",
+      "question": "What's going on with the car?",
+      "said": "I didn't even ask you if you could play... Hear me or not.",
+      "action": "ASK_SERVICE_TYPE",
+      "expect": {
+        "answer": [
+          "none"
+        ],
+        "also": [
+          "complaint"
+        ]
+      },
+      "unsure": "from a real call: labelled with what the call read it as, not checked"
+    },
+    {
+      "call": "6ab9104e",
+      "after": "Yes, I can hear you, but I need to know what you need help with. Is it a tow you need, or something else? Not sure is fine too.",
+      "question": "Is it a tow you need, or something else?",
+      "said": "No. So how is it going?",
+      "action": "ASK_SERVICE_TYPE",
+      "expect": {
+        "answer": [
+          "no"
+        ],
+        "also": [
+          "small_talk"
+        ]
+      },
+      "unsure": "from a real call: labelled with what the call read it as, not checked"
+    },
+    {
+      "call": "6ab9104e",
+      "after": "I’m doing well, thanks, and I’m here to help—whenever you need a tow or roadside help, I can take the details. Sure. What kind of help do you need?",
+      "question": "What kind of help do you need?",
+      "said": "Why did you repeat that?",
+      "action": "ASK_SERVICE_TYPE",
+      "expect": {
+        "answer": [
+          "none"
+        ],
+        "also": [
+          "complaint",
+          "question"
+        ]
+      },
+      "unsure": "from real call 6ab9104e: labelled by hand, 9 December 2026"
+    },
+    {
+      "call": "6ab9104e",
+      "after": "You didn’t mean to be repeated, and I’ll stick to your question once you tell me what’s happening with the car. Where are you right now?",
+      "question": "Where are you right now?",
+      "said": "I don't know. I'm in a strange place in life. You know? It's hard to explain it. Yeah.",
+      "action": "ASK_LOCATION",
+      "expect": {
+        "answer": [
+          "dont_know"
+        ],
+        "also": [
+          "small_talk",
+          "none",
+          "question"
+        ]
+      },
+      "unsure": "from real call 6ab9104e: labelled by hand, 9 December 2026"
+    },
+    {
+      "call": "6ab9104e",
+      "after": "I understand it’s hard to explain, and the team can talk you through options once I get what you’re dealing with. What's the make and model?",
+      "question": "What's the make and model?",
+      "said": "No. What do you mean? That was a good question. That doesn't make any sense. It wasn't a question. I was just making a statement about my current state of mind.",
+      "action": "ASK_VEHICLE",
+      "expect": {
+        "answer": [
+          "none"
+        ],
+        "also": [
+          "complaint"
+        ]
+      },
+      "unsure": "from a real call: labelled with what the call read it as, not checked"
+    },
+    {
+      "call": "6ab9104e",
+      "after": "Fair enough. What kind of vehicle is it? Just car, SUV or truck is fine.",
+      "question": "What kind of vehicle is it?",
+      "said": "What was my last message?",
+      "action": "ASK_VEHICLE",
+      "expect": {
+        "answer": [
+          "none"
+        ],
+        "also": [
+          "question"
+        ]
+      },
+      "unsure": "from a real call: labelled with what the call read it as, not checked"
+    },
+    {
+      "call": "6ab9104e",
+      "after": "Your last message was that you were asking what I meant, and you felt the statement about your mind didn’t make sense. What's the make and model?",
+      "question": "What's the make and model?",
+      "said": "So",
+      "action": "ASK_VEHICLE",
+      "expect": {
+        "answer": [],
+        "also": []
+      },
+      "unsure": "from a real call: not labelled yet"
+    },
+    {
+      "call": "6ab9104e",
+      "after": "Go [interrupted]",
+      "question": "What's the make and model?",
+      "said": "why did you not respond to that?",
+      "action": "ASK_VEHICLE",
+      "expect": {
+        "answer": [
+          "none"
+        ],
+        "also": [
+          "complaint",
+          "question"
+        ]
+      },
+      "unsure": "from real call 6ab9104e: labelled by hand, 9 December 2026"
+    },
+    {
+      "call": "6ab9104e",
+      "after": "I wasn’t sure what you needed at that moment, but I’m ready to help now. [interrupted]",
+      "question": "What's the make and model?",
+      "said": "Yeah. But but you should be able to acknowledge that so it doesn't feel as reported So I... And I feel as close to us talking to a human being. You know? Otherwise, it just feels like monotonic type shit.",
+      "action": "ASK_VEHICLE",
+      "expect": {
+        "answer": [
+          "none"
+        ],
+        "also": [
+          "complaint"
+        ]
+      },
+      "unsure": "from a real call: labelled with what the call read it as, not checked"
+    }
+  ],
+  "persona": {
+    "id": "call-6ab9104e",
+    "name": "real call 6ab9104e (no lead: abandoned)",
+    "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Hi.\"\n2. \"I didn't even ask you if you could play... Hear me or not.\"\n3. \"No.\"\n4. \"No. So how is it going?\"\n5. \"Why did you repeat that?\"\n6. \"I don't know. I'm in a strange place in life. You know? It's hard to explain it. Yeah.\"\n7. \"No. What do you mean? That was a good question. That doesn't make any sense. It wasn't a question. I was just making a statement about my current state of mind.\"\n8. \"What was my last message?\"\n9. \"So\"\n10. \"why did you not respond to that?\"\n11. \"Yeah. But\"\n12. \"Yeah. But but you should be able to acknowledge that so it doesn't feel as reported So I... And I feel as close to us talking to a human being. You know? Otherwise, it just feels like monotonic type shit.\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+    "facts": "The number you are calling from is 2145550123. That number is fine to call back on.",
+    "expect": {},
+    "phone": {
+      "digits": "2145550123",
+      "callerId": true
+    },
+    "outcome": "callback",
+    "readBack": false
+  }
+}

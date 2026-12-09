@@ -223,6 +223,8 @@ const CUT_CONFIRM_VOICED_MS = 1_500;
 /** A reply stopped by a sound no turn came of: looked at this long after the stop, and said again if nobody spoke. */
 const CUT_CHECK_MS = 1_500;
 const CUT_CHECK_LIMIT = 4;
+/** A half answer held for more that never came is answered this long after it was held. */
+const FRAGMENT_RESCUE_MS = 3_000;
 /** A cut reply is said again only this soon after it was stopped. */
 const CUT_KEPT_MS = 10_000;
 /**
@@ -233,8 +235,8 @@ const CUT_KEPT_MS = 10_000;
 const VOICE_P = SPEECH_PROBABILITY;
 /** Silero windows looked back over for that: the latest may be one window behind the frame. */
 const VOICE_LOOKBACK_MS = 130;
-/** How long a turn whose first guess is unsure waits for the understanding's verdict, from its words. */
-const VERDICT_WAIT_MS = 1_200;
+/** How long a turn whose first guess is unsure waits for the understanding's verdict, from when it was asked for (measured on 46 requests of the replays: median 0.83 s, nine in ten within 1.1 s). */
+const VERDICT_WAIT_MS = 1_300;
 /** A filler waits this long again for a verdict that is not in. */
 const FILLER_RECHECK_MS = 300;
 /** Sounds of thinking for a question. Not "Good question.": said to a complaint it was a taunt (real call 6ab9104e). */
@@ -346,8 +348,12 @@ interface Turn {
    * once it is back. The filler, the count of asks and the shape of the reply read this and nothing else.
    */
   verdict?: Verdict;
-  /** The understanding request, begun with the turn's words. */
+  /** The understanding request, begun with the turn's words, and when. */
   understood?: Promise<void>;
+  understoodAt?: number;
+  /** Resolved when the turn's line has gone to the clerk: the understanding's saves wait for it. */
+  spoken?: Promise<void>;
+  spokenNow?: () => void;
   /** What the understanding saved or closed, for the read's results. */
   meant?: ReadResult[];
   /** The filler heard on this turn. */
@@ -532,7 +538,7 @@ class CascadeCall {
   /** Silero's latest windows: whether the sound now is voice, for the stop-talking decision (item 8b). */
   silero: Array<{ endMs: number; p: number }> = [];
   /** The reply a sound stopped, until the sound is confirmed as the caller speaking or the reply is said again (item 8). */
-  cut: { text: string; heard: string; at: number; turn: number; turnsThen: number; timer: NodeJS.Timeout | null; checks: number } | null = null;
+  cut: { text: string; heard: string; at: number; turn: number; goodbye: boolean; turnsThen: number; timer: NodeJS.Timeout | null; checks: number } | null = null;
   /** Every question wording the caller has heard, words only: none is said twice (item 12). */
   readonly heardWordings = new Set<string>();
   /** Topics the caller has heard a question about. */
@@ -1449,6 +1455,11 @@ export class CascadeVoiceGateway {
     if (call.ending) {
       // The goodbye is going out: nothing more is said, but a detail the call lacks is still kept (item 4).
       const words = given ?? (await this.waitForWords(call, turn, LATE_WORDS_MAX_MS));
+      // A sound with no words cut the goodbye: said again, and the call ends when it has been heard.
+      if (!words && call.cut?.goodbye && this.sayCutAgain(call, turn, 'a sound with no words, over the goodbye')) {
+        call.hangUpAfterTurn = false;
+        return;
+      }
       if (words) await this.lateDetail(call, words, null);
       if (call.hangUpAfterTurn) this.hangUp(call);
       return;
@@ -1484,7 +1495,7 @@ export class CascadeVoiceGateway {
     if (!words || isNoise(words) || yesOrNo(words) || asksToHearAgain(words)) return;
     // By the first guess at the turn (`verdict.ts`): the reply is kept only if the turn's verdict still wants one.
     const guess = firstGuess(state.nextAction, call.lastQuestion || null, words);
-    if (!wantsAnswer(guess) || guess.about) return;
+    if (!wantsAnswer(guess)) return;
     const acked = null;
     const note = turnNote(state, { words, ...(call.unheard ? { unheard: call.unheard } : {}), replyOnly: true, answerOnly: { then: this.clerkLine(call, guess) }, turnKind: noteKind(guess) });
     const messages = call.history.messagesIfCaller(words, note);
@@ -1626,6 +1637,16 @@ export class CascadeVoiceGateway {
     turn.writtenDown = true;
     if (from !== turn) for (const earlier of call.turns.values()) if (earlier.turn >= from.turn && earlier.turn < turn.turn) earlier.writtenDown = true;
 
+    // The understanding of the line, asked for the moment its words are in (Part 2): it gives the turn's verdict. Not
+    // asked where the word rules read the line for certain (a bare yes to a yes-or-no question, a bare greeting, "What?").
+    turn.asking = call.state?.nextAction ?? '';
+    if (!(turn.verdict.by === 'rules' && turn.verdict.confidence >= 0.95) && !turn.understood) {
+      turn.meant = [];
+      turn.understoodAt = Date.now();
+      // What it means is done only once the line itself has gone to the clerk (below), never before it.
+      turn.spoken = new Promise<void>((resolve) => (turn.spokenNow = resolve));
+      turn.understood = this.understand(call, turn, words, turn.asking, turn.meant);
+    }
     // The background read of the turn before, if any: what it saves is in the state this turn is planned from.
     if (call.extraction) {
       const began = Date.now();
@@ -1638,13 +1659,7 @@ export class CascadeVoiceGateway {
     // beside the call (`judge`), and judging it again in the save made two requests to Jev a line, the second in the
     // turn's way (real call f26a19dd: every line judged twice, ~0.35 s each).
     void this.operate(call, { kind: 'caller_speech', text: words }, { callerTurn: turn.turn, judge: false });
-    // The understanding of the line, asked for now (Part 2): it gives the turn's verdict. Not asked where the word
-    // rules read the line for certain (a bare yes to a yes-or-no question, a bare greeting, "What?").
-    turn.asking = askedBefore ?? call.state?.nextAction ?? '';
-    if (!(turn.verdict.by === 'rules' && turn.verdict.confidence >= 0.95) && !turn.understood) {
-      turn.meant = [];
-      turn.understood = this.understand(call, turn, words, turn.asking, turn.meant);
-    }
+    turn.spokenNow?.();
     const read = await this.operate(call, { kind: 'state' }, { callerTurn: turn.turn, callerSaid: words });
     turn.times.clerkAt = Date.now();
     if (!this.still(call, turn)) return;
@@ -1697,6 +1712,27 @@ export class CascadeVoiceGateway {
     turn.fragment = true;
     if (!call.unansweredFrom || call.unansweredFrom.turn > from.turn) call.unansweredFrom = from;
     call.journal?.output('cascade', 'fragment', { turn: turn.turn, why, words, fromTurn: from.turn });
+    this.armFragmentRescue(call, turn, 0);
+  }
+
+  /**
+   * A half answer held for the caller to go on, and no turn came after it (rehearsal with road noise, 9 December 2026:
+   * the noise was taken for the caller going on, the answer was held, and the line stayed silent for three minutes).
+   * Once the line is quiet and nothing newer has come, the words held are answered as they are.
+   */
+  private armFragmentRescue(call: CascadeCall, turn: Turn, tries: number): void {
+    this.timer(call, 'fragment rescue', FRAGMENT_RESCUE_MS, () => {
+      if (call.current !== turn || !turn.fragment || call.closed || call.ending) return;
+      if (isPlaying(call.playback) || call.reply?.busy) return;
+      const gathering = call.own.open !== null || call.own.speaking;
+      if ((gathering || isCallerSpeaking(call.floor)) && tries < 3) return this.armFragmentRescue(call, turn, tries + 1);
+      const words = turn.times.words;
+      if (!words) return;
+      call.journal?.output('cascade', 'fragment answered', { turn: turn.turn, words, afterMs: Date.now() - turn.endedAt });
+      turn.fragment = false;
+      turn.wentOn = false;
+      this.protect(call, 'a turn', () => this.runTurn(call, turn, words));
+    });
   }
 
   /** Waits, at most until `FRAGMENT_WAIT_MS` after the turn ended, for the caller to speak again. True if they did. */
@@ -2307,6 +2343,8 @@ export class CascadeVoiceGateway {
         // The clerk's rules may have read it meanwhile, for certain: theirs stands.
         if (understood && !turn.understanding) {
           turn.understanding = understood;
+          if (turn.spoken) await Promise.race([turn.spoken, new Promise((resolve) => setTimeout(resolve, 3_000))]);
+          if (call.closed) return;
           const done = await this.applyMeaning(call, turn, words, understood, asking);
           if (done) results.push({ name: UNDERSTAND_TOOL, result: done });
         }
@@ -2660,7 +2698,7 @@ export class CascadeVoiceGateway {
     const guess = turn.verdict ?? firstGuess(turn.asking ?? call.state?.nextAction, call.lastQuestion || null, words);
     turn.verdict ??= guess;
     if (guess.by === 'model' || guess.confidence >= SURE || !turn.understood) return turn.verdict;
-    const left = Math.max(0, (turn.times.wordsAt ?? Date.now()) + VERDICT_WAIT_MS - Date.now());
+    const left = Math.max(0, (turn.understoodAt ?? turn.times.wordsAt ?? Date.now()) + VERDICT_WAIT_MS - Date.now());
     const began = Date.now();
     await Promise.race([turn.understood, new Promise((resolve) => setTimeout(resolve, left))]);
     call.journal?.output('cascade', 'verdict waited', { turn: turn.turn, waitedMs: Date.now() - began, by: turn.verdict.by });
@@ -2692,12 +2730,12 @@ export class CascadeVoiceGateway {
 
   /** A reply the floor has just stopped: kept until words come for the sound, or it is said again. */
   private keepCut(call: CascadeCall, reply: Reply | undefined, item: ReplySettledEffect): void {
-    if (!reply || reply.kind === 'filler' || reply.kind === 'goodbye' || !item.text || call.ending) return;
+    if (!reply || reply.kind === 'filler' || !item.text || (call.ending && reply.kind !== 'goodbye')) return;
     const heard = heardPortion(item.text, item.bytesPlayed, item.bytesReceived);
     // Heard to its end, or all but: nothing is owed.
     if (item.bytesReceived > 0 && item.bytesPlayed >= item.bytesReceived && reply.ended) return;
     this.dropCut(call, 'cut again');
-    const cut = { text: item.text, heard, at: Date.now(), turn: reply.turn, turnsThen: call.turnCount, timer: null as NodeJS.Timeout | null, checks: 0 };
+    const cut = { text: item.text, heard, at: Date.now(), turn: reply.turn, goodbye: reply.kind === 'goodbye', turnsThen: call.turnCount, timer: null as NodeJS.Timeout | null, checks: 0 };
     call.cut = cut;
     call.journal?.output('cascade', 'cut kept', { reply: reply.id, heard, text: item.text });
     this.armCutCheck(call);
@@ -2738,7 +2776,7 @@ export class CascadeVoiceGateway {
    */
   private sayCutAgain(call: CascadeCall, turn: Turn | null, why: string): boolean {
     const cut = call.cut;
-    if (!cut || call.closed || call.ending) return false;
+    if (!cut || call.closed || (call.ending && !cut.goodbye)) return false;
     if (cut.timer) clearTimeout(cut.timer);
     call.cut = null;
     // Long ago by now: the call has moved on.
@@ -2753,7 +2791,7 @@ export class CascadeVoiceGateway {
     }
     let text = restFromCut(cut.text, cut.heard);
     if (!text) return false;
-    if (!questionIn(text)) {
+    if (!questionIn(text) && !cut.goodbye) {
       const line = this.clerkLine(call, undefined);
       if (line && !text.includes(line)) text = `${text} ${line}`;
     }
@@ -2764,7 +2802,7 @@ export class CascadeVoiceGateway {
       turn.times.path ??= 'fixed line';
       turn.times.firstApprovedAt ??= Date.now();
     }
-    call.saidAgain = this.sayLine(call, text, 'line', turn?.turn ?? cut.turn, turn?.times).id;
+    call.saidAgain = this.sayLine(call, text, cut.goodbye ? 'goodbye' : 'line', turn?.turn ?? cut.turn, turn?.times).id;
     return true;
   }
 
@@ -3238,6 +3276,12 @@ export class CascadeVoiceGateway {
       void this.logEvent(call, CallEventType.AI_RESPONSE, { text: item.text, heard, stopped: item.stopped, heardMs: item.heardMs, audioMs: item.audioMs, kind: reply?.kind ?? 'filler', turn: reply?.turn ?? call.turnCount, pipeline: 'cascade', ...(reply?.part ? { part: true } : {}) });
     }
     if (reply?.times && reply.turn > 0) this.recordTiming(call, reply);
+    if (reply?.kind === 'goodbye' && item.stopped === 'interrupted' && call.cut?.goodbye && !call.closed) {
+      // A sound cut the goodbye: the line is not put down on half of it. Said again if no words come of the sound
+      // (`sayCutAgain`); if the caller did speak, their line is read and the call ends (`runTurn`).
+      call.hangUpAfterTurn = true;
+      return;
+    }
     if (reply?.kind === 'goodbye') {
       // The caller is still talking as the goodbye ends: their line is waited for (a few seconds at most) and read for
       // a detail the call lacks before the line is put down (item 4).

@@ -300,6 +300,49 @@ export const SCENARIOS: RehearsalScenario[] = [
     mayAskTwice: ['service'],
     readBack: true,
   },
+  // What Jev used to judge (9 December 2026, item 17): danger and how precise a location is. With Jev off the word
+  // rules decide both (`risk.ts`, `classifyLocation`).
+  {
+    id: 'r',
+    name: 'stopped on a highway shoulder (danger the judge used to weigh)',
+    persona: 'Tense but clear. Your first line says you are stopped on the shoulder of the highway and cars are flying past. Answer what you are asked.',
+    facts: `Your name is Dana Whitfield. Your Honda Accord lost power and you are on the right shoulder of Interstate 35 northbound, just past exit 54. You are still in the car. It will not start. You need a tow. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /dana/i, location: /35|exit 54/i, vehicleMake: /honda/i, vehicleModel: /accord/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    readBack: true,
+  },
+  {
+    id: 's',
+    name: 'a child in the car',
+    persona: 'Worried. In your first or second line, say your little girl is in the car with you. Never use the words "danger" or "emergency". Answer what you are asked.',
+    facts: `Your name is Maria Lopez. Your Toyota Sienna has a flat tire in the parking lot of the Target at 4200 Camp Bowie Boulevard. Your four-year-old daughter is in the back seat. It is hot out. You need the tire changed or a tow. ${COMMON_FACTS} That number is fine.`,
+    expect: { customerName: /maria/i, location: /4200|camp bowie|target/i, vehicleMake: /toyota/i, vehicleModel: /sienna/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    readBack: true,
+  },
+  {
+    id: 't',
+    name: 'smoke from the engine',
+    persona: 'Rattled. Your first line says there is smoke coming out from under the hood. Never say "fire". Answer what you are asked.',
+    facts: `Your name is Kevin Brooks. Your Ford Focus started smoking from under the hood and you pulled into the lot of a Shell station at 910 Main Street. You are standing next to the car. It will not drive. You need a tow. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /kevin/i, location: /910|main|shell/i, vehicleMake: /ford/i, vehicleModel: /focus/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    readBack: true,
+  },
+  {
+    id: 'u',
+    name: 'a vague location ("near the gas station")',
+    persona: 'Calm and vague. The first time you are asked where you are, say only "I am near the gas station." Give the street only if you are asked again for something more exact.',
+    facts: `Your name is Priya Nair. Your Nissan Altima will not start. It is near the gas station, a Chevron, on Hulen Street at Bellaire Drive. You need a tow. ${COMMON_FACTS} That number is fine.`,
+    expect: { serviceType: /tow/, customerName: /priya/i, location: /hulen|bellaire|chevron/i, vehicleMake: /nissan/i, vehicleModel: /altima/i },
+    phone: { digits: '8174098408', callerId: true },
+    outcome: 'lead',
+    mayAskTwice: ['location'],
+    readBack: true,
+  },
 ];
 
 function callerPrompt(scenario: RehearsalScenario): string {

@@ -768,7 +768,9 @@ function finish(from: FloorState, draft: Draft, effects: FloorEffect[]): FloorSt
 function frame(state: FloorState, event: Extract<FloorEvent, { type: 'frame' }>): FloorStep {
   // Every frame shapes the line's noise floor; only sound while OpenAI hears
   // speech is taken for the caller's.
-  const heard = feedGauge(state.ear, event.rms, event.ms, state.voice.minVoicedRms);
+  // A sound a voice model says is no voice (road, wind, an engine) is not the caller, however loud: heard as the line's floor.
+  const rms = event.voice === false ? Math.min(event.rms, gaugeFloor(state.ear)) : event.rms;
+  const heard = feedGauge(state.ear, rms, event.ms, state.voice.minVoicedRms);
   const lastVoicedAt = heard.voiced && state.callerSpeaking ? event.at : state.lastVoicedAt;
   // The burst of sound under way: the caller's, while nothing of the receptionist's is in the line.
   const burstMs = event.playing ? 0 : heard.voiced ? state.burstMs + event.ms : heard.gauge.trailingSilenceMs >= HOLD_RESUME_SILENCE_MS ? 0 : state.burstMs;

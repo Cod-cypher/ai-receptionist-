@@ -1,0 +1,68 @@
+{
+ "call": "80263d67",
+ "why": "no lead: abandoned",
+ "made": "2026-12-08T23:42:37.892Z",
+ "lines": [
+  {
+   "call": "80263d67",
+   "after": "Thanks for calling Liberty Towing. How can I help?",
+   "question": "How can I help?",
+   "said": "Yeah. How can I help you?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "80263d67",
+   "after": "Sure, I can help with that, and the team can tell you the next steps once they have a couple details. Is it a tow you need, or something else? Not sure is fine too.",
+   "question": "Is it a tow you need, or something else?",
+   "said": "No. I asked you how I can help you. So that was in the appropriate response that you gave me. Like, I need to help you You understand? So why were you giving me the options? Like, that doesn't make no sense, guy.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "complaint"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "80263d67",
+   "after": "Fair enough. What's going on with the car?",
+   "question": "What's going on with the car?",
+   "said": "You still didn't acknowledge what I was saying and didn't give me a proper response to that. So I I still would say that you were not working as you should, because I'm paying a lot of money to get you working. So can you please just please",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "complaint"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  }
+ ],
+ "persona": {
+  "id": "call-80263d67",
+  "name": "real call 80263d67 (no lead: abandoned)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Yeah. How can I help you?\"\n2. \"No. I asked you how I can help you. So that was in the appropriate response that you gave me. Like, I need to help you You understand? So why were you giving me the options? Like, that doesn't make no sense, guy.\"\n3. \"You still didn't acknowledge what I was saying and didn't give me a proper response to that. So I I still would say that you were not working as you should, because I'm paying a lot of money to get you working. So can you please just please\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "The number you are calling from is 2145550123. That number is fine to call back on.",
+  "expect": {},
+  "phone": {
+   "digits": "2145550123",
+   "callerId": true
+  },
+  "outcome": "callback",
+  "readBack": false
+ }
+}
