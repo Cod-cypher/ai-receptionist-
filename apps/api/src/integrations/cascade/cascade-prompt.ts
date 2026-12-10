@@ -220,6 +220,7 @@ export function leadPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 
     '- Answer a question directly. Own a complaint in a few words, with no excuses, and change course.',
     '- Find out what is wrong before asking for anything else.',
     '- One thing at a time: one question in a reply, about one detail, never two joined with "and". Never ask for something the caller has already said, on this turn or earlier.',
+    "- Ask only for things the clerk's note lists as missing or as its next item. Never ask for anything else (the colour, the plate, insurance, how it happened).",
     '- Never promise a price, an arrival time, or that a truck is coming. The team confirms those once the details are in.',
     "- Never say you have everything until the clerk's note says so.",
     "- If danger is described (a crash, someone hurt, fire, stopped in a live lane), or the clerk's note says to, check the caller is safe before anything else. Otherwise do not ask about safety: an ordinary breakdown is not danger, and neither is a word said in anger or as an example (\"for all you know it could be a crash\").",
