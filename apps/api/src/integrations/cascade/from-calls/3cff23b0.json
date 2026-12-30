@@ -17,7 +17,7 @@
      "small_talk"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3cff23b0",
@@ -26,10 +26,18 @@
    "said": "Yeah. So my name is.",
    "action": "ASK_SERVICE_TYPE",
    "expect": {
-    "answer": [],
-    "also": []
+    "answer": [
+     "none",
+     "yes"
+    ],
+    "also": [
+     "none"
+    ],
+    "means": {
+     "serviceType": "tow"
+    }
    },
-   "unsure": "from a real call: not labelled yet"
+   "unsure": "labelled 30 December 2026, not sure: a yes to the tow question, then a sentence not finished"
   },
   {
    "call": "3cff23b0",
@@ -38,10 +46,18 @@
    "said": "Yeah. So my name is. What did I say my name was? No. What did I say my name was?",
    "action": "ASK_SERVICE_TYPE",
    "expect": {
-    "answer": [],
-    "also": []
+    "answer": [
+     "none",
+     "yes"
+    ],
+    "also": [
+     "question"
+    ],
+    "means": {
+     "serviceType": "tow"
+    }
    },
-   "unsure": "from a real call: not labelled yet"
+   "unsure": "labelled 30 December 2026, not sure: a yes to the tow question, then asks about their name"
   }
  ],
  "persona": {

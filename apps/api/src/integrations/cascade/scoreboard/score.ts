@@ -18,9 +18,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { classifyCallerWords, readYesNo, saysDoesNotKnow, saysUnsure } from '../../realtime/caller-words';
+import { asksToHearAgain, classifyCallerWords, readYesNo, saysDoesNotKnow, saysUnsure } from '../../realtime/caller-words';
 import { saysSomethingElse, serviceNamed } from '../service-words';
-import { meaningOf, type AlsoKind, type AnswerKind, type Understanding } from '../understanding';
+import { meaningOf, understandByRules, type AlsoKind, type AnswerKind, type Understanding } from '../understanding';
 
 export interface ScoreLine {
   id: number;
@@ -163,6 +163,16 @@ export function readingBefore(line: ScoreLine, saved: Record<string, unknown>): 
     return { answer: yesNo, also, slots, by: 'words' };
   }
   return { answer: 'none', also, slots: {}, by: 'words' };
+}
+
+/**
+ * The line as a call reads it with no model: the clerk's rules (`understandByRules`), and a bare "What?", "Huh" or
+ * "Pardon?", which a call's first guess reads for certain as asking to hear the question again (`firstGuess` in
+ * `verdict.ts`), so that no understanding is asked for it. The scoreboard sent those to the model, which called them
+ * no question, and counted wrong three lines no call gets wrong (324 lines, 30 December 2026).
+ */
+export function readOnACall(line: Pick<ScoreLine, 'action' | 'question' | 'said'>): Understanding | null {
+  return understandByRules(line.action, line.question, line.said) ?? (asksToHearAgain(line.said) ? { answer: 'none', also: 'question', by: 'rules' } : null);
 }
 
 /**

@@ -12,7 +12,7 @@
  */
 
 import { SERVICE_LABEL } from '../judgment/typesafe-questions';
-import { classifyCallerWords, readYesNo, saysDoesNotKnow, saysUnsure } from '../realtime/caller-words';
+import { asksToHearAgain, classifyCallerWords, readYesNo, saysDoesNotKnow, saysUnsure } from '../realtime/caller-words';
 import { saysSomethingElse, serviceNamed } from './service-words';
 import type { ToolSpec } from './text-model';
 
@@ -188,10 +188,24 @@ export function asksTheCompany(said: string): boolean {
   return ASKS_COMPANY.test(words) || (/\?\s*$/.test(words) && ASKS_WITH_MARK.test(words));
 }
 
+/**
+ * "No, that's it.", "Nope, that's all I have.", "That's all.": nothing to add to what they gave. "Now that's it." is the
+ * first as the transcriber wrote it (real call 18120637). Haiku 5.5 read "No, that's it." to "Where on West Avenue 29th
+ * Street, a house number or a cross street?" as no answer on two runs of the 324 lines (17 and 30 December 2026), and
+ * examples in its instructions fixed as many lines as they broke: the words are read here, the same every time.
+ */
+const NOTHING_MORE = /^(?:(?:no|nope|nah|now)[,.!\s]+)?that(?:'s| is) (?:it|all)(?: i (?:have|got|know|can see))?[.!\s]*$/i;
+
+export function saysNothingMore(words: string): boolean {
+  return NOTHING_MORE.test(words.trim().replace(/[‘’]/g, "'"));
+}
+
 export function understandByRules(action: string, question: string | null, words: string): Understanding | null {
   if (asksTheCompany(words)) return null;
   const line = words.trim();
   if (!line) return null;
+  // Asked for more of the place, they have no more: a no, which closes the question (`meaningOf`: no_more).
+  if (action === 'ASK_LOCATION_DETAIL' && saysNothingMore(line)) return { answer: 'no', also: 'none', by: 'rules' };
   const kind = classifyCallerWords(line);
   const yesNo = readYesNo(line);
   const short = line.split(/\s+/).length <= 4;
@@ -245,10 +259,27 @@ export function settleUnderstanding(understood: Understanding, question: string 
   if ((answer === 'yes' || answer === 'no') && (kind === 'question' || kind === 'line_check') && readYesNo(words) === null) answer = 'none';
   // A choice from a question that offered none ("It's not moving." to "What's going on with the car?") is the detail asked for.
   if (answer === 'option' && question !== null && !offersChoice) answer = 'detail';
+  // A yes, then a question or a complaint of their own, is still a yes ("Yeah. So what's what's the holdup?" to "Is it
+  // a tow you need, or something else?" was read as a complaint and no answer, and no tow saved: 324 lines, 30 December 2026).
+  if (answer === 'none' && understood.thread === undefined && (also === 'question' || also === 'complaint') && question !== null && yesNoQuestion(question) && yesThenMore(words)) answer = 'yes';
   const { option, thread, meant, ...rest } = understood;
   // A plain answer has lost nothing, whatever the request says: only a line that asks, objects or talks of the talk.
   const astray = thread !== undefined && (couldAsk(words) || TALKS_OF_THE_TALK.test(words.replace(/[‘’]/g, "'")));
   return { ...rest, answer, also, ...(astray ? { thread, ...(meant ? { meant } : {}) } : {}), ...(answer === 'option' && option ? { option } : {}) };
+}
+
+/** A yes that ends its sentence, before more: "Yeah. So", "Yes! Why". Not "Yeah, but", where the rest takes the yes back. */
+const YES_SENTENCE = /^(?:(?:um+|uh+|oh|well|okay|ok)[,.!]*\s+)*(?:yes|yeah|yep|yup|yea|ya|yah|sure)[.!]+\s+(\S.*)$/i;
+
+/**
+ * The line opens with a yes of its own sentence and goes on to something else: "Yeah. So what's the holdup?". Not when
+ * what follows takes the yes back or turns it ("but", "not", "no"), nor when it only asks to hear the question again
+ * ("Yeah. What?") or talks of what was asked ("Yeah. What did you just ask me?"): then the yes is not to the question.
+ */
+export function yesThenMore(words: string): boolean {
+  const rest = YES_SENTENCE.exec(words.trim().replace(/[‘’]/g, "'"))?.[1];
+  if (!rest || readYesNo(words) !== 'yes_but') return false;
+  return !/\b(?:but|not|no|nope|never|neither)\b|n't\b/i.test(rest) && !asksToHearAgain(rest) && !TALKS_OF_THE_TALK.test(rest);
 }
 
 /** Words about what was said, asked or understood. */

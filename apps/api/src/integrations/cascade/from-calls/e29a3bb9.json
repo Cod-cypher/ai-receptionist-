@@ -11,13 +11,15 @@
    "action": "ASK_SERVICE_TYPE",
    "expect": {
     "answer": [
-     "none"
+     "none",
+     "detail"
     ],
     "also": [
+     "question",
      "small_talk"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not sure: 'Doc Kelly' may be a name, given to the greeting"
   },
   {
    "call": "e29a3bb9",
@@ -26,10 +28,14 @@
    "said": "Okay. So my name is.",
    "action": "ASK_SERVICE_TYPE",
    "expect": {
-    "answer": [],
-    "also": []
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
    },
-   "unsure": "from a real call: not labelled yet"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "e29a3bb9",
@@ -39,13 +45,13 @@
    "action": "ASK_SERVICE_TYPE",
    "expect": {
     "answer": [
-     "yes"
+     "none"
     ],
     "also": [
      "question"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "e29a3bb9",
@@ -58,10 +64,11 @@
      "none"
     ],
     "also": [
-     "question"
+     "question",
+     "complaint"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   }
  ],
  "persona": {

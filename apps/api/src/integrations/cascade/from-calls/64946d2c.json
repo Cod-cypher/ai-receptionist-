@@ -17,7 +17,7 @@
      "small_talk"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "64946d2c",
@@ -27,13 +27,14 @@
    "action": "ASK_SERVICE_TYPE",
    "expect": {
     "answer": [
-     "yes"
+     "none"
     ],
     "also": [
-     "small_talk"
+     "small_talk",
+     "question"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   }
  ],
  "persona": {

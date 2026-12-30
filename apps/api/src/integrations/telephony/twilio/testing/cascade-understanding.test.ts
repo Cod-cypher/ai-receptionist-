@@ -77,6 +77,34 @@ describe('understanding a reply with the question asked (item 1)', () => {
     expect(meaningOf('ASK_SERVICE_TYPE', 'Do you need a tow, or something else?', model('option', 'none', 'a tow'), "It's a flat tire, so I don't know what to do now.")).toMatchObject({ slots: { serviceType: 'flat tire' } });
   });
 
+  it('reads "No, that\'s it." to a question for more of the place as a no, by its rules (30 December 2026)', () => {
+    const q = 'Where on Oak Lane, a house number or a cross street?';
+    for (const said of ["No, that's it.", "No. That's it.", 'Nope, that is all I have.', "That's all.", "Now that's it."]) expect(understandByRules('ASK_LOCATION_DETAIL', q, said), said).toEqual({ answer: 'no', also: 'none', by: 'rules' });
+    // More words than that, or a question mark, are the model's to read.
+    for (const said of ['No dashes.', "No, that's it by the bank.", "That's it?", 'By the bank, that is all I can see.', 'No.']) expect(understandByRules('ASK_LOCATION_DETAIL', q, said), said).toBeNull();
+    // Only where more of the place was asked for.
+    expect(understandByRules('ASK_CUSTOMER_NAME', 'And who am I speaking with?', "No, that's it.")).toBeNull();
+    // The no closes the question.
+    expect(meaningOf('ASK_LOCATION_DETAIL', q, understandByRules('ASK_LOCATION_DETAIL', q, "No, that's it.")!)).toEqual({ kind: 'no_more' });
+  });
+
+  it('keeps the yes of a line that goes on to ask or complain (30 December 2026)', () => {
+    const model = (also: Understanding['also'], thread?: Understanding['thread']): Understanding => ({ answer: 'none', also, by: 'model', ...(thread ? { thread } : {}) });
+    const tow = 'Is it a tow you need, or something else?';
+    const number = 'Is this the best number to reach you on?';
+    const holdup = "Yeah. So what's what's the holdup?";
+    expect(settleUnderstanding(model('complaint'), tow, holdup)).toMatchObject({ answer: 'yes', also: 'complaint' });
+    expect(settleUnderstanding(model('question'), number, 'Yes. How long will it take?')).toMatchObject({ answer: 'yes', also: 'question' });
+    expect(meaningOf('ASK_SERVICE_TYPE', tow, settleUnderstanding(model('complaint'), tow, holdup), holdup)).toMatchObject({ slots: { serviceType: 'tow' } });
+    // Not when what follows takes the yes back, asks to hear the question again, or talks of what was asked.
+    for (const said of ["Yeah, but it's not a tow?", "Yeah. It's not a tow though, is it?", 'Yeah. What?', 'Yeah. What did you just ask me?', 'Yeah. No. Can you do a jump start?']) expect(settleUnderstanding(model('question'), tow, said).answer, said).toBe('none');
+    // Nor when they have lost the thread, the question takes no yes, or the rest is chat or more of their own sentence.
+    expect(settleUnderstanding(model('question', 'lost'), tow, 'Yeah. How do you mean?').answer).toBe('none');
+    expect(settleUnderstanding(model('question'), 'Where are you right now?', 'Yeah. How long will it take?').answer).toBe('none');
+    expect(settleUnderstanding(model('small_talk'), tow, 'Yeah. How is it going?').answer).toBe('none');
+    expect(settleUnderstanding(model('none'), tow, 'Yeah. So I was driving home.').answer).toBe('none');
+  });
+
   it('reads a bare yes, a bare no and "I don\'t know" by its rules; a line with a question in it is for the model', () => {
     const q = 'Is it a tow you need, or something else?';
     expect(understandByRules('ASK_SERVICE_TYPE', q, 'Yeah.')).toMatchObject({ answer: 'yes', also: 'none', by: 'rules' });

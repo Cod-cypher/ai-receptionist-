@@ -14,10 +14,11 @@
      "none"
     ],
     "also": [
-     "question"
+     "question",
+     "small_talk"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "f26a19dd",
@@ -27,13 +28,17 @@
    "action": "ASK_SERVICE_TYPE",
    "expect": {
     "answer": [
-     "yes"
+     "yes",
+     "none"
     ],
     "also": [
      "small_talk"
-    ]
+    ],
+    "means": {
+     "serviceType": "tow"
+    }
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not sure: a yes to the tow question, or only a greeting (same as line 277 of the 324)"
   },
   {
    "call": "f26a19dd",
@@ -42,10 +47,14 @@
    "said": "I don't know.",
    "action": "ASK_LOCATION",
    "expect": {
-    "answer": [],
-    "also": []
+    "answer": [
+     "dont_know"
+    ],
+    "also": [
+     "none"
+    ]
    },
-   "unsure": "from a real call: not labelled yet"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "f26a19dd",
@@ -61,7 +70,7 @@
      "none"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "f26a19dd",
@@ -74,10 +83,11 @@
      "none"
     ],
     "also": [
-     "question"
+     "question",
+     "none"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not sure: background speech, not said to the receptionist; it does ask something"
   },
   {
    "call": "f26a19dd",
@@ -87,13 +97,14 @@
    "action": "ASK_VEHICLE",
    "expect": {
     "answer": [
-     "none"
+     "none",
+     "detail"
     ],
     "also": [
      "none"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not sure: what is wrong, given to the question of what kind of vehicle"
   },
   {
    "call": "f26a19dd",
@@ -106,10 +117,12 @@
      "none"
     ],
     "also": [
-     "complaint"
+     "complaint",
+     "question",
+     "small_talk"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "f26a19dd",
@@ -118,10 +131,14 @@
    "said": "Deep Michael Michael.",
    "action": "ASK_CUSTOMER_NAME",
    "expect": {
-    "answer": [],
-    "also": []
+    "answer": [
+     "detail"
+    ],
+    "also": [
+     "none"
+    ]
    },
-   "unsure": "from a real call: not labelled yet"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "f26a19dd",
@@ -130,10 +147,16 @@
    "said": "The appoint I just told you it's",
    "action": "CLARIFY_FIELD",
    "expect": {
-    "answer": [],
-    "also": []
+    "answer": [
+     "none",
+     "no"
+    ],
+    "also": [
+     "complaint",
+     "none"
+    ]
    },
-   "unsure": "from a real call: not labelled yet"
+   "unsure": "labelled 30 December 2026, not sure: cut off; pushes back on the name read back"
   }
  ],
  "persona": {

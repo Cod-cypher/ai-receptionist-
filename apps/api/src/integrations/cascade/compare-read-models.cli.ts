@@ -15,10 +15,10 @@ import { writeFileSync } from 'node:fs';
 import { TOOL } from '../realtime/realtime-tools';
 import { callTestLines } from './call-to-test';
 import { extractRequestFor, saveMessage, understandMessage, understandRequestFor } from './cascade-prompt';
-import { alsoRight, answerRight, loadLines, readingAfter, setOf, type Reading, type ScoreLine } from './scoreboard/score';
+import { alsoRight, answerRight, loadLines, readingAfter, readOnACall, setOf, type Reading, type ScoreLine } from './scoreboard/score';
 import type { TextModel, TextModelRequest } from './text-model';
 import { createTextModel } from './text-model.factory';
-import { parseUnderstanding, settleUnderstanding, topicOf, understandByRules, UNDERSTAND_TOOL, type Understanding } from './understanding';
+import { parseUnderstanding, settleUnderstanding, topicOf, UNDERSTAND_TOOL, type Understanding } from './understanding';
 
 const GREETING = 'Thanks for calling Liberty Towing. How can I help?';
 const SLOTS = new Set(['serviceType', 'location', 'destination', 'vehicleMake', 'vehicleModel', 'vehicleType', 'vehicleYear', 'vehicleCondition', 'vehicleMovable', 'customerName', 'customerPhone']);
@@ -107,7 +107,7 @@ async function main(): Promise<void> {
       const i = next++;
       const line = lines[i]!;
       const lastSaid = line.after || GREETING;
-      const rules = understandByRules(line.action, line.question, line.said);
+      const rules = readOnACall(line);
       const by: (typeof kept)[number]['by'] = {};
       // One model at a time, first one then the other by turns, so neither always meets the quieter line.
       for (const name of [...names.slice(i % names.length), ...names.slice(0, i % names.length)]) {

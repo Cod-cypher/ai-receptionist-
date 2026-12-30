@@ -17,7 +17,7 @@
      "small_talk"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -27,13 +27,18 @@
    "action": "ASK_SERVICE_TYPE",
    "expect": {
     "answer": [
-     "yes"
+     "yes",
+     "option",
+     "detail"
     ],
     "also": [
      "none"
-    ]
+    ],
+    "means": {
+     "serviceType": "tow"
+    }
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -46,10 +51,10 @@
      "detail"
     ],
     "also": [
-     "question"
+     "none"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -62,10 +67,12 @@
      "none"
     ],
     "also": [
-     "question"
+     "none",
+     "complaint",
+     "small_talk"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -81,7 +88,7 @@
      "none"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -97,7 +104,7 @@
      "question"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -110,10 +117,11 @@
      "none"
     ],
     "also": [
-     "question"
+     "question",
+     "complaint"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -123,13 +131,14 @@
    "action": "ASK_VEHICLE_CONDITION",
    "expect": {
     "answer": [
-     "no"
+     "none"
     ],
     "also": [
-     "none"
+     "question",
+     "complaint"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -142,10 +151,11 @@
      "none"
     ],
     "also": [
-     "complaint"
+     "complaint",
+     "question"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -158,10 +168,11 @@
      "none"
     ],
     "also": [
+     "complaint",
      "none"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -177,7 +188,7 @@
      "question"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -186,10 +197,17 @@
    "said": "Not really. No.",
    "action": "ASK_VEHICLE_MOVABLE",
    "expect": {
-    "answer": [],
-    "also": []
+    "answer": [
+     "no"
+    ],
+    "also": [
+     "none"
+    ],
+    "means": {
+     "vehicleMovable": false
+    }
    },
-   "unsure": "from a real call: not labelled yet"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -199,13 +217,13 @@
    "action": "ASK_CUSTOMER_NAME",
    "expect": {
     "answer": [
-     "none"
+     "detail"
     ],
     "also": [
-     "question"
+     "none"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -214,10 +232,14 @@
    "said": "Yeah.",
    "action": "CONFIRM_CALLBACK_NUMBER",
    "expect": {
-    "answer": [],
-    "also": []
+    "answer": [
+     "yes"
+    ],
+    "also": [
+     "none"
+    ]
    },
-   "unsure": "from a real call: not labelled yet"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -226,10 +248,14 @@
    "said": "What?",
    "action": "CONFIRM_DETAILS",
    "expect": {
-    "answer": [],
-    "also": []
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
    },
-   "unsure": "from a real call: not labelled yet"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -245,7 +271,7 @@
      "complaint"
     ]
    },
-   "unsure": "from a real call: labelled with what the call read it as, not checked"
+   "unsure": "labelled 30 December 2026, not yet checked by Waqar"
   },
   {
    "call": "3008c30e",
@@ -254,10 +280,15 @@
    "said": "No. I see.",
    "action": "AWAIT_CONFIRMATION",
    "expect": {
-    "answer": [],
-    "also": []
+    "answer": [
+     "no",
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
    },
-   "unsure": "from a real call: not labelled yet"
+   "unsure": "labelled 30 December 2026, not sure: 'No. I see.' to the read-back: a no, or a noise"
   }
  ],
  "persona": {

@@ -317,7 +317,8 @@
   "said": "Maria Shriver",
   "expect": {
    "answer": [
-    "none"
+    "none",
+    "detail"
    ],
    "also": [
     "none"
@@ -567,7 +568,8 @@
     "none"
    ],
    "also": [
-    "none"
+    "none",
+    "small_talk"
    ]
   }
  },
@@ -1778,7 +1780,8 @@
     "none"
    ],
    "also": [
-    "none"
+    "none",
+    "small_talk"
    ]
   }
  },
@@ -2282,7 +2285,8 @@
    ],
    "also": [
     "question",
-    "none"
+    "none",
+    "small_talk"
    ]
   }
  },
@@ -3085,7 +3089,8 @@
   "said": "Lucas.",
   "expect": {
    "answer": [
-    "none"
+    "none",
+    "detail"
    ],
    "also": [
     "none"

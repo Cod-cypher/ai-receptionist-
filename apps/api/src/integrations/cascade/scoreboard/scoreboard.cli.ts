@@ -26,10 +26,10 @@ import { TOOL } from '../../realtime/realtime-tools';
 import { CASCADE_TOOLS, UNDERSTAND_SYSTEM, UNDERSTAND_TOOLS, understandMessage } from '../cascade-prompt';
 import { createTextModel, DEFAULT_EXTRACT_MODEL } from '../text-model.factory';
 import type { TextModel, TextModelRequest } from '../text-model';
-import { parseUnderstanding, settleUnderstanding, topicOf, understandByRules, UNDERSTAND_TOOL, type Understanding } from '../understanding';
+import { parseUnderstanding, settleUnderstanding, topicOf, UNDERSTAND_TOOL, type Understanding } from '../understanding';
 import { EXTRACT_SYSTEM_BEFORE, extractMessageBefore } from './extract-before';
 import { callTestLines } from '../call-to-test';
-import { alsoRight, answerRight, loadLines, percent, readingAfter, readingBefore, setOf, tally, unsureCsv, type Reading, type ScoreLine } from './score';
+import { alsoRight, answerRight, loadLines, percent, readingAfter, readingBefore, readOnACall, setOf, tally, unsureCsv, type Reading, type ScoreLine } from './score';
 
 const GREETING = 'Thanks for calling Liberty Towing. How can I help?';
 /** The tools the read had before the understanding step. */
@@ -166,7 +166,7 @@ async function main(): Promise<void> {
       const raw = kept.get(line.id);
       if (!raw) continue;
       before.set(line.id, withNumber(readingBefore(line, raw.saved), line, raw.number));
-      const rules = understandByRules(line.action, line.question, line.said);
+      const rules = readOnACall(line);
       // A line the rules read now, but the model read then: the rules', as the gateway would.
       const understood = rules ?? (raw.model ? settleUnderstanding(raw.model, line.question, line.said) : null);
       after.set(line.id, withNumber(readingAfter(line, understood, raw.saved), line, raw.number));
@@ -180,7 +180,7 @@ async function main(): Promise<void> {
   if (!argv.includes('--live')) {
     for (const line of lines) {
       before.set(line.id, readingBefore(line, {}));
-      const rules = understandByRules(line.action, line.question, line.said);
+      const rules = readOnACall(line);
       if (rules) after.set(line.id, readingAfter(line, rules, {}));
     }
     console.log(`${lines.length} lines, no model (the read's saves are missing, so this is not the score):`);
@@ -206,7 +206,7 @@ async function main(): Promise<void> {
   await pool(lines, 6, async (line) => {
     const lastSaid = line.after || GREETING;
     // The save, as it was and is: its request is the same before and after the understanding step.
-    const rules = understandByRules(line.action, line.question, line.said);
+    const rules = readOnACall(line);
     const [old, now] = await Promise.all([
       read(model, { system: EXTRACT_SYSTEM_BEFORE, messages: [{ role: 'user', content: extractMessageBefore(line.action, lastSaid, line.said) }], tools: [...TOOLS_BEFORE], maxTokens: 160 }),
       rules ? Promise.resolve(null) : read(model, { system: UNDERSTAND_SYSTEM, messages: [{ role: 'user', content: understandMessage(line.question, topicOf(line.action), lastSaid, line.said) }], tools: [...UNDERSTAND_TOOLS], maxTokens: 80 }),
