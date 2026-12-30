@@ -33,12 +33,9 @@ import { CallEventType, type BusinessFacts } from '@towai/shared';
 import { WebSocketServer } from 'ws';
 
 import { CallSessionService } from '../../../call-session/call-session.service';
-import { doubtfulName, type IntakeOperation, type IntakeSnapshot } from '../../../conversation/intake';
-import type { ConversationContext } from '../../../conversation/types';
+import type { IntakeOperation, IntakeSnapshot } from '../../../conversation/intake';
 import { ASKED_ONCE, ASK_PHRASINGS, MAX_ASKS, SHORT_ASKS, THOUGHT_OVER, type Topic } from '../../../conversation/next-action';
 import { placeTogether, pointOnRoad } from '../../../conversation/location';
-import { askedAbout } from '../../../conversation/ready-answers';
-import { ETA_ANSWER, PRICE_ANSWER } from '../../../conversation/ready-answers';
 import { checkReply } from '../../../conversation/guardrails';
 import { questionsIn } from '../../../conversation/response-check';
 import { BusinessConfigService } from '../../../modules/businesses/business-config.service';
@@ -57,9 +54,7 @@ import {
   NOTE_DANGER_TOOL,
   FIXED_LINES,
   GREETING_AGAIN_LINE,
-  GREETING_BACK_LINE,
   GO_AHEAD_LINE,
-  HEAR_YOU_LINE,
   OWN_IT_LINE,
   SORRY_LINE,
   LINE_CUT_LINE,
@@ -72,7 +67,6 @@ import {
   claimsReady,
   promisesHelp,
   speaksAsCaller,
-  TAKE_YOUR_TIME_LINE,
   TURN_LIMIT_GOODBYE_LINE,
   UNCONFIRMED_GOODBYE_LINE,
   ackFor,
@@ -86,9 +80,9 @@ import { cascadeKeyterms } from '../../cascade/keyterms';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter, withoutQuestion } from '../../cascade/sentences';
 import { LAYER_NAME, slowLayer, type Stages } from '../../cascade/stages';
-import { intonationOnly, meaningOf, parseUnderstanding, questionIn, settleUnderstanding, topicOf, TALKS_OF_THE_TALK, UNDERSTAND_TOOL, understandByRules, yesNoQuestion, type Understanding } from '../../cascade/understanding';
+import { intonationOnly, meaningOf, parseUnderstanding, questionIn, settleUnderstanding, topicOf, TALKS_OF_THE_TALK, UNDERSTAND_TOOL, understandByRules, type Understanding } from '../../cascade/understanding';
 import { restatesDetails } from '../../cascade/summary-check';
-import { hasPrices, priceFault, saidByBusiness } from '../../cascade/business-facts';
+import { priceFault, saidByBusiness } from '../../cascade/business-facts';
 import { OPENS_WITH_ACK, SURE, asksWhatTheySaid, fillerFor, firstGuess, fromUnderstanding, noFairChance, notForSaving, restFromCut, wantsAnswer, type Verdict } from '../../cascade/verdict';
 import { wordHazard } from '../../../conversation/risk';
 import { HAZARD_LABEL } from '../../judgment/typesafe-questions';
@@ -122,13 +116,13 @@ import {
   withLandmark,
   type SaidBackKey,
 } from '../../cascade/say-back';
-import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../cascade/service-words';
-import { locationAnswer, numberYes } from '../../cascade/known-follow-ups';
+import { SERVICE_WHAT_LINES, serviceNamed } from '../../cascade/service-words';
+import { locationAnswer } from '../../cascade/known-follow-ups';
 import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent, type TextModelRequest } from '../../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice } from '../../cascade/voice';
 import { reasonFor } from '../../realtime/action-note';
 import { KEY_OF_TOPIC, LEAVE_IT_LINE, PLAIN_TRIES, RECALL_TRIES, SIMPLE, askedLine, asksWhatWeAsked, detailBeside, explains, questionNamed, SLOW_DOWN_AGAIN, SLOW_DOWN_SORRY, TOPIC_OF_KEY, answerTo, askingLine, confusion, deniedDetail, plainWords, type AskedAbout } from '../../cascade/slow-down';
-import { asksToHearAgain, asksWhy, saysUnsure, classifyCallerWords, completeAnswer, isAskingForTime, isBackchannel, isNoise, isPresenceCheck, nameIn } from '../../realtime/caller-words';
+import { asksToHearAgain, asksWhy, saysUnsure, classifyCallerWords, completeAnswer, isAskingForTime, isBackchannel, isNoise, isPresenceCheck } from '../../realtime/caller-words';
 import { CallerAudio } from '../../realtime/journal/caller-audio';
 import { CALL_JOURNAL_SINK, CallJournal, type JournalInputSource, type JournalSink } from '../../realtime/journal/call-journal';
 import { defaultJournalFileName, FileJournalSink } from '../../realtime/journal/file-sink';
@@ -170,12 +164,13 @@ import { TOOL, toIntakeOperation } from '../../realtime/realtime-tools';
 import type { SttProvider, SttSessionCallbacks } from '../../stt/stt-provider.interface';
 import type { MediaSocket } from './media-stream.gateway';
 import { StreamGate } from './stream-gate';
-import { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, ROADSIDE_LINES, READ_BACK_CHANGE_QUESTION, ACK_HOLD_MS, CONFIRMING, capital, notSafe, NO_INPUT_MS, PATIENT_NO_INPUT_MS, FILLER_AFTER_MS, FILLER_QUIET_MS, REPLY_STALL_MS, REPLY_STALL_LIMIT, GOODBYE_LIMIT_MS, STREAM_START_TIMEOUT_MS, STREAM_MAX_PAYLOAD_BYTES, OWN_TALKED_OVER_MS, FRAMES_KEPT, STALL_REPLAY_MS, READ_BACK_LIMIT, READ_BACK_NO_LIMIT, STALL_REPLAY_MAX_MS, STALL_REPLAY_MARGIN_MS, STT_HEALTH_MS, END_OF_CALL_MS, STALL_GIVE_UP_MS, REVIVE_EVERY_MS, UNHEARD_SPEECH_VOICED_MS, CUT_CONFIRM_VOICED_MS, CUT_CHECK_MS, CUT_CHECK_LIMIT, FRAGMENT_RESCUE_MS, CUT_KEPT_MS, VOICE_P, VOICE_LOOKBACK_MS, VERDICT_WAIT_MS, KEEPING_UP_MS, WORDS_SHORT_MS, FILLER_RECHECK_MS, QUESTION_FILLERS, LEADING_ACK, SPEECH_ENDS_KEPT_MS, LATE_WORDS_MAX_MS, LATE_WORDS_POLL_MS, LAST_WORDS_WAIT_MS, PATIENCE_MS, PATIENCE_FROM_SOUND_MS, COMMA_WAIT_MS, BLIP_VOICED_MS, NOISE_BLIP_MS, PHONE_AGAIN_LIMIT, goodbyeLine, NUMBER_TRIES, OTHER_DETAIL, SILENCE_CHECKS_WITHOUT_INTAKE, BARE_NO, APOLOGY, CLERK_LINES, CLERK_READ_WAIT_MS, CLERK_READ_MORE_MS, MODEL_DEADLINE_MS, noteKind, ASK_OF_TOPIC, UNHEARD_TAKEN_BACK } from '../../cascade/cascade-constants';
+import { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, ROADSIDE_LINES, READ_BACK_CHANGE_QUESTION, ACK_HOLD_MS, CONFIRMING, capital, NO_INPUT_MS, PATIENT_NO_INPUT_MS, FILLER_AFTER_MS, FILLER_QUIET_MS, REPLY_STALL_MS, REPLY_STALL_LIMIT, GOODBYE_LIMIT_MS, STREAM_START_TIMEOUT_MS, STREAM_MAX_PAYLOAD_BYTES, OWN_TALKED_OVER_MS, FRAMES_KEPT, STALL_REPLAY_MS, READ_BACK_LIMIT, READ_BACK_NO_LIMIT, STALL_REPLAY_MAX_MS, STALL_REPLAY_MARGIN_MS, STT_HEALTH_MS, END_OF_CALL_MS, STALL_GIVE_UP_MS, REVIVE_EVERY_MS, UNHEARD_SPEECH_VOICED_MS, CUT_CONFIRM_VOICED_MS, CUT_CHECK_MS, CUT_CHECK_LIMIT, FRAGMENT_RESCUE_MS, CUT_KEPT_MS, VOICE_P, VOICE_LOOKBACK_MS, VERDICT_WAIT_MS, KEEPING_UP_MS, WORDS_SHORT_MS, FILLER_RECHECK_MS, QUESTION_FILLERS, LEADING_ACK, SPEECH_ENDS_KEPT_MS, LATE_WORDS_MAX_MS, LATE_WORDS_POLL_MS, LAST_WORDS_WAIT_MS, PATIENCE_MS, PATIENCE_FROM_SOUND_MS, COMMA_WAIT_MS, BLIP_VOICED_MS, NOISE_BLIP_MS, PHONE_AGAIN_LIMIT, goodbyeLine, NUMBER_TRIES, OTHER_DETAIL, SILENCE_CHECKS_WITHOUT_INTAKE, APOLOGY, CLERK_LINES, CLERK_READ_WAIT_MS, CLERK_READ_MORE_MS, MODEL_DEADLINE_MS, noteKind, ASK_OF_TOPIC, UNHEARD_TAKEN_BACK } from '../../cascade/cascade-constants';
 import { UNDERSTOOD_WAIT_MS } from '../../cascade/lead-constants';
 import { type Collaborators, type OperationResult, type Turn, type ReadResult, type ReadKind, type StageTimes, type Reply, CascadeCall, type Timeless } from '../../cascade/cascade-call';
 import { BegunEarly, EarlyReply } from '../../cascade/early-request';
-import { describe, median, isShortCompleteLine, withoutPlaceholders, replyStillComing, untilAborted, sameWords, phoneAsked, yesOrNo, addressDigits, agreesInFull } from '../../cascade/cascade-helpers';
+import { describe, median, isShortCompleteLine, withoutPlaceholders, replyStillComing, untilAborted, sameWords, phoneAsked, yesOrNo, addressDigits } from '../../cascade/cascade-helpers';
 import { LeadMode, type LeadHost } from '../../cascade/lead-mode';
+import { decideAnswer, ringFirstLine, type Decision, type Outcome, type Said } from '../../cascade/decide-answer';
 
 /** Where Twilio's media stream for a cascade call connects. */
 export const CASCADE_STREAM_PATH = '/api/telephony/twilio/cascade';
@@ -1474,81 +1469,65 @@ export class CascadeVoiceGateway {
       turn.understanding = rules;
       call.journal?.output('cascade', 'understood by rules', { turn: turn.turn, ...rules });
     }
-    // MODEL-LED: the last detail came in this turn's words: the clerk's read-back at once, with no wait for the understanding.
-    // MODEL-LED: no call closes with a required detail missing while the caller has not had two fair chances to give it (item 3).
-    if (this.settings.lead === 'model' && action === 'CONFIRM_DETAILS' && this.lead.missingAtClose(call)) return this.lead.heldOpen(call, turn, words, rules, askedBefore);
-    if (this.settings.lead === 'model' && action === 'CONFIRM_DETAILS' && state.readBack && state.tookFromWords?.length) return this.sayPlan(call, turn, 'fixed line');
-    // MODEL-LED: the lead model writes the reply to every turn but the read-back's and the closing's, which stay the clerk's.
-    if (this.settings.lead === 'model' && !['CONFIRM_DETAILS', 'AWAIT_CONFIRMATION', 'CLOSE'].includes(action)) return this.lead.leadAnswer(call, turn, words, rules, askedBefore);
-    if (turn.numberFix) return this.numberFixed(call, turn, words, turn.numberFix);
+    // What is said or done next is decided in `cascade/decide-answer.ts`, a phase at a time and in the order the checks
+    // were here: this method keeps the waits between the phases, and carries each decision out.
+    const heard = { words, action, askedBefore, state };
+    // START (`decideAtStart`): the model-led branches, and a number put right at the read-back.
+    const atStart = this.decided(call, turn, decideAnswer({ phase: 'start', ...heard, lead: this.settings.lead, missingAtClose: Boolean(this.lead.missingAtClose(call)), numberFix: turn.numberFix }));
+    if (atStart.type === 'lead held open') return this.lead.heldOpen(call, turn, words, rules, askedBefore);
+    if (atStart.type === 'lead answer') return this.lead.leadAnswer(call, turn, words, rules, askedBefore);
+    if (atStart.type !== 'next') return this.carryOut(call, turn, words, judged, action, atStart);
     // The turn's verdict (Part 2). A first guess that is unsure waits for the understanding, a moment at most.
     const verdict = await this.verdictOf(call, turn, words);
     if (!this.still(call, turn)) return;
 
-    // Lines the clerk says itself, from the words alone.
-    if (action === 'HANDLE_SAFETY' && !this.onlyByTheRoad(call)) return this.sayPlan(call, turn, 'fixed line');
-    // "No, my wife is bleeding.": not safe, so the number to ring comes before the next question, once. Anything else
-    // answers the safety question, and it is not put again.
-    if (askedBefore === 'HANDLE_SAFETY' && !call.toldToRing && notSafe(words)) {
-      call.toldToRing = true;
+    // WORDS (`decideOnWords`): lines the clerk says itself, from the words alone. Safety, the name, number or odd
+    // answer put to them to check, a callback number in the line.
+    const onWords = this.decided(
+      call,
+      turn,
+      decideAnswer({
+        phase: 'words',
+        ...heard,
+        onlyByTheRoad: action === 'HANDLE_SAFETY' && this.onlyByTheRoad(call),
+        toldToRing: call.toldToRing,
+        nameCheckPending: call.nameCheckPending,
+        nameNow: call.state?.collected?.customerName,
+        phoneCheck: call.phoneCheck,
+        heardCheck: call.heardCheck,
+        phonePart: call.phonePart,
+        phoneOpen: call.phoneOpen,
+      }),
+    );
+    if (onWords.type === 'ring first') {
       await Promise.race([this.extract(call, turn, words, action), new Promise((resolve) => setTimeout(resolve, CLERK_READ_WAIT_MS))]);
       turn.times.clerkAt = Date.now();
       if (!this.still(call, turn)) return;
-      // Asked only because they are by a road: what to do first is get clear of it.
-      if (!wordHazard(words) && ROADSIDE_LINES.includes(call.lastQuestion)) {
-        return this.sayClerk(call, turn, [`Okay. Get well away from the traffic if you can, and call ${call.emergencyNumber ?? '911'} if you're in danger.`, this.clerkLine(call) ?? ''], 'fixed line');
-      }
-      return this.sayClerk(call, turn, [`Please call ${call.emergencyNumber ?? '911'} right now, before anything else.`, this.clerkLine(call) ?? ''], 'fixed line');
+      return this.sayClerk(call, turn, [ringFirstLine({ words, lastQuestion: call.lastQuestion, emergencyNumber: call.emergencyNumber }), this.clerkLine(call) ?? ''], 'fixed line');
     }
-    // The answer to that check: a yes keeps the name, as heard; another name is saved in its place. Read by the clerk,
-    // so the next question never goes out before it.
-    if (call.nameCheckPending && call.state?.collected?.customerName) {
-      call.nameCheckPending = false;
-      const other = nameIn(words);
-      const answer = yesOrNo(words);
-      const name = other && other.toLowerCase() !== String(call.state.collected.customerName).toLowerCase() ? other : answer === 'yes' ? String(call.state.collected.customerName) : null;
-      if (name) {
-        const saved = await this.operate(call, { kind: 'update', slots: { customerName: name } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words });
-        turn.times.clerkAt = Date.now();
-        if (!this.still(call, turn)) return;
-        if (saved?.ended) return this.endingAfter(call, turn, saved);
-        call.journal?.output('cascade', 'name checked', { turn: turn.turn, name });
-        const next = this.planLine(call);
-        return this.sayText(call, turn, next ? `${ackFor('ASK_CUSTOMER_NAME', words)} ${next}` : ackFor('ASK_CUSTOMER_NAME', words), 'fixed line');
-      }
+    if (onWords.type === 'save name checked') {
+      const { name } = onWords;
+      const saved = await this.operate(call, { kind: 'update', slots: { customerName: name } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words });
+      turn.times.clerkAt = Date.now();
+      if (!this.still(call, turn)) return;
+      if (saved?.ended) return this.endingAfter(call, turn, saved);
+      call.journal?.output('cascade', 'name checked', { turn: turn.turn, name });
+      const next = this.planLine(call);
+      return this.sayText(call, turn, next ? `${ackFor('ASK_CUSTOMER_NAME', words)} ${next}` : ackFor('ASK_CUSTOMER_NAME', words), 'fixed line');
     }
-    // A callback number, read by the clerk itself (item 3): saved as said, from any country; one that does not come
-    // through is asked for again slowly, in other words. Real call df64611e: "032893111114." was refused after the
-    // reply had gone out, and the caller heard the same question again, word for word.
-    // Two lines' digits put together: a yes saves the number, a bare no begins it again, another number is read as one.
-    if (call.phoneCheck) {
-      const number = call.phoneCheck;
-      call.phoneCheck = null;
-      const answer = yesOrNo(words) ?? (numberYes(words) ? 'yes' : null);
-      if (answer === 'yes') return this.numberSaid(call, turn, number);
-      if (answer === 'no' && digitCount(words) < 4) return this.sayText(call, turn, NUMBER_FROM_START_LINE, 'fixed line');
+    if (onWords.type === 'save odd answer') {
+      const { check } = onWords;
+      const slots = slotsOfOdd(check.field, check.heard);
+      const saved = await this.operate(call, { kind: 'update', slots, meant: { keys: Object.keys(slots), question: check.question } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words });
+      turn.times.clerkAt = Date.now();
+      if (!this.still(call, turn)) return;
+      if (saved?.ended) return this.endingAfter(call, turn, saved);
+      call.journal?.output('cascade', 'odd answer confirmed', { turn: turn.turn, ...check });
+      // They have just said yes to it: not said back again.
+      if (call.state) call.told = { ...(call.told ?? {}), [check.field]: savedNow(call.state)[check.field] };
+      return this.clerkSays(call, turn, 'fixed line');
     }
-    if (call.heardCheck) {
-      const check = call.heardCheck;
-      call.heardCheck = null;
-      const answer = yesOrNo(words);
-      if (answer === 'yes') {
-        const slots = slotsOfOdd(check.field, check.heard);
-        const saved = await this.operate(call, { kind: 'update', slots, meant: { keys: Object.keys(slots), question: check.question } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words });
-        turn.times.clerkAt = Date.now();
-        if (!this.still(call, turn)) return;
-        if (saved?.ended) return this.endingAfter(call, turn, saved);
-        call.journal?.output('cascade', 'odd answer confirmed', { turn: turn.turn, ...check });
-        // They have just said yes to it: not said back again.
-        if (call.state) call.told = { ...(call.told ?? {}), [check.field]: savedNow(call.state)[check.field] };
-        return this.clerkSays(call, turn, 'fixed line');
-      }
-      // A no with what they did say in it ("No, Trevor.") is read as any answer.
-      if (answer === 'no' && BARE_NO.test(words)) return this.sayText(call, turn, MISHEARD_LINES[check.field], 'fixed line');
-    }
-    const digits = digitCount(words);
-    const numberDue = !addressDigits(words) && ((call.phonePart !== '' && digits > 0) || (phoneAsked(askedBefore) ? digits >= 4 : call.phoneOpen && digits >= 9));
-    if (numberDue && !saysAYear(words)) return this.numberSaid(call, turn, words);
+    if (onWords.type !== 'next') return this.carryOut(call, turn, words, judged, action, onWords);
     // They have lost the thread: the question they lost, alone, in plain words (real call ef773841).
     const lost = await this.threadOf(call, turn, words);
     if (!this.still(call, turn)) return;
@@ -1556,30 +1535,16 @@ export class CascadeVoiceGateway {
     else if (await this.slowDown(call, turn, words, lost.kind, lost.meant)) return;
     // Ended by a detail in the same line (the last one needed, or a request to end).
     if (!this.still(call, turn)) return;
-    // What was just said back is wrong, and they have not said what is right: asked for it alone. A bare "No." means
-    // that only when the question said after it is not one a no answers.
-    if (call.saidBack && call.saidBack.turn >= turn.turn - 1) {
-      const { keys } = call.saidBack;
-      const no = rejectsSayBack(words);
-      call.saidBack = null;
-      if (no === 'plain' || (no === 'bare no' && askedBefore !== 'ASK_DESTINATION' && !yesNoQuestion(call.lastQuestion || ''))) {
-        call.journal?.output('cascade', 'say-back refused', { turn: turn.turn, keys });
-        if (keys.length === 1) return this.takeOff(call, turn, keys[0]!);
-        return this.sayText(call, turn, askAgainFor(keys), 'fixed line');
-      }
-    }
-    // A name given as one ("Hi. This is Ali.") is saved by the clerk; with nothing else in the line, answered at once
-    // (real call 84f64230: 5.9 s, while the read of it was late).
-    if (!state.collected?.customerName && /\b(?:my name(?:'s| is)|this is)\b/i.test(words)) {
-      const name = nameIn(words.replace(/^(?:(?:hi|hello|hey|yes|yeah|okay)\b[\s,.!]*)+/i, ''));
-      if (name && !doubtfulName(name, { values: state.collected ?? {} } as ConversationContext)) {
-        const saved = await this.operate(call, { kind: 'update', slots: { customerName: name } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words });
-        turn.times.clerkAt = Date.now();
-        if (!this.still(call, turn)) return;
-        if (saved?.ended) return this.endingAfter(call, turn, saved);
-        if (words.split(/\s+/).length <= 5 && call.state?.collected?.customerName) return this.clerkSays(call, turn, 'known line');
-      }
-    }
+    // SAY-BACK (`decideOnSayBack`): what was just said back refused, a name given as one.
+    const onSayBack = this.decided(call, turn, decideAnswer({ phase: 'say-back', ...heard, turn: turn.turn, saidBack: call.saidBack, lastQuestion: call.lastQuestion }));
+    if (onSayBack.type === 'save name given') {
+      const { name } = onSayBack;
+      const saved = await this.operate(call, { kind: 'update', slots: { customerName: name } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words });
+      turn.times.clerkAt = Date.now();
+      if (!this.still(call, turn)) return;
+      if (saved?.ended) return this.endingAfter(call, turn, saved);
+      if (words.split(/\s+/).length <= 5 && call.state?.collected?.customerName) return this.clerkSays(call, turn, 'known line');
+    } else if (onSayBack.type !== 'next') return this.carryOut(call, turn, words, judged, action, onSayBack);
     // They asked something instead of answering a question put once: it is due again, whoever answers theirs.
     if (wantsAnswer(verdict)) {
       await this.stillOpen(call, turn, askedBefore);
@@ -1588,103 +1553,52 @@ export class CascadeVoiceGateway {
     // What we have, what we need, what a question of ours meant: the record answers, not the model (real call 84f64230:
     // "For what?" was told "we just need to know what kind of help is needed for your vehicle").
     if (this.aboutDetails(call, turn, words)) return;
-    // "Something else." to the question of what help they need: asked what, in plain words (item 4). Real call
-    // df64611e heard "What's your vehicle location?" here, and the help was never settled.
-    if (action === 'ASK_SERVICE_TYPE' && askedBefore === 'ASK_SERVICE_TYPE' && saysSomethingElse(words)) {
-      const line = SERVICE_WHAT_LINES[call.serviceWhatSaid % SERVICE_WHAT_LINES.length]!;
-      call.serviceWhatSaid += 1;
-      return this.sayText(call, turn, line, 'fixed line');
+    // PLAN (`decideOnPlan`): "something else", the read-back's yes and no, the number they ring from, the ready
+    // answers, a greeting, a line check, a complaint, a doubtful name, a plain yes or no the rules read.
+    const onPlan = this.decided(
+      call,
+      turn,
+      decideAnswer({ phase: 'plan', ...heard, verdict, rules, serviceWhatSaid: call.serviceWhatSaid, readBackChanged: Boolean(this.readBackChange(call)), facts: call.facts }),
+    );
+    if (onPlan.type === 'complete') {
+      const done = await this.operate(call, { kind: 'complete', callerConfirmed: true }, { callerTurn: turn.turn, callerSaid: words });
+      turn.times.clerkAt = Date.now();
+      if (!this.still(call, turn)) return;
+      if (done?.ended) return this.goodbye(call, goodbyeLine(call.state ?? undefined), turn);
+      return this.sayPlan(call, turn, 'fixed line');
     }
-    if (action === 'CONFIRM_DETAILS' && state.readBack) {
-      // The last detail came in this turn's words (the clerk's readers took it), or the words are a plain answer
-      // with nothing in them to reply to: the read-back, word for word. A question or a complaint goes to the model first.
-      if (state.tookFromWords?.length || yesOrNo(words) || verdict.kind === 'answer' || verdict.kind === 'correction' || (verdict.kind === 'other' && !verdict.remark)) return this.sayPlan(call, turn, 'fixed line');
+    if (onPlan.type === 'caller id') {
+      const saved = await this.operate(call, { kind: 'update', slots: {}, callerIdConfirmed: onPlan.confirmed }, { callerTurn: turn.turn, callerSaid: words });
+      turn.times.clerkAt = Date.now();
+      if (!this.still(call, turn)) return;
+      if (saved?.ended) return this.endingAfter(call, turn, saved);
+      call.phoneOpen = !onPlan.confirmed;
+      return this.sayPlan(call, turn, 'fixed line');
     }
-    if (action === 'AWAIT_CONFIRMATION' || action === 'CONFIRM_DETAILS') {
-      const answer = yesOrNo(words) ?? (action === 'AWAIT_CONFIRMATION' && agreesInFull(words) ? 'yes' : null);
-      // A yes to details they have not all been told: the one that changed since is said first.
-      if (answer === 'yes' && action === 'AWAIT_CONFIRMATION' && this.readBackChange(call)) return this.sayPlan(call, turn, 'fixed line');
-      if (answer === 'yes' && action === 'AWAIT_CONFIRMATION') {
-        const done = await this.operate(call, { kind: 'complete', callerConfirmed: true }, { callerTurn: turn.turn, callerSaid: words });
-        turn.times.clerkAt = Date.now();
-        if (!this.still(call, turn)) return;
-        if (done?.ended) return this.goodbye(call, goodbyeLine(call.state ?? undefined), turn);
-        return this.sayPlan(call, turn, 'fixed line');
-      }
-      if (answer === 'no' && action === 'AWAIT_CONFIRMATION') return this.sayText(call, turn, READ_BACK_NO_LINE, 'fixed line');
+    if (onPlan.type === 'save doubted name') {
+      const { name } = onPlan;
+      const saved = await this.operate(call, { kind: 'update', slots: { customerName: name } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words });
+      turn.times.clerkAt = Date.now();
+      if (!this.still(call, turn)) return;
+      if (saved?.ended) return this.endingAfter(call, turn, saved);
+      call.journal?.output('cascade', 'name doubted', { turn: turn.turn, name });
+      call.nameCheckPending = call.state?.nextAction === 'CLARIFY_FIELD';
+      return this.sayPlan(call, turn, 'fixed line');
     }
-    // Not a yes or no to another question, the one put once that this plan has just moved on from: "No." to "where should
-    // it go?" is no word on the number.
-    if (action === 'CONFIRM_CALLBACK_NUMBER' && !(ASKED_ONCE as readonly string[]).includes(askedBefore ?? '')) {
-      // A bare yes or no, or a yes in a few more words with no other number in it (brief D: the read-back follows).
-      const answer = yesOrNo(words) ?? (numberYes(words) ? 'yes' : null);
-      if (answer) {
-        const saved = await this.operate(call, { kind: 'update', slots: {}, callerIdConfirmed: answer === 'yes' }, { callerTurn: turn.turn, callerSaid: words });
-        turn.times.clerkAt = Date.now();
-        if (!this.still(call, turn)) return;
-        if (saved?.ended) return this.endingAfter(call, turn, saved);
-        call.phoneOpen = answer === 'no';
-        return this.sayPlan(call, turn, 'fixed line');
-      }
-    }
-    // A question about the arrival time or the price, and nothing else: the ready answer, then the question on the table.
-    const asked = askedAbout(words);
-    // With a price written down, the model says it (`priceFault` holds it to the figures there): it was never told before 17 December 2026.
-    const priced = asked.includes('price') && hasPrices(call.facts);
-    if (asked.length > 0 && !priced && verdict.kind === 'question' && words.split(/\s+/).length <= 12) {
-      const answers = asked.map((about) => (about === 'eta' ? ETA_ANSWER : PRICE_ANSWER));
-      return this.sayClerk(call, turn, [...answers, this.clerkLine(call) ?? ''], 'fixed line');
-    }
-    // A greeting and nothing else, or a check of the line: the clerk's own answer, then the question on the table
-    // (item 7; real call 6ab9104e: "Hi." was read as a line check and told "Yes, I can hear you.").
-    if (verdict.kind === 'greeting' && verdict.bare) return this.sayClerk(call, turn, [GREETING_BACK_LINE, this.clerkLine(call) ?? GREETING_AGAIN_LINE], 'fixed line');
-    if (verdict.kind === 'line_check') return this.sayClerk(call, turn, [HEAR_YOU_LINE, this.clerkLine(call) ?? GREETING_AGAIN_LINE], 'fixed line');
-    // A complaint about being asked the same thing, or about the pace (item 13): an apology, once a call, and a
-    // different question; the one on the table is set aside and picked up before the read-back.
-    // "What was my name? I told you my name." is a question too, and the answer is what they want (real call e29a3bb9).
-    if (verdict.kind === 'complaint' && verdict.about && verdict.answered === null && /^ASK_/.test(action) && !asksWhatTheySaid(words)) return this.ownComplaint(call, turn, words, action);
-    // A name that is a vehicle word, or no name (real call df64611e: "Sudan." for "sedan", item 6): the clerk saves it
-    // itself, as not clearly heard, and its plan is then the check with the caller. Never the next question over it.
-    if (action === 'ASK_CUSTOMER_NAME' && askedBefore === 'ASK_CUSTOMER_NAME' && !state.collected?.customerName) {
-      // As the name reader has it, or the whole of a short answer ("Sudan." is no name it knows, and still the answer).
-      const bare = words.replace(/[.!]+$/, '').trim();
-      const name = nameIn(words) ?? (!words.includes('?') && bare.split(/\s+/).length <= 3 && /^[\p{L}' -]+$/u.test(bare) ? bare : null);
-      if (name && doubtfulName(name, { values: state.collected ?? {} } as ConversationContext)) {
-        const saved = await this.operate(call, { kind: 'update', slots: { customerName: name } } as IntakeOperation, { callerTurn: turn.turn, callerSaid: words });
-        turn.times.clerkAt = Date.now();
-        if (!this.still(call, turn)) return;
-        if (saved?.ended) return this.endingAfter(call, turn, saved);
-        call.journal?.output('cascade', 'name doubted', { turn: turn.turn, name });
-        call.nameCheckPending = call.state?.nextAction === 'CLARIFY_FIELD';
-        return this.sayPlan(call, turn, 'fixed line');
-      }
-    }
-    // A plain yes, no or choice the rules read, that means a detail of the question asked ("Yeah." to "Is it a tow you
-    // need, or something else?"): saved now, and the clerk's next line (real call abfbb3e4).
-    if (rules && (rules.answer === 'yes' || rules.answer === 'no' || rules.answer === 'option')) {
-      const done = await this.applyMeaning(call, turn, words, rules, turn.asking);
+    if (onPlan.type === 'apply meaning') {
+      // Decided only where the rules read the line (`rules` is not null).
+      const done = await this.applyMeaning(call, turn, words, rules!, turn.asking);
       if (done) {
         turn.times.clerkAt = Date.now();
         if (!this.still(call, turn)) return;
         if (done.ended) return this.endingAfter(call, turn, done);
         return this.clerkSays(call, turn, 'known line');
       }
-    }
-    // THE CLERK LEADS (LONG RUN Part 3). Only a question, a complaint or small talk goes to the reply model, which
-    // answers in one sentence and asks nothing (item 13); the clerk's own line follows it. Anything else (an answer, a
-    // detail, an acknowledgement) is the clerk's: its line is chosen after the turn's details are saved (item 12).
-    const kind = classifyCallerWords(words);
-    // "What?" to the read-back: the details again, all of them, not the bare question (real call 3008c30e: "Is all that
-    // right?" to a caller who had not caught one of them).
-    if (asksToHearAgain(words) && (action === 'AWAIT_CONFIRMATION' || action === 'CONFIRM_DETAILS')) {
-      turn.confused = true;
-      return this.sayClerk(call, turn, [allWeHave(state, call.callerId), READ_BACK_QUESTION], 'fixed line');
-    }
-    // "What?": the question put again, in other words, by the clerk (the intake does not count it as a try).
-    if (asksToHearAgain(words)) return this.clerkSays(call, turn, 'known line');
-    if (verdict.kind === 'other' && kind === 'asking_for_time') return this.sayClerk(call, turn, [TAKE_YOUR_TIME_LINE], 'fixed line');
-    if (verdict.kind === 'other' && kind === 'unfinished') return this.sayClerk(call, turn, [GO_ON_LINE], 'fixed line');
-    if (wantsAnswer(verdict)) return this.modelReply(call, turn, words, judged);
+    } else if (onPlan.type !== 'next') return this.carryOut(call, turn, words, judged, action, onPlan);
+    // KIND (`decideOnKind`): "What?", a moment asked for, half a line; a question, a complaint or small talk for the
+    // reply model. Anything else is the clerk's, once the turn's details are saved.
+    const onKind = this.decided(call, turn, decideAnswer({ phase: 'kind', ...heard, verdict, callerId: call.callerId }));
+    if (onKind.type !== 'next') return this.carryOut(call, turn, words, judged, action, onKind);
 
     const asking = askedBefore ?? action;
     let clerkSaved = false;
@@ -1752,14 +1666,9 @@ export class CascadeVoiceGateway {
     // that in one sentence and the clerk's line follows (whatever was saved). Without one, the words' kind decides.
     // The verdict now, with the understanding in: it overrules the first guess the turn was begun on.
     const final = turn.verdict ?? verdict;
-    // No understanding came back (the request failed): a line of no kind the rules know, with nothing saved, is answered.
-    const unread = final.by === 'rules' && final.confidence < SURE && kind === 'unknown' && savedNothing && call.state?.nextAction === action && !yesOrNo(words) && !isBackchannel(words);
-    if (!fast && (wantsAnswer(final) || unread)) {
-      call.journal?.output('cascade', 'not an answer', { turn: turn.turn, words, kind: final.kind, by: final.by });
-      if (final.kind === 'greeting' && final.bare) return this.sayClerk(call, turn, [GREETING_BACK_LINE, this.clerkLine(call) ?? GREETING_AGAIN_LINE], 'fixed line');
-      return this.modelReply(call, turn, words, judged);
-    }
-    if (!fast && final.kind === 'line_check') return this.sayClerk(call, turn, [HEAR_YOU_LINE, this.clerkLine(call) ?? GREETING_AGAIN_LINE], 'fixed line');
+    // READ (`decideAfterRead`): a line that was no answer after all, with the read in.
+    const afterRead = this.decided(call, turn, decideAnswer({ phase: 'read', words, action, actionNow: call.state?.nextAction, fast: Boolean(fast), final, savedNothing }));
+    if (afterRead.type !== 'next') return this.carryOut(call, turn, words, judged, action, afterRead);
     const own = this.understoodLine(call, turn) ?? (savedNothing && !fast ? this.oddLine(call, turn, words) : null);
     if (own) return this.sayText(call, turn, own, 'fixed line');
     // The line is read whole now, and was no yes: the read-back asked about too often ends here.
@@ -1769,6 +1678,38 @@ export class CascadeVoiceGateway {
       if (closed?.ended) return this.endingAfter(call, turn, closed);
     }
     return this.clerkSays(call, turn, 'known line');
+  }
+
+  /** What a phase of `decideAnswer` decided, with what it changes in the call's memory written to the call, and its line in the journal. */
+  private decided<D extends Decision>(call: CascadeCall, turn: Turn, outcome: Outcome<D>): D {
+    if (outcome.memory) Object.assign(call, outcome.memory);
+    if (outcome.confused) turn.confused = true;
+    if (outcome.journal) call.journal?.output('cascade', outcome.journal.what, { turn: turn.turn, ...outcome.journal.data });
+    return outcome.decision;
+  }
+
+  /** Carries out a decision of `decideAnswer` that is one thing said or handed on, with nothing to wait for first. */
+  private carryOut(call: CascadeCall, turn: Turn, words: string, judged: Promise<boolean>, action: string, decision: Said): Promise<void> | void {
+    switch (decision.type) {
+      case 'say plan':
+        return this.sayPlan(call, turn, 'fixed line');
+      case 'say line':
+        return this.sayText(call, turn, decision.line, 'fixed line');
+      case 'clerk says':
+        return this.clerkSays(call, turn, decision.path);
+      case 'clerk says lines':
+        return this.sayClerk(call, turn, decision.thenClerkLine ? [...decision.lines, this.clerkLine(call) ?? decision.thenClerkLine.orElse] : decision.lines, 'fixed line');
+      case 'model reply':
+        return this.modelReply(call, turn, words, judged);
+      case 'number said':
+        return this.numberSaid(call, turn, decision.number);
+      case 'number fixed':
+        return this.numberFixed(call, turn, words, decision.fix);
+      case 'take off':
+        return this.takeOff(call, turn, decision.key);
+      case 'own complaint':
+        return this.ownComplaint(call, turn, words, action);
+    }
   }
 
   /**
