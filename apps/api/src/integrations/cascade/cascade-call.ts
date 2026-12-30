@@ -37,7 +37,7 @@ import {
 import { LiveWords } from '../realtime/live-words';
 import type { FillerKind } from '../realtime/filler-bank';
 import type { OwnTurnModels } from '../realtime/turn-models';
-import type { MediaSocket } from '../telephony/twilio/media-stream.gateway';
+import type { MediaSocket } from '../telephony/twilio/media-socket';
 import { StreamGate } from '../telephony/twilio/stream-gate';
 import type { BegunEarly, EarlyReply } from './early-request';
 
