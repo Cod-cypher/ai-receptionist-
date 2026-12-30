@@ -40,7 +40,10 @@
     "call:timing": "npm run call:timing -w @towai/api --",
     "call:regress": "npm run call:regress -w @towai/api --",
     "call:rehearse": "npm run call:rehearse -w @towai/api --",
+    "call:questions": "npm run call:questions -w @towai/api --",
     "call:counts": "npm run call:counts -w @towai/api --",
+    "call:layers": "npm run call:layers -w @towai/api --",
+    "call:thread": "npm run call:thread -w @towai/api --",
     "typesafe:check": "npm run typesafe:check -w @towai/api --"
   },
   "devDependencies": {

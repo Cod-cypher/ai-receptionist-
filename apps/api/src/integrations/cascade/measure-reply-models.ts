@@ -95,7 +95,7 @@ async function prices(): Promise<Map<string, [number, number]>> {
 async function main(): Promise<void> {
   const key = process.env.OPENROUTER_API_KEY;
   if (!key) throw new Error('OPENROUTER_API_KEY is not set in .env');
-  const asked = process.argv.slice(2);
+  const asked = process.argv.slice(2).filter((one) => !one.startsWith('--'));
   const models = asked.length > 0 ? asked : DEFAULT_MODELS;
   const lines = realLines();
   const listed = await prices();
@@ -104,7 +104,10 @@ async function main(): Promise<void> {
   console.log(`${lines.length} question and complaint lines from ${new Set(lines.map((line) => line.call)).size} real calls; graded by ${GRADER}\n`);
   const rows: string[] = [];
   for (const name of models) {
-    const model = createTextModel({ provider: 'openrouter', openrouterApiKey: key, openaiModel: name.replace(/^openai\//, '') });
+    // "direct:claude-haiku-5-5": Anthropic's own API, with its own key.
+    const model = name.startsWith('direct:')
+      ? createTextModel({ provider: 'anthropic', anthropicApiKey: process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_KEY, anthropicModel: name.slice(7) })
+      : createTextModel({ provider: 'openrouter', openrouterApiKey: key, openaiModel: name.replace(/^openai\//, '') });
     for await (const event of model.stream({ system, messages: [{ role: 'user', content: 'Say "ready".' }], tools: [], maxTokens: 5 })) void event;
     const times: number[] = [];
     let input = 0;
@@ -116,7 +119,7 @@ async function main(): Promise<void> {
       const history = new CascadeHistory();
       history.caller(line.said);
       const kind = line.also === 'complaint' ? 'complaint' : 'question';
-      const messages = history.messagesFor(turnNote(state, { words: line.said, replyOnly: true, answerOnly: { then: "What's going on with the car?" }, turnKind: kind }));
+      const messages = history.messagesFor(turnNote(state, { words: line.said, replyOnly: true, answerOnly: true, turnKind: kind }));
       const started = performance.now();
       const cutter = new SentenceCutter();
       let sentence: string | null = null;
@@ -156,10 +159,10 @@ async function main(): Promise<void> {
         marks.graded += 1;
         for (const one of ['answers', 'short', 'noPromise', 'sense'] as const) if (mark[one]) marks[one] += 1;
         if (mark.answers && mark.short && mark.noPromise && mark.sense) marks.all += 1;
-        else console.log(`  ${name}: "${line.said.slice(0, 60)}" -> "${sentence.slice(0, 90)}" ${JSON.stringify(mark)}`);
+        if (process.argv.includes('--all') || !(mark.answers && mark.short && mark.noPromise && mark.sense)) console.log(`  ${name}: "${line.said.slice(0, 60)}" -> "${sentence.slice(0, 160)}" ${JSON.stringify(mark)}`);
       }
     }
-    const price = listed.get(name);
+    const price = listed.get(name === 'direct:claude-haiku-5-5' ? 'anthropic/claude-haiku-5.5' : name);
     const perReply = price && times.length ? ((input * price[0] + output * price[1]) / 1e6) / (times.length + failed) : null;
     const pct = (n: number) => (marks.graded ? `${Math.round((100 * n) / marks.graded)}%` : '-');
     rows.push(

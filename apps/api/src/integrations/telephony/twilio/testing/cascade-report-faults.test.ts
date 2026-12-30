@@ -185,6 +185,7 @@ describe('two sentences the checks let through (A3)', () => {
       steps: [
         say("Hi, I need a tow, my Toyota Corolla won't move.", { calls: save({ serviceType: 'tow', vehicleMake: 'Toyota', vehicleModel: 'Corolla', vehicleMovable: false }) }),
         say("I'm at 27th Street on Michael Avenue.", { calls: save({ location: '27th Street on Michael Avenue' }) }),
+        say("Yes, I'm safe.", { calls: [] }),
         say('Michael?', { calls: save({ customerName: 'Michael' }) }),
         say("I don't know.", { calls: [] }),
         say('Yes.', { calls: save({ callerIdConfirmed: true }) }),

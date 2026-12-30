@@ -26,7 +26,7 @@ import { Logger } from '@nestjs/common';
 import { vi } from 'vitest';
 
 import type { ConversationContext, FlowConfig } from '../../../../conversation/types';
-import { ACK_LINES, EXTRACT_SYSTEM, FIXED_LINES, UNDERSTAND_SYSTEM } from '../../../cascade/cascade-prompt';
+import { ACK_LINES, HOLD_LINES, EXTRACT_SYSTEM, FIXED_LINES, NOTE_DANGER_TOOL, UNDERSTAND_SYSTEM } from '../../../cascade/cascade-prompt';
 import { GO_ON_LINE } from '../../../cascade/fragments';
 import type { TextModel, TextModelEvent, TextModelRequest } from '../../../cascade/text-model';
 import { UNDERSTAND_TOOL, type AlsoKind, type AnswerKind } from '../../../cascade/understanding';
@@ -168,7 +168,7 @@ export interface TextRequestLog {
   failed?: boolean;
 }
 
-const OFFERED = new Set<string>([TOOL.UPDATE, TOOL.BUSINESS, TOOL.CALLBACK, TOOL.END, UNDERSTAND_TOOL]);
+const OFFERED = new Set<string>([TOOL.UPDATE, TOOL.BUSINESS, TOOL.CALLBACK, TOOL.END, UNDERSTAND_TOOL, NOTE_DANGER_TOOL]);
 
 /**
  * What the read makes of the line as a reply to the question asked (`understand_reply`), scripted: the real read calls
@@ -213,6 +213,7 @@ export class ScriptedTextModel implements TextModel {
     private readonly timings: CascadeTimings,
     private readonly faults: CascadeFaults,
     private readonly rng: Seeded,
+    private readonly replies: ((said: string, retry: boolean) => string | null) | null = null,
   ) {}
 
   private understand(request: TextModelRequest): AsyncIterable<TextModelEvent> {
@@ -247,6 +248,7 @@ export class ScriptedTextModel implements TextModel {
     // The words of the turn: a second request for the same words (a retry, a reply after a lookup) is given them again.
     const said = extract ? /What (?:they|the caller) said: "(.*)"/.exec(note)?.[1] : /THE CALLER JUST SAID: "(.*)"$/m.exec(note)?.[1];
     let fresh: HeardPart[] = [];
+    let read = false;
     let parts: HeardPart[];
     if (replyOnly) parts = this.heard.length > 0 ? [...this.heard] : said !== undefined && said === this.lastSaid ? this.lastParts : [];
     else {
@@ -254,8 +256,21 @@ export class ScriptedTextModel implements TextModel {
       // A half answer read again with what followed it (item 2: the gateway joins the turns and drops the first read's
       // held saves): the real model reads the joined words whole, so it saves what both parts say. The same words read again
       // with a noise after them (fuzz seed 869) are that answer again.
+      const before = { said: this.lastSaid, parts: this.lastParts };
+      const taken = fresh;
+      // A read of the details given up before it read anything (the caller went on, the words grew): as if never made.
+      if (extract) {
+        request.signal?.addEventListener('abort', () => {
+          if (read) return;
+          this.heard.unshift(...taken);
+          this.lastSaid = before.said;
+          this.lastParts = before.parts;
+        }, { once: true });
+      }
       const joined = fresh.length > 0 && said !== undefined && Boolean(this.lastSaid) && said.startsWith(this.lastSaid!);
-      parts = fresh.length === 0 && said !== undefined && said === this.lastSaid ? this.lastParts : joined ? [...this.lastParts, ...fresh] : fresh;
+      // Read ahead on the words so far, then again as they settled: the same line, with more of it written.
+      const grown = extract && fresh.length === 0 && said !== undefined && Boolean(this.lastSaid) && said.startsWith(this.lastSaid!.replace(/[\s.,!?]+$/, ''));
+      parts = grown || (fresh.length === 0 && said !== undefined && said === this.lastSaid) ? this.lastParts : joined ? [...this.lastParts, ...fresh] : fresh;
       this.lastSaid = said;
       this.lastParts = parts;
     }
@@ -296,13 +311,18 @@ export class ScriptedTextModel implements TextModel {
       if (extract) {
         await sleep(first);
         if (request.signal?.aborted) return;
-        for (const call of calls) yield toolEvent(call);
+        read = true;
+        for (const call of calls) {
+          yield toolEvent(call);
+          // The rest of the read comes about a second after it, as on real call 326e39ac.
+          if (call.tool === NOTE_DANGER_TOOL) await sleep(1_100);
+        }
         if (calls.length === 0) yield { type: 'text', text: 'none' };
         yield { type: 'usage', inputTokens: 200, cachedInputTokens: 0, outputTokens: 20 };
         return;
       }
       const retry = note.includes('Your last try at this reply was not said');
-      const text = writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry, readsBack: readsBack && !retry, ownQuestion: ownQuestion && !retry, jumpsAhead: jumpsAhead && !retry, longOwn, asksNumber: asksNumber && !retry }, this.rng);
+      const text = this.replies?.(said ?? '', retry) ?? writeReply(note, calls, { breaks: breaks && !retry, twice: twice && !retry, readsBack: readsBack && !retry, ownQuestion: ownQuestion && !retry, jumpsAhead: jumpsAhead && !retry, longOwn, asksNumber: asksNumber && !retry }, this.rng, String(request.messages.filter((one) => one.role === 'assistant').at(-1)?.content ?? ''));
       entry.text = text;
       await sleep(first);
       if (request.signal?.aborted) return;
@@ -358,7 +378,7 @@ function ownWordsAsk(note: string): string | null {
   return key ? OWN_WORDS_ASKS[key]! : null;
 }
 
-function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean; readsBack: boolean; ownQuestion?: boolean; jumpsAhead?: boolean; longOwn?: boolean; asksNumber?: boolean }, rng: Seeded): string {
+function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { breaks: boolean; twice: boolean; readsBack: boolean; ownQuestion?: boolean; jumpsAhead?: boolean; longOwn?: boolean; asksNumber?: boolean }, rng: Seeded, saidLast = ''): string {
   // The clerk-led note's line, or the model-led note's (`leadNote`).
   const next =
     /^NEXT: .*Say it like: "([^"]+)"/m.exec(note)?.[1] ??
@@ -390,7 +410,8 @@ function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { b
     reply = `${reply.replace(/\s*[^.!?]*\?$/, '')} ${wrong.longOwn ? CLOSING_QUESTION : OWN_QUESTION}`.trim();
   }
   // Told only to answer (the clerk leads, LONG RUN item 13), while the read-back's yes is awaited: it asks its own question all the same.
-  if (wrong.ownQuestion && /WRITE ONE SHORT SENTENCE/.test(note) && /receptionist says, word for word: "(?:Is all that right\?|Does that sound right\?|So, is everything right\?|Are those details right\?|Did I get all that right\?)"/.test(note)) {
+  // The note does not say the yes is awaited, which is the code's to know: it is read off what was said last.
+  if (wrong.ownQuestion && /WRITE ONE SHORT SENTENCE/.test(note) && /(?:all that right|sound right|everything right|details right)\?\s*$/.test(saidLast)) {
     reply = wrong.longOwn ? CLOSING_QUESTION : OWN_QUESTION;
   }
   if (wrong.jumpsAhead && /^NEXT: .*(?:going on with the car|tow you need|tow or something else|put you down for)/im.test(note)) reply = JUMPED_AHEAD;
@@ -399,7 +420,9 @@ function writeReply(note: string, calls: readonly ScriptedToolCall[], wrong: { b
     const location = /^- Location: (.*)$/m.exec(note)?.[1];
     const vehicle = /^- Vehicle: (.*)$/m.exec(note)?.[1];
     const service = /^- Service: (.*)$/m.exec(note)?.[1];
-    if (location && vehicle) reply = `So that's a ${service ?? 'tow'} for the ${vehicle} at ${location}. ${reply}`;
+    // Its note has no details when it is only to answer: it can still sum up what it read in the conversation.
+    if (/WRITE ONE SHORT SENTENCE/.test(note)) reply = `So that's a tow for the Honda Civic at 3114 Holloway Street. ${reply}`;
+    else if (location && vehicle) reply = `So that's a ${service ?? 'tow'} for the ${vehicle} at ${location}. ${reply}`;
   }
   return reply;
 }
@@ -571,6 +594,8 @@ export interface CascadeSimulationOptions {
   settings?: Partial<CascadeSettings>;
   limitMs?: number;
   callerWaitsOutCutOffs?: boolean;
+  /** What the reply model writes to the caller's words, in place of the scripted reply; null for that one. */
+  replies?: (said: string, retry: boolean) => string | null;
   logs?: boolean;
 }
 
@@ -695,14 +720,14 @@ export async function runCascadeCall(scenario: Scenario, options: CascadeSimulat
       load: () => slow(async () => ({ flow, defaultRegionPrefix: '+1', ...(options.maxCallSeconds !== undefined ? { maxCallSeconds: options.maxCallSeconds } : {}) })),
     };
 
-    const model = new ScriptedTextModel(cascadeTimings, faults, seeded.fork('text-model'));
+    const model = new ScriptedTextModel(cascadeTimings, faults, seeded.fork('text-model'), options.replies ?? null);
     const voice = new ScriptedVoice(cascadeTimings, faults, seeded.fork('voice'));
     const greetingText = scenario.greeting ?? EVAL_GREETING;
     const callId = `${scenario.name}-${options.seed}`;
 
     // The recorded lines: what the bank would hold once the API has made them.
-    const fillerTexts = new Set(Object.values(FILLER_LINES).flat());
-    const recorded = new Set<string>([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, ...ACK_LINES, ...CLERK_LINES, ...fillerTexts, greetingText]);
+    const fillerTexts = new Set([...Object.values(FILLER_LINES).flat(), ...HOLD_LINES]);
+    const recorded = new Set<string>([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, ...ACK_LINES, ...HOLD_LINES, ...CLERK_LINES, ...fillerTexts, greetingText]);
     const linesMsPerChar = seeded.fork('lines').in(cascadeTimings.voiceMsPerChar);
     const linePlays: number[] = [];
     const lines =
@@ -731,7 +756,8 @@ export async function runCascadeCall(scenario: Scenario, options: CascadeSimulat
       new SimulatedTurnModels((atMs) => saidInFull(atMs), options.smartTurnMs ?? 120) as never,
       null,
       sink,
-      { ...DEFAULT_CASCADE_SETTINGS, ...options.settings },
+      // The scripted callers of the older tests answer the older questions: the whole set is asked where a test says so.
+      { ...DEFAULT_CASCADE_SETTINGS, allQuestions: process.env.CASCADE_ALL_QUESTIONS === '1', ...options.settings },
     );
     const line = new TwilioLine(SIMULATION_EPOCH, seeded.fork('twilio').in(timings.markEchoMs), { ...NO_TWILIO_FAULTS, ...options.twilio }, options.twilio ? seeded.fork('twilio-faults') : null, timings.lateMarkMs);
     gateway.handleConnection(line as never);

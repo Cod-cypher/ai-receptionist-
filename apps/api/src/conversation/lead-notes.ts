@@ -10,6 +10,7 @@ import { REQUIREMENTS_BY_ID, SLOT_DEFS, type SlotKey } from '@towai/shared';
 
 import { assessLocation } from './location';
 import { ASKED_NOTE } from './ready-answers';
+import { ROADSIDE_HAZARD } from './risk';
 import type { ConversationContext } from './types';
 
 /** Each detail a caller can say they do not know, as the towing team reads it. */
@@ -48,7 +49,7 @@ export function buildLeadNotes(ctx: ConversationContext): string | null {
   if (ctx.callerIdRefused && !ctx.phoneConfirmed) {
     notes.push(`NO CALLBACK NUMBER CONFIRMED: the caller said the number they called from${ctx.values.customerPhone ? ` (${ctx.values.customerPhone})` : ''} is not the best one, and no other number came through.`);
   }
-  if (ctx.safety?.hazard) {
+  if (ctx.safety?.hazard && ctx.safety.hazard !== ROADSIDE_HAZARD) {
     notes.push(
       `Safety: caller may be at risk (${ctx.safety.hazard}); emergency advice ${ctx.safety.issuedAtTurn !== null ? 'was given' : 'was NOT given'}.`,
     );
@@ -71,8 +72,13 @@ export function buildLeadNotes(ctx: ConversationContext): string | null {
   // Only the realtime pipeline asks for location detail; other pipelines'
   // leads keep their notes exactly as before.
   if (ctx.locationDetailAttempts !== undefined && assessLocation(ctx).status === 'partial') {
-    notes.push('Location is approximate: the caller could not give an exit, mile marker or landmark.');
+    const which = assessLocation(ctx).which;
+    notes.push(which ? `LOCATION NOT FOUND YET: which ${which} is not known, no street or town was given. Ask when you call.` : 'Location is approximate: the caller could not give an exit, mile marker or landmark.');
   }
+
+  if (ctx.spare !== undefined) notes.push(ctx.spare ? 'Has a spare tire.' : 'No usable spare tire.');
+  if (ctx.fuelKind) notes.push(`Fuel: ${ctx.fuelKind}.`);
+  if (ctx.asked?.ASK_DESTINATION && !ctx.values.destination) notes.push('Where to tow it: asked, the caller had no place in mind.');
 
   // The lead has no column for the year: this line is where the towing team reads it.
   if (ctx.vehicleYear) notes.push(`Vehicle year: ${ctx.vehicleYear}.`);

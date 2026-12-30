@@ -19,9 +19,10 @@ import { CALL_JOURNAL_SINK } from '../realtime/journal/call-journal';
 import { createJournalSink } from '../realtime/journal/file-sink';
 import { RealtimeVoiceGateway } from './twilio/realtime-voice.gateway';
 import { CASCADE_LINE_BANK, CASCADE_SETTINGS, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from './twilio/cascade-voice.gateway';
-import { CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type TextModel } from '../cascade/text-model';
+import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type TextModel } from '../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice } from '../cascade/voice';
 import { createCascadeModels, readTextModelProvider } from '../cascade/text-model.factory';
+import type { TextModelProvider } from '../cascade/text-model';
 import { ElevenLabsVoice } from '../cascade/elevenlabs-voice';
 import { OpenRouterVoice } from '../cascade/openrouter-voice';
 
@@ -179,6 +180,7 @@ function realtimeSpeed(value: unknown): number | undefined {
           openrouterApiKey: config.get<string>('OPENROUTER_API_KEY'),
           replyModel: config.get<string>('CASCADE_REPLY_MODEL'),
           extractModel: config.get<string>('CASCADE_EXTRACT_MODEL'),
+          extractProvider: config.get<TextModelProvider>('CASCADE_EXTRACT_PROVIDER'),
           leadModel: config.get<string>('CASCADE_LEAD_MODEL'),
           openaiModel: config.get<string>('CASCADE_OPENAI_MODEL'),
           anthropicModel: config.get<string>('CASCADE_ANTHROPIC_MODEL'),
@@ -194,6 +196,7 @@ function realtimeSpeed(value: unknown): number | undefined {
     },
     { provide: CASCADE_TEXT_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { reply: TextModel } | null) => models?.reply ?? null },
     { provide: CASCADE_EXTRACT_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { extract: TextModel } | null) => models?.extract ?? null },
+    { provide: CASCADE_CHECK_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { check: TextModel } | null) => models?.check ?? null },
     { provide: CASCADE_LEAD_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { lead: TextModel } | null) => models?.lead ?? null },
     {
       provide: CASCADE_VOICE,

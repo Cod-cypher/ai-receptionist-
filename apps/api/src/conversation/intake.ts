@@ -56,7 +56,7 @@ import {
 import { wholeNumber } from '../integrations/cascade/phone-words';
 import { resolveFaq } from './faq-resolver';
 import { saysNoVehicle, writesNoVehicle } from './no-vehicle';
-import { placeOnly, refineLocation, type LocationStatus, samePlace } from './location';
+import { assessLocation, placeOnly, refineLocation, type LocationStatus, samePlace } from './location';
 import {
   ASKED_ONCE,
   askKeys,
@@ -73,9 +73,10 @@ import {
   MAX_LOCATION_DETAIL_ATTEMPTS,
 } from './next-action';
 import { ETA_ANSWER, PRICE_ANSWER, askedAbout, type AskedAbout } from './ready-answers';
+import { helpThatFollows } from '../integrations/cascade/service-words';
 import { assessRisk, hazardEvidence } from './risk';
 import { mergeSlots } from './slot-merge';
-import { finish } from './state-machine';
+import { finish, pointless } from './state-machine';
 import type { ConversationContext, Effect, FieldSource, FlowConfig, SummaryLine } from './types';
 import { readVehicle } from './vehicle-names';
 
@@ -115,6 +116,8 @@ export interface IntakeSnapshot {
   tookFromWords?: string[];
   ask: string;
   doNotAsk: Topic[];
+  /** The lead was made without the caller's yes to the read-back: never "You're all set". */
+  unconfirmed?: boolean;
   /** The question to ask in the same reply as the save, if the caller answers this ask (`NextActionPlan.ifAnswered`). */
   ifAnswered?: { topic: Topic; sample: string };
   readBack?: SummaryLine[];
@@ -151,14 +154,21 @@ export type IntakeOperation =
        */
       meant?: { keys: SlotKey[]; question: string };
     }
-  | { kind: 'state' }
+  /** `holdClose`: a read-back asked about too often does not end the call on this read; what the line means is still being read. */
+  | { kind: 'state'; holdClose?: boolean }
+  /** The question asked once that their last line did not answer (it put something right, or asked something). */
+  | { kind: 'still_open'; action: string }
+  /** What their answer to "do you have a spare?" meant, read by the model where no word rule knew it. */
+  | { kind: 'spare'; has: boolean }
   | { kind: 'business_info'; topic: FaqTopic | null; question: string }
   /**
    * `disputed`: two settled transcripts of the caller's answer disagree on
    * whether it was a yes. The read-back is not taken as confirmed on such a
    * turn, whoever reports the yes: they are asked once more.
    */
-  | { kind: 'complete'; callerConfirmed: boolean; disputed?: true }
+  | { kind: 'complete'; callerConfirmed: boolean; disputed?: true; agreed?: true }
+  /** The line corrected the callback number and nothing else, and the clerk has said the number back (real call 1cb61224). */
+  | { kind: 'number_settled' }
   | { kind: 'callback'; reason: string }
   /**
    * The cascade path's understanding of a reply, where it closes the question asked the way the clerk's word rules do
@@ -215,6 +225,14 @@ export type IntakeOperation =
    * set aside, a different one is asked, and this one is picked up once more before the read-back.
    */
   | { kind: 'set_aside' }
+  /** The caller says they never said it: the details are taken off the record, to be asked again (cascade path). */
+  | { kind: 'retract'; fields: SlotKey[] }
+  /**
+   * The caller lost the thread on this question (cascade path): less of it will do (the kind of vehicle, the place as
+   * it is). `giveUp`: plain words did not help either; it is left for the towing team.
+   * `year`: it is the year that is put again, and the next line is read for it (`yearFromSpeech`).
+   */
+  | { kind: 'keep_simple'; topic: Topic; giveUp?: boolean; year?: boolean }
   /**
    * Details saved on the caller's latest turn turned out to rest on a turn
    * two settled transcripts disagree on (the second came after the save).
@@ -310,6 +328,8 @@ export interface IntakeOptions {
   cascade?: boolean;
   /** See `ConversationContext.dangerRead`. */
   dangerRead?: boolean;
+  /** See `ConversationContext.allQuestions`. */
+  allQuestions?: boolean;
   /**
    * The caller's line on this turn is a complaint, a check of the line or a question about the call itself: nothing is
    * saved from its words, and no hazard is read from them (10 December 2026, real call 2eb47190).
@@ -348,7 +368,7 @@ function missingRequirements(ctx: ConversationContext, plan: NextActionPlan): Re
     .map((r) => r.id)
     .filter(
       (id) =>
-        outstanding.has(id) ||
+        (outstanding.has(id) && !pointless(ctx, id)) ||
         (id === 'location' && !locationSettled(ctx, plan.location)) ||
         (id === 'customerPhone' && !ctx.phoneConfirmed),
     );
@@ -442,6 +462,7 @@ export function describeIntake(
     ...(ctx.vehicleYear ? { vehicleYear: ctx.vehicleYear } : {}),
     missing: missingRequirements(ctx, plan),
     locationStatus: plan.location.status,
+    ...(ctx.cascade && status === 'submitted' && !ctx.detailsConfirmed ? { unconfirmed: true } : {}),
     phoneConfirmed: ctx.phoneConfirmed,
     urgent: ctx.urgency?.level === 'high',
     acknowledgeUrgency: ctx.urgency?.level === 'high' && (ctx.urgencyNotedTurn === undefined || ctx.urgencyNotedTurn === turn),
@@ -672,6 +693,7 @@ export function applyIntake(
 ): IntakeResult {
   if (options.cascade && !ctx.cascade) ctx = { ...ctx, cascade: true };
   if (options.dangerRead && !ctx.dangerRead) ctx = { ...ctx, dangerRead: true };
+  if (options.allQuestions && !ctx.allQuestions) ctx = { ...ctx, allQuestions: true };
   const turn = options.callerTurn ?? ctx.turnCount;
   const planOptions: NextActionOptions = {
     emergencyNumber: options.emergencyNumber,
@@ -693,6 +715,9 @@ export function applyIntake(
     op.kind !== 'silence' &&
     op.kind !== 'judgment' &&
     op.kind !== 'read_back_cut' &&
+    op.kind !== 'number_settled' &&
+    op.kind !== 'still_open' &&
+    op.kind !== 'spare' &&
     op.kind !== 'ask_unheard' &&
     op.kind !== 'question_heard' &&
     op.kind !== 'safety_said' &&
@@ -1047,6 +1072,7 @@ function withJudgments(ctx: ConversationContext, given: CallJudgments | undefine
     corrected.corrects >= CORRECTION_FLOOR &&
     pending?.kind === 'details' &&
     pending.correctedTurn === undefined &&
+    corrected.callerTurn !== pending.numberSettledTurn &&
     pending.fieldVersion === (next.fieldVersion ?? 0) &&
     corrected.callerTurn > pending.callerTurn
   ) {
@@ -1472,7 +1498,10 @@ function run(
       // details go to the towing team as unconfirmed, and the call ends.
       // Never on a turn whose words say no or correct a detail: a "no" to the read-back always gets its reply.
       const saidNo = [options.callerSaid, options.callerSaidOther].some((said) => said !== undefined && readYesNo(said) === 'no');
-      if (confirmationOverdue(ctx, turn) && !saidNo) return finishCall(ctx, 'The caller did not confirm the details after they were read back.');
+      // Nor on words that put something right or ask something (real call 1cb61224: "The phone number, it should be 845
+      // 555-0124." closed the call, and the caller heard "You're all set").
+      const corrects = [options.callerSaid, options.callerSaidOther].some((said) => /\d{3}|\?|\b(?:wrong|incorrect|should be|change|actually|instead|missing|sorry|not)\b/i.test(said ?? ''));
+      if (!op.holdClose && confirmationOverdue(ctx, turn) && !saidNo && !(ctx.cascade && corrects)) return finishCall(ctx, 'The caller did not confirm the details after they were read back.');
       // The caller's words on this turn, where the gateway has them: read
       // before the plan is made, so that the reply is chosen from a state
       // that has their answer in it. Read after it, "I don't know" was
@@ -1492,7 +1521,7 @@ function run(
     case 'business_info':
       return businessInfo(ctx, op.topic, op.question, config);
     case 'complete':
-      return complete(ctx, op.callerConfirmed, turn, planOptions, op.disputed === true);
+      return complete(ctx, op.callerConfirmed, turn, planOptions, op.disputed === true, op.agreed === true);
     case 'callback':
       return callback(ctx, op.reason);
     case 'end':
@@ -1511,6 +1540,13 @@ function run(
       return callerSpeech(ctx, op.text, config, turn, options.judgments, options.callerTurn ?? ctx.turnCount + 1, op.disputed === true, op.heard, options.noDetails === true);
     case 'judgment':
       return foldJudgment(ctx, op.text, stamped(op.judgments, turn), turn, planOptions, op.disputed);
+    case 'number_settled': {
+      const pending = ctx.pendingConfirmation;
+      if (pending?.kind !== 'details') return { context: ctx, effects: [], output: {}, ended: false };
+      const { correctedTurn, ...rest } = pending;
+      const left = correctedTurn === undefined || correctedTurn === turn ? {} : { correctedTurn };
+      return { context: { ...ctx, pendingConfirmation: { ...rest, ...left, numberSettledTurn: turn } }, effects: [], output: {}, ended: false };
+    }
     case 'read_back_cut': {
       const pending = ctx.pendingConfirmation;
       const current = pending?.kind === 'details' && pending.fieldVersion === (ctx.fieldVersion ?? 0);
@@ -1525,8 +1561,43 @@ function run(
       if (!id || id === 'customerPhone' || !plan.action.startsWith('ASK_') || ctx.setAside?.includes(id)) return { context: ctx, effects: [], output: {}, ended: false };
       return { context: { ...ctx, setAside: [...(ctx.setAside ?? []), id] }, effects: [], output: { setAside: id }, ended: false };
     }
-    case 'safety_said':
-      return { context: ctx.safety && ctx.safety.issuedAtTurn === null ? { ...ctx, safety: { ...ctx.safety, issuedAtTurn: turn } } : ctx, effects: [], output: {}, ended: false };
+    case 'retract': {
+      const values = { ...ctx.values };
+      const fields = op.fields.filter((key) => values[key] !== undefined && key !== 'customerPhone');
+      if (fields.length === 0) return { context: ctx, effects: [], output: {}, ended: false };
+      for (const key of fields) delete values[key];
+      const { vehicleYear, ...rest } = ctx;
+      const vehicle = fields.some((key) => key === 'vehicleMake' || key === 'vehicleModel' || key === 'vehicleType');
+      const context = { ...(vehicle ? rest : ctx), values, pendingConfirmation: null, fieldVersion: (ctx.fieldVersion ?? 0) + 1 } as ConversationContext;
+      const effects = fields.map((field) => log(CallEventType.FIELD_REJECTED, { field, value: String(ctx.values[field]), reason: 'the caller says they did not say it' }));
+      return { context, effects, output: { retracted: fields }, ended: false };
+    }
+    case 'keep_simple': {
+      if (op.year) {
+        const asked = ctx.asked?.ASK_VEHICLE_YEAR;
+        return { context: asked ? { ...ctx, asked: { ...ctx.asked, ASK_VEHICLE_YEAR: { ...asked, turn } } } : ctx, effects: [], output: {}, ended: false };
+      }
+      const id = (Object.keys(TOPIC_OF_REQUIREMENT) as RequirementId[]).find((one) => TOPIC_OF_REQUIREMENT[one] === op.topic);
+      let next = ctx;
+      if (op.topic === 'vehicle' && !next.vehicleNotKnown) next = { ...next, vehicleNotKnown: 1 };
+      if (op.topic === 'location' && next.values.location) next = { ...next, locationDetailAttempts: MAX_LOCATION_DETAIL_ATTEMPTS, locationDetailLastTurn: undefined };
+      if (op.giveUp && id && id !== 'customerPhone' && !next.callerUnsure?.includes(id)) next = { ...next, callerUnsure: [...(next.callerUnsure ?? []), id] };
+      return { context: next, effects: [], output: {}, ended: false };
+    }
+    case 'spare':
+      return { ...withSpare(ctx, op.has, options.callerSaid ?? ''), output: { spare: op.has }, ended: false };
+    case 'still_open': {
+      const asked = ctx.asked?.[op.action];
+      if (!(ASKED_ONCE as readonly string[]).includes(op.action) || !asked || asked.turn >= turn || ctx.reopened?.[op.action]) return { context: ctx, effects: [], output: {}, ended: false };
+      return { context: { ...ctx, reopened: { ...ctx.reopened, [op.action]: asked.count } }, effects: [], output: { reopened: op.action }, ended: false };
+    }
+    case 'safety_said': {
+      if (!ctx.safety || ctx.safety.issuedAtTurn !== null) return { context: ctx, effects: [], output: {}, ended: false };
+      // Counted as put, so one the caller talked over is said in other words.
+      const before = ctx.asked?.HANDLE_SAFETY;
+      const count = before?.turn === turn ? before.count : (before?.count ?? 0) + 1;
+      return { context: { ...ctx, safety: { ...ctx.safety, issuedAtTurn: turn }, asked: { ...(ctx.asked ?? {}), HANDLE_SAFETY: { count, turn } } }, effects: [], output: {}, ended: false };
+    }
     case 'question_heard':
       return { context: { ...heardAsked(ctx, op.topics, turn, planOptions, op.uncounted === true), ...(op.greeting ? { greetingHeard: true } : {}) }, effects: [], output: {}, ended: false };
     case 'heard_two_ways':
@@ -1869,6 +1940,20 @@ function update(
   const remarks = remarkAsCondition(accepted);
   const guessed = [...remarks, ...unfoundedService(accepted, ctx, op, turn, options.callerSaid)];
   const service = problemAsService(accepted, ctx, options.judgments?.service);
+  // The help that can only follow from what is wrong is not asked for (real call 1cb61224: "stuck in the mud", and the
+  // caller was asked what was going on). Said back like any detail, so a wrong one is put right there.
+  // A flat with no spare is a tow, whichever of the two was said first.
+  if (ctx.spare === false && ctx.values.serviceType !== SERVICE_LABEL.tow && FLAT_TIRE.test(accepted.serviceType ?? ctx.values.serviceType ?? accepted.vehicleCondition ?? '')) {
+    accepted.serviceType = SERVICE_LABEL.tow;
+    service.inferred = true;
+  } else if (ctx.spare === false && FLAT_TIRE.test(accepted.serviceType ?? '')) delete accepted.serviceType;
+  if (ctx.cascade && !accepted.serviceType && !ctx.values.serviceType) {
+    const help = helpThatFollows(accepted.vehicleCondition ?? ctx.values.vehicleCondition);
+    if (help) {
+      accepted.serviceType = help;
+      service.inferred = true;
+    }
+  }
   const refused = [...placeholders, ...nameAsNote, ...vehicleYear.refused, ...named.refused, ...notAPlace, ...refuse(accepted), ...guessed, ...service.refused];
   const movable = movableFromCondition(accepted, ctx);
   const towed = !movable && !op.unsure?.includes('vehicleMovable') && towFromMovability(accepted, ctx, turn);
@@ -1887,6 +1972,7 @@ function update(
   // On the cascade path a destination that is the place the vehicle already is was misheard ("a tow to 300 Reunion
   // Boulevard" said of where they were): not saved. Rehearsal f1, last run: read back "at 300 Reunion Boulevard, going
   // to 300 Reunion Boulevard...".
+  const had = assessLocation(ctx).road;
   const pickup = accepted.location ?? ctx.values.location;
   if (ctx.cascade && accepted.destination && pickup && samePlace(accepted.destination, pickup)) {
     rejected.push({ key: 'destination', reason: 'the same place as where the vehicle is, so not where it is going' });
@@ -1921,6 +2007,13 @@ function update(
   const year = withVehicleYear(next, vehicleYear.year, merged.changed.length === 0);
   next = year.context;
   effects.push(...year.effects);
+  // Another road than the one more was asked about: the question is owed for the new one, unless they said they have no
+  // more to give (real call 1cb61224: "It's Mill Creek Road, not Miller." was taken for the cross street).
+  const roadNow = assessLocation(next).road;
+  if (ctx.cascade && merged.changed.includes('location') && (ctx.locationDetailAttempts ?? 0) === 1 && roadNow && had && !samePlace(roadNow, had)) {
+    const { ASK_LOCATION_DETAIL: _asked, ...asked } = next.asked ?? {};
+    next = { ...next, asked, locationDetailAttempts: 0, locationDetailLastTurn: undefined };
+  }
   // The other order (rehearsal f1, last run): "a tow to 300 Reunion Boulevard" saved as the destination, then the same
   // place given as where they are. The destination was where they are, misheard: taken off.
   if (ctx.cascade && merged.changed.includes('location') && next.values.destination && next.values.location && samePlace(next.values.destination, next.values.location)) {
@@ -2069,6 +2162,41 @@ function yearFromSpeech(ctx: ConversationContext, text: string, saidOn: number):
   return withVehicleYear(ctx, numbers[0]!, true, `the caller's answer to the year question: "${text}"`);
 }
 
+const FLAT_TIRE = /\bflat\b|\bt[iy]re\b/i;
+const NO_SPARE = /\b(?:no|not have an?|don'?t have (?:an? |any |the )?|haven'?t got (?:an? )?|without an?|isn'?t an?|missing (?:an?|the|my)) ?(?:good |working |usable )?spare\b|\bspare(?:'s| is| was)? (?:also |too |as well )?(?:flat|gone|missing|bad|no good|shot)\b/i;
+const HAS_SPARE = /\b(?:have|got|there'?s|there is|with) (?:an? |the |my )?(?:good |full-size |full size |working )?spare\b/i;
+
+/**
+ * The answer the help turns on, from their words, whenever they say it: no spare makes a flat a tow (real call bcdd5768:
+ * the caller had to work that out), and the fuel an empty tank takes.
+ */
+function jobFromSpeech(ctx: ConversationContext, said: string, pending: string | undefined): { context: ConversationContext; effects: Effect[] } {
+  const none = { context: ctx, effects: [] as Effect[] };
+  if (!ctx.allQuestions) return none;
+  const words = said.replace(/[‘’]/g, "'");
+  const fuel = /\b(diesel|regular|premium|unleaded)\b/i.exec(words)?.[1]?.toLowerCase() ?? (pending === 'ASK_FUEL' && /\b(?:gas|gasoline|petrol)\b/i.test(words) ? 'regular' : undefined);
+  if (fuel && !ctx.fuelKind && (pending === 'ASK_FUEL' || /\bfuel\b/i.test(ctx.values.serviceType ?? ''))) return { context: { ...ctx, fuelKind: fuel }, effects: [] };
+  const plain = pending === 'ASK_SPARE' ? readYesNo(words) : null;
+  const asks = words.includes('?');
+  const answer =
+    plain ??
+    (pending !== 'ASK_SPARE' || asks ? null : /\b(?:don'?t|do not|haven'?t|doesn'?t|isn'?t|nah|nope|none)\b/i.test(words) ? 'no' : /^\W*(?:yes|yeah|yep|yup|sure|i do|i have|i've got|there is|there's one)\b(?!.*\b(?:but|not|no)\b)/i.test(words) ? 'yes' : null);
+  const spare = NO_SPARE.test(words) ? false : HAS_SPARE.test(words) && !words.includes('?') ? true : answer === 'no' ? false : answer === 'yes' ? true : undefined;
+  return spare === undefined ? none : withSpare(ctx, spare, said);
+}
+
+/** Whether there is a spare, kept; a flat without one becomes a tow. */
+function withSpare(ctx: ConversationContext, spare: boolean, said: string): { context: ConversationContext; effects: Effect[] } {
+  if (spare === ctx.spare) return { context: ctx, effects: [] };
+  const next: ConversationContext = { ...ctx, spare };
+  if (spare || ctx.values.serviceType === SERVICE_LABEL.tow || !FLAT_TIRE.test(ctx.values.serviceType ?? ctx.values.vehicleCondition ?? '')) return { context: next, effects: [] };
+  const merged = mergeSlots(next, { serviceType: SERVICE_LABEL.tow }, []);
+  return {
+    context: { ...merged.context, fieldSources: { ...(merged.context.fieldSources ?? {}), serviceType: 'inferred' } },
+    effects: withSources(merged.effects, { serviceType: `a flat with no spare has to be towed: "${said}"` }),
+  };
+}
+
 /** "This one", "this number", "the one I'm calling from", "same number": the number they are ringing from, said as people say it. */
 const THIS_NUMBER =
   /\b(?:this (?:one|number|phone)|the (?:one|number) (?:i'?m|i am|we'?re) calling (?:from|on)|(?:the )?same (?:one|number)|it'?s this\b|this is (?:it|fine|good|the (?:one|(?:right|best|correct|same) (?:one|number))))/i;
@@ -2135,6 +2263,8 @@ const NO_MORE_OF_IT =
  */
 function locationDetailDeclined(ctx: ConversationContext, readings: readonly string[], saidOn: number): ConversationContext {
   if (questionAnswered(ctx, saidOn)?.action !== 'ASK_LOCATION_DETAIL') return ctx;
+  // Not knowing the street is no reason not to ask the town: without either, nobody can find it.
+  if (ctx.allQuestions && assessLocation(ctx).which && (ctx.locationDetailAttempts ?? 0) < MAX_LOCATION_DETAIL_ATTEMPTS) return ctx;
   if ((ctx.locationDetailAttempts ?? 0) >= MAX_LOCATION_DETAIL_ATTEMPTS) return ctx;
   if (readings.some((said) => /\d/.test(said))) return ctx;
   if (!readings.some((said) => saysDoesNotKnow(said) || NO_MORE_OF_IT.test(said.trim()))) return ctx;
@@ -2317,7 +2447,7 @@ function businessInfo(ctx: ConversationContext, topic: FaqTopic | null, question
   };
 }
 
-function complete(ctx: ConversationContext, callerConfirmed: boolean, turn: number, planOptions: NextActionOptions, disputed = false): Step {
+function complete(ctx: ConversationContext, callerConfirmed: boolean, turn: number, planOptions: NextActionOptions, disputed = false, agreed = false): Step {
   const plan = determineNextAction(ctx, planOptions);
   if (plan.action !== 'CONFIRM_DETAILS' && plan.action !== 'AWAIT_CONFIRMATION') {
     const reason = plan.action === 'HANDLE_SAFETY' ? 'Give the safety advice first: it is the required action.' : 'Not everything needed is saved yet.';
@@ -2335,7 +2465,8 @@ function complete(ctx: ConversationContext, callerConfirmed: boolean, turn: numb
 
   const pending = ctx.pendingConfirmation;
   const current = pending?.kind === 'details' && pending.fieldVersion === (ctx.fieldVersion ?? 0);
-  const judged = current ? latestConfirmation(ctx, turn) : null;
+  // `agreed`: the number put to them alone, said again in full. That is their yes, whatever the line is judged to be.
+  const judged = current && !agreed ? latestConfirmation(ctx, turn) : null;
   // They spoke over the read-back and heard none of it: whatever they said, it was not a yes to details
   // nobody had read to them. It is read to them first (`AWAIT_CONFIRMATION`, cut).
   if (callerConfirmed && current && pending!.cutAfter === '') {
@@ -2442,7 +2573,8 @@ function readWords(ctx: ConversationContext, text: string, given: readonly strin
   // A yes to the number is read from every reading: it acts only as the answer to the number question, and on
   // real calls it came wrapped in one ("Are you dumb or what? Obviously.", 7a0baa79; "I said it's this one.", 073065aa).
   const number = callerIdFromWords(kind.context, all, saidOn);
-  let next = firstTo((c, said) => ({ context: nameFromSpeech(c, said, saidOn), effects: [] }), number.context).context;
+  const job = firstTo((c, said) => jobFromSpeech(c, said, pending), number.context);
+  let next = firstTo((c, said) => ({ context: nameFromSpeech(c, said, saidOn), effects: [] }), job.context).context;
   next = locationDetailDeclined(next, readings, saidOn);
   // The two that count are run once a turn, and the turn is marked only when one of them counted: a running
   // text read first ("I don't") must not keep the whole line ("I don't know.") from being read when it comes.
@@ -2456,7 +2588,7 @@ function readWords(ctx: ConversationContext, text: string, given: readonly strin
   next = callerUnsure(next, all, saidOn);
   next = noOtherNumber(next, all, saidOn);
   next = saidAlready(next, all, saidOn);
-  return { context: next, effects: [...movable.effects, ...year.effects, ...kind.effects, ...number.effects] };
+  return { context: next, effects: [...movable.effects, ...year.effects, ...kind.effects, ...number.effects, ...job.effects] };
 }
 
 /** The questions a plain "I don't know" closes, by the detail each asks for. The vehicle's and the location's follow-ups have rules of their own. */

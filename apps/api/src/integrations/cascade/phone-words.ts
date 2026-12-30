@@ -86,6 +86,93 @@ export function phoneSaid(words: string): string | null {
   return count >= PHONE_MIN_DIGITS && count <= PHONE_MAX_DIGITS ? said : null;
 }
 
+/** Country codes of two digits, for a number given with its code and no "plus": "92 328 456 8910". */
+const COUNTRY = /^(?:2[07]|3[0-469]|4[013-9]|5[1-8]|6[0-6]|8[1246]|9[0-58])/;
+
+/** The digits as a number the team could dial, or null: whole as they are, or another country's with its code and no "plus". */
+export function dialable(digits: string): string | null {
+  if (wholeNumber(digits)) return digits;
+  return /^\d{12,13}$/.test(digits) && COUNTRY.test(digits) ? `+${digits}` : null;
+}
+
+/** The line's digits, cut where the caller began the number again ("The number is", "no", "sorry"). */
+function tries(words: string): string[] {
+  return words
+    .split(/\b(?:number(?:'s)?|it'?s|is|no|nope|sorry|again|wait|i mean|actually|from the start)\b/i)
+    .map(digitsSaid)
+    .filter((one) => one.length > 0);
+}
+
+/**
+ * The whole number in a line that has another try at it in it too. Real call 84f64230: "89311. 11 3. The call number
+ * is 92 328 456, 8910." was read as nineteen digits and refused, and the number was lost. The line's digits together
+ * when they are one number; else the last try that is.
+ */
+export function numberIn(words: string): string | null {
+  const all = digitsSaid(words);
+  const parts = tries(words).reverse();
+  // A number whole as it stands first: "No, 555, sorry, it's 214 555 0199" together only looks like one with a country code.
+  return [all, ...parts].find(wholeNumber) ?? [...parts, all].map(dialable).find((one) => one !== null) ?? null;
+}
+
+/** The digits of the caller's last try at the number in the line. */
+export function lastTry(words: string): string {
+  return tries(words).at(-1) ?? digitsSaid(words);
+}
+
+/** What a line said at the read-back makes of the number saved (real call 1cb61224). */
+export type NumberFix =
+  /** Another number, whole, or the saved one with the part they put right. */
+  | { kind: 'number'; number: string }
+  /** The number saved, said again. */
+  | { kind: 'same'; whole: boolean }
+  /** Digits that make no number: asked for again. */
+  | { kind: 'again' }
+  /** The number is wrong, and not what is right. */
+  | { kind: 'wrong' };
+
+const ABOUT_NUMBER = /\b(?:number|phone|digits?|ends? (?:in|with)|ending|last (?:two|three|four|\d)|area code)\b/i;
+const ANOTHER_NUMBER = /\b(?:house|building|street|exit|unit|apartment|route|highway|mile|plate)\b/i;
+const WRONG = /\b(?:wrong|incorrect|not right|isn'?t right|not correct|missing|mistake|change)\b/i;
+const DENIES = /^(?:not|instead of|rather than)$/i;
+
+/**
+ * The number put right at the read-back. Real call 1cb61224: "It ends in 0124, not 0142." was heard "It ends in 0124. No.
+ * 0142.", and the number already saved was saved again. A correction is never to the value it corrects: of two endings,
+ * the one that is not saved is meant. "845, then 500 55, then 0124" (555 misheard) is the number saved, said again.
+ */
+export function numberFix(words: string, saved: string): NumberFix | null {
+  const digits = saved.replace(/\D/g, '').slice(-10);
+  const had = NANP.test(digits) ? digits : '';
+  const line = words.replace(/[‘’]/g, "'").replace(/\blast (?:two|three|four|[2-4])\b/gi, 'ending');
+  const pieces = line.split(/\b(not|instead of|rather than|no|nope|sorry|wait|actually|i mean)\b/i);
+  const runs = pieces
+    .map((piece, i) => ({ digits: i % 2 ? '' : digitsSaid(piece), denied: i > 0 && DENIES.test(pieces[i - 1]!), words: piece }))
+    .filter((run) => run.digits !== '');
+  const last10 = (number: string) => number.replace(/\D/g, '').slice(-10);
+  const pick = (found: string[]): NumberFix | null => {
+    const other = found.filter((number) => last10(number) !== digits);
+    if (other.length > 0) return { kind: 'number', number: other.at(-1)! };
+    return found.length > 0 ? { kind: 'same', whole: true } : null;
+  };
+  const whole = pick(runs.filter((run) => !run.denied && wholeNumber(run.digits)).map((run) => run.digits));
+  if (whole) return whole;
+  if (had && runs.some((run) => run.digits.length >= 8 && run.digits.length <= 13 && run.digits.startsWith(had.slice(0, 3)) && run.digits.endsWith(had.slice(-4)))) return { kind: 'same', whole: false };
+  const about = ABOUT_NUMBER.test(words) && !(ANOTHER_NUMBER.test(words) && !/\bphone\b/i.test(words));
+  if (!about) return null;
+  if (had) {
+    const parts = runs.filter((run) => !run.denied).flatMap((run) => {
+      const part = run.digits;
+      if (/area code/i.test(run.words) && part.length === 3) return [part + had.slice(3)];
+      return part.length === 4 || /\b\d{3}[- .]*\d{4}\b/.test(run.words) || (part.length >= 2 && part.length < 7 && part.length !== 4 && /\bend/i.test(line)) ? [had.slice(0, -part.length) + part] : [];
+    });
+    const part = pick(parts.filter(wholeNumber));
+    if (part) return part.kind === 'same' ? { kind: 'same', whole: false } : part;
+  }
+  if (runs.some((run) => run.digits.length >= 3)) return { kind: 'again' };
+  return WRONG.test(words) ? { kind: 'wrong' } : null;
+}
+
 /** A North American number's ten digits: an area code and an exchange, neither starting with 0 or 1. */
 const NANP = /^[2-9]\d{2}[2-9]\d{6}$/;
 

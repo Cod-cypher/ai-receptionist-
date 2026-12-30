@@ -80,6 +80,17 @@ export interface ConversationContext {
    * (10 December 2026, real call 2eb47190).
    */
   greetingHeard?: boolean;
+  /**
+   * The whole set of questions is asked (cascade path): is everyone safe, whatever the place; the one thing each kind of
+   * help turns on (a spare for a flat, which fuel, where a tow goes); and the caller's number read out to be checked.
+   */
+  allQuestions?: boolean;
+  /** Whether they have a usable spare, once they have said. */
+  spare?: boolean;
+  /** The fuel it takes, as they said it. */
+  fuelKind?: string;
+  /** Questions asked once that the caller's next line did not answer (it corrected or asked something): due once more. */
+  reopened?: Partial<Record<string, number>>;
   /** A doubtful name was checked with the caller (cascade path, `doubtfulName` in intake.ts): never twice. */
   nameChecked?: boolean;
 
@@ -252,6 +263,8 @@ export interface PendingConfirmation {
    * new one is put). A yes that follows is not a yes to these details.
    */
   correctedTurn?: number;
+  /** The turn whose correction was of the callback number, read and said back by the clerk: not outstanding any more. */
+  numberSettledTurn?: number;
 }
 
 export function initialContext(seed?: Partial<SlotValues>): ConversationContext {

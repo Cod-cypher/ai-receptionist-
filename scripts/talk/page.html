@@ -184,7 +184,7 @@ $('call').onclick = async () => {
   status('Calling…');
   socket?.close();
   inCall = true;
-  const line = new WebSocket(`ws://${location.host}/call`);
+  const line = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/call`);
   socket = line;
   line.onmessage = ({ data }) => {
     const message = JSON.parse(data);

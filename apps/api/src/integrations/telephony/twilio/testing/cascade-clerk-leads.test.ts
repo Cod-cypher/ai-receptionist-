@@ -8,7 +8,7 @@ import { describe, expect, it } from 'vitest';
 
 import { ASK_PHRASINGS } from '../../../../conversation/next-action';
 import { questionsIn } from '../../../../conversation/response-check';
-import { ACK_LINES } from '../../../cascade/cascade-prompt';
+import { HOLD_LINES, ACK_LINES } from '../../../cascade/cascade-prompt';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
 import { runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { A_2016, PLAIN_TOW, confirm, save, say, type Scenario } from './simulated-call';
@@ -68,11 +68,11 @@ describe('the clerk leads (LONG RUN Part 3)', () => {
     expect(call.lead).not.toBeNull();
   });
 
-  it('item 14: the clerk’s lines play from the recordings, and never the same wording twice running', async () => {
+  it('item 14: the clerk asks in its own wordings, after what was just given is said back, and never the same wording twice running', async () => {
     const call = await run(ASKS_AND_ANSWERS);
-    const recorded = journalled(call, 'cascade', 'recorded line').filter((one) => one.kind === 'line').map((one) => String(one.text));
-    expect(recorded.some((line) => Object.values(ASK_PHRASINGS).flat().includes(line))).toBe(true);
     const lines = said(call).map((line) => line.text);
+    expect(lines.some((line) => Object.values(ASK_PHRASINGS).flat().some((ask) => line.endsWith(ask)))).toBe(true);
+    expect(journalled(call, 'cascade', 'said back').length).toBeGreaterThan(0);
     for (let i = 1; i < lines.length; i += 1) expect(lines[i]).not.toBe(lines[i - 1]);
   });
 
@@ -80,7 +80,7 @@ describe('the clerk leads (LONG RUN Part 3)', () => {
     const call = await run(ASKS_AND_ANSWERS);
     const acks = journalled(call, 'cascade', 'ack');
     expect(acks.length).toBeGreaterThan(2);
-    for (const ack of acks) expect(ACK_LINES).toContain(ack.text);
+    for (const ack of acks) expect([...ACK_LINES, ...HOLD_LINES]).toContain(ack.text);
     for (let i = 1; i < acks.length; i += 1) expect(acks[i]!.text).not.toBe(acks[i - 1]!.text);
     const words = new Map(journalled(call, 'cascade', 'words').map((one) => [Number(one.turn), String(one.words)]));
     for (const ack of acks) expect(words.get(Number(ack.turn)) ?? '').not.toMatch(/\?|slow|day going/);

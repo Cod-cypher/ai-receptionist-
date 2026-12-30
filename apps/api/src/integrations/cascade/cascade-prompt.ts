@@ -14,8 +14,6 @@
  * (`turnMessage`).
  */
 
-import type { BusinessFacts } from '@towai/shared';
-
 import type { IntakeSnapshot } from '../../conversation/intake';
 import { type NextAction } from '../../conversation/next-action';
 import { REASON_FOR, reasonFor } from '../realtime/action-note';
@@ -31,8 +29,10 @@ import {
   type CallerWordsKind,
 } from '../realtime/caller-words';
 import { REALTIME_TOOLS, TOOL } from '../realtime/realtime-tools';
-import type { ToolSpec } from './text-model';
+import { businessBlock, hasPrices, type PromptFacts } from './business-facts';
+import type { TextModel, TextModelRequest, ToolSpec } from './text-model';
 import { UNDERSTAND_SPEC, UNDERSTAND_TOOL } from './understanding';
+import { asksWhatTheySaid } from './verdict';
 
 /** The extraction's tool for danger described in the caller's line. */
 export const NOTE_DANGER_TOOL = 'note_danger';
@@ -72,6 +72,8 @@ export const EXTRACT_SYSTEM = [
   'Save the details in the caller\'s words. List in inferredFields only a value they did not say themselves (they said "Corolla", you filled in "Toyota"); never one they said.',
   `If they ask for a person, or to be called back, call ${TOOL.CALLBACK}. If they clearly want to end the call, call ${TOOL.END}.`,
   'Never save a guess, a detail they did not say in this line, or an empty value. If the line gives no detail, reply with the single word: none.',
+  'A line can give a detail and then ask or complain: save the detail all the same.',
+  'A location is a place. "I don\'t know" is never one: save nothing for it.',
   'A complaint, a check of the line ("Can you hear me?") or a question about the call itself ("What did I ask you?") gives no detail. Kinds of job named only as examples or in anger ("You haven\'t even asked me what\'s wrong. Crash or a tow or something.") are not their job: save nothing.',
   'When you save a location, set locationPrecise: true if a driver could find the vehicle from those words alone (a street address, a named business with its street, a road with an exit or cross street), false if not ("near the gas station", "on the highway", a town).',
   `If the line describes real danger to the people there, call ${NOTE_DANGER_TOOL} as well: an accident that happened, someone hurt, smoke or fire, a vehicle in a live lane or on the shoulder of a highway or freeway, a child or vulnerable person stranded with it. Never for a word said in anger or as an example, never for an ordinary breakdown ("on the side of the road", a street, a car park, a driveway), and never when they say they are safe.`,
@@ -82,6 +84,8 @@ export const EXTRACT_SYSTEM = [
   '- After "What happened?": "Sarah." -> customerName "Sarah"',
   '- After "Where are you?": "It just won\'t start." -> vehicleCondition "won\'t start"',
   '- After "What\'s your name?": "Why do you need that?" -> none',
+  '- After "What\'s the make and model?": "It\'s a Mazda. No, wait. What did you ask me?" -> vehicleMake "Mazda"',
+  '- After "And where exactly?": "I don\'t know, honestly." -> none',
   `- After "Where are you?": "I\'m on the shoulder of I-30 with my little boy in the car." -> location "the shoulder of I-30", locationPrecise false, and ${NOTE_DANGER_TOOL} live_traffic`,
   '- After "Where are you?": "I am near the gas station." -> location "near the gas station", locationPrecise false',
   '- After "Where are you?": "You haven\'t even asked what\'s wrong. Could be a crash for all you know." -> none',
@@ -93,7 +97,28 @@ export function saveMessage(action: string, lastSaid: string | null, words: stri
   return `The question they were answering: ${action}.${said}\nWhat they said: "${words}"`;
 }
 
-/** Danger described in the caller's line, as the extraction reads it (what Jev judged, before it was turned off). */
+/** For Claude, which otherwise writes its reasons before each save: a second of silence on a call. */
+const NO_WORDS = '\n\nNever explain. Reply with the tool calls alone, or with the single word none.';
+
+/**
+ * The request for the details in `content`, for the model that reads them. The limits have room to spare for Claude,
+ * whose tool calls run to more tokens (17 December 2026: cut off at the 160 and 80 that did for gpt-5.4-mini).
+ */
+export function extractRequestFor(model: Pick<TextModel, 'name'>, content: string): TextModelRequest {
+  const system = model.name.includes('claude') ? EXTRACT_SYSTEM + NO_WORDS : EXTRACT_SYSTEM;
+  return { system, messages: [{ role: 'user', content }], tools: [...EXTRACT_TOOLS], maxTokens: 400 };
+}
+
+/** The request for what a line means as an answer. */
+export function understandRequestFor(content: string): TextModelRequest {
+  return { system: UNDERSTAND_SYSTEM, messages: [{ role: 'user', content }], tools: [...UNDERSTAND_TOOLS], maxTokens: 300, mustCall: true };
+}
+
+/**
+ * Danger described in the caller's line, as the extraction reads it (what Jev judged, before it was turned off). Asked
+ * for after the save, never first: told to call it first, Haiku 5.5 explained itself and lost the save on 6 crash lines
+ * of 12, against none of 12 this way (live, 17 December 2026).
+ */
 export const NOTE_DANGER_SPEC: ToolSpec = {
   name: NOTE_DANGER_TOOL,
   description: "The caller's line describes real danger to the people there. Not for a word said in anger or as an example.",
@@ -146,8 +171,12 @@ export const UNDERSTAND_SYSTEM = [
   '- dont_know: they do not know, or are not sure.',
   '- none: the line does not answer the question (a question back, a complaint, a greeting, a remark about something else, a word or noise on its own).',
   '- also: question if the caller asks something in this line ("What?", "Why do you need that?", "How long will it be?"); complaint if they are unhappy with the call, the wait or the questions; small_talk for greetings, thanks and chat ("How are you doing?"); otherwise none. Only what the caller says counts: the receptionist\'s question is not theirs. A line can answer and ask at once: "Yep. How long will this take?" is yes, also question.',
+  '- A statement is never also question. "It\'s Sarah.", "It\'s a Mazda." and "I said it\'s fine." ask nothing.',
+  '- thread: whether they have lost the thread of our questions. Nearly always none. question: they ask which question we asked, remind us of one, or argue over what we asked ("You asked about the year, didn\'t you?", "Do you remember asking me that?"). lost: they did not follow, hear or understand ("What do you mean by model?", "You didn\'t say anything."). earlier: the question before that one. denied: they never said what we saved. With it, meant: the question they mean, from the list of what they were asked; "that" is the one they spoke of in their line before.',
   '',
   'Examples:',
+  '- Asked "Can the car still move?": "No. You were asking about my name, weren\'t you?" -> none, also question, thread question, meant name',
+  '- Asked "Who am I speaking with?": "It\'s Sarah. Sorry, what did you ask before?" -> detail, also question, thread earlier',
   '- Asked "Should I put you down for a tow?": "Yep, please." -> yes, also none',
   '- Asked "Is it a tow you need, or something else?": "Sure, I need one. How long does it take?" -> yes, also question',
   '- Asked "Does it run, or is it stuck where it is?": "Stuck." -> option "stuck where it is", also none',
@@ -162,10 +191,13 @@ export const UNDERSTAND_SYSTEM = [
 ].join('\n');
 
 /** The message of the understanding: the question asked, word for word, what it is about, and the caller's line. */
-export function understandMessage(question: string | null, topic: string | null, lastSaid: string | null, words: string): string {
+export function understandMessage(question: string | null, topic: string | null, lastSaid: string | null, words: string, so: { asked?: readonly string[]; before?: string } = {}): string {
   const asked = question ? `The receptionist asked: "${question}"${topic ? ` (about ${topic})` : ''}` : `The receptionist had just said: "${lastSaid ?? ''}"${topic ? ` (the next thing to ask is ${topic})` : ''}`;
   const whole = question && lastSaid && lastSaid.trim() !== question ? `\nTheir whole line was: "${lastSaid}"` : '';
-  return `${asked}${whole}\nWhat the caller said: "${words}"`;
+  // What "that question" can mean: what they were asked so far, and what they said before this.
+  const earlier = so.asked && so.asked.length > 1 ? `\nAsked so far, oldest first: ${so.asked.join(', ')}.` : '';
+  const before = so.before ? `\nTheir line before this one: "${so.before.slice(0, 200)}"` : '';
+  return `${asked}${whole}${earlier}${before}\nWhat the caller said: "${words}"`;
 }
 
 /** The one tool of the understanding. */
@@ -174,28 +206,50 @@ export const UNDERSTAND_TOOLS: readonly ToolSpec[] = [UNDERSTAND_SPEC];
 /** The acknowledgements played from the recordings as soon as a detail turn's words are in (LONG RUN item 15), in turn: never the same twice running. */
 export const ACK_LINES: readonly string[] = ['Okay.', 'Got it.', 'Alright.', 'Right.'];
 
+/** Heard when what follows is not ready: long enough to cover the wait, where "Right." and a silence is a dropped line (real call bcdd5768). */
+export const HOLD_LINES: readonly string[] = ['Okay, let me get that down.', 'Alright, one second.', 'Got it, just writing that down.'];
+
+/** How a question about the company is answered, and what is never said: the same for every prompt that writes a reply. */
+function companyRules(facts: PromptFacts): string[] {
+  return [
+    '- A question about the company (prices, hours, areas, services, payment, phone, address) is answered from THE BUSINESS below, with the fact itself. Do not put them off when the answer is there.',
+    hasPrices(facts)
+      ? '- Say a price only as it is written in THE BUSINESS, in figures. Never work out a total, and never guess one.'
+      : "- Never say a price: the business hasn't given one. Say the team will confirm it.",
+    "- If THE BUSINESS doesn't have the answer, say you're not sure and the team can tell them. Never make one up.",
+    '- Never promise an arrival time, or that a truck is free or on its way.',
+  ];
+}
+
 /**
- * The instructions for the model that writes what is said (brief A), with no tools: shorter than
- * `cascadeSystemPrompt`, and the same on every turn of a call, so a provider's prompt cache can keep them.
- * The details are read from the caller's words by another model, beside this one.
+ * The instructions for the model that words an answer, with no tools, the same on every turn of a call, so a provider's
+ * prompt cache can keep them. WORDING ONLY: what is saved, what is asked next, how often, and when the call is done are
+ * the code's (`conversation/intake.ts`, `next-action.ts`), and nothing here says how to do them
+ * (`prompt-duties.test.ts`). Until 17 December 2026 it was also told to "ask the next thing" while its note said never
+ * to ask, and it did ask (real call 3008c30e: "Okay, Michael, can we call you on this number?", then the clerk's own).
  */
-export function cascadeReplyPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 'services' | 'businessHoursText'>): string {
-  const areas = facts.serviceAreas.length > 0 ? facts.serviceAreas.join(', ') : 'not listed';
-  const services = facts.services.length > 0 ? facts.services.join(', ') : 'towing and roadside help';
+export function cascadeReplyPrompt(facts: PromptFacts): string {
   return [
     `You are the receptionist at ${facts.name}, a towing company, on the phone. Your words are read aloud to the caller.`,
-    'You take down what the towing team needs. Saving is done for you: never mention it. The note with each turn says what to ask next.',
+    'You have one job: when the caller asks something, complains or chats, write the sentence that answers them. Everything else on the call is done by someone else, who speaks right after you.',
     '',
     'HOW TO REPLY',
-    '- One or two short sentences. Plain spoken English, no lists, no symbols.',
-    '- If they said something that needs an answer (a question, a complaint, small talk), answer it first in a few words, then ask the next thing.',
-    '- Ask one question, about one thing.',
-    '- Never say their details back to them, and never sum up what you have. The read-back is done for you.',
-    "- Never promise a price, an arrival time, that a truck is free or on its way, or anything the business hasn't said. Say the team can tell them once you have their details.",
-    "- Never say sorry more than once in a call. When they complain, own it in a few words (\"You're right.\") and carry on.",
-    '- If they ask why you need something, give the reason first, in a few words, then ask.',
+    '- One short sentence. Plain spoken English, no lists, no symbols.',
+    '- Answer what they just said, and stop. Your sentence is never a question.',
     '',
-    `THE BUSINESS: services ${services}; areas served ${areas}.${facts.businessHoursText ? ` Hours: ${facts.businessHoursText}.` : ''}`,
+    'HOW TO SOUND',
+    '- Like a calm person at a small company, not a script. Use contractions. Twelve words or fewer unless the answer needs more.',
+    '- WE do the work: "we can tow it", never "you can tow it".',
+    '- Match them: brief with someone brief, warm with someone upset, light with someone joking.',
+    '- Bad news gets a few words of sympathy at most ("Oh no.", "That\'s rough."), once a call, and no offer of help after it.',
+    '- Never say their own words back to them, and never tell them what the company or the team can do unless they asked.',
+    '- Never use these: "I understand", "I apologize", "assist", "I\'d be happy to", "no worries", "rest assured", "at this time", "I can help you with that".',
+    '',
+    'WHAT YOU MAY SAY',
+    ...companyRules(facts),
+    "- When they complain, own it in a few words (\"You're right.\"), with no excuse.",
+    '',
+    businessBlock(facts),
   ].join('\n');
 }
 
@@ -204,9 +258,7 @@ export function cascadeReplyPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceA
  * turn; the clerk checks each sentence before it is voiced, and keeps the greeting, the read-back and the closing.
  * The same on every turn of a call, so a provider's prompt cache can keep them.
  */
-export function leadPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 'services' | 'businessHoursText'>): string {
-  const areas = facts.serviceAreas.length > 0 ? facts.serviceAreas.join(', ') : 'not listed';
-  const services = facts.services.length > 0 ? facts.services.join(', ') : 'towing and roadside help';
+export function leadPrompt(facts: PromptFacts): string {
   return [
     `You are the receptionist at ${facts.name}, a towing company, on a live phone call. Your words are spoken aloud to the caller.`,
     '',
@@ -221,7 +273,9 @@ export function leadPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 
     '- Find out what is wrong before asking for anything else.',
     '- One thing at a time: one question in a reply, about one detail, never two joined with "and". Never ask for something the caller has already said, on this turn or earlier.',
     "- Ask only for things the clerk's note lists as missing or as its next item. Never ask for anything else (the colour, the plate, insurance, how it happened).",
-    '- Never promise a price, an arrival time, or that a truck is coming. The team confirms those once the details are in.',
+    hasPrices(facts)
+      ? '- A question about the company is answered from THE BUSINESS below, with the fact itself. Say a price only as it is written there, in figures, and never work one out. If it is not there, say you are not sure and the team can tell them. Never promise an arrival time, or that a truck is coming: the team confirms those once the details are in.'
+      : '- A question about the company is answered from THE BUSINESS below, with the fact itself. If it is not there, say you are not sure and the team can tell them. Never promise a price, an arrival time, or that a truck is coming. The team confirms those once the details are in.',
     "- Never say you have everything until the clerk's note says so.",
     "- If danger is described (a crash, someone hurt, fire, stopped in a live lane), or the clerk's note says to, check the caller is safe before anything else. Otherwise do not ask about safety: an ordinary breakdown is not danger, and neither is a word said in anger or as an example (\"for all you know it could be a crash\").",
     '- The callback number is handled by the clerk, who asks about it itself. Never ask for a phone number, and never ask whether a number is the right one to call.',
@@ -229,7 +283,7 @@ export function leadPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 
     '- Never repeat a sentence already said in this call.',
     "- Plain speech: no lists, no symbols. Acknowledge an answer in a few words. You may say back one detail you have just heard (\"Got it, a Corolla.\"), and should when the note marks it as not clearly heard. Never list several details: the full read-back at the end is the clerk's.",
     '',
-    `THE BUSINESS: services ${services}; areas served ${areas}.${facts.businessHoursText ? ` Hours: ${facts.businessHoursText}.` : ''}`,
+    businessBlock(facts),
   ].join('\n');
 }
 
@@ -328,9 +382,7 @@ export function leadNote(state: IntakeSnapshot, extras: LeadNoteExtras): string 
  * The instructions, the same on every turn of a call. The business's own
  * facts are in them, as the call starts: they do not change while it goes on.
  */
-export function cascadeSystemPrompt(facts: Pick<BusinessFacts, 'name' | 'serviceAreas' | 'services' | 'businessHoursText'>): string {
-  const areas = facts.serviceAreas.length > 0 ? facts.serviceAreas.join(', ') : 'not listed';
-  const services = facts.services.length > 0 ? facts.services.join(', ') : 'towing and roadside help';
+export function cascadeSystemPrompt(facts: PromptFacts): string {
   return [
     `You are the receptionist at ${facts.name}, a towing company, taking a call on the phone. Your words are read aloud to the caller.`,
     '',
@@ -344,13 +396,12 @@ export function cascadeSystemPrompt(facts: Pick<BusinessFacts, 'name' | 'service
     '- Ask one question per reply, about one thing.',
     '- When they give details, save them with update_call_information in the same reply, and go on to the next thing.',
     '- Never say a detail back unless the note tells you to. The read-back is done for you.',
-    "- Never promise a price, an arrival time, that a truck is free or on its way, or anything the business hasn't said. Say the team can tell them once you have their details.",
+    ...companyRules(facts),
     "- Never say sorry more than once in a call. When they complain, own it in a few words (\"You're right.\") and carry on.",
     '- If they ask why you need something, give the reason first, in a few words, then ask.',
     "- If you couldn't make out what they said, ask the next thing in a few plain words. Don't guess at a detail.",
     '',
-    'THE BUSINESS',
-    `Services: ${services}. Areas served: ${areas}.${facts.businessHoursText ? ` Hours: ${facts.businessHoursText}.` : ''}`,
+    businessBlock(facts),
   ].join('\n');
 }
 
@@ -385,9 +436,8 @@ export interface TurnNoteExtras {
   acked?: string;
   /**
    * The clerk leads (LONG RUN item 13): the model writes one sentence that answers the caller, and asks nothing.
-   * `then` is the clerk's line said after it, when known, so the sentence leads into it.
    */
-  answerOnly?: { then: string | null };
+  answerOnly?: boolean;
   /** The kind of line the turn's verdict says it is (`verdict.ts`): the note follows it, not the words' class. */
   turnKind?: CallerWordsKind;
 }
@@ -398,7 +448,7 @@ export interface TurnNoteExtras {
  * so the instructions before it stay the same.
  */
 export function turnNote(state: IntakeSnapshot, extras: TurnNoteExtras): string {
-  if (extras.answerOnly) return answerNote(state, extras, extras.answerOnly.then);
+  if (extras.answerOnly) return answerNote(state, extras);
   const lines: string[] = ['CALL STATE'];
   const c = state.collected;
   const saved: string[] = [];
@@ -445,7 +495,7 @@ export function turnNote(state: IntakeSnapshot, extras: TurnNoteExtras): string 
 
 /** How each kind of line is answered when the model only answers (item 13): no "then ask the next thing". */
 const ANSWER_RULE: Partial<Record<CallerWordsKind, string>> = {
-  question: 'That is a question. Answer it (never make up a live fact: say the team will tell them).',
+  question: "That is a question. Answer it directly: from THE BUSINESS if it is about the company, from the conversation if it is about this call. If the answer is in neither, say you're not sure and the team can tell them.",
   complaint: "That is a complaint. Own it in a few words (\"You're right.\", \"Fair enough.\"), with no apology. Don't explain.",
   line_check: 'They are checking the line. Say you can hear them.',
   small_talk: 'That is small talk. Answer like a person, in a few words.',
@@ -454,10 +504,12 @@ const ANSWER_RULE: Partial<Record<CallerWordsKind, string>> = {
 /**
  * The note when the clerk leads (LONG RUN item 13): the model is called only for a question, a complaint or small
  * talk, and writes ONE short sentence that answers it. It never asks a question and never brings up a topic: the
- * clerk's own line is said after it, word for word.
+ * clerk's own line is said after it. It is told neither that line nor what is saved, which are not its business: shown
+ * the line, it wrote it too. The details are given only to answer "What did I tell you?".
  */
-function answerNote(state: IntakeSnapshot, extras: TurnNoteExtras, then: string | null): string {
-  const lines: string[] = ['CALL STATE'];
+function answerNote(state: IntakeSnapshot, extras: TurnNoteExtras): string {
+  const lines: string[] = [];
+  const recalls = asksWhatTheySaid(extras.words);
   const c = state.collected;
   const saved: string[] = [];
   if (c.serviceType) saved.push(`Service: ${c.serviceType}`);
@@ -466,14 +518,15 @@ function answerNote(state: IntakeSnapshot, extras: TurnNoteExtras, then: string 
   if (vehicle) saved.push(`Vehicle: ${vehicle}`);
   if (c.vehicleCondition) saved.push(`Problem: ${c.vehicleCondition}`);
   if (c.customerName) saved.push(`Name: ${c.customerName}`);
-  lines.push(...(saved.length > 0 ? saved.map((line) => `- ${line}`) : ['- nothing saved yet']));
+  if (recalls) lines.push('WHAT THEY HAVE TOLD US', ...(saved.length > 0 ? saved.map((line) => `- ${line}`) : ['- nothing yet']));
   if (extras.unheard) lines.push(`The caller did not hear your last reply ("${extras.unheard}"). Never say you answered them.`);
-  lines.push('');
+  if (lines.length > 0) lines.push('');
   const words = extras.words.trim();
   lines.push(`THE CALLER JUST SAID: "${words}"`);
   const kind = extras.turnKind ?? classifyCallerWords(words);
   const why = (kind === 'question' || kind === 'complaint') && asksWhy(words) ? reasonFor(words, state.nextAction) : undefined;
   if (why) lines.push(`They asked why you need it. Give the reason in your own words (it's ${why}).`);
+  else if (recalls) lines.push('They ask what they told you. Say it back from the conversation, as they said it. If they never said it, say you did not catch it.');
   else if ((kind === 'question' || kind === 'complaint') && saysAskedAlready(words)) lines.push('They say they already told you. Say you have it, in a few words, without listing it back.');
   else lines.push(ANSWER_RULE[kind] ?? (!extras.turnKind && words.includes('?') ? ANSWER_RULE.question! : 'Answer what they said, in a few words.'));
   // Real call abfbb3e4: "the towing team will give you a call" to a caller with nothing sent, and "What's the holdup?"
@@ -482,13 +535,12 @@ function answerNote(state: IntakeSnapshot, extras: TurnNoteExtras, then: string 
     lines.push(
       'Nothing has gone to the towing team yet: never say they will call, that help is on the way, or that anything is being handled.',
       'If they ask what the holdup is, or why it is taking so long, say you just need a couple of details first.',
-      'For a live fact (how long, how much), say the team can tell them once you have the details.',
+      'For how long it will take, say the team can tell them once you have the details. A price is said only if THE BUSINESS has it.',
     );
   }
   lines.push(
     '',
-    'WRITE ONE SHORT SENTENCE that answers them, and nothing else. Never ask a question. Never ask for a detail or bring up another topic. Never say their details back.',
-    then ? `After your sentence the receptionist says, word for word: "${then}". Don't say any of it yourself.` : 'Nothing is said after your sentence.',
+    'WRITE ONE SHORT SENTENCE that answers them, and nothing else. Never ask a question. Never ask for a detail or bring up another topic.' + (recalls ? '' : ' Never say their details back.'),
   );
   if (extras.retryBecause) lines.push('', `Your last try at this reply was not said: it ${extras.retryBecause}. Write it again without that.`);
   return lines.join('\n');
@@ -504,8 +556,11 @@ export function jobExists(state: Pick<IntakeSnapshot, 'status' | 'callbackRaised
  * will give you a call", "Someone's on the way", "We're getting that sorted". True only of such a promise.
  */
 export function promisesHelp(sentence: string): boolean {
+  // "Once the team has your details, they'll call you with a time": what happens after the caller has given them, which
+  // is true. Help already under way is never excused by it.
+  const afterDetails = /\b(?:once|after|when|as soon as)\s+(?:i|we|they|the team|you)(?:'ve|'ll)?\s+(?:have|has|got|get|give|gave|share|send)\b[^.?!]*\b(?:details?|information|info|location|address)\b/i.test(sentence);
   return (
-    /\b(?:team|they|someone|somebody|a driver|the driver|we)(?:'ll| will| are going to| is going to|'re going to|'s going to)\s+(?:give you a call|call|ring|reach out|be in touch|get back to you|contact you|be there|come|send)\b/i.test(sentence) ||
+    (!afterDetails && /\b(?:team|they|someone|somebody|a driver|the driver|we)(?:'ll| will| are going to| is going to|'re going to|'s going to)\s+(?:give you a call|call|ring|reach out|be in touch|get back to you|contact you|be there|come|send)\b/i.test(sentence)) ||
     /\b(?:on (?:the|their|its|his|her) way|help is coming|(?:being|been|getting) (?:handled|sorted|dispatched|sent)|already (?:working|dispatched|sent)|working on (?:it|that|getting)|dispatch(?:ed|ing)?|(?:when|once) (?:they|the team|someone) calls?)\b/i.test(sentence)
   );
 }
@@ -605,9 +660,11 @@ export const OWN_IT_LINE = "You're right.";
 /** Said after an answer when the clerk has no question of its own left to put: the caller is never left with nothing to answer. */
 export const GO_AHEAD_LINE = 'What else can you tell me?';
 /** Said once, when the caller has been asked twice what they need and has not said (the plan's open door). */
-export const OPEN_DOOR_LINE = 'Whenever you need a tow or roadside help, I can take the details.';
+export const OPEN_DOOR_LINE = 'What can the team do for you, a tow, a jump start, or something else?';
 /** Said to a bare no to the read-back. */
 export const READ_BACK_NO_LINE = 'Okay. What should I change?';
+/** Said in place of an answer that could not be said, to a caller who asked something: "Okay." is no answer (real call e29a3bb9). */
+export const NOT_SURE_LINE = "I'm not sure about that one, but the team can help with it.";
 /** Said in place of a first sentence that failed its check twice: the question on the table follows it. */
 export const FALLBACK_OPENING = 'Okay.';
 
@@ -629,4 +686,5 @@ export const FIXED_LINES: readonly string[] = [
   SORRY_LINE,
   OWN_IT_LINE,
   GO_AHEAD_LINE,
+  NOT_SURE_LINE,
 ];

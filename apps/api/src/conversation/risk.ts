@@ -50,6 +50,30 @@ const HIGH_SPEED = /\b(?:interstate|i[- ]?\d|us[- ]?\d|highway|hwy|freeway|motor
 /** The hazard of the common case: a breakdown on such a road, with nothing else wrong. */
 export const HIGH_SPEED_ROAD_HAZARD = 'being stopped on a high-speed road';
 
+/**
+ * Stopped on an ordinary road, with no danger described: asked once, in a few words, whether they are somewhere safe
+ * (cascade path; real call 1cb61224, where nobody asked). Not at an address, a home or a car park, nor once they have
+ * said where they are is safe.
+ */
+export const ROADSIDE_HAZARD = 'being stopped by the road';
+const OFF_THE_ROAD = /\b(?:home|house|driveway|garage|parking|car park|lot|work|office|apartments?|shop|store|station|mall|hotel|motel|hospital|school|restaurant|diner)\b|(?:^\d+|\b\d{2,6})\s+(?!(?:north|south|east|west)\b)[A-Za-z]/i;
+const SAID_SAFE = /\b(?:i'?m|we'?re|everyone'?s|all) (?:\w+ )?(?:safe|fine|okay|ok)\b|\b(?:pulled|parked) (?:\w+ )?safely\b|\boff (?:of )?the road\b|\bat home\b|\bdriveway\b|\bparking lot\b/i;
+/** Nobody there needs asking. */
+const AT_HOME = /\b(?:home|my (?:house|place|work|office|job)|driveway|garage|apartment|at work)\b/i;
+/** Whether the place is a road, rather than an address, a car park or a building: how the question is worded. */
+export function onARoad(location: string | undefined): boolean {
+  return Boolean(location && !OFF_THE_ROAD.test(location) && classifyLocation(location).road);
+}
+function byTheRoad(ctx: ConversationContext, spoken?: string): boolean {
+  const location = ctx.values.location;
+  // Every caller away from home is asked, once (real call bcdd5768, in a car park: "there was no safety check again").
+  if (ctx.allQuestions && location && !AT_HOME.test(location)) {
+    return ![...(ctx.callerLines ?? []), spoken ?? ''].some((line) => /\b(?:i'?m|we'?re|everyone'?s|all) (?:\w+ )?(?:safe|fine|okay|ok)\b|\bparked (?:\w+ )?safely\b|\bat home\b|\bmy driveway\b/i.test(line));
+  }
+  if (!ctx.cascade || !location || OFF_THE_ROAD.test(location) || !classifyLocation(location).road) return false;
+  return ![...(ctx.callerLines ?? []), spoken ?? ''].some((line) => SAID_SAFE.test(line));
+}
+
 /** What the caller said, and what is wrong with the vehicle: the words that can describe danger. */
 function saidOf(values: SlotValues, spoken?: string): string {
   return [spoken, values.vehicleCondition, values.additionalNotes]
@@ -101,18 +125,22 @@ export function assessRisk(
     classifyLocation(ctx.values.location).status !== 'missing';
   if (onHighSpeedRoad && ctx.values.vehicleMovable === false) reasons.add('broken down on a high-speed road');
 
-  let hazard = ctx.safety?.hazard ?? null;
+  // A road is only that until something worse is heard: then that is the hazard, and its own advice is due.
+  const mild = ctx.safety?.hazard === ROADSIDE_HAZARD;
+  let hazard = mild ? null : (ctx.safety?.hazard ?? null);
   if (!hazard) {
     const judgedHazard = judged && judged.danger >= DANGER_FLOOR ? HAZARD_LABEL[judged.hazard] : null;
     hazard =
       hazardIn(ctx.values, ctx.dangerRead ? undefined : spoken) ??
       judgedHazard ??
-      (onHighSpeedRoad ? HIGH_SPEED_ROAD_HAZARD : null);
+      (onHighSpeedRoad && !(mild && ctx.safety!.issuedAtTurn !== null) ? HIGH_SPEED_ROAD_HAZARD : null);
   }
+  const worse = mild && hazard !== null;
+  hazard ??= mild || byTheRoad(ctx, spoken) ? ROADSIDE_HAZARD : null;
 
   return {
     urgency: { level: reasons.size > 0 ? 'high' : 'normal', reasons: [...reasons] },
-    safety: hazard ? { hazard, issuedAtTurn: ctx.safety?.issuedAtTurn ?? null } : ctx.safety,
+    safety: hazard ? { hazard, issuedAtTurn: worse ? null : (ctx.safety?.issuedAtTurn ?? null) } : ctx.safety,
   };
 }
 
@@ -131,5 +159,6 @@ export function hazardEvidence(ctx: ConversationContext, spoken?: string): strin
     return `judge, danger ${judged.danger.toFixed(2)} in "${judged.text}"`;
   }
   if (hazard === HIGH_SPEED_ROAD_HAZARD) return `high-speed road in "${ctx.values.location ?? ''}"`;
+  if (hazard === ROADSIDE_HAZARD) return `a road in "${ctx.values.location ?? ''}"`;
   return 'an earlier line';
 }

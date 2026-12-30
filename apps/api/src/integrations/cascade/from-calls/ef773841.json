@@ -1,0 +1,261 @@
+{
+ "call": "ef773841",
+ "why": "no lead: callback_created",
+ "made": "2026-12-16T23:17:17.544Z",
+ "lines": [
+  {
+   "call": "ef773841",
+   "after": "Thanks for calling Liberty Towing. How can I help?",
+   "question": "How can I help?",
+   "said": "Can I get Hey. How are you? Can you hear me?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "small_talk"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "Is it a tow you need, or something else? Not sure is fine too.",
+   "question": "Is it a tow you need, or something else?",
+   "said": "That's it. Okay. So yeah, my name is Waqar. There is a block call.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "Thank you, Waqar. What's going on with the car?",
+   "question": "What's going on with the car?",
+   "said": "No. Thank you.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "small_talk"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "Got it.",
+   "question": "What's going on with the car?",
+   "said": "No. Thank you. But school. But school. Yeah. Okay. So I need a tow.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "a tow. Where are you right now?",
+   "question": "Where are you right now?",
+   "said": "Yeah. I'm a Saint John Petersburg.",
+   "action": "ASK_LOCATION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "so you're at a Saint John Petersburg. Where exactly, can you read me a sign or a building number near the car?",
+   "question": "Where exactly, can you read me a sign or a building number near the car?",
+   "said": "Yeah. I don't have any of that.",
+   "action": "ASK_LOCATION_DETAIL",
+   "expect": {
+    "answer": [
+     "yes"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "Any landmark near you, a gas station or a store? If not, that's okay.",
+   "question": "Any landmark near you, a gas station or a store?",
+   "said": "Yeah. I don't have that.",
+   "action": "ASK_LOCATION_DETAIL",
+   "expect": {
+    "answer": [
+     "yes"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "What's the make and model?",
+   "question": "What's the make and model?",
+   "said": "I I didn't catch you. What do you mean? Make and model of what?",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "I mean the car’s make and model, like the brand and exact vehicle type. And the vehicle?",
+   "question": "And the vehicle?",
+   "said": "I should know that. Right?",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "You’re right, I do need a couple of details first. What's wrong with it?",
+   "question": "What's wrong with it?",
+   "said": "Yeah. So okay. What was the question you asked me before that?",
+   "action": "ASK_VEHICLE_CONDITION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "The question before that was what’s going on with the car. And what's wrong with it?",
+   "question": "And what's wrong with it?",
+   "said": "No. No. Before that.",
+   "action": "ASK_VEHICLE_CONDITION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "Does it roll and steer, or is it stuck where it is?",
+   "question": "Does it roll and steer, or is it stuck where it is?",
+   "said": "No. What do you mean? I asked you what was the question that you asked",
+   "action": "ASK_VEHICLE_MOVABLE",
+   "expect": {
+    "answer": [
+     "no"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "Let [interrupted]",
+   "question": "Does it roll and steer, or is it stuck where it is?",
+   "said": "No. What do you mean? I asked you what was the question that you asked before this turns before one?",
+   "action": "ASK_VEHICLE_MOVABLE",
+   "expect": {
+    "answer": [
+     "no"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "I asked what was wrong with the car. Okay, so it can't move. Is this the best number to reach you on?",
+   "question": "Is this the best number to reach you on?",
+   "said": "Yes. Who who who said it can move? I didn't say that.",
+   "action": "CONFIRM_CALLBACK_NUMBER",
+   "expect": {
+    "answer": [
+     "yes"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "ef773841",
+   "after": "I’m asking what the car is doing right now, whether it can be moved or not. And is this number okay?",
+   "question": "And is this number okay?",
+   "said": "It is flying.",
+   "action": "CONFIRM_CALLBACK_NUMBER",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  }
+ ],
+ "persona": {
+  "id": "call-ef773841",
+  "name": "real call ef773841 (no lead: callback_created)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Can I get\"\n2. \"Can I get Hey. How are you? Can you hear me?\"\n3. \"That's it. Okay. So yeah, my name is Waqar. There is a block call.\"\n4. \"No. Thank you.\"\n5. \"No. Thank you. But school. But school. Yeah. Okay. So I need a tow.\"\n6. \"Yeah. I'm a Saint John Petersburg.\"\n7. \"Yeah. I don't have any of that.\"\n8. \"Yeah. I don't have that.\"\n9. \"I I didn't catch you. What do you mean? Make and model of what?\"\n10. \"I should know that. Right?\"\n11. \"Yeah. So okay. What was the question you asked me before that?\"\n12. \"No. No. Before that.\"\n13. \"No. What do you mean? I asked you what was the question that you asked\"\n14. \"No. What do you mean? I asked you what was the question that you asked before this turns before one?\"\n15. \"Yes. Who who who said it can move? I didn't say that.\"\n16. \"It is flying.\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "You need: tow. Your name is Waqar. The vehicle is at a Saint John Petersburg. It cannot move. The number you are calling from is 2145550123. That number is fine to call back on.",
+  "expect": {
+   "serviceType": "tow",
+   "customerName": "waqar",
+   "location": "saint",
+   "vehicleMovable": "^false$"
+  },
+  "phone": {
+   "digits": "2145550123",
+   "callerId": true
+  },
+  "outcome": "lead",
+  "readBack": true
+ }
+}

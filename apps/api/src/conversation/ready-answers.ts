@@ -34,10 +34,17 @@ export const ASKED_NOTE: Record<AskedAbout, string> = {
 const ETA = /\b(?:how (?:long|soon|quick(?:ly)?|fast)|when (?:will|can|would|are|is)|what time|eta|how many minutes)\b/i;
 const PRICE = /\b(?:how much|what(?:'s| is| will| does| would)[^.?!]{0,30}\b(?:cost|charge|price|fee|rate)|cost me|the (?:price|cost|fee|charge|rate)|a quote|pricing)\b/i;
 
+/**
+ * "What time do you close?", "When are you open?", "How long have you been in business?", "When do I pay?": about the
+ * company, and not about when someone gets there. Until 17 December 2026 they were told "I don't have an ETA".
+ */
+const ABOUT_THE_COMPANY = /\b(?:open(?:ing)?|opens|clos(?:e|es|ed|ing)|hours of|your hours|business|pay(?:ing|ment)?)\b/i;
+const ABOUT_ARRIVAL = /\b(?:arriv\w*|get (?:here|there|to me)|be (?:here|there)|coming|come|truck|driver|someone|somebody|take|wait)\b/i;
+
 /** What a line the caller spoke asks about, by its words. The judge adds what these miss. */
 export function askedAbout(text: string): AskedAbout[] {
   const asked: AskedAbout[] = [];
-  if (ETA.test(text)) asked.push('eta');
+  if (ETA.test(text) && !(ABOUT_THE_COMPANY.test(text) && !ABOUT_ARRIVAL.test(text))) asked.push('eta');
   if (PRICE.test(text)) asked.push('price');
   return asked;
 }

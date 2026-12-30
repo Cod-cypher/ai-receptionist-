@@ -23,8 +23,22 @@ export type AlsoKind = 'question' | 'complaint' | 'small_talk' | 'none';
 /** What the line did, as the understanding request names it: `also`, and the kinds `verdict.ts` tells apart. */
 export type DidKind = AlsoKind | 'greeting' | 'line_check' | 'correction';
 
+/**
+ * The caller has lost the thread of the questions, as the request reads it, whatever words they say it in (real call
+ * 3008c30e, 17 December 2026: "You said vehicle make and model, something like that, didn't you?", "Do you remember
+ * that?" were on no list of phrases, and each was met with a new question).
+ */
+export type ThreadKind = 'lost' | 'question' | 'earlier' | 'denied';
+/** The question they mean, by what it was about. */
+export const MEANT_QUESTIONS = ['service', 'location', 'vehicle', 'year', 'condition', 'movable', 'name', 'callback_number'] as const;
+export type MeantQuestion = (typeof MEANT_QUESTIONS)[number];
+
 export interface Understanding {
   answer: AnswerKind;
+  /** They have lost the thread of the questions, and how. */
+  thread?: ThreadKind;
+  /** With `thread`: the question they mean. */
+  meant?: MeantQuestion;
   /** The option chosen, in the question's words ("a tow", "dead"), when `answer` is `option`. */
   option?: string;
   also: AlsoKind;
@@ -60,9 +74,16 @@ export const UNDERSTAND_SPEC: ToolSpec = {
           'Besides any answer, what the line does. question: they asked something. complaint: about the call, the wait, being asked, not being listened to. greeting: "Hi", "Hello", "How is it going?". line_check: only with words about hearing or the line ("Can you hear me?", "Are you there?"); a bare "Hello?" is a greeting. correction: they put right something heard or saved wrongly ("No, I said Trevor"). small_talk: any other remark. none: nothing besides the answer. A statement is not a question because it ends with a question mark.',
       },
       about: { type: 'string', enum: ['repetition', 'pace', 'other'], description: 'With also "complaint": repetition (asked or told the same thing again), pace (too slow, too fast, the wait), or other.' },
+      thread: {
+        type: 'string',
+        enum: ['none', 'lost', 'question', 'earlier', 'denied'],
+        description:
+          'Whether they have lost the thread of OUR questions. none: they have not (any plain answer, any question about the service or the price). lost: they did not follow, hear or understand what was said or asked. question: they ask, remind us or argue about a question we asked, in any words. earlier: they want the question before the one last named. denied: they say they never said something we saved.',
+      },
+      meant: { type: 'string', enum: [...MEANT_QUESTIONS], description: 'With thread not none: which question they mean. vehicle is the make and model. Leave it out when they name none and it is the last one.' },
       confidence: { type: 'number', description: 'How sure you are of this reading, from 0 to 1.' },
     },
-    required: ['answer', 'also'],
+    required: ['answer', 'also', 'thread'],
   },
 };
 
@@ -83,6 +104,8 @@ export function parseUnderstanding(args: string): Understanding | null {
   const did = DID.find((one) => one === raw.also) ?? 'none';
   const also = ALSO_OF[did];
   if (!answer) return null;
+  const thread = (['lost', 'question', 'earlier', 'denied'] as const).find((one) => one === raw.thread);
+  const meant = thread ? MEANT_QUESTIONS.find((one) => one === raw.meant) : undefined;
   const option = typeof raw.option === 'string' && raw.option.trim() ? raw.option.trim() : undefined;
   const about = raw.about === 'repetition' || raw.about === 'pace' ? raw.about : undefined;
   const confidence = typeof raw.confidence === 'number' && raw.confidence >= 0 && raw.confidence <= 1 ? raw.confidence : undefined;
@@ -90,11 +113,26 @@ export function parseUnderstanding(args: string): Understanding | null {
     answer,
     also,
     by: 'model',
+    ...(thread ? { thread } : {}),
+    ...(meant ? { meant } : {}),
     ...(answer === 'option' && option ? { option } : {}),
     ...(did !== also ? { did } : {}),
     ...(did === 'complaint' && about ? { about } : {}),
     ...(confidence !== undefined ? { confidence } : {}),
   };
+}
+
+/** A part of a line that can ask something, with or without the transcriber's question mark. */
+const CAN_ASK =
+  /\?|(?:^|[.!,;]\s*|\b(?:and|but|so|okay|well|yeah|yes|no|sorry|wait|like)\s+)(?:what|who|whose|where|when|why|how|which|is|isn't|are|aren't|was|were|do|don't|does|doesn't|did|didn't|can|can't|could|will|won't|would|should|have you|has|huh|pardon)\b|\b(?:wondering|want(?:ed)? to know|tell me|question|asking|ask you|curious|any idea)\b|\b(?:right|huh|eh)[.\s]*$/i;
+
+/**
+ * The line has something in it that could ask. With no question mark and no words that ask, it asks nothing, whatever
+ * the request calls it (real call 3008c30e: "It's Michael.", "It's it's a Ford.", "I said it's all good." were each
+ * called a question, so each got a slower reply from the model and the clerk's line after it: told twice).
+ */
+export function couldAsk(words: string): boolean {
+  return CAN_ASK.test(words.replace(/[‘’]/g, "'"));
 }
 
 /** The question in a line the receptionist said: its last sentence that asks something; null when none does. */
@@ -111,6 +149,10 @@ const TOPIC_OF: Readonly<Record<string, string>> = {
   ASK_LOCATION_DETAIL: 'where exactly the vehicle is',
   ASK_VEHICLE: 'the vehicle',
   ASK_VEHICLE_YEAR: "the vehicle's year",
+  ASK_VEHICLE_DETAIL: 'the make and model',
+  ASK_SPARE: 'whether they have a good spare tire',
+  ASK_FUEL: 'which fuel it takes',
+  ASK_DESTINATION: 'where the vehicle is to be towed to (the destination, not where it is now)',
   ASK_VEHICLE_CONDITION: "what's wrong with the vehicle",
   ASK_VEHICLE_MOVABLE: 'whether the vehicle can move',
   ASK_CUSTOMER_NAME: "the caller's name",
@@ -129,7 +171,25 @@ export function topicOf(action: string): string | null {
  * The clerk's fast path: the lines its word rules read for certain. A bare yes or no (to a question that can take
  * one), "I don't know", a plain question or complaint with no answer in it. Anything else is for the model.
  */
+/** "Um, hi, so" before the question itself. */
+const LEADS_IN = /^(?:(?:um+|uh+|hi|hello|hey|yeah|yes|okay|ok|so|well|and|but|oh|wait|sorry|actually)[\s,.!]+)+/i;
+/** Asks, whatever the transcriber ended it with. */
+const ASKS_COMPANY = /^(?:do you (?:guys )?(?!have my|know my|remember)|are you (?:guys )?(?!there|listening)|how much\b|what are your\b|what do you (?:guys )?(?:charge|cover|take)\b)/i;
+/** Asks, when it ends in a question mark. */
+const ASKS_WITH_MARK = /^(?:what(?:'s| is| areas| time| kind)?\b|where (?:are|is|do|would|will)\b|when (?:do|are|is|will|can)\b|how (?:long|soon|far|do|can)\b|will\b|is (?:there|it free|this)\b|can i\b|do i\b|who\b)/i;
+
+/**
+ * A question to the company, and nothing else: "How much is a tow?", "Do you tow motorcycles?". The word lists saw "tow"
+ * or "gas" in it and read it as the answer to "How can I help?", so the caller was asked where they were in place of
+ * being answered (common-questions test, 17 December 2026). "Can you give me a tow?" is a request, and is left to them.
+ */
+export function asksTheCompany(said: string): boolean {
+  const words = said.trim().replace(/[‘’]/g, "'").replace(LEADS_IN, '');
+  return ASKS_COMPANY.test(words) || (/\?\s*$/.test(words) && ASKS_WITH_MARK.test(words));
+}
+
 export function understandByRules(action: string, question: string | null, words: string): Understanding | null {
+  if (asksTheCompany(words)) return null;
   const line = words.trim();
   if (!line) return null;
   const kind = classifyCallerWords(line);
@@ -174,6 +234,8 @@ export function settleUnderstanding(understood: Understanding, question: string 
   const did = understood.did;
   const few = words.trim().split(/\s+/).length <= 2 && !words.includes('?');
   if (also !== 'none' && few && did === undefined && (kind === 'unknown' || kind === 'detail' || kind === 'backchannel')) also = 'none';
+  const named = did ?? understood.also;
+  if (also === 'question' && named === 'question' && !couldAsk(words)) also = 'none';
   const offersChoice = question ? /\bor\b/i.test(question) : false;
   let answer = understood.answer;
   // A yes or a no to a question no yes answers ("Yeah, how are you?" to "How can I help?") is no answer.
@@ -183,9 +245,14 @@ export function settleUnderstanding(understood: Understanding, question: string 
   if ((answer === 'yes' || answer === 'no') && (kind === 'question' || kind === 'line_check') && readYesNo(words) === null) answer = 'none';
   // A choice from a question that offered none ("It's not moving." to "What's going on with the car?") is the detail asked for.
   if (answer === 'option' && question !== null && !offersChoice) answer = 'detail';
-  const { option, ...rest } = understood;
-  return { ...rest, answer, also, ...(answer === 'option' && option ? { option } : {}) };
+  const { option, thread, meant, ...rest } = understood;
+  // A plain answer has lost nothing, whatever the request says: only a line that asks, objects or talks of the talk.
+  const astray = thread !== undefined && (couldAsk(words) || TALKS_OF_THE_TALK.test(words.replace(/[‘’]/g, "'")));
+  return { ...rest, answer, also, ...(astray ? { thread, ...(meant ? { meant } : {}) } : {}), ...(answer === 'option' && option ? { option } : {}) };
 }
+
+/** Words about what was said, asked or understood. */
+export const TALKS_OF_THE_TALK = /\b(?:you|your)\b.*\b(?:sa(?:y|id|ying)|ask\w*|question\w*|mean\w*|remember\w*|told)\b|\b(?:question|before that|confus\w*|lost|understand|follow|catch|(?:didn't|never|haven't) (?:say|said|tell|told))\b/i;
 
 /** Open questions for a detail, which a short line answers whatever its tone. */
 const DETAIL_ASKS = /^ASK_(?:CUSTOMER_NAME|LOCATION|LOCATION_DETAIL|VEHICLE|VEHICLE_DETAIL|VEHICLE_YEAR)$/;
@@ -224,6 +291,7 @@ export type Meaning =
   | { kind: 'save'; slots: Record<string, unknown>; callerIdConfirmed?: boolean; keys: string[] }
   | { kind: 'number'; confirmed: boolean }
   | { kind: 'read_back'; confirmed: boolean }
+  | { kind: 'spare'; has: boolean }
   | { kind: 'something_else' }
   | { kind: 'dont_know' }
   | { kind: 'no_more' };
@@ -256,6 +324,7 @@ export function meaningOf(action: string, question: string | null, understood: U
     return null;
   }
   if (action === 'CONFIRM_CALLBACK_NUMBER' && (answer === 'yes' || answer === 'no')) return { kind: 'number', confirmed: answer === 'yes' };
+  if (action === 'ASK_SPARE' && (answer === 'yes' || answer === 'no')) return { kind: 'spare', has: answer === 'yes' };
   if (action === 'AWAIT_CONFIRMATION' && (answer === 'yes' || answer === 'no')) return { kind: 'read_back', confirmed: answer === 'yes' };
   if (action === 'ASK_VEHICLE_MOVABLE') {
     if (answer === 'yes' || answer === 'no') {

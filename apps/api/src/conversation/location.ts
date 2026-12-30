@@ -27,6 +27,8 @@ export interface LocationAssessment {
   reason: string;
   /** The road or street mentioned, to ask "where on I-95?". */
   road: string | null;
+  /** A business with many branches, or a kind of place, with no street or town to tell it by: "Walmart". Asked which one. */
+  which?: string;
 }
 
 export interface LocationOptions {
@@ -108,12 +110,51 @@ export function placeOnly(location: string): string | null {
   const led = line.replace(LEAD_IN, '');
   // Only after a lead-in: "on I-95" said alone is how the place is said, and is said back so.
   const place = (led === line ? line : led.replace(BARE_PREPOSITION, '')).trim();
+  // "a Saint John Petersburg" ("I'm at Saint John..." misheard, real call ef773841): no "a" before a place's own name.
+  const named = place.replace(/^an?\s+(?=\p{Lu}\p{Ll}+(?:\s+\p{Lu}|$))/u, '');
   // "I'm stuck.": a lead-in and no place after it.
-  return /[\p{L}\p{N}]/u.test(place) ? place : null;
+  return /[\p{L}\p{N}]/u.test(named) ? named : null;
 }
 
 /** A road with nothing on it to find a spot by: "the highway", "freeway". Never precise, whatever the judge makes of it. */
 const BARE_ROAD = /^(?:the\s+)?(?:highway|interstate|freeway|motorway|expressway|turnpike|beltway|toll ?road|main road|road|street|shoulder|side of the road)[.!]?$/i;
+
+/**
+ * Businesses with a branch in every town, and kinds of place there are many of. A name that does not say where (real
+ * call bcdd5768: "a Walmart parking lot, by the garden center entrance, Row 12" went to the team with no street and no
+ * town, after three questions about signs and landmarks).
+ */
+const MANY_OF_THEM =
+  /\b(?:walmart|target|costco|sam'?s club|home depot|lowe'?s|ikea|best buy|kroger|publix|safeway|aldi|whole foods|trader joe'?s|cvs|walgreens|rite aid|dollar (?:general|tree)|family dollar|mcdonald'?s|burger king|wendy'?s|taco bell|kfc|subway|chick-?fil-?a|starbucks|dunkin'?(?: donuts)?|tim horton'?s?|waffle house|ihop|denny'?s|cracker barrel|shell|exxon|mobil|chevron|texaco|bp|sunoco|valero|speedway|circle k|wawa|sheetz|love'?s|pilot|flying j|buc-?ee'?s|qt|quiktrip|7-eleven|petro-canada|esso|canadian tire|autozone|o'?reilly'?s?|holiday inn|best western|motel 6|super 8|marriott|hilton|hampton inn|parking (?:lot|garage)|car park|gas station|petrol station|service station|truck stop|rest (?:area|stop)|hotel|motel|mall|shopping cent(?:er|re)|supermarket|grocery store)\b/i;
+/** Capitalised words that are part of a place, not the name of a town. */
+const NOT_A_TOWN =
+  /^(?:the|a|an|my|our|row|aisle|level|section|lot|space|bay|garden|cent(?:er|re)|super(?:cent(?:er|re))?|parking|entrance|exit|door|north|south|east|west|front|back|main|side|loading|neighborhood|market|pharmacy|auto|tire|in|at|on|by|near|next|behind|outside|inside|across|i'?m|it'?s|we'?re|local|big|there'?s)$/i;
+
+/** A town named with the place: "the Walmart in Garland", "Walmart, Garland", "the Garland Walmart", or an area we serve. */
+function townIn(text: string, areas: readonly string[]): boolean {
+  const lower = ` ${text.toLowerCase().replace(/[^a-z0-9]+/g, ' ')} `;
+  if (areas.some((area) => area.trim() !== '' && lower.includes(` ${area.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `))) return true;
+  const town = (word: string | undefined) => Boolean(word) && !NOT_A_TOWN.test(word!) && !MANY_OF_THEM.test(word!);
+  for (const found of text.matchAll(/(?:\b(?:in|of|near|outside)|,)\s+([A-Z][\p{L}'’.-]+)(?![\p{L}'’]*\s+(?:parking|entrance|store))/gu)) if (town(found[1])) return true;
+  const chain = MANY_OF_THEM.exec(text);
+  return Boolean(chain && town(/(?:^|\s)([A-Z][\p{L}'’-]+)\s+$/u.exec(text.slice(0, chain.index))?.[1]));
+}
+
+/** The branch or kind of place in a location that has nothing to tell which one it is; null when it has, or is no such place. */
+export function whichOne(text: string, areas: readonly string[] = []): string | null {
+  const place = MANY_OF_THEM.exec(text)?.[0];
+  if (!place) return null;
+  if (COORDINATES.test(text) || NUMBERED_REFERENCE.test(text) || ADDRESS.test(text) || NUMBERED_ROAD.test(text) || streetIn(text) !== null || townIn(text, areas)) return null;
+  // A kind of place with a name of its own ("the Lincoln Inn hotel"): as before.
+  if (!/^[A-Z]/.test(place) && /^(?:hotel|motel|mall|parking|shopping|supermarket|grocery)/i.test(place) && strictLandmark(text.replace(/\b(?:in|at|on|by|near) /gi, ''))) return null;
+  return place;
+}
+
+/** A street by name: not "just across the road", which names none. */
+function streetIn(text: string): string | null {
+  const found = text.match(STREET)?.[0]?.trim() ?? null;
+  return found && !/\b(?:the|a|this|that|same|other|my|our|food|by the|across) \S+$/i.test(found) ? found : null;
+}
 
 /** What `classifyLocation` says when no rule knows the text. */
 export const NO_RULE = 'treated as a specific place';
@@ -122,8 +163,7 @@ function roadIn(text: string): string | null {
   return (
     text.match(NUMBERED_ROAD)?.[0] ??
     (GENERIC_ROAD.test(text) ? `the ${text.match(GENERIC_ROAD)![0].toLowerCase()}` : null) ??
-    text.match(STREET)?.[0]?.trim() ??
-    null
+    streetIn(text)
   );
 }
 
@@ -158,6 +198,7 @@ export const LOCATION_RULES: Rule[] = [
       return parts.length >= 2 && parts.some((p) => STREET.test(p) || NUMBERED_ROAD.test(p)) && parts.every((p) => !VAGUE.test(p));
     },
   },
+  { name: 'one of many', status: 'partial', test: (t, o) => Boolean(o.strict) && whichOne(t, o.knownAreas ?? []) !== null },
   { name: 'named landmark', status: 'complete', test: (t, o) => (o.strict ? strictLandmark(t) : LANDMARK.test(t)) },
   {
     name: 'near a specific place',
@@ -193,9 +234,65 @@ export function classifyLocation(
   if (!text) return { status: 'missing', reason: 'no location', road: null };
 
   for (const rule of LOCATION_RULES) {
-    if (rule.test(text, options)) return { status: rule.status, reason: rule.name, road: roadIn(text) };
+    if (!rule.test(text, options)) continue;
+    const which = rule.name === 'one of many' ? whichOne(text, options.knownAreas ?? []) : null;
+    return { status: rule.status, reason: rule.name, road: roadIn(text), ...(which ? { which } : {}) };
   }
   return { status: 'complete', reason: NO_RULE, road: roadIn(text) };
+}
+
+/**
+ * A road and a point on it, by the rules: an exit, a marker, a crossing or a named landmark. Enough to drive to, so the
+ * model's "not precise" does not stand over it: real call 326e39ac was asked "And where exactly?" after "Route 9 heading
+ * north, just past the Shell station, last exit Maple Avenue".
+ */
+export function pointOnRoad(location: string): boolean {
+  const read = classifyLocation(location, { strict: true });
+  // One of many, with the town that tells which: enough too.
+  if (read.status === 'complete' && MANY_OF_THEM.test(location)) return true;
+  return read.status === 'complete' && read.road !== null && ['numbered exit or marker', 'intersection', 'named landmark'].includes(read.reason);
+}
+
+const HEADING = /\b(north|south|east|west)(?:bound)?\b/i;
+const FILLING = new Set('a an the on at in of to my is was i think just right from by near past after before last seen saw exit number'.split(' '));
+const DISTANCE = /^(?:\d+|one|two|three|four|five|half|quarter|couple|few|about|maybe|mile|miles|yards|feet|kilometers?|km)$/;
+const roadKey = (text: string) => {
+  const road = text.match(NUMBERED_ROAD)?.[0];
+  return road ? (/\d+[a-z]?$/i.exec(road)?.[0].toLowerCase() ?? null) : null;
+};
+const markers = (text: string, kind: RegExp) => [...text.matchAll(kind)].map((found) => found[1]!.toLowerCase()).join();
+const telling = (clause: string) => (clause.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? []).filter((word) => !FILLING.has(word)).map((word) => word.replace(/^(north|south|east|west)bound$/, '$1'));
+
+/**
+ * A second description of the same place, put together with the first: what only the first had is kept, what the second
+ * says better takes its place. Null when they are not the same place, or disagree (another road, direction, exit or
+ * marker): the later one stands alone. Real call 326e39ac lost "heading north" to "Route 9, a quarter mile past a Shell station".
+ * `more`: the caller was asked for more of the place, so a description with no road in it is about the one they gave.
+ */
+export function placeTogether(previous: string, next: string, more = false): string | null {
+  const [was, now] = [roadKey(previous), roadKey(next)];
+  if (!was || (now ? now !== was : !more || ADDRESS.test(next) || STREET.test(next))) return null;
+  const [from, to] = [HEADING.exec(previous)?.[1], HEADING.exec(next)?.[1]];
+  if (from && to && from.toLowerCase() !== to.toLowerCase()) return null;
+  for (const kind of [/\bexit\s*(?:number|#)?\s*(\d+[a-z]?)\b/gi, /\b(?:mile ?marker|marker|milepost)\s*(\d+)\b/gi]) {
+    const [a, b] = [markers(previous, kind), markers(next, kind)];
+    if (a && b && a !== b) return null;
+  }
+  const clauses = (text: string) => text.split(/[,;]\s*|[.!?]\s+/).map((one) => one.trim().replace(/[.!?]+$/, '')).filter(Boolean);
+  const kept = clauses(previous);
+  for (const clause of clauses(next)) {
+    const words = telling(clause);
+    if (words.length === 0 || kept.some((one) => words.every((word) => telling(one).includes(word)))) continue;
+    // The same landmark with a distance given for it now: the earlier clause gives way to it.
+    const measured = words.some((word) => DISTANCE.test(word));
+    const over = kept.findIndex((one) => {
+      const had = telling(one).filter((word) => !(measured && DISTANCE.test(word)));
+      return had.length > 0 && had.every((word) => words.includes(word));
+    });
+    if (over >= 0) kept[over] = clause;
+    else kept.push(clause);
+  }
+  return kept.join(', ');
 }
 
 /** Two roads joined in one sentence: "Main Street and 5th Avenue", "I-95 at Route 1". Not "Street, Texas. And the nearby town". */
@@ -253,6 +350,8 @@ export function assessLocation(ctx: ConversationContext, options: LocationOption
   const strict = options.strict ?? Boolean(ctx.cascade);
   const ruled = classifyLocation(ctx.values.location, { ...options, strict });
   // "The highway" is never somewhere a driver can find (151e1a32: judged otherwise, the detail was never asked).
+  // Nor is "Walmart", however many signs are near it.
+  if (ruled.which) return ruled;
   if (BARE_ROAD.test(text)) return { ...ruled, status: 'partial', reason: 'a road and nothing on it' };
   if (text && judged && judged.text === ctx.values.location) {
     // On the cascade path a location the rules call partial is lifted to complete only by a sure judge (real call
@@ -302,6 +401,10 @@ export function refineLocation(previous: string | undefined, nextSaid: string, o
   const taken = options.noRepeats ? nextSaid.replace(TAKEN_BACK, '').trim() : nextSaid;
   const next = taken || nextSaid;
   if (!previous) return next;
+  // Asked which one, they give the street or the town: it is added to the place, not put in its stead.
+  if (options.noRepeats && taken === nextSaid && whichOne(previous) && !MANY_OF_THEM.test(next)) {
+    return next.toLowerCase().includes(previous.toLowerCase()) ? next : `${previous}, ${next.replace(/[\s.!?,;:]+$/, '')}`;
+  }
   // The cascade path: a landmark said on its own after a place a driver can find is more about that place, not a new
   // one. Rehearsal c2: "I'm at 2250 Elm Street in Fort Worth ... next to the Shell gas station." was two turns, and the
   // second replaced the address with "Next to the Shell gas station".

@@ -75,6 +75,8 @@ export interface CascadeModelSettings {
   replyModel?: string;
   /** CASCADE_EXTRACT_MODEL; CASCADE_OPENAI_MODEL / CASCADE_ANTHROPIC_MODEL before it, which named the one model of the first build. */
   extractModel?: string;
+  /** CASCADE_EXTRACT_PROVIDER: who reads the caller's lines, when not the provider of the rest. */
+  extractProvider?: TextModelProvider;
   /** CASCADE_LEAD_MODEL. */
   leadModel?: string;
   openaiModel?: string;
@@ -82,14 +84,18 @@ export interface CascadeModelSettings {
 }
 
 /**
- * The two models of the cascade path, on the chosen provider: one writes
- * what is said (no tools), the other reads the details (tools only). On
- * Anthropic both default to its one fast model.
+ * The models of the cascade path, on the chosen provider: one writes
+ * what is said (no tools), another reads the details (tools only). On
+ * Anthropic both default to its one fast model. The reading can be on a
+ * provider of its own (17 December 2026: Claude Haiku 5.5 read 324 real lines
+ * better than gpt-5.4-mini, and gpt-5.4-nano worded replies better than it);
+ * `check`, the look over a call after it, stays with the rest.
  */
-export function createCascadeModels(settings: CascadeModelSettings): { reply: TextModel; extract: TextModel; lead: TextModel } {
+export function createCascadeModels(settings: CascadeModelSettings): { reply: TextModel; extract: TextModel; check: TextModel; lead: TextModel } {
   const anthropic = settings.provider === 'anthropic';
   const reply = settings.replyModel || (anthropic ? DEFAULT_ANTHROPIC_TEXT_MODEL : DEFAULT_REPLY_MODEL);
-  const extract = settings.extractModel || (anthropic ? settings.anthropicModel : settings.openaiModel) || (anthropic ? DEFAULT_ANTHROPIC_TEXT_MODEL : DEFAULT_EXTRACT_MODEL);
+  const apart = settings.extractProvider && settings.extractProvider !== settings.provider ? settings.extractProvider : null;
+  const extract = (apart ? undefined : settings.extractModel) || (anthropic ? settings.anthropicModel : settings.openaiModel) || (anthropic ? DEFAULT_ANTHROPIC_TEXT_MODEL : DEFAULT_EXTRACT_MODEL);
   const make = (model: string) =>
     createTextModel({ provider: settings.provider, openaiApiKey: settings.openaiApiKey, anthropicApiKey: settings.anthropicApiKey, openrouterApiKey: settings.openrouterApiKey, ...(anthropic ? { anthropicModel: model } : { openaiModel: model }) });
   // On OpenRouter any maker's model can lead; on a single provider, one of its own.
@@ -98,7 +104,16 @@ export function createCascadeModels(settings: CascadeModelSettings): { reply: Te
     settings.provider === 'openrouter'
       ? createTextModel({ provider: 'openrouter', openrouterApiKey: settings.openrouterApiKey, openaiModel: lead })
       : make(lead);
-  return { reply: make(reply), extract: make(extract), lead: makeLead() };
+  const check = make(extract);
+  const readApart = () =>
+    createTextModel({
+      provider: apart!,
+      openaiApiKey: settings.openaiApiKey,
+      anthropicApiKey: settings.anthropicApiKey,
+      openrouterApiKey: settings.openrouterApiKey,
+      ...(apart === 'anthropic' ? { anthropicModel: settings.extractModel || settings.anthropicModel } : { openaiModel: settings.extractModel || settings.openaiModel }),
+    });
+  return { reply: make(reply), extract: apart ? readApart() : check, check, lead: makeLead() };
 }
 
 /** Reads CASCADE_TEXT_MODEL. Unset means openai; a value that names neither provider is an error, not a silent default. */

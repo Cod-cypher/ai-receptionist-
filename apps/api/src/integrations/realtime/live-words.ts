@@ -359,6 +359,11 @@ export class LiveWords {
   /** When a connection was last opened in place of one that stalled. */
   private lastReconnectAt = 0;
 
+  /** How far into the call's audio the results that gave words reach: each is about a stretch, and may end in quiet. Null when none is placed. */
+  wordsReach(): number | null {
+    return this.positioned && this.placed.length > 0 ? Math.max(...this.placed.map((one) => one.endMs)) : null;
+  }
+
   /** The last result placed in the call's audio: where its words lie. Null when none has a place. */
   latestPlaced(): { fromMs: number; toMs: number; text: string; final: boolean } | null {
     const last = this.placed.reduce<Placed | null>((latest, result) => (latest === null || result.at >= latest.at ? result : latest), null);

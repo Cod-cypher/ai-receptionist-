@@ -75,6 +75,8 @@ const EnvSchema = z
      */
     CASCADE_REPLY_MODEL: optional(trimmedString),
     CASCADE_EXTRACT_MODEL: optional(trimmedString),
+    /** VOICE_PIPELINE=cascade: who reads the caller's lines, when not CASCADE_TEXT_MODEL's provider. anthropic: Claude Haiku 5.5, with ANTHROPIC_API_KEY. */
+    CASCADE_EXTRACT_PROVIDER: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openai', 'anthropic', 'openrouter']).optional()),
     /**
      * VOICE_PIPELINE=cascade: who leads the conversation. clerk (default): the clerk's own lines, a small model answers
      * questions in one sentence. model: one lead model (CASCADE_LEAD_MODEL) writes every reply and the clerk checks it.
@@ -327,6 +329,8 @@ const EnvSchema = z
           : ([['OPENROUTER_API_KEY', 'CASCADE_VOICE_PROVIDER=openrouter carries the voice']] as Array<[keyof typeof env, string]>)),
         [env.CASCADE_TEXT_MODEL === 'anthropic' ? 'ANTHROPIC_API_KEY' : env.CASCADE_TEXT_MODEL === 'openrouter' ? 'OPENROUTER_API_KEY' : 'OPENAI_API_KEY', `CASCADE_TEXT_MODEL=${env.CASCADE_TEXT_MODEL} writes the replies`],
       ];
+      const reads = env.CASCADE_EXTRACT_PROVIDER;
+      if (reads) needed.push([reads === 'anthropic' ? 'ANTHROPIC_API_KEY' : reads === 'openrouter' ? 'OPENROUTER_API_KEY' : 'OPENAI_API_KEY', `CASCADE_EXTRACT_PROVIDER=${reads} reads the caller's lines`]);
       for (const [key, why] of needed) {
         if (!env[key]) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `${key} is required when VOICE_PIPELINE=cascade: ${why}` });
       }

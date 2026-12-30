@@ -12,6 +12,7 @@ import { readVehicle, writtenModel } from '../../../../conversation/vehicle-name
 import { asksForCallback, asksToEnd, saidOnce } from '../../../cascade/caller-intent';
 import { SentenceCutter } from '../../../cascade/sentences';
 import { TOOL } from '../../../realtime/realtime-tools';
+import { READ_BACK_QUESTION } from '../../../realtime/spoken-lines';
 import { cascadeTranscript, checkCascadeCall, describeCascadeViolation } from './cascade-invariants';
 import { runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOptions } from './cascade-simulated-call';
 import { confirm, save, say, sayInParts, type Scenario } from './simulated-call';
@@ -109,9 +110,11 @@ describe('rehearsal g1: "near some gas station" names no place', () => {
   it('is partial on the cascade path, and as before on the older paths', () => {
     expect(classifyLocation('on the highway near some gas station', { strict: true }).status).toBe('partial');
     expect(classifyLocation("I'm on the highway, near a truck stop.", { strict: true }).status).toBe('partial');
-    // A brand, or "the" one, still names it.
+    // "The" one by a named road still names it.
     expect(classifyLocation('on I-30 near the gas station', { strict: true }).status).toBe('complete');
-    expect(classifyLocation('by the Shell gas station', { strict: true }).status).toBe('complete');
+    // Which Shell? (real call bcdd5768: a Walmart with no street and no town.)
+    expect(classifyLocation('by the Shell gas station', { strict: true }).status).toBe('partial');
+    expect(classifyLocation('by the Shell gas station on Elm Street', { strict: true }).status).toBe('complete');
     expect(classifyLocation('Interstate 30 eastbound at exit 44, by the Exxon station in Arlington', { strict: true }).status).toBe('complete');
     expect(classifyLocation('on the highway near some gas station').status).toBe('complete');
   });
@@ -318,7 +321,9 @@ describe('rehearsal f1, last run: a destination that is where the vehicle alread
       };
       const call = await run(scenario);
       expect(call.finalContext.values.destination).toBeUndefined();
-      expect(heard(call).filter((line) => /going to/i.test(line))).toEqual([]);
+      // Said back once as it was given; never in the read-back.
+      expect(heard(call).filter((line) => /going to/i.test(line) && line.includes(READ_BACK_QUESTION))).toEqual([]);
+      expect(heard(call).filter((line) => /going to/i.test(line)).length).toBeLessThanOrEqual(1);
       expect(String(call.finalContext.values.location)).toMatch(/300 Reunion Boulevard/);
     });
   }

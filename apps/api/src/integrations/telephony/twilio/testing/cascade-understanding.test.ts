@@ -210,10 +210,10 @@ describe('no promises before a lead or a call back (fix c)', () => {
   it('tells the model, before a lead or a call back, to promise nothing and answer "what\'s the holdup" with the details', () => {
     const state = describeIntake({ ...initialContext(), cascade: true });
     expect(jobExists(state)).toBe(false);
-    const note = turnNote(state, { words: "What's the holdup?", answerOnly: { then: null } });
+    const note = turnNote(state, { words: "What's the holdup?", answerOnly: true });
     expect(note).toContain('Nothing has gone to the towing team yet');
     expect(note).toContain('you just need a couple of details first');
-    const made = turnNote({ ...state, status: 'submitted' }, { words: "What's the holdup?", answerOnly: { then: null } });
+    const made = turnNote({ ...state, status: 'submitted' }, { words: "What's the holdup?", answerOnly: true });
     expect(made).not.toContain('Nothing has gone to the towing team yet');
   });
 });

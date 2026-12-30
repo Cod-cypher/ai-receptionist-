@@ -1,0 +1,381 @@
+{
+ "call": "84f64230",
+ "why": "no lead: callback_created",
+ "made": "2026-12-16T22:59:13.543Z",
+ "lines": [
+  {
+   "call": "84f64230",
+   "after": "Thanks for calling Liberty Towing. How can I help?",
+   "question": "How can I help?",
+   "said": "Hi. This is Ali.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "small_talk"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "Okay.",
+   "question": "How can I help?",
+   "said": "Where was I?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "I’m not sure where you left off, but we can get it sorted once we have a couple details. What's going on with the car?",
+   "question": "What's going on with the car?",
+   "said": "I don't have any problem with my card.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "Where are you right now?",
+   "question": "Where are you right now?",
+   "said": "I'm on my... On on a highway.",
+   "action": "ASK_LOCATION",
+   "expect": {
+    "answer": [
+     "detail"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "What's a street name or a business you can see? Anything nearby helps.",
+   "question": "What's a street name or a business you can see?",
+   "said": "The street name is Iqbal Town",
+   "action": "ASK_LOCATION",
+   "expect": {
+    "answer": [
+     "detail"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "Where exactly, a street name or a business you can see?",
+   "question": "Where exactly, a street name or a business you can see?",
+   "said": "What I can see closest is Tim Horton's.",
+   "action": "ASK_LOCATION_DETAIL",
+   "expect": {
+    "answer": [
+     "detail"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "Any landmark near you, a gas station or a store? If not, that's okay.",
+   "question": "Any landmark near you, a gas station or a store?",
+   "said": "Yeah. I can see a gas station here.",
+   "action": "ASK_LOCATION_DETAIL",
+   "expect": {
+    "answer": [
+     "option"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "What's the make and model?",
+   "question": "What's the make and model?",
+   "said": "For what?",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "For towing or roadside help, we just need to know what kind of help is needed for your vehicle. And the vehicle?",
+   "question": "And the vehicle?",
+   "said": "So what I need to provide you?",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "You just need to tell us the kind of vehicle and what kind of help you need. What's wrong with it?",
+   "question": "What's wrong with it?",
+   "said": "The car is moving, but it's moving very slow.",
+   "action": "ASK_VEHICLE_CONDITION",
+   "expect": {
+    "answer": [
+     "detail"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "Is this the best number to reach you on?",
+   "question": "Is this the best number to reach you on?",
+   "said": "No.",
+   "action": "CONFIRM_CALLBACK_NUMBER",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  },
+  {
+   "call": "84f64230",
+   "after": "What's the best number to call you back on?",
+   "question": "What's the best number to call you back on?",
+   "said": "It's 03289313.",
+   "action": "ASK_CALLBACK_NUMBER",
+   "expect": {
+    "answer": [
+     "detail"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "I only got part of that number. Could you say the whole number again, slowly?",
+   "question": "Could you say the whole number again, slowly?",
+   "said": "Yeah. It's view three",
+   "action": "ASK_CALLBACK_NUMBER",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  },
+  {
+   "call": "84f64230",
+   "after": "Okay.",
+   "question": "Could you say the whole number again, slowly?",
+   "said": "Yeah. It's view three 2",
+   "action": "ASK_CALLBACK_NUMBER",
+   "expect": {
+    "answer": [
+     "detail"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "Okay.",
+   "question": "Could you say the whole number again, slowly?",
+   "said": "89311. 11",
+   "action": "ASK_CALLBACK_NUMBER",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "What's the best number for the team to call? You can say it slowly.",
+   "question": "What's the best number for the team to call?",
+   "said": "89311. 11 3. The call number is 92 328 456, 8910.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "detail"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "Whenever you need a tow or roadside help, I can take the details.",
+   "question": "What's the best number for the team to call?",
+   "said": "What detail do you need?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "We just need the vehicle type and what kind of help you need, like towing or roadside assistance. So, a tow, or something else?",
+   "question": "So, a tow, or something else?",
+   "said": "It's... The car is moving, but it is very slow, but I only told you that.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "What kind of vehicle is it? Just car, SUV or truck is fine.",
+   "question": "What kind of vehicle is it?",
+   "said": "It's got",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "Did I get all that right?",
+   "question": "Did I get all that right?",
+   "said": "but this big. But",
+   "action": "AWAIT_CONFIRMATION",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  },
+  {
+   "call": "84f64230",
+   "after": "Go ahead.",
+   "question": "Did I get all that right?",
+   "said": "but this big. But but can you repeat all the information that you have?",
+   "action": "AWAIT_CONFIRMATION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "You’re right, you said the car is moving very slow, and we just need the vehicle type and the exact help you need. Does that sound right?",
+   "question": "Does that sound right?",
+   "said": "And what's my name?",
+   "action": "AWAIT_CONFIRMATION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "84f64230",
+   "after": "You said your name is Ali, and you’re on Iqbal Town with a car moving very slow. So, is everything right?",
+   "question": "So, is everything right?",
+   "said": "For now, it is.",
+   "action": "AWAIT_CONFIRMATION",
+   "expect": {
+    "answer": [
+     "yes"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  }
+ ],
+ "persona": {
+  "id": "call-84f64230",
+  "name": "real call 84f64230 (no lead: callback_created)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Hi. This is Ali.\"\n2. \"Where was I?\"\n3. \"I don't have any problem with my card.\"\n4. \"I'm on my... On on a highway.\"\n5. \"The street name is Iqbal Town\"\n6. \"What I can see closest is Tim Horton's.\"\n7. \"Yeah. I can see a gas station here.\"\n8. \"For what?\"\n9. \"So what I need to provide you?\"\n10. \"The car is moving, but it's moving very slow.\"\n11. \"No.\"\n12. \"It's 03289313.\"\n13. \"Yeah. It's view three 2\"\n14. \"89311. 11\"\n15. \"89311. 11 3. The call number is 92\"\n16. \"89311. 11 3. The call number is 92 328 456, 8910.\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "Your name is Ali. The vehicle is at Iqbal Town. It is a car. It can still be moved. The number you are calling from is 2145550123. That number is fine to call back on.",
+  "expect": {
+   "customerName": "ali",
+   "location": "iqbal",
+   "vehicleType": "car",
+   "vehicleMovable": "^true$"
+  },
+  "phone": {
+   "digits": "2145550123",
+   "callerId": true
+  },
+  "outcome": "lead",
+  "readBack": true
+ }
+}

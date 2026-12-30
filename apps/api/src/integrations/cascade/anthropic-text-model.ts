@@ -78,12 +78,14 @@ export class AnthropicTextModel implements TextModel {
           model: this.model,
           max_tokens: request.maxTokens,
           stream: true,
+          ...(thinksUnlessTold(this.model) ? { thinking: { type: 'disabled' as const } } : {}),
           system: [
             { type: 'text', text: request.system, cache_control: { type: 'ephemeral' } },
           ],
           messages: request.messages.map((message) => ({ ...message })),
           // Left out when empty, so a speak-only turn sends no tool list at all.
           ...(request.tools.length > 0 ? { tools: request.tools.map(toAnthropicTool) } : {}),
+          ...(request.mustCall && request.tools.length > 0 ? { tool_choice: { type: 'any' as const } } : {}),
         },
         { signal },
       );
@@ -154,6 +156,11 @@ export class AnthropicTextModel implements TextModel {
       throw error;
     }
   }
+}
+
+/** Claude Haiku 5.5 thinks unless told not to, and would spend a short reply's whole limit on it. Off, as for every model here (`reasoningOff`). */
+function thinksUnlessTold(model: string): boolean {
+  return /haiku-5/.test(model);
 }
 
 function toAnthropicTool(tool: ToolSpec): Anthropic.Tool {

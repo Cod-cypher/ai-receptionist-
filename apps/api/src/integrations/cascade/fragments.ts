@@ -36,6 +36,9 @@ function tokensOf(text: string): string[] {
 export function endsMidPhrase(text: string): boolean {
   const words = tokensOf(text);
   if (words.length === 0) return false;
+  // A question that was finished: "What did I say my name was?" (real call 3cff23b0: "Go ahead.", three times, until
+  // they hung up). Only a word no question ends on leaves it open.
+  if (/\?\s*$/.test(text) && !/^(?:the|a|an|my|your|and|or|but|because)$/.test(words.at(-1)!)) return false;
   if (FILLER_ONLY.test(text.trim())) return true;
   const last = words.at(-1)!;
   const before = words.at(-2) ?? '';
@@ -46,6 +49,8 @@ export function endsMidPhrase(text: string): boolean {
   if (last === 'so' && /^(?:think|guess|hope|believe|said)$/.test(before)) return false;
   if (last === 'that' && /^(?:like|is|about)$/.test(before)) return false;
   if (tooHeardAsTo(text)) return false;
+  // "It's got", "I've got": what it has is still to come (real call 84f64230: the read-back was said over it).
+  if (last === 'got') return /^(?:it's|it|i've|i|we've|we|he's|she's|has|have|just)$/.test(before);
   return DANGLING.has(last);
 }
 

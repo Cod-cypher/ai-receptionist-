@@ -11,6 +11,8 @@ export const CASCADE_TEXT_MODEL = Symbol('CASCADE_TEXT_MODEL');
 export const CASCADE_EXTRACT_MODEL = Symbol('CASCADE_EXTRACT_MODEL');
 /** The lead model of the model-led mode (CASCADE_LEAD=model): it writes the whole reply on every caller turn. */
 export const CASCADE_LEAD_MODEL = Symbol('CASCADE_LEAD_MODEL');
+/** The model that looks over a call after it, with no one waiting. */
+export const CASCADE_CHECK_MODEL = Symbol('CASCADE_CHECK_MODEL');
 
 /** One entry of the conversation as the model is given it. */
 export type ChatMessage =
@@ -36,6 +38,8 @@ export interface TextModelRequest {
   tools: ToolSpec[];
   /** The most tokens the reply may run to. */
   maxTokens: number;
+  /** The reply must be a tool call, with no words before it. Anthropic's models only; the others do it unasked. */
+  mustCall?: boolean;
   /** Aborted: the model is to stop, and the stream to end, at once. */
   signal?: AbortSignal;
 }

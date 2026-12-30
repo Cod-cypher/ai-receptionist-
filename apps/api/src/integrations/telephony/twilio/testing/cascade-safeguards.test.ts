@@ -59,7 +59,8 @@ describe('safeguards ported from the realtime path (LONG RUN item 11)', () => {
     const call = await run(scenario);
     const spoken = call.receptionist.map((line) => line.text);
     // Nothing was said between the two parts: the answer was waited for, then read whole.
-    expect(spoken.filter((line) => /where|street|business/i.test(line)).length).toBeLessThanOrEqual(1);
+    // The place itself is said back once it is whole: that is no question.
+    expect(spoken.filter((line) => /(?:where|street|business)[^.]*\?/i.test(line)).length).toBeLessThanOrEqual(1);
     expect(String(call.finalContext.values.location ?? '')).toMatch(/Second Street/);
   });
 

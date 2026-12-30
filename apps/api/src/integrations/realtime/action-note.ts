@@ -21,6 +21,7 @@ import { TOOL } from './realtime-tools';
 import { renderReadBack, renderReadBackRest } from './spoken-lines';
 
 export const TOPIC_LABEL: Record<Topic, string> = {
+  job: 'what the help they need turns on',
   safety: 'safety',
   service: 'what help they need',
   location: 'the location',

@@ -28,10 +28,10 @@ import {
 } from '@towai/shared';
 
 import { CORRECTION_FLOOR, SERVICE_LABEL } from '../integrations/judgment/typesafe-questions';
-import { groupedNumber } from '../integrations/realtime/spoken-lines';
-import { assessLocation, type LocationAssessment } from './location';
-import { HIGH_SPEED_ROAD_HAZARD } from './risk';
-import { buildSummary } from './state-machine';
+import { groupedNumber, spokenDigits } from '../integrations/realtime/spoken-lines';
+import { assessLocation, whichOne, type LocationAssessment } from './location';
+import { HIGH_SPEED_ROAD_HAZARD, ROADSIDE_HAZARD, onARoad } from './risk';
+import { buildSummary, pointless } from './state-machine';
 import type { ConversationContext, SummaryLine } from './types';
 
 export type NextAction =
@@ -43,6 +43,9 @@ export type NextAction =
   | 'ASK_VEHICLE'
   | 'ASK_VEHICLE_DETAIL'
   | 'ASK_VEHICLE_YEAR'
+  | 'ASK_SPARE'
+  | 'ASK_FUEL'
+  | 'ASK_DESTINATION'
   | 'ASK_VEHICLE_CONDITION'
   | 'ASK_VEHICLE_MOVABLE'
   | 'ASK_CUSTOMER_NAME'
@@ -63,7 +66,9 @@ export type Topic =
   | 'name'
   | 'callback_number'
   | 'details'
-  | 'destination';
+  | 'destination'
+  /** What the kind of help turns on: a spare for a flat, the fuel for an empty tank. */
+  | 'job';
 
 /**
  * The question that follows once the current one is answered, known before
@@ -161,7 +166,7 @@ export const MAX_CONFIRMATION_WAITS = 4;
  * hang-up, a time or turn limit) left no lead. In 1,000 simulated calls that
  * was 16 leads fewer.
  */
-export const ASKED_ONCE: readonly NextAction[] = ['ASK_VEHICLE_DETAIL', 'ASK_VEHICLE_YEAR'];
+export const ASKED_ONCE: readonly NextAction[] = ['ASK_VEHICLE_DETAIL', 'ASK_VEHICLE_YEAR', 'ASK_SPARE', 'ASK_FUEL', 'ASK_DESTINATION'];
 
 /** What an ask is counted under. A value to check is counted with the value, so a new value is a new check. */
 export function askKeys(plan: Pick<NextActionPlan, 'action' | 'clarify'>, values: SlotValues): string[] {
@@ -264,11 +269,15 @@ export const ASK_PHRASINGS: Record<string, readonly string[]> = {
     'Where on {road}, an exit number, mile marker, or something you can see?',
     "Is there an exit sign or a landmark you can see from there? If not, that's okay.",
   ],
+  // A business or a kind of place there are many of, with no street or town: which one, then the town, never a sign near it.
+  'ASK_LOCATION_DETAIL:which': ['Which {place} is that, what street is it on?', 'What town is that in?'],
   // A street with no number on it: "Main Street".
   // Asked once (`locationDetailLimit`): with the street saved, the rest is a help and not a need.
   'ASK_LOCATION_DETAIL:street': ['Where on {road}, a house number or a cross street?'],
   // No road at all: "downtown", "on the shoulder", a word nobody knows.
-  ASK_LOCATION_DETAIL: ['Where exactly, a street name or a business you can see?', "Any landmark near you, a gas station or a store? If not, that's okay."],
+  // Never near the words of ASK_LOCATION's second wording: real call 84f64230 heard "a street name or a business you can
+  // see" twice running, and had just named the street.
+  ASK_LOCATION_DETAIL: ['Where exactly, can you read me a sign or a building number near the car?', "Any landmark near you, a gas station or a store? If not, that's okay."],
   // The make and model are asked for by name. On a real call (42eea36e) the
   // question was "What are you driving?", the caller said "a Civic", and
   // neither the make nor the year was ever asked for.
@@ -280,6 +289,8 @@ export const ASK_PHRASINGS: Record<string, readonly string[]> = {
   // They said they do not know the make and model (`vehicleNotKnown`): the kind is enough.
   'ASK_VEHICLE:kind': ['What kind of vehicle is it: a car, an SUV, a truck?'],
   ASK_VEHICLE_DETAIL: ["What's the make and model of the {vehicle}?"],
+  // The make is known, the model is not (real call 1cb61224: "It's a Ford.", and the model was never asked for).
+  'ASK_VEHICLE_DETAIL:model': ['Which {make} is it?'],
   'ASK_VEHICLE_DETAIL:again': ['Do you know the make and model?'],
   // The year, asked once, after the name: the vehicle was named turns ago,
   // so it is named again ("What year is the Civic?"). Only where the vehicle
@@ -294,6 +305,11 @@ export const ASK_PHRASINGS: Record<string, readonly string[]> = {
   'ASK_VEHICLE_MOVABLE:tow': ['Does it roll and steer, or is it stuck where it is?', "Can it roll at all, do you think? If you're not sure, that's okay."],
   ASK_VEHICLE_MOVABLE: ['Does it still start and drive, or is it dead?', "Can you still drive it? Not sure is fine."],
   ASK_CUSTOMER_NAME: ['And who am I speaking with?', 'Can I get your name for the team? Just a first name is fine.'],
+  // The one thing the help turns on (`jobDue`), each asked once.
+  ASK_SPARE: ['Do you have a good spare with you?'],
+  ASK_FUEL: ['Does it take regular or diesel?'],
+  ASK_DESTINATION: ["Where would you like it towed? If you're not sure, that's fine."],
+  'CONFIRM_CALLBACK_NUMBER:digits': ["I've got your number as {digits}. Is that the best one to reach you on?"],
   CONFIRM_CALLBACK_NUMBER: ['Is this the best number to reach you on?', 'Should the team call you back on this number, or a different one?'],
   ASK_CALLBACK_NUMBER: ["What's the best number to call you back on?", "What's the best number for the team to call? You can say it slowly."],
   // After the read-back, whose own question is said word for word. Never that
@@ -304,6 +320,9 @@ export const ASK_PHRASINGS: Record<string, readonly string[]> = {
     "First, are you safely off the road, away from traffic? If anyone's hurt, call {number} right now.",
     "Are you somewhere safe, away from the traffic? If anyone's been hurt, call {number} straight away.",
   ],
+  // No danger described, only a road: a few words, and no emergency number.
+  'HANDLE_SAFETY:waiting': ['Are you somewhere safe to wait?', 'Is everyone okay there?'],
+  'HANDLE_SAFETY:roadside': ['Are you somewhere safe there, away from traffic?', 'Is everyone safe there?'],
   HANDLE_SAFETY: [
     "First, is everyone okay and off the road? If anyone's hurt or in danger, call {number} right now.",
     'Is everyone somewhere safe? If anyone needs help, call {number} straight away.',
@@ -331,6 +350,11 @@ export const SHORT_ASKS: Readonly<Record<string, string>> = {
   ASK_LOCATION: 'And where are you?',
   ASK_LOCATION_DETAIL: 'And where exactly?',
   ASK_VEHICLE: 'And the vehicle?',
+  ASK_VEHICLE_DETAIL: 'And the make and model?',
+  ASK_VEHICLE_YEAR: 'And what year is it?',
+  ASK_SPARE: 'And do you have a spare?',
+  ASK_FUEL: 'And is it regular or diesel?',
+  ASK_DESTINATION: 'And where should it go?',
   ASK_VEHICLE_CONDITION: "And what's wrong with it?",
   ASK_VEHICLE_MOVABLE: 'And can it move?',
   ASK_CUSTOMER_NAME: 'And your name?',
@@ -361,6 +385,11 @@ function wordingFor(key: string, heard: number, fill: Readonly<Record<string, st
 /** One hearing of what they need that is not an ask: the greeting's own question, on the cascade path. */
 function greetingFree(ctx: ConversationContext, id: RequirementId): number {
   return ctx.cascade && ctx.greetingHeard && id === 'serviceType' ? 1 : 0;
+}
+
+/** The same for a question asked once: not counted where their next line did something else than answer it (`reopened`). */
+function onceBefore(ctx: ConversationContext, action: NextAction, turn: number | undefined): number {
+  return Math.max(0, askedBefore(ctx, action, turn) - (ctx.reopened?.[action] ?? 0));
 }
 
 /** How often the caller has heard `action` put before this turn: the asks counted, and the times it was put again uncounted (`ConversationContext.talkedOver`). */
@@ -533,7 +562,7 @@ function spokenKind(type: string | undefined): string {
 
 /** A question about the vehicle that is asked once (`ASKED_ONCE`). */
 interface AskedOnce {
-  action: 'ASK_VEHICLE_DETAIL' | 'ASK_VEHICLE_YEAR';
+  action: 'ASK_VEHICLE_DETAIL' | 'ASK_VEHICLE_YEAR' | 'ASK_SPARE' | 'ASK_FUEL' | 'ASK_DESTINATION';
   instruction: string;
   line: string;
   why: string;
@@ -548,13 +577,23 @@ interface AskedOnce {
  */
 function makeAndModelDue(ctx: ConversationContext, turn: number | undefined): AskedOnce | null {
   const { vehicleMake, vehicleModel, vehicleType } = ctx.values;
-  if ((vehicleMake && vehicleModel) || askedBefore(ctx, 'ASK_VEHICLE_DETAIL', turn) > 0) return null;
+  const onlyMake = Boolean(ctx.cascade && vehicleMake && !vehicleModel);
+  if ((vehicleMake && vehicleModel) || (onceBefore(ctx, 'ASK_VEHICLE_DETAIL', turn) > 0 && !onlyMake)) return null;
   // They have said they do not know what it is: the kind they then gave is all there is to have.
   if ((ctx.vehicleNotKnown ?? 0) > 0) return null;
   // The cascade path (real call df64611e, item 8): a kind and a year ("2027 sedan") is enough to move on, and the
   // make and model are never asked for more than twice in a call, however the asks were put.
   if (ctx.cascade && ctx.vehicleYear && vehicleType) return null;
-  if (ctx.cascade && (ctx.asked?.ASK_VEHICLE?.count ?? 0) + (ctx.asked?.ASK_VEHICLE_DETAIL?.count ?? 0) >= 2) return null;
+  if (onlyMake) {
+    if (askedBefore(ctx, 'ASK_VEHICLE', turn) + onceBefore(ctx, 'ASK_VEHICLE_DETAIL', turn) >= 2) return null;
+    return {
+      action: 'ASK_VEHICLE_DETAIL',
+      instruction: `They've said it's a ${vehicleMake} but not the model. Ask which one, once; if they don't know, that's fine.`,
+      line: askPhrasing('ASK_VEHICLE_DETAIL:model', 0, { make: vehicleMake! }),
+      why: `the make is saved ("${vehicleMake}") without the model: asked for once`,
+    };
+  }
+  if (ctx.cascade && (ctx.asked?.ASK_VEHICLE?.count ?? 0) + (ctx.asked?.ASK_VEHICLE_DETAIL?.count ?? 0) - (ctx.reopened?.ASK_VEHICLE_DETAIL ?? 0) >= 2) return null;
   // Asked "what's the make and model?" already, and answered with the kind: other words for it.
   const heardItAsked = ctx.asked?.ASK_VEHICLE !== undefined;
   return {
@@ -573,7 +612,7 @@ function makeAndModelDue(ctx: ConversationContext, turn: number | undefined): As
  */
 function yearDue(ctx: ConversationContext, turn: number | undefined): AskedOnce | null {
   const { vehicleMake, vehicleModel } = ctx.values;
-  if (!(vehicleMake && vehicleModel) || ctx.vehicleYear || askedBefore(ctx, 'ASK_VEHICLE_YEAR', turn) > 0) return null;
+  if (!(vehicleMake && vehicleModel) || ctx.vehicleYear || onceBefore(ctx, 'ASK_VEHICLE_YEAR', turn) > 0) return null;
   // The vehicle is what the caller has just been asked about: its own
   // question on this turn, or its make and model on the turn before.
   const vehicle = ctx.asked?.ASK_VEHICLE;
@@ -585,6 +624,28 @@ function yearDue(ctx: ConversationContext, turn: number | undefined): AskedOnce 
     line: askPhrasing(justTalkedAbout ? 'ASK_VEHICLE_YEAR:it' : 'ASK_VEHICLE_YEAR', 0, { vehicle: vehicleModel }),
     why: 'everything before the number is settled, and the make and model are saved without the year: asked once',
   };
+}
+
+const FLAT = /\bflat\b|\bt[iy]re\b/i;
+
+/** A flat with no word yet of a spare: it decides between a wheel change and a tow, so it comes straight after the help. */
+function spareDue(ctx: ConversationContext, turn: number | undefined): AskedOnce | null {
+  const service = ctx.values.serviceType ?? '';
+  if (!ctx.allQuestions || ctx.spare !== undefined || !FLAT.test(service) || /\btow/i.test(service) || onceBefore(ctx, 'ASK_SPARE', turn) > 0) return null;
+  return { action: 'ASK_SPARE', instruction: 'Ask, once, if they have a good spare: without one it has to be towed.', line: askPhrasing('ASK_SPARE', 0), why: 'a flat tire: whether there is a spare decides between a wheel change and a tow' };
+}
+
+/** What the driver must know for the help they need, asked once when the rest is settled: where a tow goes, which fuel to bring. */
+function jobDue(ctx: ConversationContext, turn: number | undefined): AskedOnce | null {
+  if (!ctx.allQuestions) return null;
+  const service = ctx.values.serviceType ?? '';
+  if (/\btow/i.test(service) && !ctx.values.destination && onceBefore(ctx, 'ASK_DESTINATION', turn) === 0) {
+    return { action: 'ASK_DESTINATION', instruction: "Ask where they want it towed, once; if they don't know, that's fine.", line: askPhrasing('ASK_DESTINATION', 0), why: 'a tow with no place to take it: asked once' };
+  }
+  if (/\bfuel\b|\bgas\b/i.test(service) && !ctx.fuelKind && onceBefore(ctx, 'ASK_FUEL', turn) === 0) {
+    return { action: 'ASK_FUEL', instruction: 'Ask, once, which fuel it takes.', line: askPhrasing('ASK_FUEL', 0), why: 'fuel to be brought: which kind, asked once' };
+  }
+  return null;
 }
 
 /** Which samples a question is said like, and what fills them. */
@@ -734,7 +795,9 @@ function shortPlace(ctx: ConversationContext, lines: SummaryLine[]): void {
   const assessed = assessLocation(ctx);
   if (assessed.status !== 'complete') {
     if (assessed.road) lines[at] = { ...lines[at]!, value: assessed.road };
-    else lines.splice(at, 1);
+    // A vague place is still what they said, and theirs to put right: real call 84f64230 was asked "Did I get all that
+    // right?" with nothing read to them. Left out only when it is long.
+    else if (String(lines[at]!.value).split(/\s+/).length > READ_BACK_PLACE_WORDS) lines.splice(at, 1);
     return;
   }
   const value = String(lines[at]!.value);
@@ -747,7 +810,9 @@ function shortPlace(ctx: ConversationContext, lines: SummaryLine[]): void {
   }
   const clauses = value.split(/(?<=[,.;])\s+/);
   let kept = clauses[0]!.replace(/[,.;]$/, '');
-  for (const clause of clauses.slice(1)) {
+  // What tells which one it is comes before where in it: "Walmart parking lot, Garland" before "by the garden center".
+  const tells = (clause: string) => Number(whichOne(kept) !== null && whichOne(`${kept}, ${clause}`) === null);
+  for (const clause of clauses.slice(1).sort((a, b) => tells(b) - tells(a))) {
     const next = `${kept}, ${clause.replace(/[,.;]$/, '')}`;
     if (next.split(/\s+/).length > READ_BACK_PLACE_WORDS) break;
     kept = next;
@@ -896,7 +961,14 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
   };
 
   const askOnce = (once: AskedOnce): Decision =>
-    plan(once.action, 'vehicle', sayLine(once.instruction, once.line), once.why, { settled: [...known].filter((t) => t !== 'vehicle') }, once.line);
+    plan(
+      once.action,
+      once.action === 'ASK_DESTINATION' ? 'destination' : once.action === 'ASK_SPARE' || once.action === 'ASK_FUEL' ? 'job' : 'vehicle',
+      sayLine(once.instruction, once.line),
+      once.why,
+      { settled: [...known].filter((t) => t !== 'vehicle') },
+      once.line,
+    );
 
   if (ctx.state === ConversationState.ENDED) {
     return {
@@ -929,7 +1001,9 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
     // A shoulder stop on a highway is the common case, and gets a short line;
     // a crash, an injury, fire or a live lane gets the full one.
     const ask =
-      ctx.safety.hazard === HIGH_SPEED_ROAD_HAZARD
+      ctx.safety.hazard === ROADSIDE_HAZARD
+        ? sayIt("They're stopped by a road. Ask once, in a few words, if they're somewhere safe.", onARoad(ctx.values.location) || !ctx.allQuestions ? 'HANDLE_SAFETY:roadside' : 'HANDLE_SAFETY:waiting', attempt)
+        : ctx.safety.hazard === HIGH_SPEED_ROAD_HAZARD
         ? sayIt(
             `They're stopped on a high-speed road. Before anything else, briefly check they're off the road and away from traffic, and say to call ${number} right now if anyone's hurt.`,
             'HANDLE_SAFETY:road',
@@ -992,6 +1066,11 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
   for (const requirement of [...REQUIREMENTS].filter((r) => r.required).sort((a, b) => a.order - b.order)) {
     if (requirement.id === 'customerPhone') continue;
     if (!requirement.isSatisfied(ctx.values)) {
+      if (pointless(ctx, requirement.id)) {
+        known.add(TOPIC_OF_REQUIREMENT[requirement.id]);
+        facts.push(`${requirement.id}: not asked, "${ctx.values.serviceType}" does not depend on it`);
+        continue;
+      }
       const times = askedBefore(ctx, ASK_ACTION[requirement.id], turn);
       // "I don't know", "not sure": an answer. Not asked again, and on the lead as "caller unsure".
       if (ctx.callerUnsure?.includes(requirement.id)) {
@@ -1040,17 +1119,19 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
     }
     // Asked about the vehicle, so the vehicle is not "settled" for this one
     // question, though the requirement is met.
+    const spare = requirement.id === 'serviceType' ? spareDue(ctx, turn) : null;
+    if (spare) return askOnce(spare);
     const makeAndModel = requirement.id === 'vehicle' ? makeAndModelDue(ctx, turn) : null;
     if (makeAndModel) return askOnce(makeAndModel);
     if (requirement.id === 'location' && !locationSettled(ctx, location, options.callerTurn)) {
       const road = location.road;
       const where = road ? ` on ${road}` : '';
-      const key = !road ? 'ASK_LOCATION_DETAIL' : STREET_NAME.test(road) ? 'ASK_LOCATION_DETAIL:street' : 'ASK_LOCATION_DETAIL:highway';
+      const key = location.which ? 'ASK_LOCATION_DETAIL:which' : !road ? 'ASK_LOCATION_DETAIL' : STREET_NAME.test(road) ? 'ASK_LOCATION_DETAIL:street' : 'ASK_LOCATION_DETAIL:highway';
       return plan(
         'ASK_LOCATION_DETAIL',
         'location',
         ((line: string) => `${sayLine(`"${ctx.values.location}" is too vague for a driver to find. Ask where exactly${where}.`, line)}${line ? '' : OWN_WORDS}`)(
-          wordingFor(key, heardBefore(ctx, 'ASK_LOCATION_DETAIL', turn), road ? { road } : {}),
+          wordingFor(key, heardBefore(ctx, 'ASK_LOCATION_DETAIL', turn), location.which ? { place: location.which } : road ? { road } : {}),
         ),
         `location "${ctx.values.location}" not precise enough to drive to (${location.reason}); detail asked ${ctx.locationDetailAttempts ?? 0}/${locationDetailLimit(location)}`,
       );
@@ -1059,6 +1140,8 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
 
   // Everything a lead needs is saved or given up on, the name included: the
   // year, if the caller has not said it, is the last thing before the number.
+  const job = jobDue(ctx, turn);
+  if (job) return askOnce(job);
   const year = yearDue(ctx, turn);
   if (year) return askOnce(year);
 
@@ -1093,7 +1176,12 @@ function decide(ctx: ConversationContext, options: NextActionOptions): Decision 
       timesAsked > 0
         ? "You asked whether the number they're calling from is the best one. If they said yes: call update_call_information with callerIdConfirmed true and nothing else. If they said no, or gave another number: call update_call_information with callerIdConfirmed false, and the number in customerPhone if they gave one. Do not read the number out. Only if they did not answer: ask again."
         : "Ask whether the number they're calling from is the best one to reach them. Do not read the number out.";
-    const line = wordingFor('CONFIRM_CALLBACK_NUMBER', heardBefore(ctx, 'CONFIRM_CALLBACK_NUMBER', turn));
+    // Read out the first time (cascade path): a number nobody said aloud is one nobody could put right (real call bcdd5768).
+    const heardNumber = heardBefore(ctx, 'CONFIRM_CALLBACK_NUMBER', turn);
+    const line =
+      ctx.allQuestions && heardNumber === 0
+        ? askPhrasing('CONFIRM_CALLBACK_NUMBER:digits', 0, { digits: spokenDigits(groupedNumber(ctx.values.customerPhone!)) })
+        : wordingFor('CONFIRM_CALLBACK_NUMBER', heardNumber);
     return plan('CONFIRM_CALLBACK_NUMBER', 'callback_number', `${sayLine(ask, line)}${line ? '' : OWN_WORDS}`, numberWhy, {}, line || undefined);
   }
 

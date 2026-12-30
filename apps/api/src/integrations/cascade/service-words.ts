@@ -26,6 +26,15 @@ const NAMED: ReadonlyArray<[RegExp, keyof typeof SERVICE_LABEL]> = [
   [/\bwinch(?:[- ]?out)?\b|\bpull(?:ed)? out\b/i, 'winch_out'],
 ];
 
+/** The help that can only follow from what is wrong: stuck in the mud is a winch-out, keys in the car a lockout, an empty tank fuel. Null for anything with a choice in it (a flat, a dead battery). */
+export function helpThatFollows(problem: string | undefined): string | null {
+  const said = (problem ?? '').replace(/[‘’]/g, "'");
+  if (/\b(?:stuck|sunk|bogged(?: down)?|spinning|slid|went|ran|buried)\b[^.?!]*\b(?:mud|snow|sand|ditch|ice|grass|field)\b|\bin (?:a|the) ditch\b/i.test(said)) return SERVICE_LABEL.winch_out;
+  if (/\block(?:ed)? (?:myself |ourselves )?out\b|\bkeys? (?:is |are )?(?:locked|stuck) in/i.test(said)) return SERVICE_LABEL.lockout;
+  if (/\b(?:out of|ran out of) (?:gas|fuel|petrol|diesel)\b/i.test(said)) return SERVICE_LABEL.fuel_delivery;
+  return null;
+}
+
 /** The kind of help the words name, as it is saved ("tow", "jump start"), when they name exactly one. Null otherwise. */
 export function serviceNamed(words: string): string | null {
   if (/\b(?:no|not|don'?t|doesn'?t)\b[^.?!]{0,12}\b(?:tow|jump|lock|tire|fuel|gas|winch)/i.test(words)) return null;

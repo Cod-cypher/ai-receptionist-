@@ -145,7 +145,7 @@ async function replayCall(call: { id: string; jsonl: string; wav: string }, rig:
     handleEvent: (...args: Parameters<InMemoryCallSession['handleEvent']>) => session.handleEvent(...args),
   };
   const businessConfig = { load: async () => ({ flow: EVAL_CONFIG, defaultRegionPrefix: '+1' }) };
-  const models = createCascadeModels({ provider: readTextModelProvider(env.CASCADE_TEXT_MODEL), openaiApiKey: env.OPENAI_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, openrouterApiKey: env.OPENROUTER_API_KEY, replyModel: env.CASCADE_REPLY_MODEL, extractModel: env.CASCADE_EXTRACT_MODEL, leadModel: env.CASCADE_LEAD_MODEL, openaiModel: env.CASCADE_OPENAI_MODEL, anthropicModel: env.CASCADE_ANTHROPIC_MODEL });
+  const models = createCascadeModels({ provider: readTextModelProvider(env.CASCADE_TEXT_MODEL), openaiApiKey: env.OPENAI_API_KEY, anthropicApiKey: env.ANTHROPIC_API_KEY, openrouterApiKey: env.OPENROUTER_API_KEY, replyModel: env.CASCADE_REPLY_MODEL, extractModel: env.CASCADE_EXTRACT_MODEL, extractProvider: env.CASCADE_EXTRACT_PROVIDER ? readTextModelProvider(env.CASCADE_EXTRACT_PROVIDER) : undefined, leadModel: env.CASCADE_LEAD_MODEL, openaiModel: env.CASCADE_OPENAI_MODEL, anthropicModel: env.CASCADE_ANTHROPIC_MODEL });
   const lines = rig.bank ?? { get: (text: string) => (rig.recorded.has(text) ? Buffer.alloc(text.length * 62 * 8, 0xff) : null), has: (text: string) => rig.recorded.has(text), make: async () => undefined };
   const transcriber = createLiveWordsProvider({ setting: 'deepgram', deepgramApiKey: env.DEEPGRAM_API_KEY, deepgramModel: env.DEEPGRAM_MODEL });
   const name = `replay-${call.id}`;

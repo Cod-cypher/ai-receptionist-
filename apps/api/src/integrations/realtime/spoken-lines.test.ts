@@ -164,12 +164,12 @@ describe('the read-back', () => {
         { label: 'Vehicle movable', value: 'no' },
         { label: 'Callback number', value: '+18174098408' },
       ]),
-    ).toBe("A tow for the semi truck at I-95, exit 42. We'll call you back on 8 1 7, 4 0 9, 8 4 0 8. Did I get all that right?");
+    ).toBe("A tow for the semi truck on I-95, exit 42. We'll call you back on 8 1 7, 4 0 9, 8 4 0 8. Did I get all that right?");
   });
 
   it('keeps where the vehicle is going, and a make and model with its type', () => {
     expect(renderReadBack(EVERYTHING)).toBe(
-      "A tow for the Ford F-150 pickup at I-95, exit 42, going to Joe's Garage on Main Street. We'll call you back on 8 1 7, 4 0 9, 8 4 0 8. Did I get all that right?",
+      "A tow for the Ford F-150 pickup on I-95, exit 42, going to Joe's Garage on Main Street. We'll call you back on 8 1 7, 4 0 9, 8 4 0 8. Did I get all that right?",
     );
     // Going somewhere, from a place that was never given.
     expect(renderReadBack([{ label: 'Service', value: 'tow' }, { label: 'Vehicle', value: 'Hyundai Sonata' }, { label: 'Destination', value: "Joe's Garage" }])).toBe(

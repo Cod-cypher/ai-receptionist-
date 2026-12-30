@@ -43,6 +43,8 @@ export function locationAnswer(words: string): string | null {
   if (!line || words.includes('?') || line.split(/\s+/).length > 16) return null;
   // One sentence: a second ("…Street. It's a Honda.") holds something the model must read.
   if (/[.!]\s+\S/.test(line.replace(/\b(?:Mr|Mrs|Ms|Dr|St|Ave|Rd|Blvd)\.\s/g, ''))) return null;
+  // "5532 Big River Drive, and I need it towed": more than a place, for the read to take apart (fuzz seed 587).
+  if (/,?\s+and\s+(?:i|i'm|it|it's|my|we|the car)\b/i.test(line)) return null;
   if (classifyCallerWords(line) !== 'detail') return null;
   const location = line.replace(WHERE_LEAD, '').replace(/[.!]+$/, '').trim();
   if (!location) return null;

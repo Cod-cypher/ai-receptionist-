@@ -1,0 +1,282 @@
+{
+ "call": "3008c30e",
+ "why": "no lead: callback_created",
+ "made": "2026-12-17T00:07:43.479Z",
+ "lines": [
+  {
+   "call": "3008c30e",
+   "after": "Thanks for calling Liberty Towing. How can I help?",
+   "question": "How can I help?",
+   "said": "Yeah. It's going good.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "small_talk"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "Glad to hear it’s going good. Is it a tow you need, or something else? Not sure is fine too.",
+   "question": "Is it a tow you need, or something else?",
+   "said": "Yeah. So I need I need a tow.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "yes"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "a tow. Where are you right now?",
+   "question": "Where are you right now?",
+   "said": "Yes. So I'm at the highway near Saint Petersburg.",
+   "action": "ASK_LOCATION",
+   "expect": {
+    "answer": [
+     "detail"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "Sorry, the line cut out for a second. Could you say that again?",
+   "question": "Could you say that again?",
+   "said": "I said it's all good. Good. Yeah.",
+   "action": "ASK_LOCATION_DETAIL",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "Great, I’m glad you’re all good. And where exactly?",
+   "question": "And where exactly?",
+   "said": "Yeah. So I don't know. There's enough.",
+   "action": "ASK_LOCATION_DETAIL",
+   "expect": {
+    "answer": [
+     "dont_know"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "so you're at I don't know. What's the make and model?",
+   "question": "What's the make and model?",
+   "said": "Yeah. It's it's a Ford. No. No. What did you ask me?",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "detail"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "All right, I asked what the vehicle is. And the vehicle?",
+   "question": "And the vehicle?",
+   "said": "No. You didn't say model? What did you mean by model?",
+   "action": "ASK_VEHICLE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "Is it a car, a truck, or an SUV?",
+   "question": "Is it a car, a truck, or an SUV?",
+   "said": "No. You said vehicle make and model, something like that, didn't you?",
+   "action": "ASK_VEHICLE_CONDITION",
+   "expect": {
+    "answer": [
+     "no"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "What's wrong with the car, in a few words?",
+   "question": "What's wrong with the car, in a few words?",
+   "said": "No. No. No. Why do you keep asking new questions? Like, what did you say? What was your question about the make and model? Do you remember?",
+   "action": "ASK_VEHICLE_CONDITION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "complaint"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "What happened to the [interrupted]",
+   "question": "What's wrong with the car, in a few words?",
+   "said": "No. You didn't say that. You said what was the make and model of the car.",
+   "action": "ASK_VEHICLE_CONDITION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "none"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "What happened to it: a flat, won't start, an accident? A rough idea is fine.",
+   "question": "What happened to it: a flat, won't start, an accident?",
+   "said": "No. Do you remember that? Saying that. Do you remember?",
+   "action": "ASK_VEHICLE_CONDITION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "I don’t have your exact earlier wording, but I was trying to figure out what’s going on so we can help. Can the car still move?",
+   "question": "Can the car still move?",
+   "said": "Not really. No.",
+   "action": "ASK_VEHICLE_MOVABLE",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  },
+  {
+   "call": "3008c30e",
+   "after": "so it can't move. What's your first name?",
+   "question": "What's your first name?",
+   "said": "Yeah. It's Michael.",
+   "action": "ASK_CUSTOMER_NAME",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "Okay, Michael. Thank you, Michael. Can we call you on this number?",
+   "question": "Can we call you on this number?",
+   "said": "Yeah.",
+   "action": "CONFIRM_CALLBACK_NUMBER",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  },
+  {
+   "call": "3008c30e",
+   "after": "A tow at I don't know. Did I get all that right?",
+   "question": "Did I get all that right?",
+   "said": "What?",
+   "action": "CONFIRM_DETAILS",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  },
+  {
+   "call": "3008c30e",
+   "after": "Is all that right?",
+   "question": "Is all that right?",
+   "said": "You didn't even say nothing.",
+   "action": "AWAIT_CONFIRMATION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "complaint"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "3008c30e",
+   "after": "You’re right, I should’ve said the details more clearly. Does that sound right?",
+   "question": "Does that sound right?",
+   "said": "No. I see.",
+   "action": "AWAIT_CONFIRMATION",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  }
+ ],
+ "persona": {
+  "id": "call-3008c30e",
+  "name": "real call 3008c30e (no lead: callback_created)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Yeah. It's going good.\"\n2. \"Yeah. So I need I need a tow.\"\n3. \"Yes. So I'm at the highway near Saint Petersburg.\"\n4. \"I said it's all good.\"\n5. \"I said it's all good. Good. Yeah.\"\n6. \"Yeah. So I don't know. There's enough.\"\n7. \"Yeah. It's it's a Ford.\"\n8. \"Yeah. It's it's a Ford. No. No. What did you ask me?\"\n9. \"No. You didn't say model? What did you mean by model?\"\n10. \"No. You said vehicle make and model, something like that, didn't you?\"\n11. \"No. No. No. Why do you keep asking new questions? Like, what did you say? What was your question about the make and model? Do you remember?\"\n12. \"No. You didn't say that. You said what was the make and model of the car.\"\n13. \"No. Do you remember that? Saying that. Do you remember?\"\n14. \"Not really. No.\"\n15. \"Yeah. It's Michael.\"\n16. \"Yeah.\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "You need: tow. Your name is Michael. The vehicle is at highway near Saint Petersburg. The make is Ford. It cannot move. The number you are calling from is 2145550123. That number is fine to call back on.",
+  "expect": {
+   "serviceType": "tow",
+   "customerName": "michael",
+   "location": "highway",
+   "vehicleMake": "ford",
+   "vehicleMovable": "^false$"
+  },
+  "phone": {
+   "digits": "2145550123",
+   "callerId": true
+  },
+  "outcome": "lead",
+  "readBack": true
+ }
+}

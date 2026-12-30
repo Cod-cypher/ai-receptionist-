@@ -157,7 +157,12 @@ const KNOWN_AT_THE_SCENE: ReadonlySet<string> = new Set(['vehicleMovable', 'vehi
 function answeredUnknown(ctx: ConversationContext): boolean {
   if (!ctx.cascade) return false;
   const missing = outstandingRequirements(ctx.values);
-  return missing.length > 0 && missing.every((id) => KNOWN_AT_THE_SCENE.has(id) && (ctx.callerUnsure ?? []).includes(id));
+  return missing.length > 0 && missing.every((id) => pointless(ctx, id) || (KNOWN_AT_THE_SCENE.has(id) && (ctx.callerUnsure ?? []).includes(id)));
+}
+
+/** A detail the help they need makes pointless: whether a locked car, or one out of fuel, still drives (cascade path). Not asked, and no lead waits for it. */
+export function pointless(ctx: ConversationContext, id: string): boolean {
+  return Boolean(ctx.cascade) && id === 'vehicleMovable' && /\block|\bfuel\b|\bgas\b/i.test(ctx.values.serviceType ?? '');
 }
 
 /**

@@ -12,8 +12,9 @@
  * the reply read `Turn.verdict` and nothing else.
  */
 
+import { confusion, detailBeside } from './slow-down';
 import { asksToHearAgain, classifyCallerWords, isBackchannel, readYesNo } from '../realtime/caller-words';
-import { understandByRules, type AnswerKind, type Understanding } from './understanding';
+import { asksTheCompany, understandByRules, type AnswerKind, type Understanding } from './understanding';
 
 /** `other`: a remark that is none of the rest ("Okay.", small talk, a request for a moment, half a line). */
 export type TurnKind = 'answer' | 'question' | 'complaint' | 'greeting' | 'line_check' | 'correction' | 'no_words' | 'other';
@@ -31,6 +32,8 @@ export interface Verdict {
   by: 'rules' | 'model';
   /** A greeting and nothing else ("Hi.", "Hello there."): answered with a fixed line. */
   bare?: boolean;
+  /** They have lost the thread of the questions, by the understanding. */
+  thread?: Understanding['thread'];
   /** An `other` that is a remark to be met in a sentence (small talk), not an acknowledgement or half a line. */
   remark?: boolean;
 }
@@ -57,7 +60,15 @@ const ABOUT_THE_CALL =
 const ANGRY = /\b(?:fuck\w*|shit\w*|damn\w*|goddamn|bullshit|what the hell|stupid|idiot|useless|ridiculous)\b/i;
 
 export function aboutTheCall(words: string): boolean {
-  return ABOUT_THE_CALL.test(words.replace(/[‘’]/g, "'"));
+  return ABOUT_THE_CALL.test(words.replace(/[‘’]/g, "'")) || asksWhatTheySaid(words);
+}
+
+/** They ask for something they said themselves: "What was my name?", "What have I told you so far?" (real call e29a3bb9). */
+const WHAT_THEY_SAID =
+  /\bwhat(?:'s| is| was) my (?:own )?(?:name|number|address|location)\b|\bwhat (?:did|have) i (?:just |already )?(?:say|said|tell|told|give|given)\b|\b(?:do you|did you|can you) (?:still |even )?(?:have|remember|know|catch|get) my (?:name|number|address|location)\b/i;
+
+export function asksWhatTheySaid(words: string): boolean {
+  return WHAT_THEY_SAID.test(words.replace(/[‘’]/g, "'"));
 }
 
 /**
@@ -66,9 +77,14 @@ export function aboutTheCall(words: string): boolean {
  * something." saved a tow, a vehicle that cannot move and a problem, and raised the safety line.
  */
 export function notForSaving(verdict: Verdict | undefined, words: string): boolean {
+  // "No. What do you mean?" answers nothing, whatever it begins with (real call ef773841: saved as "can't move").
+  if (confusion(words)) return true;
+  // Nor does one the understanding says has lost the thread (real call 3008c30e: "No. You said vehicle make and model...").
+  if (verdict?.thread && verdict.answered !== 'detail' && verdict.answered !== 'option' && !detailBeside(words)) return true;
   if (!verdict || verdict.answered !== null) return false;
   if (verdict.kind === 'complaint' || verdict.kind === 'line_check') return true;
-  return verdict.kind === 'question' && aboutTheCall(words);
+  // "It's a Ford. No. No. What did you ask me?": the Ford is theirs all the same (real call 3008c30e: lost).
+  return verdict.kind === 'question' && aboutTheCall(words) && !detailBeside(words);
 }
 
 /** A question whether they can be heard, in any line: "Can you hear me?", "Is my voice okay? Can you hear me properly?" */
@@ -117,6 +133,8 @@ export function firstGuess(action: string | null | undefined, question: string |
     if (ANGRY.test(words) || !words.includes('?')) return { kind: 'complaint', answered: null, confidence: 0.85, by: 'rules', ...(about ? { about } : {}) };
     return { kind: 'question', answered: null, confidence: 0.85, by: 'rules' };
   }
+  // A question to the company is one, whatever job words are in it. A complaint in a question's words is left as it was.
+  if (asksTheCompany(words) && !complaintAbout(words) && classifyCallerWords(words) !== 'small_talk' && !HOW_ARE_YOU.test(words) && !ANGRY.test(words)) return { kind: 'question', answered: null, confidence: 0.85, by: 'rules' };
   const rules = action ? understandByRules(action, question, words) : null;
   if (rules) return { kind: 'answer', answered: answeredOf(rules.answer), confidence: 0.95, by: 'rules' };
   const kind = classifyCallerWords(words);
@@ -195,7 +213,7 @@ export function fromUnderstanding(understood: Understanding, said: string): Verd
   }
   const about = kind === 'complaint' ? (understood.about ?? complaintAbout(words)) : undefined;
   const remark = kind === 'other' && (understood.did ?? understood.also) === 'small_talk';
-  return { kind, answered: kind === 'correction' ? (answered ?? 'detail') : answered, confidence, by, ...(about ? { about } : {}), ...(remark ? { remark } : {}) };
+  return { kind, answered: kind === 'correction' ? (answered ?? 'detail') : answered, confidence, by, ...(about ? { about } : {}), ...(remark ? { remark } : {}), ...(understood.thread ? { thread: understood.thread } : {}) };
 }
 
 /** The turn is answered before anything is asked: a question, a complaint, or a remark that is not an acknowledgement. */

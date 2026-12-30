@@ -96,6 +96,27 @@ export function doubtsAbout(slots: Record<string, unknown>, words: ReadonlyArray
   return doubts;
 }
 
+/** Openings of an answer that are no part of the detail: "It's a", "My name is", "I'm driving a". */
+const LEAD_IN = /^(?:(?:yeah|yes|okay|ok|um+|uh+|so|well|and|oh)\b[\s,.]*)*(?:(?:it'?s|it is|that'?s|this is|i'?m(?: at| on| in| driving)?|i am(?: at| on| in)?|my name(?:'s| is)|the name(?:'s| is))\s+)?(?:(?:a|an|the)\s+)?/i;
+
+/** The detail in a short answer the read saved nothing from, as heard; null when it is no few plain words to say back. */
+export function oddAnswer(words: string): string | null {
+  if (/\.\.\.|…|\?/.test(words)) return null;
+  const bare = words.trim().replace(/[‘’]/g, "'").replace(/[.!,]+$/, '').replace(LEAD_IN, '').trim();
+  return bare && bare.split(/\s+/).length <= 3 && /^[\p{L}\p{N}' -]+$/u.test(bare) ? bare : null;
+}
+
+/** What a yes to the check of an odd answer saves. */
+export function slotsOfOdd(field: HeardField, heard: string): Record<string, unknown> {
+  return field === 'vehicle' ? { vehicleModel: heard } : { [field]: heard };
+}
+
+/** An odd answer said back to be checked (17 December 2026: Claude Haiku skips "Clever" as a name and "a city" for a Civic). */
+export function didYouSay(field: HeardField, heard: string): string {
+  if (field === 'customerName') return `Did you say your name is ${heard}?`;
+  return field === 'vehicle' ? `For the car, did you say ${heard}?` : `For the location, did you say ${heard}?`;
+}
+
 /** The question put once more, in other words, for a detail probably misheard. */
 export const MISHEARD_LINES: Readonly<Record<HeardField, string>> = {
   customerName: 'I want to get your name right. Could you say it once more?',

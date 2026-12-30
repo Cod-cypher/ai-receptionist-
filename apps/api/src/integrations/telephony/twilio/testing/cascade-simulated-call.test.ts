@@ -146,7 +146,7 @@ describe('the cascade path, simulated: stage 3, the hard cases', () => {
     call.journal!.entries.filter((entry) => entry.source === 'cascade' && entry.name === 'words' && Number((entry.data as { turn: number }).turn) > turn && (entry.data as { words: string }).words);
 
   it('asks once for a repeat when Deepgram stalls mid-line, connects again (sent the last 1.5 s first), and hears the rest of the call', async () => {
-    const call = await run(PLAIN_TOW, { transcriber: { stallAtMs: 12_400 } });
+    const call = await run(PLAIN_TOW, { transcriber: { stallAtMs: 13_400 } });
     expect(heard(call)).toContain(LINE_CUT_LINE);
     expect(heard(call).filter((line) => line === LINE_CUT_LINE)).toHaveLength(1);
     expect(reconnects(call)).toBeGreaterThan(0);

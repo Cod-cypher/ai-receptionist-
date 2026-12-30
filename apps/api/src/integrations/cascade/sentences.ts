@@ -13,6 +13,27 @@ const CLAUSE_WORDS = 8;
  */
 const OPENS_A_QUESTION = /^(?:so,?\s+|and\s+|okay,?\s+|alright,?\s+)?(?:what|what's|where|where's|when|who|who's|how|how's|which|why|do|does|did|is|are|was|were|can|could|would|will|should|may|have|has|any)\b/i;
 
+/** A question begins here, after a dash or a comma ("…the pickup details—where are you right now?"). */
+const ASKS = /^(?:(?:and|but|so|now|then|okay|ok|alright)[,\s]+)*(?:what|what's|where|where's|when|who|who's|how|how's|which|why|do|does|did|is|are|was|were|can|could|would|will|should|may|have|has|any)\b/i;
+
+/**
+ * A sentence with the question on its end taken off: "Doing well, thanks, how can I help today?" is "Doing well,
+ * thanks." Null when the whole of it is the question. Real calls f26a19dd, 6ab9104e, 80263d67 and e29a3bb9: each time
+ * the answer was thrown away with the question after it, and the caller heard "Okay."
+ */
+export function withoutQuestion(sentence: string): string | null {
+  if (!sentence.includes('?')) return null;
+  if (ASKS.test(sentence.trim())) return null;
+  for (const gap of sentence.matchAll(/\s*(?:[—–;:,]|\s-\s|\.{3}|…)\s*/g)) {
+    if (!ASKS.test(sentence.slice(gap.index + gap[0].length))) continue;
+    const head = sentence.slice(0, gap.index).replace(/(?:[,;\s]+(?:and|but|so))+$/i, '').trim();
+    if (head.includes('?')) return null;
+    if (head.split(/\s+/).length < 2 && !/^(?:yes|yeah|no|sure)$/i.test(head)) return null;
+    return /[.!]$/.test(head) ? head : `${head}.`;
+  }
+  return null;
+}
+
 export class SentenceCutter {
   private buffer = '';
 

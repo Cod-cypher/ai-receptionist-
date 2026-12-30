@@ -7,6 +7,8 @@
  * Pure: no database, no Nest. Unknown event types still print, as key=value.
  */
 
+import { stageLine, type Stages } from '../integrations/cascade/stages';
+
 export interface TraceEvent {
   sequence: number;
   type: string;
@@ -226,6 +228,11 @@ export function formatEvent(type: string, payload: Record<string, unknown> | nul
       return `YES TAKEN by the backend (${str(p.kind)}): "${str(p.text)}" confirms ${str(p.confirms)}, corrects ${str(p.corrects)}; the model had not saved it`;
 
     case 'TURN_TIMING': {
+      // The cascade path's own stages, from the caller's last sound.
+      if (p.pipeline === 'cascade' && p.fromLastSoundMs) {
+        const broke = (Array.isArray(p.broke) ? (p.broke as Array<Record<string, unknown>>) : []).map((one) => ` | BROKE: ${str(one.layer)}, ${str(one.what)}`).join('');
+        return `timing: ${stageLine(p.fromLastSoundMs as Stages)}${broke}`;
+      }
       // Where the turn's wait went, stage by stage; each reply is timed from the end of the caller's turn.
       const replies = (Array.isArray(p.replies) ? (p.replies as Array<Record<string, unknown>>) : []).map((reply, i) => {
         const audio = typeof reply.audioMs === 'number' ? `audio after ${reply.audioMs}ms` : 'no audio';

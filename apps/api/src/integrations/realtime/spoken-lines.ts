@@ -321,7 +321,7 @@ const SERVICE_SAID_AS: Record<string, ServiceKind> = {
  * ("roadside assistance for the Honda Civic"): a guess at a closer word
  * could drop a detail ("two flat tires" is not "a flat tire").
  */
-function spokenService(service: string): string {
+export function spokenService(service: string): string {
   const key = plain(service)
     .replace(/^(?:a|an|some) /, '')
     .replace(/ services?$/, '');
@@ -354,7 +354,7 @@ function spokenType(type: string): string {
 }
 
 /** "Toyota Hilux (Pickup)" as "Toyota Hilux pickup", "Small Car" as "small car", "Hyundai Sonata" as it is. */
-function spokenVehicle(vehicle: string): string {
+export function spokenVehicle(vehicle: string): string {
   const typed = /^(.*\S)\s*\(([^)]+)\)$/.exec(vehicle.trim());
   if (typed) return `${typed[1]} ${spokenType(typed[2]!)}`;
   const isType = vehicle.trim().split(/\s+/).every((word) => VEHICLE_TYPE_WORDS.has(word.toLowerCase()));
@@ -368,12 +368,16 @@ function spokenVehicle(vehicle: string): string {
  * highway, 92 mile marker on the shoulder") is said as it is: on another real
  * call (a0b7d66e) the read-back said "the Ford 911 is at on the highway".
  */
-function placed(saved: string): string {
+export function placed(saved: string): string {
   // Never "at I'm in the highway" (151e1a32): the caller's words around the place are not said back.
   const location = placeOnly(saved) ?? saved;
   if (/^(?:on|at|in|near|by|outside|inside|behind|beside|next to|in front of|just off|off|past|between|across from|opposite)\b/i.test(location)) return location;
   // A numbered road is a name: "on Highway 75", not "on the Highway 75".
-  if (/^(?:highway|freeway|interstate|motorway|expressway|turnpike|route)\s+\d/i.test(location)) return `on ${location}`;
+  if (/^(?:(?:highway|hwy|freeway|interstate|motorway|expressway|turnpike|route)\s+\d|(?:I|US|SR)[- ]\d)/i.test(location)) return `on ${location}`;
   if (/^the (?:highway|freeway|interstate|motorway|expressway|turnpike|shoulder|hard shoulder|side of the road)\b/i.test(location)) return `on ${location}`;
+  // A street with no number on it and no other with it: "on Miller Road", but "at 3114 Holloway Street", "at Elm and 5th".
+  if (/^(?!\d+\s)[^,&]*\s(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|way|parkway)\.?$/i.test(location) && !/\b(?:and|at|by|near|on|off)\b|\b(?:street|avenue|road|boulevard|drive|lane)\s+\S/i.test(location)) return `on ${location}`;
+  // "the Walmart parking lot", never "at Walmart parking lot".
+  if (/^[A-Z][\w'’&.-]*(?: [A-Z][\w'’&.-]*)* (?:parking (?:lot|garage)|car park|gas station|entrance)\b/.test(location)) return `at the ${location}`;
   return /^(?:highway|freeway|interstate|motorway|expressway|turnpike|shoulder|hard shoulder)\b/i.test(location) ? `on the ${location}` : `at ${location}`;
 }

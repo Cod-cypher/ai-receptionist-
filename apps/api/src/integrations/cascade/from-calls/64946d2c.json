@@ -1,0 +1,52 @@
+{
+ "call": "64946d2c",
+ "why": "no lead: abandoned",
+ "made": "2026-12-09T23:14:53.290Z",
+ "lines": [
+  {
+   "call": "64946d2c",
+   "after": "Thanks for calling Liberty Towing. How can I help?",
+   "question": "How can I help?",
+   "said": "Yeah. How's it? Good.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "small_talk"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "64946d2c",
+   "after": "Sorry, the line cut out for a second. Could you say that again?",
+   "question": "Could you say that again?",
+   "said": "Yeah. How's it doing?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "yes"
+    ],
+    "also": [
+     "small_talk"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  }
+ ],
+ "persona": {
+  "id": "call-64946d2c",
+  "name": "real call 64946d2c (no lead: abandoned)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Yeah. How's it? Good.\"\n2. \"Yeah. How's it doing?\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "The number you are calling from is 2145550123. That number is fine to call back on.",
+  "expect": {},
+  "phone": {
+   "digits": "2145550123",
+   "callerId": true
+  },
+  "outcome": "callback",
+  "readBack": false
+ }
+}

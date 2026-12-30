@@ -24,6 +24,7 @@ const KINDS_OF_HELP = String.raw`tow(?:ing)?|jump(?:[- ]?start)?|boost|tire chan
 const VEHICLE_WORDS = String.raw`honda|toyota|ford|chevy|chevrolet|nissan|hyundai|kia|dodge|ram|jeep|gmc|bmw|mercedes(?:-benz)?|audi|volkswagen|vw|subaru|mazda|tesla|lexus|acura|infiniti|buick|cadillac|chrysler|volvo|mitsubishi|suzuki|porsche|freightliner|peterbilt|kenworth|civic|accord|corolla|camry|f-?150|silverado|mustang|altima|sentra|wrangler|tacoma|tundra|prius|elantra|sonata|car|truck|pickup|suv|van|minivan|sedan|coupe|hatchback|semi|motorcycle|motorbike|rv|motorhome|camper|trailer`;
 
 const TOPIC_PATTERNS: Array<[Topic, RegExp]> = [
+  ['job', /\b(?:a|any|your|good) spare\b|\bregular or diesel\b/i],
   [
     'callback_number',
     // "this number" is how a person asks to call back on the caller ID
@@ -43,7 +44,7 @@ const TOPIC_PATTERNS: Array<[Topic, RegExp]> = [
     // won't start?" is about whether it moves. The year is the vehicle's too:
     // "And what year is it?", "What year is the Civic?".
     new RegExp(
-      String.raw`\band (?:the|your) (?:vehicle|car|truck)\s*\?|\bwhat (?:kind|type|make|sort|model) of (?:vehicle|car|truck|van|suv|pickup|motorcycle|bike)\b|\bwhat (?:vehicle|car|truck) (?:is it|do you (?:have|drive)|are you)\b|\bwhat(?:'re| are| were) you driving\b|\bwhat do you drive\b|\bmake and model\b|\b(?:the|what|which) (?:make|model)\b|\b(?:what|which) year\b|\b(?:did you say|was (?:that|it))\s+(?:(?:it|that)(?:'s| is| was)\s+)?(?:a |an |the |your )?(?:[\w-]+\s+){0,2}?(?:${VEHICLE_WORDS})(?:\s+[\w-]+)?\s*(?:\?|$|,?\s+or\b|,?\s+right\b)`,
+      String.raw`\band (?:the|your) (?:vehicle|car|truck)\s*\?|\bwhich (?!(?:street|road|exit|side|way|highway|number|one|town|city|place|service|day)\b)\S+(?: \S+)? is it\s*\?|\bis it a (?:car|truck|van|suv|pickup)\b|\bwhat (?:kind|type|make|sort|model) of (?:vehicle|car|truck|van|suv|pickup|motorcycle|bike)\b|\bwhat (?:vehicle|car|truck) (?:is it|do you (?:have|drive)|are you)\b|\bwhat(?:'re| are| were) you driving\b|\bwhat do you drive\b|\bwhat brand\b|\bmake and model\b|\b(?:the|what|which) (?:make|model)\b|\b(?:what|which) year\b|\b(?:did you say|was (?:that|it))\s+(?:(?:it|that)(?:'s| is| was)\s+)?(?:a |an |the |your )?(?:[\w-]+\s+){0,2}?(?:${VEHICLE_WORDS})(?:\s+[\w-]+)?\s*(?:\?|$|,?\s+or\b|,?\s+right\b)`,
       'i',
     ),
   ],
@@ -60,7 +61,7 @@ const TOPIC_PATTERNS: Array<[Topic, RegExp]> = [
   ],
   [
     'destination',
-    /\bwhere (?:would you like|do you want|should (?:we|it|they)) (?:it|the vehicle|the truck|the car|your \w+)? ?(?:to be )?(?:taken|towed|go|dropped)\b|\bdestination\b/i,
+    /\bwhere should it go\b|\bwhere (?:would you like|do you want|should (?:we|it|they)) (?:it|the vehicle|the truck|the car|your \w+)? ?(?:to be )?(?:taken|towed|go|dropped)\b|\bdestination\b/i,
   ],
   [
     'details',
@@ -104,14 +105,16 @@ const TOPIC_PATTERNS: Array<[Topic, RegExp]> = [
  * "is that all right?", which means "is that okay?".
  */
 const READ_BACK_CHECK =
-  /\b(?:(?:is|was) (?:that all|this all|it all) (?:correct|accurate)|(?:is|was) (?:all (?:of )?(?:that|this|it)|everything) (?:correct|right|accurate)|(?:did|do|have) i (?:get|got|have) (?:all (?:of )?(?:that|this|it)|that all|it all|everything) (?:right|correct|down)|does (?:all (?:of )?that|that all|everything) (?:sound|look) (?:right|correct)|(?:is|are|were) (?:those|these|the|your|all the|all those) details (?:correct|right|accurate))\b/i;
+  /\b(?:(?:is|was) (?:that all|this all|it all) (?:correct|accurate)|(?:is|was) (?:all (?:of )?(?:that|this|it)|everything(?: else)?) (?:correct|right|accurate)|(?:did|do|have) i (?:get|got|have) (?:all (?:of )?(?:that|this|it)|that all|it all|everything) (?:right|correct|down)|does (?:all (?:of )?that|that all|everything) (?:sound|look) (?:right|correct)|(?:is|are|were) (?:those|these|the|your|all the|all those) details (?:correct|right|accurate))\b/i;
 
 /** What a finished question is about. */
 function topicsOf(sentence: string): Topic[] {
   // Transcripts write "What’s"; the patterns are written with a straight apostrophe.
   const plain = sentence.replace(/[‘’ʼ]/g, "'");
   if (READ_BACK_CHECK.test(plain)) return ['details'];
-  return TOPIC_PATTERNS.filter(([, pattern]) => pattern.test(plain)).map(([topic]) => topic);
+  const topics = TOPIC_PATTERNS.filter(([, pattern]) => pattern.test(plain)).map(([topic]) => topic);
+  // "Where would you like it towed?" asks where it goes, not where it is.
+  return topics.includes('destination') ? topics.filter((topic) => topic !== 'location') : topics;
 }
 
 export interface AskedQuestion {

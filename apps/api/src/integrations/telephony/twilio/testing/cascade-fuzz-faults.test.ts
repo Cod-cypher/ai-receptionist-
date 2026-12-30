@@ -21,8 +21,10 @@ const LOGS = Boolean(process.env.CASCADE_LOGS);
 const journalled = (call: CascadeSimulatedCall, name: string) =>
   (call.journal?.entries ?? []).filter((entry) => entry.dir === 'out' && entry.source === 'cascade' && entry.name === name).map((entry) => entry.data as Record<string, unknown>);
 
-async function seed(number: number): Promise<{ call: CascadeSimulatedCall; scenario: Scenario }> {
+async function seed(number: number, stallLaterMs = 0): Promise<{ call: CascadeSimulatedCall; scenario: Scenario }> {
   const { scenario, options } = fuzzCase(number);
+  // Our first line has grown since the seed was found: the stall moves with it, to fall where it fell in the caller's line.
+  if (options.transcriber?.stallAtMs) options.transcriber = { ...options.transcriber, stallAtMs: options.transcriber.stallAtMs + stallLaterMs };
   const call = await runCascadeCall(scenario, { ...options, logs: LOGS });
   if (LOGS) console.log(`${scenario.name} (seed ${number})\n${cascadeTranscript(call)}`);
   expect(checkCascadeCall(call, scenario).map(describeCascadeViolation)).toEqual([]);
@@ -76,7 +78,7 @@ describe('the open fuzz faults (LONG RUN Part 4, item 17)', () => {
   it('a connection opened again is sent the audio from where the stalled one got to, not only the last 1.5 s (seed 815)', async () => {
     // Deepgram stalled at 10.0 s, the caller began "I'm at 5532 Big River Drive" at 10.1 s, and the new connection was
     // sent only the audio from 10.5 s: "I'm at 5532" reached no connection at all.
-    const { call } = await seed(815);
+    const { call } = await seed(815, 2_000);
     const words = journalled(call, 'words').map((one) => String(one.words));
     expect(words.some((one) => one.includes('5532 Big River Drive')), words.join(' | ')).toBe(true);
     expect(String(call.finalContext.values.location ?? '')).toMatch(/5532/);
@@ -96,7 +98,7 @@ describe('the open fuzz faults (LONG RUN Part 4, item 17)', () => {
     }
   });
 
-  it('the model has 3 s after the words: past that, "Okay." and the clerk’s question, never a long silence (seed 731)', async () => {
+  it('the model has 3 s after the words: past that, the clerk’s own reason and question, never a long silence (seed 731)', async () => {
     await seed(731);
     const scenario: Scenario = {
       name: 'slow-model-on-a-question',
@@ -111,7 +113,8 @@ describe('the open fuzz faults (LONG RUN Part 4, item 17)', () => {
     expect(checkCascadeCall(call, scenario).map(describeCascadeViolation)).toEqual([]);
     expect(journalled(call, 'model too slow').map((one) => one.turn)).toContain(2);
     const answer = call.receptionist.find((line) => line.turn === 2 && line.kind !== 'filler');
-    expect(answer?.text).toMatch(/^Okay\./);
+    // Asked why: the reason, and never "Okay." in place of an answer.
+    expect(answer?.text).toMatch(/^It's so the driver can find you\./);
     const timing = journalled(call, 'timing').find((one) => one.turn === 2) as { fromLastSoundMs?: { wordsIn?: number; firstFrameSent?: number } } | undefined;
     const fromWords = (timing?.fromLastSoundMs?.firstFrameSent ?? Infinity) - (timing?.fromLastSoundMs?.wordsIn ?? 0);
     expect(fromWords).toBeLessThan(3_800);

@@ -9,17 +9,7 @@ import './load-env';
 import { Client } from 'pg';
 import * as argon2 from 'argon2';
 
-const DEMO_SERVICES = [
-  'Local towing',
-  'Long-distance towing',
-  'Flatbed towing',
-  'Motorcycle towing',
-  'Roadside assistance',
-  'Jump starts',
-  'Tire changes',
-  'Fuel delivery',
-  'Lockouts',
-];
+import { DEMO, DEMO_HOURS, DEMO_SERVICES } from './demo-business';
 
 async function seed(): Promise<void> {
   const url = process.env.DATABASE_MIGRATION_URL ?? process.env.DATABASE_URL;
@@ -31,22 +21,27 @@ async function seed(): Promise<void> {
   try {
     const passwordHash = await argon2.hash('demo-password-1234', { type: argon2.argon2id });
 
+    // `number` is only the line the dev simulator rings (`SIM_TO_NUMBER`); `phone` is what a caller is told.
     const businesses = [
       {
-        name: 'Liberty Towing',
+        name: DEMO.name as string,
         email: 'owner@libertytowing.test',
         number: '+924235000001',
         whatsapp: '+923001234567',
-        areas: ['Lahore', 'Gulberg', 'DHA', 'Model Town', 'Johar Town'],
-        greeting: 'Thanks for calling Liberty Towing. How can I help?',
+        areas: [...DEMO.areas],
+        greeting: DEMO.greeting,
+        phone: DEMO.phone,
+        address: DEMO.address as string | null,
       },
       {
         name: 'Rapid Recovery',
         email: 'owner@rapidrecovery.test',
         number: '+924235000002',
         whatsapp: '+923009998888',
-        areas: ['Karachi', 'Clifton', 'DHA Karachi'],
+        areas: ['Houston', 'Pasadena', 'Sugar Land'],
         greeting: 'Rapid Recovery, how can I help you?',
+        phone: '+17135550100',
+        address: null,
       },
     ];
 
@@ -67,27 +62,25 @@ async function seed(): Promise<void> {
 
       const { rows } = await client.query<{ id: string }>(
         `INSERT INTO businesses
-           (name, phone, timezone, service_areas, business_hours, pricing_info,
+           (name, phone, address, timezone, service_areas, business_hours, pricing_info,
             emergency_contact, whatsapp_number, default_region_prefix)
-         VALUES ($1, $2, 'Asia/Karachi', $3::jsonb, $4::jsonb, $5, $6, $7, '+92')
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10)
          RETURNING id`,
         [
           b.name,
-          b.number,
+          b.phone,
+          b.address,
+          DEMO.timezone,
           JSON.stringify(b.areas),
           JSON.stringify(
             // Towing is a 24/7 business; this is what makes "are you open?"
             // answerable from configuration rather than guessed at.
-            Array.from({ length: 7 }, (_, day) => ({
-              day,
-              open: '00:00',
-              close: '23:59',
-              closed: false,
-            })),
+            DEMO_HOURS,
           ),
-          'Local tows start at PKR 3,500. Long distance is quoted per kilometre.',
-          '+923001112222',
+          DEMO.pricingInfo,
+          DEMO.emergencyContact,
           b.whatsapp,
+          DEMO.regionPrefix,
         ],
       );
 
@@ -106,16 +99,7 @@ async function seed(): Promise<void> {
         [
           businessId,
           b.greeting,
-          JSON.stringify([
-            {
-              question: 'Do you tow motorcycles?',
-              answer: 'Yes, we tow motorcycles using a flatbed.',
-            },
-            {
-              question: 'Do you do long distance towing?',
-              answer: 'Yes, we handle long-distance towing across the province.',
-            },
-          ]),
+          JSON.stringify(DEMO.faq),
         ],
       );
 

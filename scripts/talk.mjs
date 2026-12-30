@@ -30,7 +30,7 @@
 import { spawn } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, get as httpGet } from 'node:http';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -347,6 +347,22 @@ function openInBrowser(url) {
   spawn(command, commandArgs, { stdio: 'ignore', detached: true }).on('error', () => undefined).unref();
 }
 
+/** Whether the page at this address is a talk page (from an earlier run), not something else on the port. */
+function talkPageAlreadyOn(url) {
+  // Not fetch: its kept-alive connection, still closing at process.exit, trips a libuv assertion on Windows.
+  return new Promise((resolve) => {
+    const request = httpGet(url, { agent: false, timeout: 2_000 }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (part) => (body += part));
+      response.on('end', () => resolve(response.statusCode === 200 && body.includes('<title>Talk to the receptionist</title>')));
+      response.on('error', () => resolve(false));
+    });
+    request.on('timeout', () => request.destroy());
+    request.on('error', () => resolve(false));
+  });
+}
+
 async function main() {
   if (!process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_VALIDATE_SIGNATURE !== 'false') {
     log('talk: TWILIO_AUTH_TOKEN is not set in .env, and the API checks Twilio signatures: it would refuse every call.');
@@ -376,7 +392,17 @@ async function main() {
   });
   const sockets = new WebSocketServer({ server, path: '/call' });
   sockets.on('connection', (browser) => void runCall(browser));
-  server.on('error', (error) => {
+  // The socket server passes on the HTTP server's errors; the handler below deals with them.
+  sockets.on('error', () => undefined);
+  server.on('error', async (error) => {
+    if (error.code === 'EADDRINUSE' && (await talkPageAlreadyOn(PAGE))) {
+      // A talk page from an earlier run still holds the port (a terminal closed without Ctrl+C, a
+      // background run). It talks to the same API, so it is used rather than ending in a crash.
+      log(`talk: a talk page from an earlier run is already open on ${PAGE}: using that one`);
+      log('talk: it runs the code it was started with; stop it to pick up changes to this script');
+      if (args.includes('--open')) openInBrowser(PAGE);
+      process.exit(0);
+    }
     log(`talk: could not listen on ${PAGE}: ${error.message} (--listen <port> for another)`);
     process.exit(1);
   });
