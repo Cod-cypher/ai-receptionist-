@@ -1,5 +1,7 @@
 # How the voice receptionist works today
 
+> **Note, 30 December 2026.** The `chatgpt` (OpenAI realtime) and `stream` voice pipelines were removed from the code on 30 December 2026; they are in git history at commit `c7959a5`. Where this document describes them, their files (`realtime-voice.gateway.ts`, `openai-realtime-conversation.ts`, `realtime-instructions.ts`, the realtime simulator, replay and fuzzer) or their settings (`AI_REALTIME_*`, `AI_TRANSCRIPTION_*`, `AI_TTS_*`), it describes code that is no longer there, and `npm run realtime:check`, `realtime:eval`, `realtime:explain`, `call:replay`, `call:fuzz`, `call:regress` and `voice:check` no longer exist. `VOICE_PIPELINE` is now `gather` or `cascade`. The rest of this document is left as it was written.
+
 A factual report of the system as the code stands, written for a reviewer who has not seen it, ahead of a planned move from OpenAI Realtime (speech to speech) to a cascaded pipeline (speech to text, a text model, text to speech) with the project's own turn detection.
 
 - **Code described:** branch `feat/typesafe-jev-decisions`, commit `cc52319` (30 November 2026), working tree clean. Four commits after `d8e8691` are local and not on the remote.

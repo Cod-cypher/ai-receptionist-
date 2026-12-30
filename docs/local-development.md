@@ -1,5 +1,7 @@
 # Local development
 
+> **Note, 30 December 2026.** The `chatgpt` (OpenAI realtime) and `stream` voice pipelines were removed from the code on 30 December 2026; they are in git history at commit `c7959a5`. Where this document describes them, their files (`realtime-voice.gateway.ts`, `openai-realtime-conversation.ts`, `realtime-instructions.ts`, the realtime simulator, replay and fuzzer) or their settings (`AI_REALTIME_*`, `AI_TRANSCRIPTION_*`, `AI_TTS_*`), it describes code that is no longer there, and `npm run realtime:check`, `realtime:eval`, `realtime:explain`, `call:replay`, `call:fuzz`, `call:regress` and `voice:check` no longer exist. `VOICE_PIPELINE` is now `gather` or `cascade`. The rest of this document is left as it was written.
+
 ## Prerequisites
 
 - Node 20 or newer
@@ -259,9 +261,10 @@ or Jev is not confident, the call proceeds exactly as before.
 The questions, their wording and the confidence thresholds live in one file,
 [`typesafe-questions.ts`](../apps/api/src/integrations/judgment/typesafe-questions.ts),
 meant to be edited by hand after looking at real judgments.
-`npm run realtime:explain -- <scenario>` prints every judgment Jev made
-during a run, and every decision in the same form as `call:trace`
-(`--verbose` adds the notes given to the model).
+`npm run call:trace -- latest` prints every decision of the last journalled
+call. (`npm run realtime:explain`, which printed every judgment Jev made
+during a scripted run, was removed with the `chatgpt` pipeline on
+30 December 2026.)
 
 For Twilio and WhatsApp, see [telephony-setup.md](telephony-setup.md) and
 [whatsapp-setup.md](whatsapp-setup.md).

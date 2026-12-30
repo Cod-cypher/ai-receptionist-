@@ -214,7 +214,7 @@ async function runCall(browser) {
     return;
   }
   if (!twiml.stream) {
-    const text = `The API answered without a media stream${twiml.said ? `, saying "${twiml.said}"` : ''}. Is VOICE_PIPELINE=cascade (or chatgpt) in .env?`;
+    const text = `The API answered without a media stream${twiml.said ? `, saying "${twiml.said}"` : ''}. Is VOICE_PIPELINE=cascade in .env?`;
     log(`talk: ${text}`);
     toPage({ type: 'ended', text });
     busy = false;
