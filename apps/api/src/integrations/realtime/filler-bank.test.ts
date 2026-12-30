@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { ALL_FILLER_LINES, FILLER_LINES, RealtimeFillerBank, recordLines } from './filler-bank';
 import { RECORDED_LINES } from './spoken-lines';
-import type { RealtimeConversationCallbacks, ResponseRequest } from './openai-realtime-conversation';
+import type { RealtimeConversationCallbacks, ResponseRequest } from './realtime-conversation.types';
 
 /** A session that speaks 0.2 s of audio for every line it is asked for, unless told to misbehave. */
 function fakeFactory(options: { fail?: boolean; say?: (line: string) => { text: string; chunks: number } } = {}) {

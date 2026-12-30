@@ -19,7 +19,7 @@ import { resolve } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 
 const API = resolve(__dirname, '..');
-const PIPELINES = ['gather', 'stream', 'chatgpt', 'cascade'] as const;
+const PIPELINES = ['gather', 'cascade'] as const;
 const START_LIMIT_MS = 60_000;
 
 /** Placeholder keys: every pipeline's start-up check is met, and no provider is reached with a real key. */

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { GreetingBank, greetingFor, listGreetings, saysGreeting, type GreetingDirectory } from './greeting-bank';
-import type { RealtimeConversationCallbacks, ResponseRequest } from './openai-realtime-conversation';
+import type { RealtimeConversationCallbacks, ResponseRequest } from './realtime-conversation.types';
 
 const GREETING = 'Thanks for calling Liberty Towing. How can I help?';
 

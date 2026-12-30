@@ -1,5 +1,7 @@
 # Architecture, for audit
 
+> **Note, 30 December 2026.** The `chatgpt` (OpenAI realtime) and `stream` voice pipelines were removed from the code on 30 December 2026; they are in git history at commit `c7959a5`. Where this document describes them, their files (`realtime-voice.gateway.ts`, `openai-realtime-conversation.ts`, `realtime-instructions.ts`, the realtime simulator, replay and fuzzer) or their settings (`AI_REALTIME_*`, `AI_TRANSCRIPTION_*`, `AI_TTS_*`), it describes code that is no longer there, and `npm run realtime:check`, `realtime:eval`, `realtime:explain`, `call:replay`, `call:fuzz`, `call:regress` and `voice:check` no longer exist. `VOICE_PIPELINE` is now `gather` or `cascade`. The rest of this document is left as it was written.
+
 State of the code on branch `feat/typesafe-jev-decisions` on 27 November 2026. The last commit is `0290977`. **About 80 files of work done between 24 and 27 November are in the working tree and not committed**; this document describes the code with them. Written for someone who has not seen the project and has the repository in front of them.
 
 How to read the claims here:

@@ -1,5 +1,7 @@
 # API
 
+> **Note, 30 December 2026.** The `chatgpt` (OpenAI realtime) and `stream` voice pipelines were removed from the code on 30 December 2026; they are in git history at commit `c7959a5`. Where this document describes them, their files (`realtime-voice.gateway.ts`, `openai-realtime-conversation.ts`, `realtime-instructions.ts`, the realtime simulator, replay and fuzzer) or their settings (`AI_REALTIME_*`, `AI_TRANSCRIPTION_*`, `AI_TTS_*`), it describes code that is no longer there, and `npm run realtime:check`, `realtime:eval`, `realtime:explain`, `call:replay`, `call:fuzz`, `call:regress` and `voice:check` no longer exist. `VOICE_PIPELINE` is now `gather` or `cascade`. The rest of this document is left as it was written.
+
 Base path `/api`. Interactive docs at `/api/docs` outside production.
 
 ## Authentication
@@ -242,8 +244,7 @@ call in progress is closed at once.
 | `POST /api/telephony/twilio/turn` | One conversational turn (gather pipeline) |
 | `POST /api/telephony/twilio/after-stream` | Where a stream call goes once its stream closes: a hang-up, or an apology if the receptionist failed |
 | `POST /api/telephony/twilio/status` | Call completion — what turns a hang-up into a finalised call |
-| `WS /api/telephony/twilio/media` | Media Streams audio (stream pipeline) |
-| `WS /api/telephony/twilio/realtime` | Media Streams audio (chatgpt pipeline) |
+| `WS /api/telephony/twilio/cascade` | Media Streams audio (cascade pipeline) |
 
 ---
 

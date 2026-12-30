@@ -1,4 +1,12 @@
 /**
+ * NOTE (30 December 2026): the `stream` pipeline was removed. This gateway is no
+ * longer registered in TelephonyModule or attached in main.ts, and its speech
+ * providers (stt.module, tts.module and their OpenAI / ElevenLabs providers) are
+ * gone (git history at c7959a5), so it cannot take a call. The file is kept whole
+ * only because cascade-voice.gateway.ts imports the `MediaSocket` type from it;
+ * once that import points elsewhere, this file, its test, tts-provider.interface.ts
+ * and stt/vocabulary-hint.ts can be deleted. The description below is as it was.
+ *
  * Twilio Media Streams — the low-latency voice pipeline.
  *
  * Twilio opens a WebSocket and sends 20ms frames of 8 kHz μ-law audio. Those go
