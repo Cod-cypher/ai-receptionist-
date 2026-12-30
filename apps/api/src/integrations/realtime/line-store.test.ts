@@ -9,7 +9,7 @@ import { ALL_FILLER_LINES, RealtimeFillerBank } from './filler-bank';
 import { RECORDED_LINES } from './spoken-lines';
 import { GreetingBank } from './greeting-bank';
 import { FileLineStore, createLineStore, lineFileName, voiceDirectory } from './line-store';
-import type { RealtimeConversationCallbacks, ResponseRequest } from './openai-realtime-conversation';
+import type { RealtimeConversationCallbacks, ResponseRequest } from './realtime-conversation.types';
 
 const VOICE = { voice: 'marin', model: 'gpt-realtime-mini' };
 const GREETING = 'Thanks for calling Liberty Towing. How can I help?';

@@ -18,7 +18,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { renderTemplate } from '../../conversation/response-templates';
 import { MIN_TAKE_MS, comparable, recordLines, type Filler } from './filler-bank';
 import type { LineStore } from './line-store';
-import type { RealtimeConversationFactory } from './openai-realtime-conversation';
+import type { RealtimeConversationFactory } from './realtime-conversation.types';
 
 /**
  * Greetings kept. One per business today; past the cap, the greeting no call
