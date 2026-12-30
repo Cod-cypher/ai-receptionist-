@@ -18,7 +18,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 
 import type { LineStore } from './line-store';
-import type { RealtimeConversationFactory } from './openai-realtime-conversation';
+import type { RealtimeConversationFactory } from './realtime-conversation.types';
 import { RECORDED_LINES } from './spoken-lines';
 
 /**

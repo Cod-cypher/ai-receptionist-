@@ -6,10 +6,7 @@ import { ConfigService } from '@nestjs/config';
 import { CallSessionService } from '../../call-session/call-session.service';
 import { TwilioVoiceController } from './twilio/twilio-voice.controller';
 import { TwilioSignatureGuard } from './twilio/twilio-signature.guard';
-import { MediaStreamGateway } from './twilio/media-stream.gateway';
 import { StreamGate } from './twilio/stream-gate';
-import { RealtimeFillerBank } from '../realtime/filler-bank';
-import { GreetingBank } from '../realtime/greeting-bank';
 import { createLineStore } from '../realtime/line-store';
 import { REALTIME_LIVE_WORDS, createLiveWordsProvider } from '../realtime/live-words';
 import { STT_PREOPENER, SttPreopener } from '../realtime/stt-preopen';
@@ -17,7 +14,6 @@ import type { SttProvider } from '../stt/stt-provider.interface';
 import { REALTIME_TURN_MODELS, TurnModels } from '../realtime/turn-models';
 import { CALL_JOURNAL_SINK } from '../realtime/journal/call-journal';
 import { createJournalSink } from '../realtime/journal/file-sink';
-import { RealtimeVoiceGateway } from './twilio/realtime-voice.gateway';
 import { CASCADE_LINE_BANK, CASCADE_SETTINGS, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from './twilio/cascade-voice.gateway';
 import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type TextModel } from '../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice } from '../cascade/voice';
@@ -27,58 +23,22 @@ import { ElevenLabsVoice } from '../cascade/elevenlabs-voice';
 import { OpenRouterVoice } from '../cascade/openrouter-voice';
 
 import { LineBank, lineVoiceOf } from '../cascade/line-bank';
-import {
-  OpenAiRealtimeConversation,
-  REALTIME_CONVERSATION_FACTORY,
-  readReasoningEffort,
-  shutdownWarning,
-  type NoiseReduction,
-  type RealtimeConversationFactory,
-  type TurnDetectionMode,
-  type TurnEagerness,
-} from '../realtime/openai-realtime-conversation';
 import { BusinessesModule } from '../../modules/businesses/businesses.module';
-import { SttModule } from '../stt/stt.module';
-import { TtsModule } from '../tts/tts.module';
 
 /** Both text models of the cascade path, built together (`createCascadeModels`). */
 const CASCADE_MODELS = Symbol('CASCADE_MODELS');
 
 /**
- * AI_REALTIME_SPEED as OpenAI accepts it, 0.25 to 1.5, or undefined for its
- * default of 1. Anything else is left out rather than sent: OpenAI would
- * refuse the session settings, and every call with them.
- */
-/**
- * Where the recorded fillers and greetings are kept between starts
- * (AI_REALTIME_LINES_DIR), for the voice, model and speed the calls run in:
- * a take is only right for calls that sound like it. Null when set to `off`.
- */
-function recordedLines(config: ConfigService) {
-  return createLineStore(config.get<string>('AI_REALTIME_LINES_DIR', './.cache/realtime-lines'), {
-    voice: config.get<string>('AI_REALTIME_VOICE', 'marin'),
-    model: config.get<string>('AI_REALTIME_MODEL', 'gpt-realtime-mini'),
-    speed: realtimeSpeed(config.get<unknown>('AI_REALTIME_SPEED')),
-  });
-}
-
-function realtimeSpeed(value: unknown): number | undefined {
-  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) return undefined;
-  const speed = Number(value);
-  if (Number.isFinite(speed) && speed >= 0.25 && speed <= 1.5) return speed;
-  new Logger('TelephonyModule').warn(`AI_REALTIME_SPEED=${String(value)} is not a speed from 0.25 to 1.5; using the default.`);
-  return undefined;
-}
-
-/**
  * Telephony transport.
  *
- * Every pipeline is registered; VOICE_PIPELINE decides which TwiML the voice
- * webhook returns, and `main.ts` attaches only the WebSocket gateway that
- * pipeline uses. None is visible to the conversation engine.
+ * VOICE_PIPELINE decides which TwiML the voice webhook returns: `gather`
+ * needs nothing here, and for `cascade` `main.ts` attaches the cascade
+ * WebSocket gateway. Neither is visible to the conversation engine. (The
+ * `chatgpt` and `stream` pipelines were removed on 30 December 2026; they
+ * are in git history at c7959a5.)
  */
 @Module({
-  imports: [BusinessesModule, SttModule, TtsModule],
+  imports: [BusinessesModule],
   controllers: [TwilioVoiceController],
   providers: [
     TwilioSignatureGuard,
@@ -87,33 +47,16 @@ function realtimeSpeed(value: unknown): number | undefined {
       inject: [ConfigService, CallSessionService],
       useFactory: (config: ConfigService, callSession: CallSessionService) => new StreamGate(config, callSession),
     },
-    MediaStreamGateway,
-    RealtimeVoiceGateway,
-    // Both banks are built by explicit factories: a constructor parameter typed
-    // as a function or a `Pick<>` is not a class, and Nest silently injects
-    // nothing for it (live calls once ran without fillers that way).
-    {
-      provide: RealtimeFillerBank,
-      inject: [REALTIME_CONVERSATION_FACTORY, ConfigService],
-      useFactory: (factory: RealtimeConversationFactory, config: ConfigService) => new RealtimeFillerBank(factory, recordedLines(config)),
-    },
-    {
-      provide: GreetingBank,
-      inject: [REALTIME_CONVERSATION_FACTORY, ConfigService],
-      useFactory: (factory: RealtimeConversationFactory, config: ConfigService) =>
-        new GreetingBank(factory, config.get<string>('AI_REALTIME_VOICE', 'marin'), recordedLines(config)),
-    },
     {
       // The streaming transcriber that listens beside each call, or null:
       // with it the caller's words are known as their turn ends.
       provide: REALTIME_LIVE_WORDS,
       inject: [ConfigService],
       useFactory: (config: ConfigService) => {
-        const pipeline = config.get<string>('VOICE_PIPELINE');
-        if (pipeline !== 'chatgpt' && pipeline !== 'cascade') return null;
+        if (config.get<string>('VOICE_PIPELINE') !== 'cascade') return null;
         const provider = createLiveWordsProvider({
-          // The cascade pipeline hears through Deepgram alone, whatever AI_REALTIME_LIVE_WORDS says.
-          setting: pipeline === 'cascade' ? 'deepgram' : config.get<string>('AI_REALTIME_LIVE_WORDS'),
+          // The cascade pipeline hears through Deepgram alone.
+          setting: 'deepgram',
           deepgramApiKey: config.get<string>('DEEPGRAM_API_KEY'),
           deepgramModel: config.get<string>('DEEPGRAM_MODEL'),
         });
@@ -128,17 +71,11 @@ function realtimeSpeed(value: unknown): number | undefined {
       useFactory: (provider: SttProvider | null) => (provider ? new SttPreopener(provider) : null),
     },
     {
-      // Silero VAD and Smart Turn, listening to each call in shadow, or null
-      // (AI_REALTIME_TURN_MODELS). Nothing a caller hears depends on them.
+      // Silero VAD and Smart Turn, or null: the cascade pipeline ends the caller's turns on them.
       provide: REALTIME_TURN_MODELS,
       inject: [ConfigService],
       useFactory: async (config: ConfigService) => {
-        // Also when the gateway ends the caller's turns itself (AI_REALTIME_ENDPOINT=own), which runs on them.
-        const pipeline = config.get<string>('VOICE_PIPELINE');
-        // The cascade pipeline always ends turns on them.
-        const wanted =
-          pipeline === 'cascade' || config.get<string>('AI_REALTIME_TURN_MODELS') === 'shadow' || config.get<string>('AI_REALTIME_ENDPOINT') === 'own';
-        if ((pipeline !== 'chatgpt' && pipeline !== 'cascade') || !wanted) return null;
+        if (config.get<string>('VOICE_PIPELINE') !== 'cascade') return null;
         const dir = config.get<string>('TURN_MODELS_DIR');
         return TurnModels.load(dir ? resolve(dir) : undefined, config.get<number>('AI_REALTIME_TURN_MODEL_THREADS', 2));
       },
@@ -149,8 +86,7 @@ function realtimeSpeed(value: unknown): number | undefined {
       provide: CALL_JOURNAL_SINK,
       inject: [ConfigService],
       useFactory: (config: ConfigService) => {
-        const pipeline = config.get<string>('VOICE_PIPELINE');
-        if (pipeline !== 'chatgpt' && pipeline !== 'cascade') return null;
+        if (config.get<string>('VOICE_PIPELINE') !== 'cascade') return null;
         const keepDays = config.get<number>('CALL_JOURNAL_KEEP_DAYS', 14);
         const audio = config.get<string>('CALL_JOURNAL_AUDIO') === 'on';
         const sink = createJournalSink(config.get<string>('CALL_JOURNAL_DIR'), keepDays, audio);
@@ -233,47 +169,7 @@ function realtimeSpeed(value: unknown): number | undefined {
       useFactory: (config: ConfigService) => ({ ...DEFAULT_CASCADE_SETTINGS, lead: config.get<string>('CASCADE_LEAD') === 'model' ? ('model' as const) : ('clerk' as const) }),
     },
     CascadeVoiceGateway,
-    {
-      provide: REALTIME_CONVERSATION_FACTORY,
-      inject: [ConfigService],
-      useFactory: (config: ConfigService): RealtimeConversationFactory => {
-        // Read once: the recorded fillers and greetings are made through this
-        // factory too, so they play at the speed of the calls they are played on.
-        const speed = realtimeSpeed(config.get<unknown>('AI_REALTIME_SPEED'));
-        const model = config.get<string>('AI_REALTIME_MODEL', 'gpt-realtime-mini');
-        const transcriptionModel = config.get<string>('AI_REALTIME_TRANSCRIPTION_MODEL', 'gpt-4o-transcribe');
-        const reasoningEffort = readReasoningEffort(config.get<unknown>('AI_REALTIME_REASONING_EFFORT'));
-        // Once, at start-up, while there is still time to change the setting:
-        // from its shutdown day a model takes no calls at all. Only where
-        // these models take the calls; the other pipelines never open a session.
-        if (config.get<string>('VOICE_PIPELINE') === 'chatgpt') {
-          const warnings = [
-            shutdownWarning('AI_REALTIME_MODEL', model),
-            shutdownWarning('AI_REALTIME_TRANSCRIPTION_MODEL', transcriptionModel),
-          ];
-          for (const warning of warnings) if (warning) new Logger('TelephonyModule').warn(warning);
-        }
-        return ({ instructions, callbacks, label, transcriptionPrompt, manualTurns }) =>
-          new OpenAiRealtimeConversation({
-            apiKey: config.get<string>('OPENAI_API_KEY') ?? '',
-            model,
-            voice: config.get<string>('AI_REALTIME_VOICE', 'marin'),
-            silenceMs: config.get<number>('AI_REALTIME_SILENCE_MS', 900),
-            turnDetection: config.get<TurnDetectionMode>('AI_REALTIME_TURN_DETECTION', 'server_vad'),
-            eagerness: config.get<TurnEagerness>('AI_REALTIME_VAD_EAGERNESS', 'auto'),
-            noiseReduction: config.get<NoiseReduction>('AI_REALTIME_NOISE_REDUCTION', 'near_field'),
-            speed,
-            reasoningEffort,
-            transcriptionModel,
-            transcriptionPrompt,
-            instructions,
-            callbacks,
-            label,
-            ...(manualTurns ? { manualTurns } : {}),
-          });
-      },
-    },
   ],
-  exports: [MediaStreamGateway, RealtimeVoiceGateway, CascadeVoiceGateway, RealtimeFillerBank, GreetingBank],
+  exports: [CascadeVoiceGateway],
 })
 export class TelephonyModule {}

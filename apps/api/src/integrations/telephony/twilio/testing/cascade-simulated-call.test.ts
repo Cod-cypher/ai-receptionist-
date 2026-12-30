@@ -4,7 +4,7 @@
  * true of it. SIMULATION ONLY: the providers are stand-ins.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { CALLBACK_GOODBYE_LINE, FAILURE_GOODBYE_LINE, LINE_CUT_LINE, SILENCE_GOODBYE_LINE, SILENCE_GOODBYE_NOTHING_LINE } from '../../../cascade/cascade-prompt';
 import { ETA_ANSWER } from '../../../../conversation/ready-answers';
@@ -17,6 +17,14 @@ import { ASKS_ABOUT_THE_BUSINESS, ASKS_FOR_A_MOMENT, CALLER_IN_DANGER, NO_ANSWER
 import { A_2016, CORRECTION_OVER_READ_BACK, HESITANT_CALLER, PLAIN_TOW, confirm, save, say, type Scenario } from './simulated-call';
 
 const LOGS = Boolean(process.env.CASCADE_LOGS);
+
+/**
+ * A simulated call runs in virtual time, but costs real processor time: about a second alone, and more than
+ * vitest's 5 s when the whole suite runs beside it. A test stopped at 5 s goes on running, and puts the real clock
+ * back under the test after it ("Timers are not mocked"), so one slow test failed two. The limit is on the machine,
+ * not on the receptionist: nothing a test checks is changed.
+ */
+vi.setConfig({ testTimeout: 30_000 });
 
 async function run(scenario: Scenario, options: Partial<CascadeSimulationOptions> = {}): Promise<CascadeSimulatedCall> {
   const call = await runCascadeCall(scenario, { seed: 1, logs: LOGS, ...options });

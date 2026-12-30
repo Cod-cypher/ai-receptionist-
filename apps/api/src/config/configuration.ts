@@ -60,11 +60,17 @@ const EnvSchema = z
 
     /**
      * gather  — Twilio recognises and speaks; simplest.
-     * stream  — separate speech recognition and synthesis over a media stream.
-     * chatgpt — one OpenAI realtime model listens, understands and speaks.
      * cascade — Deepgram hears, the clerk decides, a text model writes, ElevenLabs speaks.
+     *
+     * `stream` and `chatgpt` were removed on 30 December 2026 (in git history at
+     * c7959a5). Their settings (AI_REALTIME_*, AI_TRANSCRIPTION_*, AI_TTS_*) are no
+     * longer read: left in a .env they are ignored, not refused.
      */
-    VOICE_PIPELINE: z.enum(['gather', 'stream', 'chatgpt', 'cascade']).default('gather'),
+    VOICE_PIPELINE: z
+      .enum(['gather', 'cascade'], {
+        errorMap: () => ({ message: "VOICE_PIPELINE must be gather or cascade (stream and chatgpt were removed on 30 December 2026)" }),
+      })
+      .default('gather'),
     /** VOICE_PIPELINE=cascade: which provider writes the replies, and its model. */
     CASCADE_TEXT_MODEL: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openai', 'anthropic', 'openrouter']).default('openai')),
     CASCADE_OPENAI_MODEL: optional(trimmedString),
@@ -99,139 +105,23 @@ const EnvSchema = z
       .transform((v) => v === 'true'),
     TWILIO_TTS_VOICE: trimmedString.default('Polly.Joanna'),
 
-    // Stream pipeline speech providers. Setting an OpenAI model selects OpenAI
-    // for that half; otherwise Deepgram / ElevenLabs are used.
-    AI_TRANSCRIPTION_MODEL: optional(trimmedString),
-    AI_TRANSCRIPTION_SILENCE_MS: z.coerce.number().int().min(200).max(3000).default(600),
-    AI_TTS_MODEL: optional(trimmedString),
-    AI_TTS_VOICE: trimmedString.default('marin'),
-    AI_TTS_INSTRUCTIONS: optional(trimmedString),
-
-    // VOICE_PIPELINE=chatgpt: a speech-to-speech model for the whole call.
-    AI_REALTIME_MODEL: trimmedString.default('gpt-realtime-mini'),
-    AI_REALTIME_VOICE: trimmedString.default('marin'),
-    AI_REALTIME_SILENCE_MS: z.coerce.number().int().min(200).max(3000).default(900),
     /**
-     * How the caller's turn is ended. server_vad: after AI_REALTIME_SILENCE_MS
-     * of quiet. semantic_vad: OpenAI also judges from the words whether the
-     * caller has finished, so a pause to think does not end their turn.
+     * VOICE_PIPELINE=cascade ends the caller's turns on two open turn models, Silero VAD
+     * and Smart Turn v3.2 (npm run models:fetch). Where they are. Not set: apps/api/.cache/models.
      */
-    AI_REALTIME_TURN_DETECTION: z.enum(['server_vad', 'semantic_vad']).default('server_vad'),
-    /** semantic_vad only: how quickly a turn is ended. */
-    AI_REALTIME_VAD_EAGERNESS: z.enum(['low', 'medium', 'high', 'auto']).default('auto'),
-    /** OpenAI's input noise reduction. Phones are near-field. */
-    AI_REALTIME_NOISE_REDUCTION: z.enum(['near_field', 'far_field', 'off']).default('near_field'),
-    /** Playback speed of the receptionist's voice, 0.25 to 1.5. Unset: OpenAI's default of 1. Recorded fillers and greetings use it too. */
-    AI_REALTIME_SPEED: optional(z.coerce.number().min(0.25).max(1.5)),
-    /**
-     * How hard a reasoning realtime model (gpt-realtime-2 and its versions)
-     * thinks before it replies. Unset: nothing is sent, and OpenAI's default
-     * of low applies. Never sent to another model, which could refuse the
-     * session's settings over it.
-     */
-    AI_REALTIME_REASONING_EFFORT: optional(z.enum(['minimal', 'low', 'medium', 'high', 'xhigh'])),
-    /**
-     * How long the first reply to a caller turn waits for their words to be
-     * transcribed, from the end of the turn, so the model is told what they
-     * said. On a real call they took 400 to 560 ms. 0 asks for the reply at
-     * once, without them.
-     */
-    AI_REALTIME_WORDS_WAIT_MS: z.preprocess(unsetIfBlank, z.coerce.number().int().min(0).max(2000).default(300)),
-    /**
-     * A streaming transcriber that listens beside the realtime session, so
-     * the caller's words are known as their turn ends and the first reply
-     * does not wait for them. deepgram needs DEEPGRAM_API_KEY. off: the
-     * reply waits for the session's own transcript, as before.
-     */
-    AI_REALTIME_LIVE_WORDS: z.preprocess(unsetIfBlank, z.enum(['off', 'deepgram']).default('off')),
-    /**
-     * On a turn that answers a question whose follow-up is already known,
-     * ask the follow-up first and save the answer straight after, so the
-     * caller does not wait through the save for the next question. Needs the
-     * caller's words at the end of the turn (AI_REALTIME_LIVE_WORDS). Off
-     * until measured on calls.
-     */
-    AI_REALTIME_SPEAK_FIRST: z.preprocess(unsetIfBlank, z.enum(['on', 'off']).default('on')),
-    /**
-     * Whose words the call keeps for each caller turn: the call's transcript,
-     * what the backend and the judge read. openai: the realtime session's
-     * own transcription (AI_REALTIME_TRANSCRIPTION_MODEL), as before.
-     * deepgram: the live transcriber's (needs AI_REALTIME_LIVE_WORDS=deepgram),
-     * with the session's where it has none. The reply is the same either way.
-     */
-    AI_REALTIME_TRANSCRIPT: z.preprocess(unsetIfBlank, z.enum(['openai', 'deepgram']).default('openai')),
-    /**
-     * How much longer, in ms, the reply waits after the turn detector has
-     * ended a turn that answers a question people stop and think over (what
-     * happened, where they are, the vehicle, their name, a new number), in
-     * case the caller goes on. What they say in that time is answered as one
-     * turn with what came before. Not after a yes or no, the year, or a
-     * question of theirs. 0 waits no longer than AI_REALTIME_SILENCE_MS.
-     */
-    AI_REALTIME_PATIENCE_MS: z.coerce.number().int().min(0).max(2000).default(0),
-    /**
-     * The gateway's own end-of-turn detector. shadow: it listens to every
-     * call and writes, beside each turn's timing, how much sooner than
-     * OpenAI it would have known the caller had finished; nothing a caller
-     * hears depends on it. off: it does not run. own: the gateway ends the
-     * caller's turns itself, with Silero VAD and Smart Turn (loaded for it
-     * from TURN_MODELS_DIR), and OpenAI detects none (`turn_detection: null`);
-     * AI_REALTIME_PATIENCE_MS and AI_REALTIME_PREDICT are not applied.
-     */
-    AI_REALTIME_ENDPOINT: z.preprocess(unsetIfBlank, z.enum(['off', 'shadow', 'own']).default('shadow')),
-    /**
-     * Two open turn models listening to each call in shadow: Silero VAD on
-     * every frame, and Smart Turn v3.2 (in a worker thread) at each quiet of
-     * about 200 ms after speech. What they make of each turn goes into its
-     * TURN_TIMING as `turnModels`; nothing a caller hears depends on them.
-     * Needs the models in TURN_MODELS_DIR (npm run models:fetch). off (the
-     * default): they are not loaded.
-     */
-    AI_REALTIME_TURN_MODELS: z.preprocess(unsetIfBlank, z.enum(['off', 'shadow']).default('off')),
-    /** Where the turn models are. Not set: apps/api/.cache/models. */
     TURN_MODELS_DIR: z.preprocess(unsetIfBlank, z.string().optional()),
     /** onnxruntime threads for Smart Turn, in its worker. */
     AI_REALTIME_TURN_MODEL_THREADS: z.preprocess(unsetIfBlank, z.coerce.number().int().min(1).max(8).default(2)),
     /**
-     * Predictive response generation. end: when the gateway's own detector
-     * takes the caller to have finished an answer whose follow-up question is
-     * known, that reply is asked for at once, outside the conversation, kept
-     * back, and said when OpenAI ends the turn, if the caller's finished line
-     * is what it was made for. A reply thrown away is paid for all the same:
-     * at most 8 are made on a call, and none after 3 were thrown away. off:
-     * every reply is asked for after the turn has ended. speech: as end, and
-     * also while the caller is still speaking, once their words so far have
-     * read as a whole answer for a moment. Needs
-     * AI_REALTIME_ENDPOINT, AI_REALTIME_SPEAK_FIRST=on and AI_REALTIME_LIVE_WORDS.
+     * The model `npm run call:audio` transcribes a kept call's sound with, when it is asked to.
      */
-    AI_REALTIME_PREDICT: z.preprocess(unsetIfBlank, z.enum(['off', 'end', 'speech']).default('off')),
-    /**
-     * When a reply made ahead of time (AI_REALTIME_PREDICT) may be said.
-     * commit: once OpenAI has ended the turn and the turn's reply has been
-     * decided. guarded: as soon as the gateway's own end-of-turn detector is
-     * sure the caller has finished and they have been quiet 350 ms, or OpenAI
-     * has ended the turn, whichever comes first. It is still checked when the
-     * turn's reply is decided, and stopped if it no longer holds, or at once
-     * if the caller goes on speaking.
-     */
-    AI_REALTIME_RELEASE: z.preprocess(unsetIfBlank, z.enum(['commit', 'guarded']).default('commit')),
-    /**
-     * on: a name that does not come through as a known first name ("It's
-     * travel." for "It's Trevor") is asked to be spelled, once a call. off:
-     * it is saved as the model heard it, with nothing asked and nothing of it
-     * said back.
-     */
-    AI_REALTIME_SPELL_NAME: z.preprocess(unsetIfBlank, z.enum(['on', 'off']).default('off')),
-    /** Transcribes the caller for the call record; the realtime model hears the audio itself. */
-    // The larger model: on real calls the mini one, though told the language
-    // is English, wrote caller lines in Korean, Arabic and Turkish, and the
-    // judge reads these lines to take a yes.
     AI_REALTIME_TRANSCRIPTION_MODEL: trimmedString.default('gpt-4o-transcribe'),
     /**
      * Where the recorded fillers ("Got it.", "One moment.") and greetings are
-     * kept between starts, so each is asked of the realtime model once and
-     * not at every start. A relative path is taken from where the API is
-     * started (apps/api). `off`: recorded again at each start, as before.
+     * kept between starts, so each is made by the voice once and not at
+     * every start. A relative path is taken from where the API is started
+     * (apps/api). `off`: recorded again at each start. (The name is from the
+     * removed realtime pipeline; the cascade line bank reads it.)
      */
     AI_REALTIME_LINES_DIR: z.preprocess(unsetIfBlank, trimmedString.default('./.cache/realtime-lines')),
     /**
@@ -304,20 +194,6 @@ const EnvSchema = z
         message: 'Twilio credentials are required when WHATSAPP_PROVIDER=twilio',
       });
     }
-    if (env.VOICE_PIPELINE === 'chatgpt' && !env.OPENAI_API_KEY) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['OPENAI_API_KEY'],
-        message: 'OPENAI_API_KEY is required when VOICE_PIPELINE=chatgpt',
-      });
-    }
-    if (env.VOICE_PIPELINE === 'chatgpt' && env.AI_REALTIME_LIVE_WORDS === 'deepgram' && !env.DEEPGRAM_API_KEY) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['DEEPGRAM_API_KEY'],
-        message: 'DEEPGRAM_API_KEY is required when AI_REALTIME_LIVE_WORDS=deepgram',
-      });
-    }
     if (env.VOICE_PIPELINE === 'cascade') {
       const needed: Array<[keyof typeof env, string]> = [
         ['DEEPGRAM_API_KEY', 'Deepgram is the only transcriber'],
@@ -333,41 +209,6 @@ const EnvSchema = z
       if (reads) needed.push([reads === 'anthropic' ? 'ANTHROPIC_API_KEY' : reads === 'openrouter' ? 'OPENROUTER_API_KEY' : 'OPENAI_API_KEY', `CASCADE_EXTRACT_PROVIDER=${reads} reads the caller's lines`]);
       for (const [key, why] of needed) {
         if (!env[key]) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `${key} is required when VOICE_PIPELINE=cascade: ${why}` });
-      }
-    }
-    if (env.VOICE_PIPELINE === 'stream') {
-      if (env.AI_TRANSCRIPTION_MODEL) {
-        if (!env.OPENAI_API_KEY) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            path: ['OPENAI_API_KEY'],
-            message: 'OPENAI_API_KEY is required when AI_TRANSCRIPTION_MODEL is set',
-          });
-        }
-      } else if (!env.DEEPGRAM_API_KEY) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['AI_TRANSCRIPTION_MODEL'],
-          message:
-            'VOICE_PIPELINE=stream needs speech recognition: set AI_TRANSCRIPTION_MODEL (OpenAI) or DEEPGRAM_API_KEY',
-        });
-      }
-
-      if (env.AI_TTS_MODEL) {
-        if (!env.OPENAI_API_KEY) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            path: ['OPENAI_API_KEY'],
-            message: 'OPENAI_API_KEY is required when AI_TTS_MODEL is set',
-          });
-        }
-      } else if (!env.ELEVENLABS_API_KEY) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['AI_TTS_MODEL'],
-          message:
-            'VOICE_PIPELINE=stream needs a voice: set AI_TTS_MODEL (OpenAI) or ELEVENLABS_API_KEY',
-        });
       }
     }
     if (env.NODE_ENV === 'production') {

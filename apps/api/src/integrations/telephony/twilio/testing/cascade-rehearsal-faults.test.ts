@@ -4,7 +4,7 @@
  * the rules, which are tested as they are.
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { asVehicleYear } from '../../../../conversation/intake';
 import { classifyLocation } from '../../../../conversation/location';
@@ -18,6 +18,14 @@ import { runCascadeCall, type CascadeSimulatedCall, type CascadeSimulationOption
 import { confirm, save, say, sayInParts, type Scenario } from './simulated-call';
 
 const LOGS = Boolean(process.env.CASCADE_LOGS);
+
+/**
+ * A simulated call runs in virtual time, but costs real processor time: about a second alone, and more than
+ * vitest's 5 s when the whole suite runs beside it. A test stopped at 5 s goes on running, and puts the real clock
+ * back under the test after it ("Timers are not mocked"), so one slow test failed two. The limit is on the machine,
+ * not on the receptionist: nothing a test checks is changed.
+ */
+vi.setConfig({ testTimeout: 30_000 });
 
 async function run(scenario: Scenario, options: Partial<CascadeSimulationOptions> = {}): Promise<CascadeSimulatedCall> {
   const call = await runCascadeCall(scenario, { seed: 1, logs: LOGS, judge: 'rules', ...options });
