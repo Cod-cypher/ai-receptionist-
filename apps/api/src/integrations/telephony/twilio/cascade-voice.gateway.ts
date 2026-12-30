@@ -35,14 +35,14 @@ import { WebSocketServer } from 'ws';
 import { CallSessionService } from '../../../call-session/call-session.service';
 import { doubtfulName, type IntakeOperation, type IntakeSnapshot } from '../../../conversation/intake';
 import type { ConversationContext } from '../../../conversation/types';
-import { ASKED_AS_ONE, ASKED_ONCE, ASK_PHRASINGS, MAX_ASKS, SHORT_ASKS, THOUGHT_OVER, TOPIC_OF_REQUIREMENT, type NextActionPlan, type Topic } from '../../../conversation/next-action';
+import { ASKED_AS_ONE, ASKED_ONCE, ASK_PHRASINGS, MAX_ASKS, SHORT_ASKS, THOUGHT_OVER, TOPIC_OF_REQUIREMENT, type Topic } from '../../../conversation/next-action';
 import { placeTogether, pointOnRoad } from '../../../conversation/location';
 import { askedAbout } from '../../../conversation/ready-answers';
 import { ETA_ANSWER, PRICE_ANSWER } from '../../../conversation/ready-answers';
 import { checkReply } from '../../../conversation/guardrails';
-import { checkReplyAgainstAction, questionsIn } from '../../../conversation/response-check';
+import { questionsIn } from '../../../conversation/response-check';
 import { BusinessConfigService } from '../../../modules/businesses/business-config.service';
-import { feedGauge, frameRms, gaugeFloor, newGauge, type GaugeState } from '../../audio/speech-gauge';
+import { feedGauge, frameRms, gaugeFloor } from '../../audio/speech-gauge';
 import {
   ACK_LINES,
   HOLD_LINES,
@@ -79,20 +79,18 @@ import {
   UNCONFIRMED_GOODBYE_LINE,
   ackFor,
   cascadeReplyPrompt,
-  cascadeSystemPrompt,
   plainAnswer,
   sampleOf,
   turnNote,
 } from '../../cascade/cascade-prompt';
-import { CascadeHistory } from '../../cascade/history';
 import { didYouSay, doubtsAbout, MISHEARD_LINES, oddAnswer, slotsOfOdd, type Doubt, type HeardField } from '../../cascade/hearing';
 import { cascadeKeyterms } from '../../cascade/keyterms';
 import { LineBank } from '../../cascade/line-bank';
 import { SentenceCutter, withoutQuestion } from '../../cascade/sentences';
-import { LAYER_NAME, slowLayer, type Layer, type Stages } from '../../cascade/stages';
-import { intonationOnly, meaningOf, parseUnderstanding, questionIn, settleUnderstanding, topicOf, TALKS_OF_THE_TALK, UNDERSTAND_TOOL, understandByRules, yesNoQuestion, type Meaning, type Understanding } from '../../cascade/understanding';
+import { LAYER_NAME, slowLayer, type Stages } from '../../cascade/stages';
+import { intonationOnly, meaningOf, parseUnderstanding, questionIn, settleUnderstanding, topicOf, TALKS_OF_THE_TALK, UNDERSTAND_TOOL, understandByRules, yesNoQuestion, type Understanding } from '../../cascade/understanding';
 import { restatesDetails } from '../../cascade/summary-check';
-import { hasPrices, priceFault, saidByBusiness, type PromptFacts } from '../../cascade/business-facts';
+import { hasPrices, priceFault, saidByBusiness } from '../../cascade/business-facts';
 import { OPENS_WITH_ACK, SURE, asksWhatTheySaid, fillerFor, firstGuess, fromUnderstanding, noFairChance, notForSaving, restFromCut, wantsAnswer, type Verdict } from '../../cascade/verdict';
 import { wordHazard } from '../../../conversation/risk';
 import { HAZARD_LABEL } from '../../judgment/typesafe-questions';
@@ -124,16 +122,15 @@ import {
   spokenPlace,
   vaguePlace,
   withLandmark,
-  type SaidBack,
   type SaidBackKey,
 } from '../../cascade/say-back';
 import { SERVICE_WHAT_LINES, saysSomethingElse, serviceNamed } from '../../cascade/service-words';
-import { locationAnswer, numberYes, serviceAnswer } from '../../cascade/known-follow-ups';
+import { locationAnswer, numberYes } from '../../cascade/known-follow-ups';
 import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent, type TextModelRequest } from '../../cascade/text-model';
-import { CASCADE_VOICE, type CascadeVoice, type VoiceSession } from '../../cascade/voice';
+import { CASCADE_VOICE, type CascadeVoice } from '../../cascade/voice';
 import { reasonFor } from '../../realtime/action-note';
-import { KEY_OF_TOPIC, LEAVE_IT_LINE, MAKE_AND_MODEL_LINE, PLAIN_TRIES, RECALL_TRIES, SIMPLE, askedLine, asksWhatWeAsked, detailBeside, explains, questionNamed, SLOW_DOWN_AGAIN, SLOW_DOWN_SORRY, TOPIC_OF_KEY, answerTo, askingLine, confusion, deniedDetail, plainWords, type AskedAbout } from '../../cascade/slow-down';
-import { asksToHearAgain, asksWhy, saysUnsure, classifyCallerWords, completeAnswer, isAskingForTime, isBackchannel, isNoise, isPresenceCheck, nameIn, readYesNo } from '../../realtime/caller-words';
+import { KEY_OF_TOPIC, LEAVE_IT_LINE, PLAIN_TRIES, RECALL_TRIES, SIMPLE, askedLine, asksWhatWeAsked, detailBeside, explains, questionNamed, SLOW_DOWN_AGAIN, SLOW_DOWN_SORRY, TOPIC_OF_KEY, answerTo, askingLine, confusion, deniedDetail, plainWords, type AskedAbout } from '../../cascade/slow-down';
+import { asksToHearAgain, asksWhy, saysUnsure, classifyCallerWords, completeAnswer, isAskingForTime, isBackchannel, isNoise, isPresenceCheck, nameIn } from '../../realtime/caller-words';
 import { CallerAudio } from '../../realtime/journal/caller-audio';
 import { CALL_JOURNAL_SINK, CallJournal, type JournalInputSource, type JournalSink } from '../../realtime/journal/call-journal';
 import { defaultJournalFileName, FileJournalSink } from '../../realtime/journal/file-sink';
@@ -149,37 +146,37 @@ import {
   overlapsWaiting,
   spokeOverSilence,
   step as floorStep,
-  initialFloor,
   type FloorEffect,
   type FloorEvent,
-  type FloorState,
-  type FloorTimer,
   type StoppedReply,
 } from '../../realtime/kernel/floor';
-import { SILERO_WINDOW_MS, initialOwnTurns, stepOwnTurns, type OpenedBy, type OwnTurnsEffect, type OwnTurnsEvent, type OwnTurnsState } from '../../realtime/kernel/own-turns';
+import { SILERO_WINDOW_MS, stepOwnTurns, type OwnTurnsEffect, type OwnTurnsEvent } from '../../realtime/kernel/own-turns';
 import {
   BYTES_PER_MS,
   bytesToMs,
   heardPortion,
-  initialPlayback,
   isPlaying,
   itemOf,
   step as playbackStep,
   type PlaybackEffect,
   type PlaybackEvent,
-  type PlaybackState,
   type ReplySettledEffect,
   type StopReason,
 } from '../../realtime/kernel/playback';
 import { LiveWords, REALTIME_LIVE_WORDS, STALL_BACKLOG_BYTES, backlogStart } from '../../realtime/live-words';
 import { FILLER_LINES, type FillerKind } from '../../realtime/filler-bank';
-import { NOT_CAUGHT_LINE, READ_BACK_QUESTION, SILENCE_CHECK_LINE, confirmedGoodbyeLine, renderReadBack, renderReadBackRest, spokenService } from '../../realtime/spoken-lines';
+import { NOT_CAUGHT_LINE, READ_BACK_QUESTION, SILENCE_CHECK_LINE, renderReadBack, renderReadBackRest, spokenService } from '../../realtime/spoken-lines';
 import { STT_PREOPENER, type SttPreopener } from '../../realtime/stt-preopen';
-import { REALTIME_TURN_MODELS, SPEECH_PROBABILITY, type OwnTurnModels, type TurnModelsProvider } from '../../realtime/turn-models';
+import { REALTIME_TURN_MODELS, SPEECH_PROBABILITY, type TurnModelsProvider } from '../../realtime/turn-models';
 import { TOOL, toIntakeOperation } from '../../realtime/realtime-tools';
 import type { SttProvider, SttSessionCallbacks } from '../../stt/stt-provider.interface';
 import type { MediaSocket } from './media-stream.gateway';
 import { StreamGate } from './stream-gate';
+import { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, ROADSIDE_LINES, READ_BACK_CHANGE_QUESTION, ACK_HOLD_MS, CONFIRMING, capital, notSafe, SAFETY_SAID, NO_INPUT_MS, PATIENT_NO_INPUT_MS, FILLER_AFTER_MS, FILLER_QUIET_MS, REPLY_STALL_MS, REPLY_STALL_LIMIT, GOODBYE_LIMIT_MS, STREAM_START_TIMEOUT_MS, STREAM_MAX_PAYLOAD_BYTES, OWN_TALKED_OVER_MS, FRAMES_KEPT, STALL_REPLAY_MS, READ_BACK_LIMIT, READ_BACK_NO_LIMIT, STALL_REPLAY_MAX_MS, STALL_REPLAY_MARGIN_MS, STT_HEALTH_MS, END_OF_CALL_MS, STALL_GIVE_UP_MS, REVIVE_EVERY_MS, UNHEARD_SPEECH_VOICED_MS, CUT_CONFIRM_VOICED_MS, CUT_CHECK_MS, CUT_CHECK_LIMIT, FRAGMENT_RESCUE_MS, CUT_KEPT_MS, VOICE_P, VOICE_LOOKBACK_MS, VERDICT_WAIT_MS, KEEPING_UP_MS, WORDS_SHORT_MS, FILLER_RECHECK_MS, QUESTION_FILLERS, LEADING_ACK, SPEECH_ENDS_KEPT_MS, LATE_WORDS_MAX_MS, LATE_WORDS_POLL_MS, LAST_WORDS_WAIT_MS, PATIENCE_MS, PATIENCE_FROM_SOUND_MS, COMMA_WAIT_MS, BLIP_VOICED_MS, NOISE_BLIP_MS, PHONE_AGAIN_LIMIT, goodbyeLine, NUMBER_TRIES, OTHER_DETAIL, SILENCE_CHECKS_WITHOUT_INTAKE, BARE_NO, APOLOGY, CLERK_LINES, CLERK_READ_WAIT_MS, CLERK_READ_MORE_MS, MODEL_DEADLINE_MS, noteKind, ASK_OF_TOPIC, UNHEARD_TAKEN_BACK } from '../../cascade/cascade-constants';
+import { LEAD_LATE_MS, LEAD_MAX_SENTENCES, asksForNumber, CLOSE_CHANCES, CLOSE_ASKS_MAX, UNDERSTOOD_WAIT_MS, REREAD_MS, LEAD_ASK_OF_TOPIC, NOTE_TOPIC_OF_REQUIREMENT, SLOTS_OF_REQUIREMENT } from '../../cascade/lead-constants';
+import { type Collaborators, type OperationResult, type Turn, type ReadResult, type ReadKind, type StageTimes, type Reply, CascadeCall, type Timeless } from '../../cascade/cascade-call';
+import { BegunEarly, EarlyReply } from '../../cascade/early-request';
+import { describe, median, isShortCompleteLine, withoutPlaceholders, replyStillComing, untilAborted, sameWords, phoneAsked, yesOrNo, addressDigits, agreesInFull } from '../../cascade/cascade-helpers';
 
 /** Where Twilio's media stream for a cascade call connects. */
 export const CASCADE_STREAM_PATH = '/api/telephony/twilio/cascade';
@@ -188,838 +185,10 @@ export const CASCADE_LINE_BANK = Symbol('CASCADE_LINE_BANK');
 /** Settings of the cascade path not given by the providers (`CascadeSettings`). */
 export const CASCADE_SETTINGS = Symbol('CASCADE_SETTINGS');
 
-export interface CascadeSettings {
-  /** How long a turn's reply waits for Deepgram's settled words after the turn ends. */
-  wordsWaitMs: number;
-  /** The caller's line is read while our detector is still deciding the turn has ended (`readAhead`). CASCADE_READ_AHEAD=off turns it off. */
-  readAhead: boolean;
-  /** The same while Deepgram has stalled: it is being reconnected, and may yet answer. */
-  stalledWordsWaitMs: number;
-  /** How long a turn waits for the background read of the turn before it (brief: 1.5 s). */
-  extractWaitMs: number;
-  /** The most tokens a reply may run to. */
-  maxReplyTokens: number;
-  /**
-   * Who leads the conversation (CASCADE_LEAD). clerk: the clerk's own lines, with a small model answering questions in
-   * one sentence. model: one lead model writes the whole reply on every caller turn, and the clerk checks it.
-   */
-  lead: 'clerk' | 'model';
-  /** The whole set of questions (`ConversationContext.allQuestions`): safety everywhere, the spare, the drop-off, the number read out. */
-  allQuestions: boolean;
-}
-
-export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true };
-
-/** Model-led: no first sentence approved this long after the turn ended, and the one neutral line is played. */
-const LEAD_LATE_MS = 2_200;
-/** Model-led: the most sentences of the lead model's that are said in one reply. */
-const LEAD_MAX_SENTENCES = 3;
-/** Model-led: a question of the lead model's about a phone number, however it is worded. Not a house, unit or exit number. */
-const ASKS_A_NUMBER = /\b(?:phone|cell|mobile|reach you|call you back|call(?:ing)? you on|(?:best|good|right|callback|call-back|contact|this|that|same|what|which|a|your|the|different|another|other) number|number (?:to|for|we|should|can|is|you))\b/i;
-const NOT_A_PHONE_NUMBER = /\b(?:house|street|building|unit|apartment|suite|exit|route|highway|mile|plate|policy|model|room|lot|space|bay) number\b|\bnumber (?:on|of) the\b/i;
-/** Whether a sentence of the lead model's asks about the callback number, which is the clerk's to ask (item 1). */
-export function asksForNumber(sentence: string): boolean {
-  return sentence.includes('?') && ASKS_A_NUMBER.test(sentence) && !NOT_A_PHONE_NUMBER.test(sentence);
-}
-/** Model-led: fair chances a caller has to give a required detail before the call may close without it. */
-const CLOSE_CHANCES = 2;
-/** Model-led: times a missing detail is asked for at the close, however the caller answers: a call does not go round for ever. */
-const CLOSE_ASKS_MAX = 3;
-/** Model-led: how long a save waits for the understanding of a line the word rules took for a question or a complaint. */
-const UNDERSTOOD_WAIT_MS = 1_500;
-/** Model-led: how long the read of the whole call for a missing detail is given, once a call. */
-const REREAD_MS = 2_500;
-/** Model-led: the question each topic is asked with, as the clerk names its asks. */
-const LEAD_ASK_OF_TOPIC: Partial<Record<Topic, string>> = { service: 'ASK_SERVICE_TYPE', condition: 'ASK_VEHICLE_CONDITION', location: 'ASK_LOCATION', vehicle: 'ASK_VEHICLE', movable: 'ASK_VEHICLE_MOVABLE', name: 'ASK_CUSTOMER_NAME' };
-/** Model-led: each required detail, as the read of the whole call is asked for it. */
-const NOTE_TOPIC_OF_REQUIREMENT: Readonly<Record<string, string>> = {
-  serviceType: 'what help they need',
-  location: 'where the vehicle is',
-  vehicle: 'the vehicle (make and model)',
-  vehicleCondition: 'what is wrong with the vehicle',
-  vehicleMovable: 'whether the vehicle can still drive',
-  customerName: "the caller's name",
-};
-/** Model-led: the details of the record each required detail is saved in. */
-const SLOTS_OF_REQUIREMENT: Readonly<Record<string, readonly string[]>> = {
-  serviceType: ['serviceType'],
-  location: ['location'],
-  vehicle: ['vehicleMake', 'vehicleModel', 'vehicleType'],
-  vehicleCondition: ['vehicleCondition'],
-  vehicleMovable: ['vehicleMovable'],
-  customerName: ['customerName'],
-};
-/** Model-led: the lead model checking the caller is safe, in its own words. */
-/** The short safety question, for a caller stopped by a road. */
-const ROADSIDE_LINES: readonly string[] = [...(ASK_PHRASINGS['HANDLE_SAFETY:roadside'] ?? []), ...(ASK_PHRASINGS['HANDLE_SAFETY:waiting'] ?? [])];
-/** After a read-back, when only a detail or two changed: those are said, and this is asked, never the whole list again. */
-const READ_BACK_CHANGE_QUESTION = 'Is everything else right?';
-/** How long an acknowledgement waits for the line it goes with, from the words. Past it, a longer one that covers the wait. */
-const ACK_HOLD_MS = 700;
-/** Plans whose reply closes or confirms: no "Mm-hm." before it (real call bcdd5768, before the goodbye). */
-const CONFIRMING = new Set(['CONFIRM_DETAILS', 'AWAIT_CONFIRMATION', 'CLOSE']);
-const capital = (line: string) => line.charAt(0).toUpperCase() + line.slice(1);
-/** "No.", "My friend is bleeding." to the safety question: not "No, nobody's hurt." or "We're fine." */
-const notSafe = (words: string) =>
-  /^(?:no|nope|not really)\W*$/i.test(words.trim()) ||
-  /\b(?:not|isn'?t|aren'?t) (?:all )?(?:okay|ok|safe|fine|all right|alright)\b/i.test(words) ||
-  ['a possible injury', 'fire or fuel risk'].includes(wordHazard(words) ?? '');
-const SAFETY_SAID = /\b911\b|\b(?:are|is) (?:you|everyone|everybody)(?: all)? (?:okay|ok|safe|all right|alright|hurt|injured)\b|\bsomewhere safe\b|\bsafe (?:place|spot|distance)\b|\b(?:out|clear) of (?:the way of )?traffic\b|\banyone(?:'s| is) (?:hurt|injured)\b/i;
-
-/** No caller audio for this long, with nothing playing or on its way: "Still there?" (as on the realtime path). */
-const NO_INPUT_MS = 7_000;
-/** The same after the caller asked for a moment. */
-const PATIENT_NO_INPUT_MS = 25_000;
-/** A filler covers the wait for a reply this long after the turn ended. */
-const FILLER_AFTER_MS = 1_100;
-/** A filler is played only after this much quiet from the caller. */
-const FILLER_QUIET_MS = 300;
-/**
- * A question of the reply's waits this long past the moment it is ready for the read of the caller's details,
- * then is checked against the plan as it stands (brief A). Not when this answer may finish the details: then it
- * waits for the read, so the read-back is never overtaken by a question.
- */
-const QUESTION_WAIT_MS = 300;
-/** A sentence of the reply that only acknowledges, said after a recorded acknowledgement: not said twice. */
-const ACK_ONLY = /^(?:got it|okay|ok|alright|all right|thanks|thank you|great|sure|perfect|understood)[.!,]*$/i;
-/** Nothing heard of a reply this long after the turn ended: a stall line, and the reply is waited for again. */
-const REPLY_STALL_MS = 5_000;
-/** Stall lines before the call is given up as a failure. */
-const REPLY_STALL_LIMIT = 3;
-/** The goodbye is heard out, or the line is closed this long after it was begun. */
-const GOODBYE_LIMIT_MS = 20_000;
-/** A stream that does not say which call it is closes after this long. */
-const STREAM_START_TIMEOUT_MS = 10_000;
-/** What Twilio sends at once, at most. */
-const STREAM_MAX_PAYLOAD_BYTES = 64 * 1024;
-/** Our detector ends turns: a sound over a reply that went on longer than this was talked over (as with AI_REALTIME_ENDPOINT=own). */
-const OWN_TALKED_OVER_MS = 700;
-/** The caller's recent frames kept: for Silero, and for a new transcriber connection. */
-const FRAMES_KEPT = 500;
-/** What a new transcriber connection is sent first, from the audio just before it. */
-const STALL_REPLAY_MS = 1_500;
-/** The most audio a connection opened again is sent, back to where the stalled one got to; a little before that point. */
-/** Whole read-backs a call may hear: the first, and one after each of two corrections. */
-export const READ_BACK_LIMIT = 3;
-/** Times a call is asked what to change in the read-back: a third no after two tries ends it as the limit above does. */
-export const READ_BACK_NO_LIMIT = 2;
-const STALL_REPLAY_MAX_MS = 6_000;
-const STALL_REPLAY_MARGIN_MS = 300;
-/** How often the transcriber's health is looked at, and journalled. */
-const STT_HEALTH_MS = 1_000;
-/** The end-of-call pass is given this long; past it, the lead stands as saved turn by turn. */
-const END_OF_CALL_MS = 25_000;
-/** Deepgram stalled this long and still not back: the call cannot hear, and ends with a callback. */
-const STALL_GIVE_UP_MS = 8_000;
-/** A transcriber connection that went down is opened again at most this often. */
-const REVIVE_EVERY_MS = 3_000;
-/** A turn with this much voice and no words was someone speaking, not a noise. */
-const UNHEARD_SPEECH_VOICED_MS = 500;
-/**
- * A stop is provisional (Part 3, 9 December 2026): the sound that stopped a reply is confirmed as the caller taking
- * the floor only when words arrive for it, or its voice lasts this long. Chosen from the audio rehearsal of the seven
- * journalled cascade calls: every wordless sound that stopped a reply held Silero's voice for 416 to 1,152 ms (a
- * breath, a cough, a word from the room), and nothing with no words went longer but one 4.8 s stretch of speech the
- * transcriber lost. Under it, with no words, the cut reply is said again.
- */
-const CUT_CONFIRM_VOICED_MS = 1_500;
-/** A reply stopped by a sound no turn came of: looked at this long after the stop, and said again if nobody spoke. */
-const CUT_CHECK_MS = 1_500;
-const CUT_CHECK_LIMIT = 4;
-/** A half answer held for more that never came is answered this long after it was held. */
-const FRAGMENT_RESCUE_MS = 3_000;
-/** A cut reply is said again only this soon after it was stopped. */
-const CUT_KEPT_MS = 10_000;
-/**
- * Silero's score at and over which a frame is voice for the stop-talking decision (item 8b). The made noises of the
- * rehearsal (cough, door, road, wind, engine) never scored over 0.13; a passing truck reached 0.88, for under 200 ms;
- * every stretch of real speech sat at 0.97 to 1 throughout.
- */
-const VOICE_P = SPEECH_PROBABILITY;
-/** Silero windows looked back over for that: the latest may be one window behind the frame. */
-const VOICE_LOOKBACK_MS = 130;
-/** How long a turn whose first guess is unsure waits for the understanding's verdict, from when it was asked for (measured on 46 requests of the replays: median 0.83 s, nine in ten within 1.1 s). */
-const VERDICT_WAIT_MS = 1_300;
-/** Deepgram this far past the turn's last speech, or past its end, has worked through all of it: it is not stalled. */
-const KEEPING_UP_MS = 700;
-/** ...and its words are about the turn to its end, give or take this: not half of it, with the rest never sent (fuzz seed 587). */
-const WORDS_SHORT_MS = 500;
-/** A filler waits this long again for a verdict that is not in. */
-const FILLER_RECHECK_MS = 300;
-/** Sounds of thinking for a question. Not "Good question.": said to a complaint it was a taunt (real call 6ab9104e). */
-const QUESTION_FILLERS: readonly string[] = FILLER_LINES.question.filter((line) => line !== 'Good question.');
-/** An acknowledgement that opens a line, alone in its sentence: dropped when a filler has just been heard. */
-const LEADING_ACK = /^(?:Got it|Okay|Alright|Thanks|Right|Mm-hm)[.,!]\s+(?=\S)/;
-/** Speech windows of Silero's kept, for where to start a new transcriber connection. */
-const SPEECH_ENDS_KEPT_MS = 15_000;
-/**
- * Deepgram has not yet worked through a turn's audio when its words are due: they are late, not missing, and are
- * waited for this much longer (the filler covers the wait). Real call df64611e: "I didn't catch that" was said twice in
- * its first 18 s.
- */
-const LATE_WORDS_MAX_MS = 2_500;
-/** How often the wait for late words looks again at how far Deepgram has got (its empty results move it on, and wake nothing). */
-const LATE_WORDS_POLL_MS = 100;
-/** How long the line is kept open after a goodbye the caller spoke over, for their last words to be read. */
-const LAST_WORDS_WAIT_MS = 4_000;
-/**
- * How much longer a turn that answers a question people stop and think over (`THOUGHT_OVER`) waits, from the turn's
- * end, for the caller to go on, when the answer is not whole (audit, LONG RUN item 10; the old path's patience,
- * AI_REALTIME_PATIENCE_MS=600, real call 40098d72: "I am in 70", a pause, "Second Street on Broadway Avenue").
- */
-const PATIENCE_MS = 600;
-/** The same wait, counted from their last sound: a turn that ended on a long quiet has had most of it already (real call ef773841: 1.5 s of quiet, then 0.65 s more). */
-const PATIENCE_FROM_SOUND_MS = 1_200;
-/** From the end of a turn whose words end on a comma, how long the caller has to go on before it is answered as it is. */
-const COMMA_WAIT_MS = 2_000;
-/** A sound shorter than this written as one or two words is a click, not a word (the old path's BLIP_VOICED_MS, real call 116f03e7). */
-const BLIP_VOICED_MS = 120;
-/** A stretch of sound shorter than this, with no word in it, is not the caller going on (`blipEnded`). "No" takes longer to say. */
-const NOISE_BLIP_MS = 200;
-/** Times a number that did not come through is asked for again in other words; then the plan's own question, whose asks are counted. */
-const PHONE_AGAIN_LIMIT = 2;
-/** The goodbye that fits the record: "You're all set" only after the caller's yes to the read-back (real call 1cb61224). */
-const goodbyeLine = (state: IntakeSnapshot | undefined): string => (state?.unconfirmed ? UNCONFIRMED_GOODBYE_LINE : confirmedGoodbyeLine(state));
-/** Times the number is asked for again at the read-back, before the team is left to confirm it. */
-const NUMBER_TRIES = 2;
-/** Another detail named beside the number. */
-const OTHER_DETAIL = /\b(?:name|road|street|avenue|address|location|place|car|truck|van|suv|vehicle|model|tow|winch)\b/i;
-/** "Still there?" said with no count from the intake (its save failed): after this many, the call is let go. */
-const SILENCE_CHECKS_WITHOUT_INTAKE = 2;
-/** An apology, by its words: said at most once a call. */
-/** A no with nothing else in it. */
-const BARE_NO = /^(?:(?:no|nope|nah|not?|sir|ma'am|i (?:didn'?t|did not)(?: say that)?|that'?s not (?:it|right)|it'?s not)\b[\s,.!]*)+$/i;
-const APOLOGY = /\b(?:sorry|apologi[sz]e|apologies|my bad)\b/i;
-/** The question each detail is first asked with, for telling a whole answer to it (`thinkingItOver`; as the old path's). */
-/**
- * Every line the clerk leads with that is always the same words (LONG RUN item 14): recorded once in the call's
- * voice and played from the bank. A wording with a name, a road or a vehicle in it ({road}, {vehicle}) is voiced live.
- */
-export const CLERK_LINES: readonly string[] = [
-  ...Object.values(ASK_PHRASINGS)
-    .flat()
-    .filter((line) => !line.includes('{')),
-  ...SERVICE_WHAT_LINES,
-  ...PHONE_AGAIN_LINES,
-  ...Object.values(MISHEARD_LINES),
-  ETA_ANSWER,
-  PRICE_ANSWER,
-  ...Object.values(SIMPLE).flatMap((one) => [one.ask, one.again, one.alone].filter((line): line is string => Boolean(line))),
-  LEAVE_IT_LINE,
-  SLOW_DOWN_SORRY,
-  SLOW_DOWN_AGAIN,
-  ...Object.values(SIMPLE).flatMap((one) => [askingLine(one.about), askedLine(one.about)]),
-  MAKE_AND_MODEL_LINE,
-  READ_BACK_QUESTION,
-  TAKE_YOUR_TIME_LINE,
-  OPEN_DOOR_LINE,
-];
-/**
- * The most a detail turn's question waits for the turn's details to be saved (item 12: the question is chosen after
- * them). The acknowledgement is heard meanwhile; past this, the question is chosen on what is saved by then.
- */
-const CLERK_READ_WAIT_MS = 2_500;
-/** More, when the read is late: without it the clerk would plan from the rules alone. */
-const CLERK_READ_MORE_MS = 2_500;
-/**
- * The most the model's one sentence may take after the turn's words are in, across a failure, a refusal and their
- * retries (fuzz seed 731: a failed request, then a slow one refused, then a slow retry left "My name is Jacob."
- * unanswered for 8.2 s). Past it the request is let go and the clerk's own line is said with "Okay." before it.
- */
-const MODEL_DEADLINE_MS = 3_000;
-/** Kinds of caller line the reply model answers (item 13): everything else is the clerk's. */
-/** The verdict's kind as the reply model's note names kinds of line. */
-function noteKind(verdict: Verdict): 'question' | 'complaint' | 'small_talk' | 'line_check' {
-  if (verdict.kind === 'question' || verdict.kind === 'complaint' || verdict.kind === 'line_check') return verdict.kind;
-  return 'small_talk';
-}
-const ASK_OF_TOPIC: Partial<Record<AskedAbout, string>> = {
-  year: 'ASK_VEHICLE_YEAR',
-  service: 'ASK_SERVICE_TYPE',
-  location: 'ASK_LOCATION',
-  vehicle: 'ASK_VEHICLE',
-  condition: 'ASK_VEHICLE_CONDITION',
-  movable: 'ASK_VEHICLE_MOVABLE',
-  name: 'ASK_CUSTOMER_NAME',
-  callback_number: 'CONFIRM_CALLBACK_NUMBER',
-};
-/** Plans counted when put, not when heard, whose count is taken back when the caller talked over them. */
-const UNHEARD_TAKEN_BACK = new Set(['HANDLE_SAFETY', 'AWAIT_CONFIRMATION']);
-
-type Collaborators = {
-  callSession: Pick<CallSessionService, 'applyIntakeOperation' | 'logCallEvent' | 'appendAiTranscriptLine' | 'handleEvent' | 'judgeCallerLine'> &
-    Partial<Pick<CallSessionService, 'recordLateDetail' | 'endOfCallRecord' | 'recordEndOfCallCheck'>>;
-  businessConfig: Pick<BusinessConfigService, 'load'>;
-  gate?: Pick<StreamGate, 'admit'>;
-};
-
-type OperationResult = Awaited<ReturnType<CallSessionService['applyIntakeOperation']>>;
-
-/** One caller turn, as our detector ended it. */
-interface Turn {
-  turn: number;
-  key: string;
-  /** What opened it: words from the transcriber, or a strong voice (`own-turns`). Absent on a turn made by the gateway. */
-  openedBy?: OpenedBy;
-  /** What the reply means as an answer to the question asked (`understanding.ts`): the clerk's rules, or the read. */
-  understanding?: Understanding;
-  /** Model-led: the caller was answering a question of the lead model's that was not the clerk's item. */
-  offPlan?: boolean;
-  /** Model-led: the topics of the question the caller had last heard when this turn's words came: a chance to answer them. */
-  answering?: readonly Topic[];
-  /** Model-led: the read of this turn's words is back, and what it saved is in the state. */
-  readBack?: boolean;
-  /** The question the caller was answering, as the plan had it before their words. */
-  asking?: string;
-  /** The caller's words, as answered. */
-  words?: string;
-  /** What `understanding` means for the plan (`meaningOf`), once worked out. */
-  meaning?: Meaning;
-  /**
-   * THE verdict on the turn (`verdict.ts`): the word rules' first guess when its words come in, the understanding's
-   * once it is back. The filler, the count of asks and the shape of the reply read this and nothing else.
-   */
-  verdict?: Verdict;
-  /** The understanding request, begun with the turn's words, and when. */
-  understood?: Promise<void>;
-  understoodAt?: number;
-  /** Resolved when the turn's line has gone to the clerk: the understanding's saves wait for it. */
-  spoken?: Promise<void>;
-  spokenNow?: () => void;
-  /** What the understanding saved or closed, for the read's results. */
-  meant?: ReadResult[];
-  /** The filler heard on this turn. */
-  filled?: string;
-  /** A detail of this turn's save held back as probably misheard (B5): asked once more, in other words. */
-  misheard?: Doubt;
-  /** The question these words answer, when it was one put in plain words and not the plan's (`slowDown`). */
-  plainAsk?: string;
-  /** What the line makes of the number saved, at the read-back. */
-  numberFix?: NumberFix;
-  /** The number just put to them, said again in full. */
-  numberAgreed?: boolean;
-  /** The caller had lost the thread on this turn: the question put again is not one more ask. */
-  confused?: boolean;
-  /** What the caller had said on the line before this one: what "that" in it can mean. */
-  before?: string;
-  /** Saves held from the half answers this turn reads again: made after all if its own read saves nothing (real call 3008c30e: "Ford"). */
-  reread?: Array<{ event: Extract<TextModelEvent, { type: 'tool' }>; words: string }>;
-  /** Where our detector was in the call's audio when it ended the turn (ms). */
-  endedAudioMs?: number;
-  /** A half answer whose words went in the transcript as heard, never read with what followed (`writeDownHalves`). */
-  writtenDown?: boolean;
-  /** Where it began and its last speech ended, in the call's audio (ms). */
-  fromMs: number;
-  lastSpeechMs: number;
-  /** When it began and ended, and the caller's last sound, on the clock. */
-  startedAt: number;
-  endedAt: number;
-  lastSoundAt: number;
-  times: StageTimes;
-  /** The read of the caller's details on this turn, by the extract model, and the saves it made. */
-  reading?: Promise<ReadResult[]>;
-  /** Resolved when that read has found danger in the line, before the rest of it is in. */
-  dangerSeen?: Promise<void>;
-  /** The acknowledgement played from the recordings on this turn (brief C). */
-  acked?: string;
-  /** An acknowledgement is due, and waits for its line, so that nothing is heard between the two. */
-  ackOwed?: boolean;
-  /**
-   * A half answer (item 2): its words stop mid-phrase, or the caller went on within `FRAGMENT_WAIT_MS` of its end
-   * before any reply to it was heard. Nothing is saved from it; it is read with the caller's next words as one answer.
-   */
-  fragment?: boolean;
-  /** The caller began again before any answer to this turn was heard (`wentOn`): its own line is not said. */
-  wentOn?: boolean;
-  /** Its lines not said because the caller seemed to go on: said after all when it was only a blip (`blipEnded`). */
-  unsaid?: string[];
-  /** Being answered now (`runTurn`), by how many runs. */
-  running?: number;
-  /** "Go ahead." was said to this half answer: the fragment rescue leaves it alone. */
-  toldToGoOn?: boolean;
-  /** Saves its read asked for once it was a fragment: dropped when the next turn reads it again, else made then. */
-  held?: Array<{ event: Extract<TextModelEvent, { type: 'tool' }>; words: string }>;
-}
-
-/** A save, callback or end the read of a turn made, and what the clerk made of it. */
-interface ReadResult {
-  name: string;
-  result: OperationResult | null;
-}
-
-/**
- * A reply begun at our turn end on the words so far (brief B), before Deepgram has settled them. Its events are
- * kept as they come; it is adopted if the settled words are the same after normalising, else given up.
- */
-/** A request begun before it is known to be wanted: what comes of it is kept, and played to whoever takes it up. */
-class BegunEarly {
-  readonly events: TextModelEvent[] = [];
-  readonly abort = new AbortController();
-  done = false;
-  error: unknown = null;
-  readonly begunAt = Date.now();
-  firstTextAt?: number;
-  private wake: (() => void) | null = null;
-
-  constructor(
-    start: (signal: AbortSignal) => AsyncIterable<TextModelEvent>,
-    counted: (event: TextModelEvent) => void,
-  ) {
-    // Given up: whoever is replaying it stops at once, whether or not the request itself has ended yet.
-    this.abort.signal.addEventListener('abort', () => this.nudge());
-    void (async () => {
-      try {
-        for await (const event of start(this.abort.signal)) {
-          if (event.type === 'usage') {
-            counted(event);
-            continue;
-          }
-          if (event.type === 'text') this.firstTextAt ??= Date.now();
-          this.events.push(event);
-          this.nudge();
-        }
-      } catch (error) {
-        this.error = error;
-      } finally {
-        this.done = true;
-        this.nudge();
-      }
-    })();
-  }
-
-  /** Its events from the first, then as they come. */
-  async *replay(): AsyncIterable<TextModelEvent> {
-    let next = 0;
-    for (;;) {
-      if (this.abort.signal.aborted) return;
-      if (next < this.events.length) {
-        yield this.events[next++]!;
-        continue;
-      }
-      if (this.done) {
-        if (this.error && !this.abort.signal.aborted) throw this.error;
-        return;
-      }
-      await new Promise<void>((resolve) => (this.wake = resolve));
-    }
-  }
-
-  private nudge(): void {
-    const wake = this.wake;
-    this.wake = null;
-    wake?.();
-  }
-}
-
-class EarlyReply extends BegunEarly {
-  /** Model-led: the request it was begun with, whole. Kept only for a turn whose own request is the same. */
-  key?: string;
-
-  constructor(
-    readonly turn: Turn,
-    readonly from: Turn,
-    readonly words: string,
-    readonly acked: string | null,
-    start: (signal: AbortSignal) => AsyncIterable<TextModelEvent>,
-    counted: (event: TextModelEvent) => void,
-  ) {
-    super(start, counted);
-  }
-}
-
-type ReadKind = 'extract' | 'understand';
-
-/** When each stage of a turn was done, on the clock: turn end, words in, clerk done, model's first text, first sentence approved, voice's first audio, first frame sent. */
-interface StageTimes {
-  /** When the transcriber's last settled words of the turn arrived. */
-  sttFinalAt?: number;
-  wordsAt?: number;
-  clerkAt?: number;
-  /** When the understanding had been waited for, on a line the rules were not sure of. */
-  verdictAt?: number;
-  /** What failed on this turn, and in which layer. */
-  broke?: Array<{ layer: Layer; what: string }>;
-  /** When the reply was asked of the model: the first request of the turn. */
-  modelAskedAt?: number;
-  modelFirstTextAt?: number;
-  firstApprovedAt?: number;
-  /** When the first words were given to the voice. */
-  voiceAskedAt?: number;
-  voiceFirstAudioAt?: number;
-  firstFrameAt?: number;
-  path?: 'model' | 'lead' | 'known line' | 'fixed line' | 'not caught' | 'none' | 'goodbye';
-  regenerated?: boolean;
-  fallback?: boolean;
-  extractWaitMs?: number;
-  words?: string;
-  /** When the recorded acknowledgement began (brief C). */
-  ackAt?: number;
-  /** The turn's reply began with stored audio, a recording, not the live voice (item 19). */
-  stored?: boolean;
-  /** The reply begun at our turn end: kept, or begun again on the settled words (brief B). */
-  early?: 'kept' | 'restarted';
-}
-
-/** One thing the receptionist says: a reply of the model's, a line, the greeting, a goodbye. */
-interface Reply {
-  id: string;
-  /** A later part of one clerk line said as several recordings (an answer, then the question): one reply to the caller. */
-  part?: boolean;
-  /** The caller turn it answers; 0 for none. */
-  turn: number;
-  kind: 'model' | 'line' | 'greeting' | 'goodbye' | 'filler';
-  /** What has been approved and handed to the voice so far. */
-  text: string;
-  /** The model is still writing it, or the voice still making it. */
-  busy: boolean;
-  abort: AbortController;
-  /** No more text will come for it. */
-  ended: boolean;
-  /** Said from the bank of recordings: the playback item it is. */
-  itemKey?: string;
-  times?: StageTimes;
-  /** Retries of the voice left: one. */
-  voiceRetries: number;
-  /** Stopped or superseded: nothing more of it is said, though its model request may still be saving. */
-  silenced?: boolean;
-  /** The clerk's action when it was begun: what its question was counted as. */
-  asked?: string;
-  /** The voice finished it while its audio waited behind an earlier reply's. */
-  waitedDone?: boolean;
-}
-
-class CascadeCall {
-  streamSid: string | null = null;
-  callSid: string | null = null;
-  businessId: string | null = null;
-  callId: string | null = null;
-  greeting: string | null = null;
-  closed = false;
-  /** A goodbye is being said: the call ends once it is heard. */
-  ending = false;
-  failure: string | null = null;
-  journal: CallJournal | null = null;
-  services: Collaborators;
-  callerAudio: CallerAudio | null = null;
-  sentAudio: CallerAudio | null = null;
-
-  playback: PlaybackState = initialPlayback();
-  floor: FloorState = initialFloor();
-  own: OwnTurnsState = initialOwnTurns();
-  readonly audio = new Map<string, Array<{ from: number; data: Buffer }>>();
-  readonly floorTimers = new Map<FloorTimer, NodeJS.Timeout>();
-
-  liveWords: LiveWords | null = null;
-  ownModels: OwnTurnModels | null = null;
-  readonly frames: Array<{ atMs: number; frame: Buffer; voiced: boolean; db: number; playing: boolean }> = [];
-  callerAudioMs = 0;
-  /** Our own ear: whether each frame of the caller's is voice. */
-  ear: GaugeState = newGauge();
-  speechEnds: number[] = [];
-  sileroHeard = false;
-  /** Silero's latest windows: whether the sound now is voice, for the stop-talking decision (item 8b). */
-  silero: Array<{ endMs: number; p: number }> = [];
-  /** The reply a sound stopped, until the sound is confirmed as the caller speaking or the reply is said again (item 8). */
-  cut: { text: string; heard: string; at: number; turn: number; goodbye: boolean; turnsThen: number; timer: NodeJS.Timeout | null; checks: number } | null = null;
-  /** Every question wording the caller has heard, words only: none is said twice (item 12). */
-  readonly heardWordings = new Set<string>();
-  /** Topics the caller has heard a question about. */
-  readonly heardTopics = new Set<string>();
-  /** The last filler played: the next is never the same (item 14). */
-  lastFiller = '';
-  /** The reply now being said again after a wordless cut: a turn made of the same sound says nothing over it. */
-  saidAgain: string | null = null;
-
-  voice: VoiceSession | null = null;
-  readonly history = new CascadeHistory();
-  /** The reply model's instructions (brief A): shorter, no tools. */
-  replySystem = '';
-  /** The lead model's instructions (model-led mode). */
-  leadSystem = '';
-  /** Model-led: replies in a row that neither asked anything nor answered a caller question. */
-  leadIdle = 0;
-  /** Model-led: the topics of the last question the caller heard, and the turn it was said on. */
-  askedTopics: readonly Topic[] = [];
-  askedOnTurn = -1;
-  /** Model-led: the missing detail the close is held open for, when the caller was last asked for it. */
-  closeTopic: Topic | null = null;
-  /** Model-led: times each missing detail was asked for at the close. */
-  readonly closeAsks = new Map<Topic, number>();
-  /** Model-led: the whole call was read once for the details missing at the close. */
-  reread = false;
-  /** Every sentence the caller has heard on this call, words only: none is said twice (model-led). */
-  readonly saidSentences = new Set<string>();
-  /** The reply begun at the latest turn's end, not yet adopted or given up (brief B). */
-  early: EarlyReply | null = null;
-  /** The last turn an acknowledgement was played on: never two turns running (brief C). */
-  lastAckTurn = -10;
-  ackCursor = 0;
-  /** The last acknowledgement played: the next is never the same (item 15). */
-  lastAck = '';
-  /** The last line the clerk said: the next is never the same wording (item 14). */
-  lastClerkLine = '';
-  /** The open-door line was said (a caller asked twice what they need, and has not said). */
-  openDoorSaid = false;
-  /** What the caller last heard the receptionist say (not a filler): the read of their next line is told it. */
-  lastSaid = '';
-  /** The last question the caller heard, word for word: what their next line is read as a reply to. */
-  lastQuestion = '';
-  facts: PromptFacts | null = null;
-
-  turnCount = 0;
-  /** The turn whose reply is being worked out or said; a newer one makes the work of the older go nowhere. */
-  current: Turn | null = null;
-  /** The oldest turn none of whose reply has reached the caller: a newer turn's words are read from its start. */
-  unansweredFrom: Turn | null = null;
-  /**
-   * Audio of a reply that came while an earlier reply was still being made by the voice, by reply: sent once that one
-   * is done or stopped, so two replies' frames are never sent to Twilio mixed (fuzz seed 534: two voices).
-   */
-  waitingAudio = new Map<string, Buffer[]>();
-  readonly turns = new Map<string, Turn>();
-  reply: Reply | null = null;
-  readonly replies = new Map<string, Reply>();
-  /** Recordings played, by playback item, to the reply they are. */
-  readonly recordings = new Map<string, string>();
-  replyCount = 0;
-  /** The plan and state the clerk gave last. */
-  state: IntakeSnapshot | null = null;
-  plan: NextActionPlan | null = null;
-  /** The background read of a turn answered with a known line, still running. */
-  extraction: Promise<void> | null = null;
-  /** Saves of the last turn the clerk refused, for the next note. */
-  refused: Array<{ field: string; reason: string }> = [];
-  /** What a reply dropped before it played had said, for the next note. */
-  unheard = '';
-  /** What the caller heard of the model's last reply: a sentence of it is not said again. */
-  lastHeard = '';
-  /** The caller's words on the latest turn: a request for a moment waits longer in the quiet. */
-  lastWords = '';
-  /** The not-caught line was said for the last turn: the next with no words is not asked about again. */
-  notCaughtSaid = false;
-  /** The caller heard an apology: no model sentence with another in it is said (audit: sorry at most once a call). */
-  saidSorry = false;
-  /** The caller spoke over the greeting and it was cut short (audit: a sound then is not a request). */
-  greetingCut = false;
-  /** "Still there?" said with the intake failing to count it. */
-  silenceChecks = 0;
-  /** A doubted name was put to the caller to check: their next words are read for the answer (item 6). */
-  nameCheckPending = false;
-  /** The goodbye ended over the caller: the line is put down once their turn has been read. */
-  hangUpAfterTurn = false;
-  /** Times a callback number did not come through: its line is said in turn, never the same twice running. */
-  phoneAgainSaid = 0;
-  /** Digits of a callback number that is not whole yet, as they were said back to the caller. */
-  phonePart = '';
-  /** A number put together from two lines, put to the caller to check before it is saved. */
-  phoneCheck: string | null = null;
-  /** The number was the last thing put to them, alone, at the read-back. */
-  numberPut = false;
-  /** Times the number was asked for again at the read-back. */
-  numberTries = 0;
-  /** An odd answer said back to be checked ("Did you say your name is Clever?"): a yes saves it as heard. */
-  heardCheck: { field: HeardField; heard: string; question: string } | null = null;
-  /** They said no to the number they ring from, or one they gave did not come through: a whole number in any line is it. */
-  phoneOpen = false;
-  /** What the caller has been told is saved (`sayBack`); the number they ring from is in it from the start. */
-  told: SaidBack | null = null;
-  callerId = '';
-  /** The reads of the line begun in the quiet after it, before our detector has ended the turn (`readAhead`). */
-  readonly ahead = new Map<ReadKind, { key: string; read: BegunEarly }>();
-  /** The questions the caller has heard, oldest first, by what each was about: what "what did you ask?" is answered from. */
-  readonly asks: AskedAbout[] = [];
-  /** The emergency number the safety question gave, and whether a caller who was not safe has been told to ring it. */
-  emergencyNumber?: string;
-  toldToRing?: boolean;
-  /** They are being told what was asked: the topics, latest first, and how far back they have been taken. */
-  lookingBack: { topics: AskedAbout[]; at: number } | null = null;
-  /** The question put in plain words to a caller who had lost it, when the plan is at another: their next words answer it. */
-  plainAsk: AskedAbout | null = null;
-  readonly plainTries = new Map<AskedAbout, number>();
-  /** The question a caller who lost the thread is on: nothing else is asked until it is answered or let go. */
-  staying: AskedAbout | null = null;
-  /** The caller's last line, as read. */
-  previousLine = '';
-  /** The caller lost the thread, or complained of the questions: every question from here is in its plainest words. */
-  slow = false;
-  /** What was last said back, and the turn it was said on. */
-  saidBack: { keys: SaidBackKey[]; turn: number } | null = null;
-  /** The details as they stood when the caller last heard them read back. */
-  readBackTold?: SaidBack;
-  /** The next of `HOLD_LINES`. */
-  holdCursor = 0;
-  /** The turn one was last heard on. */
-  holdTurn = -9;
-  /** Whole read-backs said: past `READ_BACK_LIMIT`, the call ends with the details unconfirmed (rehearsal e1). */
-  readBacksSaid = 0;
-  /** Times the caller was asked what to change in the read-back: past `READ_BACK_NO_LIMIT`, the same ending. */
-  readBackNos = 0;
-  /** Times "what do you need help with?" followed "something else": its wordings are said in turn. */
-  serviceWhatSaid = 0;
-  /** Details asked once more because they were probably misheard (B5): a second doubtful answer is saved as unsure. */
-  readonly misheardAsked = new Set<HeardField>();
-  /** The line-cut line was said in the present stall. */
-  lineCutSaid = false;
-  /** The backend's operations, one at a time, in order. */
-  queue: Promise<unknown> = Promise.resolve();
-
-  silenceTimer: NodeJS.Timeout | null = null;
-  fillerTimer: NodeJS.Timeout | null = null;
-  stallTimer: NodeJS.Timeout | null = null;
-  stalls = 0;
-  limitTimer: NodeJS.Timeout | null = null;
-  startTimer: NodeJS.Timeout | null = null;
-  goodbyeTimer: NodeJS.Timeout | null = null;
-  healthTimer: NodeJS.Timeout | null = null;
-  /** When the transcriber last settled any words. */
-  sttFinalAt: number | null = null;
-  /** When Deepgram was last seen stalled, while it still is. */
-  stalledSince: number | null = null;
-  /** When a connection that went down was last opened again. */
-  lastReviveAt = 0;
-  fillerCursor: Record<FillerKind, number> = { turn: 0, question: 0, detail: 0, stall: 0 };
-
-  usage = { modelRequests: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-  readonly timings: Array<Record<string, unknown>> = [];
-
-  constructor(
-    readonly socket: MediaSocket,
-    services: Collaborators,
-  ) {
-    this.services = services;
-  }
-}
-
-/** A step of a machine, for a call. */
-type Timeless<E> = E extends unknown ? Omit<E, 'at'> : never;
-
-/** The read-back has been said and its yes is awaited: the clerk's plan, or the call's status, says so. */
-function awaitingYes(call: CascadeCall): boolean {
-  return call.plan?.action === 'AWAIT_CONFIRMATION' || call.state?.nextAction === 'AWAIT_CONFIRMATION' || call.state?.status === 'awaiting_confirmation';
-}
-
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function median(values: readonly number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
-}
-
-/** Settled words that say all a caller will say: a check of the line, a yes, a no, an acknowledgement. */
-function isShortCompleteLine(text: string): boolean {
-  const kind = classifyCallerWords(text);
-  if (kind === 'line_check' || kind === 'backchannel') return true;
-  return readYesNo(text) !== null && text.trim().split(/\s+/).length <= 4;
-}
-
-/**
- * A save's arguments without the values that say nothing: null, empty, or a
- * placeholder ("unknown", "not provided"). Measured 3 December 2026, the text
- * models sent `customerName: null` and `location: "unknown"` on lines with no
- * detail in them; the clerk must never take one as what the caller said.
- */
-export function withoutPlaceholders(argumentsJson: string): string {
-  try {
-    const args = JSON.parse(argumentsJson) as Record<string, unknown>;
-    // "I don't know" is no place, name or vehicle either (real call 3008c30e: saved over "the highway near Saint
-    // Petersburg", and read back as "A tow at I don't know.").
-    const says = (value: unknown) => value !== null && !(typeof value === 'string' && (/^\s*(?:|unknown|not (?:provided|given|known|sure)(?: yet)?|n\/?a|none|tbd)\s*$/i.test(value) || saysUnsure(value)));
-    const kept: Record<string, unknown> = Object.fromEntries(Object.entries(args).filter(([, value]) => says(value)));
-    if (Array.isArray(kept.unsureFields)) kept.unsureFields = kept.unsureFields.filter((key) => !(String(key) in args) || String(key) in kept);
-    if (!('location' in kept)) delete kept.locationPrecise;
-    // "Something else" and "I don't know what I need" are answers about the help, not a kind of help: never saved as
-    // one (rehearsals j and q, 9 December 2026: read back as "Something else for the 2018 Subaru Outback").
-    if (typeof kept.serviceType === 'string' && !serviceNamed(kept.serviceType) && (saysSomethingElse(kept.serviceType) || /(?:don'?t|do not) know|not sure|no idea/i.test(kept.serviceType))) delete kept.serviceType;
-    return JSON.stringify(kept);
-  } catch {
-    return argumentsJson;
-  }
-}
-
-/**
- * The earlier reply a reply's audio must wait behind (item 17, fuzz seed 534: two voices): one begun before it, still
- * being made by the voice, said live (a recording goes out whole at once), and neither stopped nor settled, with some
- * of its audio in already. Twilio plays frames in the order they are sent, so two replies' frames sent in turn are two
- * voices at once.
- */
-export function replyStillComing<R extends { id: string; busy: boolean; silenced?: boolean; itemKey?: string }>(
-  replies: Iterable<R>,
-  reply: R,
-  itemOf: (id: string) => { bytesReceived: number; stopped: unknown; settled: boolean } | undefined,
-): R | undefined {
-  const order = (one: R) => Number(one.id.slice(1));
-  for (const other of replies) {
-    if (other === reply || order(other) >= order(reply) || !other.busy || other.silenced || other.itemKey) continue;
-    const item = itemOf(other.id);
-    if (item && item.bytesReceived > 0 && !item.stopped && !item.settled) return other;
-  }
-  return undefined;
-}
-
-/**
- * A model's events until it ends or `signal` is aborted, whichever is first: a request given up (the turn's deadline,
- * a newer turn) stops being waited on at once, even if the stream it came from is slow to notice (item 17).
- */
-async function* untilAborted<T>(source: AsyncIterable<T>, signal: AbortSignal): AsyncIterable<T> {
-  if (signal.aborted) return;
-  const iterator = source[Symbol.asyncIterator]();
-  let onAbort: () => void = () => undefined;
-  const aborted = new Promise<null>((resolve) => {
-    onAbort = () => resolve(null);
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    for (;;) {
-      const next = await Promise.race([iterator.next(), aborted]);
-      if (next === null || next.done) return;
-      yield next.value;
-    }
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-    // Let go of the source without waiting on it; whatever it throws now is of no use.
-    void Promise.resolve(iterator.return?.()).catch(() => undefined);
-  }
-}
-
-/** Words only, for comparing two sentences: case, punctuation and spacing ignored. */
-function sameWords(text: string): string {
-  return text.toLowerCase().replace(/[‘’]/g, "'").replace(/[^a-z0-9' ]+/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
-/** The words the clerk saves with no model, and the call's yes or no to a question it asked. */
-/** The question on the table is about the callback number. */
-function phoneAsked(action: string | null | undefined): boolean {
-  return action === 'ASK_CALLBACK_NUMBER' || action === 'CONFIRM_CALLBACK_NUMBER';
-}
-
-function yesOrNo(words: string): 'yes' | 'no' | null {
-  const answer = readYesNo(words);
-  if (answer !== 'yes' && answer !== 'no') return null;
-  // Bare: a yes or a no and nothing more ("Yes.", "No, that's it."), not a yes with a correction after it.
-  return words.trim().split(/\s+/).length <= 4 ? answer : null;
-}
-
-/** "No, it's 1450 Oak Lawn Avenue" at the number question puts a place right: its digits are no part of a phone number. */
-const addressDigits = (words: string) =>
-  digitCount(words) < 7 && /\b(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|lane|ln|highway|hwy|route|interstate|exit|mile)\b/i.test(words);
-
-/** A sentence that only says yes, or thanks: "You got that right.", "That's correct.", "Thanks a lot." */
-const ONLY_AGREES =
-  /^(?:yes|yeah|yep|yup|correct|exactly|right|perfect|great|good|all good|sounds good|that'?s (?:all )?(?:right|correct|it|all|good|perfect|alright|fine|okay|ok|great)|you got (?:that|it|all that|everything) right|you got it|all (?:of that is |that'?s )?(?:right|correct)|thanks?(?: you)?(?: (?:a lot|so much|very much))?|thank you(?: so much| very much)?)[\s,.!]*$/i;
-
-/**
- * A yes to the read-back in more words than a bare one: every sentence of it agrees or thanks, and nothing in it puts
- * a detail right. Real call df64611e: "Yes. You got that right." went to the model, which asked a question of its own.
- */
-function agreesInFull(words: string): boolean {
-  if (words.includes('?') || !/^\s*(?:yes|yeah|yep|yup|correct|exactly|that'?s (?:right|correct)|you got (?:that|it))\b/i.test(words)) return false;
-  const sentences = words.split(/(?<=[.!])\s+/).map((one) => one.trim()).filter(Boolean);
-  return sentences.length > 0 && sentences.every((one) => ONLY_AGREES.test(one) || ONLY_AGREES.test(one.replace(/^(?:yes|yeah|yep)[,\s]+/i, '')));
-}
+// Moved to `integrations/cascade/`, and still exported from here for the tests and the files that import them.
+export { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, READ_BACK_LIMIT, READ_BACK_NO_LIMIT, CLERK_LINES } from '../../cascade/cascade-constants';
+export { asksForNumber } from '../../cascade/lead-constants';
+export { withoutPlaceholders, replyStillComing } from '../../cascade/cascade-helpers';
 
 @Injectable()
 export class CascadeVoiceGateway {
