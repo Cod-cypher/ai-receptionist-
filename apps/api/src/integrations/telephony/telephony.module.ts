@@ -23,6 +23,7 @@ import { ElevenLabsVoice } from '../cascade/elevenlabs-voice';
 import { hedged } from '../cascade/hedged-text-model';
 import { DEFAULT_LOCAL_VOICE_DIR, DEFAULT_LOCAL_VOICE_PORT, LocalVoice, LocalVoiceHelper, defaultLocalVoice, type LocalVoiceEngine } from '../cascade/local-voice';
 import { OpenRouterVoice } from '../cascade/openrouter-voice';
+import type { SoundIsolation } from '../cascade/sound-isolation';
 
 import { LineBank, lineVoiceOf } from '../cascade/line-bank';
 import { BusinessesModule } from '../../modules/businesses/businesses.module';
@@ -222,6 +223,7 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
         voiceAhead: config.get<string>('CASCADE_VOICE_AHEAD') === 'on',
         listeningSounds: config.get<string>('CASCADE_LISTENING_SOUNDS') === 'on',
         turnHoldMs: config.get<number>('CASCADE_TURN_HOLD_MS') ?? DEFAULT_CASCADE_SETTINGS.turnHoldMs,
+        soundIsolation: config.get<SoundIsolation>('CASCADE_SOUND_ISOLATION') ?? DEFAULT_CASCADE_SETTINGS.soundIsolation,
       }),
     },
     CascadeVoiceGateway,

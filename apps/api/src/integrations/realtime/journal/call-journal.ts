@@ -154,6 +154,8 @@ export interface JournalSettings {
   patienceMs?: number;
   /** A name that did not come through was asked to be spelled (AI_REALTIME_SPELL_NAME=on). Absent: saved as heard. */
   spellNames?: true;
+  /** How strongly sound that is not the caller was ignored (CASCADE_SOUND_ISOLATION). Absent: off. */
+  soundIsolation?: 'soft' | 'medium' | 'strong';
   /** Silero VAD and Smart Turn listened in shadow (AI_REALTIME_TURN_MODELS=shadow). Absent: they did not. */
   turnModels?: 'shadow';
   /** The gateway ended the caller's turns itself (AI_REALTIME_ENDPOINT=own): Silero's windows and Smart Turn's answers are inputs (`turns`). Absent: OpenAI's detector did. */

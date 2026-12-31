@@ -143,9 +143,11 @@ import {
   step as floorStep,
   type FloorEffect,
   type FloorEvent,
+  type FloorOptions,
   type StoppedReply,
 } from '../../realtime/kernel/floor';
-import { SILERO_WINDOW_MS, stepOwnTurns, type OwnTurnsEffect, type OwnTurnsEvent } from '../../realtime/kernel/own-turns';
+import { SILERO_WINDOW_MS, callerLevel, stepOwnTurns, type OwnTurnsEffect, type OwnTurnsEvent } from '../../realtime/kernel/own-turns';
+import { isolationBar, isolationRules, type IsolationRules } from '../../cascade/sound-isolation';
 import {
   BYTES_PER_MS,
   bytesToMs,
@@ -167,7 +169,7 @@ import { TOOL, toIntakeOperation } from '../../realtime/realtime-tools';
 import type { SttProvider, SttSessionCallbacks } from '../../stt/stt-provider.interface';
 import type { MediaSocket } from './media-socket';
 import { StreamGate } from './stream-gate';
-import { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, ROADSIDE_LINES, READ_BACK_CHANGE_QUESTION, ACK_HOLD_MS, CONFIRMING, capital, NO_INPUT_MS, PATIENT_NO_INPUT_MS, FILLER_AFTER_MS, FILLER_QUIET_MS, REPLY_STALL_MS, REPLY_STALL_LIMIT, GOODBYE_LIMIT_MS, STREAM_START_TIMEOUT_MS, STREAM_MAX_PAYLOAD_BYTES, OWN_TALKED_OVER_MS, FRAMES_KEPT, STALL_REPLAY_MS, READ_BACK_LIMIT, READ_BACK_NO_LIMIT, STALL_REPLAY_MAX_MS, STALL_REPLAY_MARGIN_MS, STT_HEALTH_MS, END_OF_CALL_MS, STALL_GIVE_UP_MS, REVIVE_EVERY_MS, UNHEARD_SPEECH_VOICED_MS, CUT_CONFIRM_VOICED_MS, CUT_CHECK_MS, CUT_CHECK_LIMIT, FRAGMENT_RESCUE_MS, CUT_KEPT_MS, VOICE_P, VOICE_LOOKBACK_MS, VERDICT_WAIT_MS, KEEPING_UP_MS, WORDS_SHORT_MS, FILLER_RECHECK_MS, QUESTION_FILLERS, LEADING_ACK, SPEECH_ENDS_KEPT_MS, LATE_WORDS_MAX_MS, LATE_WORDS_POLL_MS, LAST_WORDS_WAIT_MS, PATIENCE_MS, PATIENCE_FROM_SOUND_MS, COMMA_WAIT_MS, BLIP_VOICED_MS, NOISE_BLIP_MS, PHONE_AGAIN_LIMIT, goodbyeLine, NUMBER_TRIES, OTHER_DETAIL, SILENCE_CHECKS_WITHOUT_INTAKE, APOLOGY, CLERK_LINES, CLERK_READ_WAIT_MS, CLERK_READ_MORE_MS, MODEL_DEADLINE_MS, noteKind, ASK_OF_TOPIC, UNHEARD_TAKEN_BACK } from '../../cascade/cascade-constants';
+import { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, ROADSIDE_LINES, READ_BACK_CHANGE_QUESTION, ACK_HOLD_MS, CONFIRMING, capital, NO_INPUT_MS, PATIENT_NO_INPUT_MS, FILLER_AFTER_MS, FILLER_QUIET_MS, REPLY_STALL_MS, REPLY_STALL_LIMIT, GOODBYE_LIMIT_MS, STREAM_START_TIMEOUT_MS, STREAM_MAX_PAYLOAD_BYTES, OWN_TALKED_OVER_MS, FRAMES_KEPT, STALL_REPLAY_MS, READ_BACK_LIMIT, READ_BACK_NO_LIMIT, STALL_REPLAY_MAX_MS, STALL_REPLAY_MARGIN_MS, STT_HEALTH_MS, END_OF_CALL_MS, STALL_GIVE_UP_MS, REVIVE_EVERY_MS, UNHEARD_SPEECH_VOICED_MS, CUT_CONFIRM_VOICED_MS, CUT_CHECK_MS, CUT_CHECK_LIMIT, CUT_CHECK_ISOLATED_LIMIT, FRAGMENT_RESCUE_MS, CUT_KEPT_MS, CUT_KEPT_ISOLATED_MS, VOICE_P, VOICE_LOOKBACK_MS, VERDICT_WAIT_MS, KEEPING_UP_MS, WORDS_SHORT_MS, FILLER_RECHECK_MS, QUESTION_FILLERS, LEADING_ACK, SPEECH_ENDS_KEPT_MS, LATE_WORDS_MAX_MS, LATE_WORDS_POLL_MS, LAST_WORDS_WAIT_MS, PATIENCE_MS, PATIENCE_FROM_SOUND_MS, COMMA_WAIT_MS, BLIP_VOICED_MS, NOISE_BLIP_MS, PHONE_AGAIN_LIMIT, goodbyeLine, NUMBER_TRIES, OTHER_DETAIL, SILENCE_CHECKS_WITHOUT_INTAKE, APOLOGY, CLERK_LINES, CLERK_READ_WAIT_MS, CLERK_READ_MORE_MS, MODEL_DEADLINE_MS, noteKind, ASK_OF_TOPIC, UNHEARD_TAKEN_BACK } from '../../cascade/cascade-constants';
 import { UNDERSTOOD_WAIT_MS } from '../../cascade/lead-constants';
 import { type Collaborators, type OperationResult, type Turn, type ReadResult, type ReadKind, type StageTimes, type Reply, CascadeCall, type Timeless } from '../../cascade/cascade-call';
 import { BegunEarly, EarlyReply, EarlySentence, firstSentence } from '../../cascade/early-request';
@@ -191,6 +193,12 @@ export const CASCADE_SETTINGS = Symbol('CASCADE_SETTINGS');
 export { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, READ_BACK_LIMIT, READ_BACK_NO_LIMIT, CLERK_LINES } from '../../cascade/cascade-constants';
 export { asksForNumber } from '../../cascade/lead-constants';
 export { withoutPlaceholders, replyStillComing } from '../../cascade/cascade-helpers';
+
+/** What the floor is given for sound isolation: nothing, or that a reply is given up (and, at the strongest, paused) only on words. */
+const NO_FLOOR_OPTIONS: FloorOptions = {};
+const NOT_HEARD_TO: { heardToMs?: number } = {};
+const WORDS_TO_STOP: FloorOptions = { wordsToStop: true };
+const WORDS_TO_PAUSE: FloorOptions = { wordsToStop: true, wordsToPause: true };
 
 @Injectable()
 export class CascadeVoiceGateway {
@@ -285,7 +293,7 @@ export class CascadeVoiceGateway {
   handleConnection(socket: MediaSocket, _request?: IncomingMessage): void {
     const call = new CascadeCall(socket, this.services);
     if (this.journalSink) {
-      const journal = new CallJournal({ wordsWaitMs: this.settings.wordsWaitMs, speakFirst: false, liveWords: Boolean(this.transcriber), fillers: Boolean(this.lines), gate: Boolean(this.services.gate), greetings: Boolean(this.lines), judge: true, endpoint: 'own', pipeline: 'cascade' }, () => Date.now());
+      const journal = new CallJournal({ wordsWaitMs: this.settings.wordsWaitMs, speakFirst: false, liveWords: Boolean(this.transcriber), fillers: Boolean(this.lines), gate: Boolean(this.services.gate), greetings: Boolean(this.lines), judge: true, endpoint: 'own', pipeline: 'cascade', ...(this.settings.soundIsolation !== 'off' ? { soundIsolation: this.settings.soundIsolation } : {}) }, () => Date.now());
       call.journal = journal;
       if (this.journalSink.keepsAudio) {
         call.callerAudio = new CallerAudio();
@@ -533,9 +541,11 @@ export class CascadeVoiceGateway {
     const playing = isPlaying(call.playback);
     // Item 8b: a loud sound Silero scores as not voice never stops the receptionist, and is not the caller talking.
     const voice = this.voiceNow(call, atMs);
-    this.stepFloor(call, { type: 'frame', at: Date.now(), rms, ms: frame.length / BYTES_PER_MS, playing, ...(voice === undefined ? {} : { voice }) });
+    // Sound isolation: a sound far quieter than this caller speaks is not them, to the floor or to our own ear.
+    const bar = this.soundBar(call);
+    this.stepFloor(call, { type: 'frame', at: Date.now(), rms, ms: frame.length / BYTES_PER_MS, playing, ...(voice === undefined ? {} : { voice }), ...(bar === null ? {} : { bar }) });
     // Our own ear on each frame, the receptionist playing or not: our detector weighs it against Silero.
-    const heard = feedGauge(call.ear, voice === false ? Math.min(rms, gaugeFloor(call.ear)) : rms, frame.length / BYTES_PER_MS);
+    const heard = feedGauge(call.ear, voice === false ? Math.min(rms, gaugeFloor(call.ear)) : rms, frame.length / BYTES_PER_MS, bar === null ? undefined : Math.max(call.ear.minVoicedRms, bar));
     call.ear = heard.gauge;
     const voiced = heard.voiced;
     const db = rms > 0 ? 20 * Math.log10(rms / 32_768) : -90;
@@ -546,6 +556,56 @@ export class CascadeVoiceGateway {
         this.enter(call, 'turns', 'window', { endMs: window.endMs, p: window.probability }, () => this.sileroWindow(call, window.endMs, window.probability));
       }
     });
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Sound isolation (CASCADE_SOUND_ISOLATION, cascade/sound-isolation.ts)   */
+  /* ------------------------------------------------------------------------ */
+
+  private get isolation(): IsolationRules {
+    return isolationRules(this.settings.soundIsolation);
+  }
+
+  /** The bar a sound must reach to be this caller's: a share of their own level, once the turn detector has learned it. Null: the fixed bar. */
+  private soundBar(call: CascadeCall): number | null {
+    if (this.isolation.levelShare === null) return null;
+    const levels = call.own.levels;
+    // Worked out again only when the level has more to go on: this is asked 50 times a second.
+    if (call.soundBar?.levels !== levels) call.soundBar = { levels, bar: isolationBar(this.isolation, callerLevel(call.own)) };
+    return call.soundBar.bar;
+  }
+
+  /**
+   * Whether words can be waited for: the rules that go by words hold only while the transcriber is keeping up. Stalled or
+   * down, a caller speaking would look like a sound with no words, so those rules fall back to loudness, as with isolation off.
+   */
+  private wordsKeepUp(call: CascadeCall): boolean {
+    const live = call.liveWords;
+    return Boolean(live?.listening) && !live?.isStalled && call.stalledSince === null;
+  }
+
+  /** How far the transcriber has reported, for a turn to be ended by its words; nothing where isolation does not end turns so, or it cannot be told. */
+  private heardTo(call: CascadeCall): { heardToMs?: number } {
+    if (this.isolation.wordlessEndMs === null) return NOT_HEARD_TO;
+    const heardToMs = call.liveWords?.heardThrough();
+    return typeof heardToMs === 'number' ? { heardToMs } : NOT_HEARD_TO;
+  }
+
+  private floorOptions(call: CascadeCall): FloorOptions {
+    const rules = this.isolation;
+    if (!rules.wordsToStop || !this.wordsKeepUp(call)) return NO_FLOOR_OPTIONS;
+    return rules.wordsToPause ? WORDS_TO_PAUSE : WORDS_TO_STOP;
+  }
+
+  /** Words have been placed in the caller's audio: the floor is told when they were said, where it gives up a reply only on words. */
+  private wordsToFloor(call: CascadeCall, placed: { fromMs: number; toMs: number } | null): void {
+    if (!this.isolation.wordsToStop) return;
+    const at = Date.now();
+    if (!placed) return this.toFloor(call, { type: 'words', spokenAt: at - 300 }, at);
+    // The receptionist's own words coming back down the line are not the caller's.
+    const heard = this.heardBetween(call, placed.fromMs, placed.toMs);
+    if (heard && !heard.text) return;
+    this.toFloor(call, { type: 'words', spokenAt: at - Math.max(0, call.callerAudioMs - placed.toMs) }, at);
   }
 
   /** Whether the sound at `atMs` is voice by Silero's latest windows; undefined when it has none to go by. */
@@ -628,6 +688,7 @@ export class CascadeVoiceGateway {
       gaugeVoiced: under.some((kept) => kept.voiced),
       peakDb: under.length > 0 ? Math.max(...under.map((kept) => kept.db)) : -90,
       action: call.plan?.action ?? null,
+      ...this.heardTo(call),
     });
   }
 
@@ -639,6 +700,7 @@ export class CascadeVoiceGateway {
     const at = call.callerAudioMs;
     const short = Boolean(placed?.final && isShortCompleteLine(placed.text));
     this.toOwn(call, { type: 'words', fromMs: placed?.fromMs ?? at - 600, toMs: placed?.toMs ?? at - 300, atMs: at, ...(short ? { short } : {}) });
+    this.wordsToFloor(call, placed);
     // The reply begun at the turn's end follows its words until they settle (brief B): begun again on words that changed.
     const early = call.early;
     if (early && call.current === early.turn) {
@@ -657,7 +719,8 @@ export class CascadeVoiceGateway {
 
   private toOwn(call: CascadeCall, event: OwnTurnsEvent): void {
     if (call.closed) return;
-    const next = stepOwnTurns(call.own, event, { holdMs: this.settings.turnHoldMs });
+    const wordlessEndMs = this.isolation.wordlessEndMs;
+    const next = stepOwnTurns(call.own, event, wordlessEndMs !== null && this.wordsKeepUp(call) ? { holdMs: this.settings.turnHoldMs, wordlessEndMs } : { holdMs: this.settings.turnHoldMs });
     call.own = next.state;
     for (const effect of next.effects) this.afterOwn(call, effect);
   }
@@ -734,7 +797,7 @@ export class CascadeVoiceGateway {
   }
 
   private stepFloor(call: CascadeCall, event: FloorEvent): void {
-    const { state, effects } = floorStep(call.floor, event);
+    const { state, effects } = floorStep(call.floor, event, this.floorOptions(call));
     call.floor = state;
     for (const effect of effects) this.afterFloor(call, effect);
   }
@@ -750,7 +813,7 @@ export class CascadeVoiceGateway {
           name,
           this.timer(call, name, effect.ms, () => {
             call.floorTimers.delete(name);
-            this.toFloor(call, { type: 'timer.fired', name });
+            this.toFloor(call, { type: 'timer.fired', name, ...(this.isolation.wordsToStop ? { gathering: call.own.open !== null } : {}) });
           }),
         );
         return;
@@ -2443,7 +2506,8 @@ export class CascadeVoiceGateway {
     // The sound stopped a reply and no words came of it: unless its voice went on long enough to be someone speaking,
     // the stop is taken back, and the reply is said again from the sentence it was cut in (items 8 and 9). No filler,
     // no wait for the quiet, no "Still there?".
-    if (call.cut && voicedMs < CUT_CONFIRM_VOICED_MS && !stalled) {
+    // (Sound isolation, soft and up: however long it went on. No words came of it, and words are what say it was the caller.)
+    if (call.cut && (voicedMs < CUT_CONFIRM_VOICED_MS || this.isolation.alwaysSayAgain) && !stalled) {
       call.journal?.output('cascade', 'noise', { turn: turn.turn, voicedMs, cut: true });
       this.clearFiller(call);
       if (this.sayCutAgain(call, turn, 'a sound with no words')) return;
@@ -3493,7 +3557,7 @@ export class CascadeVoiceGateway {
       // The sound is still being heard, or the detector is still making a turn of it: looked at again.
       const gathering = call.own.open !== null || call.own.segment !== null || call.own.speaking;
       if (gathering || isCallerSpeaking(call.floor) || isSounding(call.floor) || isHeld(call.floor)) {
-        if (cut.checks < CUT_CHECK_LIMIT) this.armCutCheck(call);
+        if (cut.checks < (this.isolation.alwaysSayAgain ? CUT_CHECK_ISOLATED_LIMIT : CUT_CHECK_LIMIT)) this.armCutCheck(call);
         else this.dropCut(call, 'the caller has the floor');
         return;
       }
@@ -3519,7 +3583,7 @@ export class CascadeVoiceGateway {
     if (cut.timer) clearTimeout(cut.timer);
     call.cut = null;
     // Long ago by now: the call has moved on.
-    if (Date.now() - cut.at > CUT_KEPT_MS) {
+    if (Date.now() - cut.at > (this.isolation.alwaysSayAgain ? CUT_KEPT_ISOLATED_MS : CUT_KEPT_MS)) {
       call.journal?.output('cascade', 'cut dropped', { why: 'too long ago' });
       return false;
     }

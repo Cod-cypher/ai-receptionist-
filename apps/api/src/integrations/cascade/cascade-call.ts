@@ -246,6 +246,8 @@ export class CascadeCall {
   callerAudioMs = 0;
   /** Our own ear: whether each frame of the caller's is voice. */
   ear: GaugeState = newGauge();
+  /** Sound isolation: the bar a sound must reach to be this caller's, worked out from the levels it was last read from (`soundBar`). */
+  soundBar: { levels: readonly number[]; bar: number | null } | null = null;
   speechEnds: number[] = [];
   sileroHeard = false;
   /** Silero's latest windows: whether the sound now is voice, for the stop-talking decision (item 8b). */

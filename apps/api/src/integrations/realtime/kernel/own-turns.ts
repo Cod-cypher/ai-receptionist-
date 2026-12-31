@@ -61,6 +61,18 @@
  * recorded calls Smart Turn alone ended the turn in 15 of 47 pauses the caller
  * went on from; counted afterwards with 650 ms of quiet required, in 1.
  *
+ * ENDED BY ITS WORDS (sound isolation, `wordlessEndMs`; off where the shell
+ * passes none). Silero hears speech in a television, a second voice, a long
+ * cough, and while it does, no end above can come: on a real call (babb4c39)
+ * a sound with no words in it, begun as the caller finished, kept their turn
+ * open for 8 s. With this set, a turn that has words ends once the
+ * transcriber has listened, past the turn's last word, to the question's
+ * ceiling and `wordlessEndMs` more of sound and placed no word in any of it
+ * (`heardToMs`: how far it has got; late words are not missing words, so
+ * where that cannot be told nothing is ended this way). It ends as of that
+ * last word; the sound still going is the next candidate turn, and opens only
+ * as any other.
+ *
  * Stalls of the live transcriber are not this machine's: the shell judges
  * them from the transcriber's own account of how far it has got.
  */
@@ -107,7 +119,7 @@ export function ceilingFor(action: string | null): number {
 }
 
 export type OpenedBy = 'words' | 'strong voice';
-export type EndedBy = 'smart turn' | 'ceiling' | 'short line';
+export type EndedBy = 'smart turn' | 'ceiling' | 'short line' | 'words';
 
 export type OwnTurnsEvent =
   | {
@@ -123,6 +135,8 @@ export type OwnTurnsEvent =
       peakDb: number;
       /** The question on the table. */
       action: string | null;
+      /** How far into the caller's audio the live transcriber has reported, words or none (sound isolation); absent where that is not known. */
+      heardToMs?: number;
     }
   /** `short`: they are settled, and a line check, a yes, a no or a backchannel. */
   | { type: 'words'; fromMs: number; toMs: number; atMs: number; short?: boolean }
@@ -185,6 +199,8 @@ export interface OwnTurnsState {
   readonly lastLoudMs: number | null;
   /** Where settled words of a short complete line end, in the turn gathering. */
   readonly shortToMs: number | null;
+  /** Where the last word placed in the turn gathering ends; null while it has none. */
+  readonly lastWordMs: number | null;
 }
 
 export function initialOwnTurns(): OwnTurnsState {
@@ -210,6 +226,7 @@ export function initialOwnTurns(): OwnTurnsState {
     stretchSpeechMs: 0,
     lastLoudMs: null,
     shortToMs: null,
+    lastWordMs: null,
   };
 }
 
@@ -238,18 +255,20 @@ const midOf = (word: { fromMs: number; toMs: number }) => (word.fromMs + word.to
 /** What the shell sets for the call. `holdMs`: the quiet since the last speech that Smart Turn's complete waits for. */
 export interface OwnTurnsOptions {
   holdMs?: number;
+  /** Sound after the turn's last word ends the turn once the transcriber has listened to the ceiling and this much more of it and placed no word. Absent or null: it keeps the turn open. */
+  wordlessEndMs?: number | null;
 }
 
 export function stepOwnTurns(state: OwnTurnsState, event: OwnTurnsEvent, options: OwnTurnsOptions = {}): { state: OwnTurnsState; effects: OwnTurnsEffect[] } {
   const draft: Draft = { ...state };
   const effects: OwnTurnsEffect[] = [];
-  if (event.type === 'window') window(draft, effects, event);
+  if (event.type === 'window') window(draft, effects, event, options.wordlessEndMs ?? null);
   else if (event.type === 'words') words(draft, effects, event);
   else answer(draft, effects, event, Math.max(0, options.holdMs ?? 0));
   return { state: draft, effects };
 }
 
-function window(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurnsEvent, { type: 'window' }>): void {
+function window(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurnsEvent, { type: 'window' }>, wordlessEndMs: number | null): void {
   draft.action = event.action;
   const at = event.endMs;
   const from = at - SILERO_WINDOW_MS;
@@ -297,6 +316,25 @@ function window(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurns
     segmentOver(draft, effects, at);
   }
   settle(draft, effects, at);
+  if (wordlessEndMs !== null && event.heardToMs !== undefined) endByWords(draft, effects, at, wordlessEndMs, event.heardToMs);
+}
+
+/**
+ * The turn has words, speech has gone on since the last of them, and the
+ * transcriber has listened to the ceiling and `wordlessEndMs` more of it and
+ * placed no word there: that sound is not the caller going on. The turn ends
+ * as of its last word.
+ */
+function endByWords(draft: Draft, effects: OwnTurnsEffect[], at: number, wordlessEndMs: number, heardToMs: number): void {
+  const open = draft.open;
+  const lastWordMs = draft.lastWordMs;
+  if (!open || lastWordMs === null || draft.lastSpeechMs === null) return;
+  // Only where speech since the words is what holds the turn open: quiet after them is the ordinary end's.
+  if (draft.lastSpeechMs <= lastWordMs + PLACE_SLACK_MS) return;
+  const ceilingMs = ceilingFor(draft.action);
+  if (Math.min(heardToMs, at) - lastWordMs < ceilingMs + wordlessEndMs) return;
+  draft.pending = { endMs: at, lastSpeechMs: Math.max(lastWordMs, open.fromMs), endedBy: 'words', probability: null, ceilingMs };
+  endTurn(draft, effects, at, draft.pending, open);
 }
 
 /** A segment has had its 128 ms of quiet: the gate is tried on it, Smart Turn is asked, and the ceiling is set. */
@@ -352,6 +390,7 @@ function words(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurnsE
   if (midOf(event) < draft.bufferFromMs) return;
   if (event.atMs - event.toMs > WORD_LATE_MS) return;
   if (event.short) draft.shortToMs = Math.max(draft.shortToMs ?? 0, event.toMs);
+  draft.lastWordMs = Math.max(draft.lastWordMs ?? 0, event.toMs);
   // A word in the segment last asked about: it was the caller, and their level is learned from it.
   const last = draft.lastSegment;
   if (last && midOf(event) >= last.startMs - PLACE_SLACK_MS && midOf(event) <= last.lastSpeechMs + PLACE_SLACK_MS) levelFrom(draft, last);
@@ -406,6 +445,10 @@ function settle(draft: Draft, effects: OwnTurnsEffect[], at: number): void {
   if (!plan || !open || plan.endMs > at) return;
   // Not while the line is loud: the gauge has heard voice in the last 250 ms. Waited for so long, and no longer.
   if (draft.lastLoudMs !== null && at - draft.lastLoudMs < LOUD_QUIET_MS && at - plan.endMs < LOUD_DEFER_MAX_MS) return;
+  endTurn(draft, effects, at, plan, open);
+}
+
+function endTurn(draft: Draft, effects: OwnTurnsEffect[], at: number, plan: EndPlan, open: NonNullable<OwnTurnsState['open']>): void {
   if (draft.speaking) effects.push({ type: 'speech.stopped', atMs: at, durationMs: (draft.lastSpeechMs ?? at) - (draft.stretchFromMs ?? at) });
   effects.push({
     type: 'end',
@@ -433,6 +476,7 @@ function settle(draft: Draft, effects: OwnTurnsEffect[], at: number): void {
   draft.stretchFromMs = null;
   draft.stretchSpeechMs = 0;
   draft.shortToMs = null;
+  draft.lastWordMs = null;
 }
 
 /** The candidate turn is open: its audio is the model's. */

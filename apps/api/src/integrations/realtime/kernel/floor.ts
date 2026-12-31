@@ -424,10 +424,26 @@ export interface HoldState {
    * the reply did, and says nothing of how long they talked over it.
    */
   readonly begunOver: boolean;
+  /**
+   * Sound isolation (`FloorOptions.wordsToStop`), and absent without it.
+   * `since`: when the sound this hold judges began, where that was before the
+   * hold did; words said from then on are words of this sound.
+   * `unworded`: the sound has gone on long enough to be an interruption, and
+   * no words have been placed in it yet.
+   * `carriedOn`: the hold ran its time with no words, and the reply was said
+   * over the sound: it is not paused for that sound again until words come.
+   */
+  readonly since?: number;
+  readonly unworded?: true;
+  readonly carriedOn?: true;
+  /** `extended`: its timer has been set again to wait for words, and is not set again. */
+  readonly extended?: true;
+  /** `turn`: the caller's turn ended while the hold waited for its words: the turn waits with it, to be handed on when it is decided. */
+  readonly turn?: string;
 }
 
 /** What decided the end of a hold: the caller's voiced audio so far, the longest pause allowed, OpenAI's measure of the speech, or the turn ending first. */
-export type DecidedVia = 'gauge' | 'timer' | 'speech_stopped' | 'turn_ended';
+export type DecidedVia = 'gauge' | 'timer' | 'speech_stopped' | 'turn_ended' | 'words';
 
 /** How a hold was decided, for the trail. The keys are in the order they are recorded in. */
 export interface Decided {
@@ -525,6 +541,25 @@ export interface FloorState {
    * to be handed on; null when it was the end of their speech.
    */
   readonly closing: { readonly turn: string | null } | null;
+  /** The bar the shell last gave for this caller's sound (`frame.bar`); null where it gave none. */
+  readonly bar: number | null;
+  /** When the latest words the transcriber placed were said (`words`); null where none were sent. */
+  readonly wordsAt: number | null;
+}
+
+/**
+ * What the shell sets for the call (sound isolation, cascade/sound-isolation.ts).
+ * With neither, every step is what it was before these existed.
+ */
+export interface FloorOptions {
+  /**
+   * A reply is given up for a sound only once words are placed in the sound.
+   * Until then the sound can pause it, and the reply carries on when the sound
+   * ends, or when the hold has run its time with the sound still going.
+   */
+  wordsToStop?: boolean;
+  /** And is not paused for the sound before then. */
+  wordsToPause?: boolean;
 }
 
 /** The backend's action for safety advice (`HANDLE_SAFETY` in next-action.ts). */
@@ -565,8 +600,17 @@ export type FloorEvent =
    * nothing toward pausing or stopping a reply: a door, a truck, a cough the
    * model does not take for speech never stops the receptionist. Absent (the
    * realtime path, or no model): the level alone decides, as before.
+   * `bar`: how loud a sound must be to count as this caller's, where the
+   * shell knows better than the fixed bar (sound isolation: a share of the
+   * caller's own level). It only ever raises the bar.
    */
-  | { type: 'frame'; at: number; rms: number; ms: number; playing: boolean; voice?: boolean }
+  | { type: 'frame'; at: number; rms: number; ms: number; playing: boolean; voice?: boolean; bar?: number }
+  /**
+   * The live transcriber has placed words of the caller's in their audio.
+   * `spokenAt`: when the last of them was said. Sent only where a reply is
+   * given up on words (`FloorOptions.wordsToStop`).
+   */
+  | { type: 'words'; at: number; spokenAt: number }
   /** OpenAI hears the caller begin to speak. `playing` as for a frame; `responding`: a reply is being generated. */
   | { type: 'speech.started'; at: number; playing: boolean; responding: boolean; listeningOnly?: boolean }
   /**
@@ -587,8 +631,12 @@ export type FloorEvent =
   | { type: 'speech.stopped'; at: number; durationMs: number; saving?: boolean; talkedOverMs?: number }
   /** The caller's turn ended and its audio is in the conversation. `key`: the turn's audio item. */
   | { type: 'caller.turn'; at: number; key: string }
-  /** One of the timers this machine armed has gone off. */
-  | { type: 'timer.fired'; at: number; name: string }
+  /**
+   * One of the timers this machine armed has gone off. `gathering`: the turn
+   * detector has a turn of the caller's open that has not ended yet (sound
+   * isolation: its end is when the transcriber settles its words).
+   */
+  | { type: 'timer.fired'; at: number; name: string; gathering?: boolean }
   /** Playback has carried on, as `playback.resume` asked: how much audio it sent again or for the first time. */
   | { type: 'resume.done'; at: number; resumedMs: number }
   /** Playback has stopped, as `playback.stop` asked: what it stopped, in the order it was settled. */
@@ -682,33 +730,38 @@ export function initialFloor(): FloorState {
     closed: false,
     awaiting: null,
     closing: null,
+    bar: null,
+    wordsAt: null,
   };
 }
 
-export function step(state: FloorState, event: FloorEvent): FloorStep {
+export function step(state: FloorState, event: FloorEvent, options: FloorOptions = {}): FloorStep {
   // 50 times a second: it takes no working copy it does not need.
-  if (event.type === 'frame') return frame(state, event);
+  if (event.type === 'frame') return frame(state, event, options);
 
   const draft: Draft = { ...state };
   const effects: FloorEffect[] = [];
   switch (event.type) {
     case 'speech.started':
-      speechStarted(draft, effects, event);
+      speechStarted(draft, effects, event, options);
       break;
     case 'speech.stopped':
-      speechStopped(draft, effects, event.at, event.durationMs, event.saving ?? false, event.talkedOverMs ?? TALKED_OVER_MS);
+      speechStopped(draft, effects, event.at, event.durationMs, event.saving ?? false, event.talkedOverMs ?? TALKED_OVER_MS, options);
       break;
     case 'reply.begins':
-      replyBegins(draft, effects, event.at);
+      replyBegins(draft, effects, event.at, options);
+      break;
+    case 'words':
+      wordsPlaced(draft, effects, event, options);
       break;
     case 'reply.sent':
       draft.overlapUnheard = false;
       break;
     case 'caller.turn':
-      callerTurn(draft, effects, event.at, event.key);
+      callerTurn(draft, effects, event.at, event.key, options);
       break;
     case 'timer.fired':
-      if (event.name === HOLD_TIMER) holdExpired(draft, effects, event.at);
+      if (event.name === HOLD_TIMER) holdExpired(draft, effects, event.at, options, event.gathering ?? false);
       else if (event.name === DEFERRED_TIMER) deferredExpired(draft, effects);
       break;
     case 'resume.done':
@@ -765,12 +818,13 @@ function finish(from: FloorState, draft: Draft, effects: FloorEffect[]): FloorSt
  * caller's level when the frame is taken into it, and the hold and its gauge
  * when one is on. Everything else is the state's before.
  */
-function frame(state: FloorState, event: Extract<FloorEvent, { type: 'frame' }>): FloorStep {
+function frame(state: FloorState, event: Extract<FloorEvent, { type: 'frame' }>, options: FloorOptions): FloorStep {
   // Every frame shapes the line's noise floor; only sound while OpenAI hears
   // speech is taken for the caller's.
   // A sound a voice model says is no voice (road, wind, an engine) is not the caller, however loud: heard as the line's floor.
   const rms = event.voice === false ? Math.min(event.rms, gaugeFloor(state.ear)) : event.rms;
-  const heard = feedGauge(state.ear, rms, event.ms, state.voice.minVoicedRms);
+  const bar = event.bar ?? null;
+  const heard = feedGauge(state.ear, rms, event.ms, Math.max(state.voice.minVoicedRms, bar ?? 0));
   const lastVoicedAt = heard.voiced && state.callerSpeaking ? event.at : state.lastVoicedAt;
   // The burst of sound under way: the caller's, while nothing of the receptionist's is in the line.
   const burstMs = event.playing ? 0 : heard.voiced ? state.burstMs + event.ms : heard.gauge.trailingSilenceMs >= HOLD_RESUME_SILENCE_MS ? 0 : state.burstMs;
@@ -786,50 +840,99 @@ function frame(state: FloorState, event: Extract<FloorEvent, { type: 'frame' }>)
   const turnLongestMs = Math.max(state.turnLongestMs, turnRunMs);
 
   if (state.hold) {
-    const draft: Draft = { ...state, ear: heard.gauge, lastVoicedAt, burstMs, overMs, turnVoicedMs, turnRunMs, turnLongestMs };
+    const draft: Draft = { ...state, ear: heard.gauge, lastVoicedAt, burstMs, overMs, turnVoicedMs, turnRunMs, turnLongestMs, bar };
     const effects: FloorEffect[] = [];
-    judgeHold(draft, effects, state.hold, event);
+    judgeHold(draft, effects, state.hold, event, options);
     return { state: draft, effects };
   }
   // Their own voice, with none of the receptionist's in the line.
   const voice = state.callerSpeaking && !event.playing ? feedVoiceLevel(state.voice, event.rms) : state.voice;
-  return { state: { ...state, ear: heard.gauge, lastVoicedAt, burstMs, overMs, turnVoicedMs, turnRunMs, turnLongestMs, voice }, effects: [] };
+  return { state: { ...state, ear: heard.gauge, lastVoicedAt, burstMs, overMs, turnVoicedMs, turnRunMs, turnLongestMs, voice, bar }, effects: [] };
 }
 
 /** Every frame of caller audio while a hold is on: is this more than a short sound, and is it an interruption yet? */
-function judgeHold(draft: Draft, effects: FloorEffect[], before: HoldState, event: Extract<FloorEvent, { type: 'frame' }>): void {
+function judgeHold(draft: Draft, effects: FloorEffect[], before: HoldState, event: Extract<FloorEvent, { type: 'frame' }>, options: FloorOptions): void {
   // A sound the voice model says is no voice is quiet, as far as stopping goes: it is heard as the line's floor.
   const gauge = feedGauge(before.gauge, event.voice === false ? Math.min(event.rms, gaugeFloor(before.gauge)) : event.rms, event.ms).gauge;
-  const hold: HoldState = { ...before, gauge };
-  draft.hold = hold;
-
+  // Sound isolation: the sound has no words yet, so it is not yet the caller taking the floor, however long it has gone on.
+  const wordless = Boolean(options.wordsToStop) && !worded(draft, before);
+  const enough = gauge.voicedMs >= (before.nothingHeard ? UNHEARD_GIVEN_UP_VOICED_MS : BARGE_IN_VOICED_MS);
   // A reply said after a hold on the line's own sound is not stopped, or given up, for that sound: only once OpenAI calls it speech.
-  const earAlone = Boolean(hold.earOnly) && !draft.callerSpeaking;
+  const earAlone = Boolean(before.earOnly) && !draft.callerSpeaking;
+  // Long enough to be an interruption, and waiting only for its words: when they come, it is one (`wordsPlaced`).
+  const hold: HoldState = wordless && enough && !before.unworded && !before.unconfirmed && !earAlone ? { ...before, gauge, unworded: true } : { ...before, gauge };
+  draft.hold = hold;
+  // Such a sound, gone quiet, is not taken for a brief one: its words may be on their way (they come a second or so
+  // after the sound). The hold stays as it is until they come, or its timer says they have not.
+  const awaitingWords = wordless && Boolean(hold.unworded) && !hold.resumed;
+
   // A reply they have heard none of keeps the older bar: there is nothing of it to talk over yet.
-  if (gauge.voicedMs >= (hold.nothingHeard ? UNHEARD_GIVEN_UP_VOICED_MS : BARGE_IN_VOICED_MS) && !hold.unconfirmed && !earAlone) {
+  if (enough && !hold.unconfirmed && !earAlone && !wordless) {
     // A reply they have heard none of is decided when they stop (speechStopped):
     // there is nothing of it to talk over, and a save under way has the time to finish.
     if (!hold.nothingHeard) endHold(draft, effects, event.at, 'interrupt', 'gauge');
+  } else if (awaitingWords) {
+    // Nothing is decided on the frames.
   } else if (gauge.trailingSilenceMs >= HOLD_RESUME_SILENCE_MS) {
     if (!hold.resumed) endHold(draft, effects, event.at, 'resume', 'gauge');
     // Watching after a resume: a new burst starts from zero, so "Hello.
     // ... Hello." never adds up to an interruption.
     else if (gauge.voicedMs > 0) draft.hold = { ...hold, gauge: newGauge(gaugeFloor(gauge), gauge.minVoicedRms) };
-  } else if (!hold.paused && !hold.resumed && gauge.voicedMs >= PLAY_THROUGH_VOICED_MS) {
+  } else if (!hold.paused && !hold.resumed && gauge.voicedMs >= PLAY_THROUGH_VOICED_MS && !(wordless && options.wordsToPause)) {
     // More than a short sound: stop talking over it while it is judged.
     draft.hold = { ...hold, paused: true, pausedAt: event.at };
     effects.push({ type: 'playback.pause' });
-  } else if (hold.resumed && gauge.voicedMs >= PLAY_THROUGH_VOICED_MS && event.playing && !earAlone) {
+  } else if (hold.resumed && gauge.voicedMs >= PLAY_THROUGH_VOICED_MS && event.playing && !earAlone && !(wordless && (hold.carriedOn || options.wordsToPause))) {
     // They carried on after all, and the reply is playing over them: it is
     // paused again and judged afresh. Left to reach an interruption in one
     // unbroken burst, a slow speaker's sentence never did: on a real call
     // (09ba2f2a) the reply talked over four of them, each two seconds long.
     if (hold.timer) effects.push({ type: 'timer.clear', name: HOLD_TIMER });
-    draft.hold = { ...hold, resumed: false, paused: true, nothingHeard: false, startedAt: event.at, pausedAt: event.at, timer: true };
+    const { unworded: _unworded, carriedOn: _carriedOn, since: _since, extended: _extended, turn: _turn, ...again } = hold;
+    draft.hold = { ...again, resumed: false, paused: true, nothingHeard: false, startedAt: event.at, pausedAt: event.at, timer: true, ...(options.wordsToStop ? { since: event.at - gauge.voicedMs } : {}) };
     effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: HOLD_MAX_MS });
     effects.push({ type: 'playback.pause' });
   }
 }
+
+/** Words said this long before the sound a hold judges are still taken for words of that sound: the transcriber's slack in placing them. */
+export const WORDS_SLACK_MS = 300;
+
+/** Whether the transcriber has placed words in the sound this hold judges. */
+function worded(state: Pick<FloorState, 'wordsAt'>, hold: HoldState): boolean {
+  return state.wordsAt !== null && state.wordsAt >= (hold.since ?? hold.startedAt) - WORDS_SLACK_MS;
+}
+
+/**
+ * Words have come (sound isolation, `wordsToStop`). A sound that had already
+ * gone on long enough to be an interruption, and was waiting only for these,
+ * is one now: the reply is given up, whether it is paused, playing through
+ * the sound, or was carried on when the sound outlasted the hold. Anything
+ * shorter is judged on the frames that follow, with its words known.
+ */
+function wordsPlaced(draft: Draft, effects: FloorEffect[], event: Extract<FloorEvent, { type: 'words' }>, options: FloorOptions): void {
+  if (draft.wordsAt === null || event.spokenAt > draft.wordsAt) draft.wordsAt = event.spokenAt;
+  const hold = draft.hold;
+  if (!options.wordsToStop || !hold || draft.closed || draft.closing || !worded(draft, hold)) return;
+  // A hold on the line's own sound is decided by the turn detector's word, as ever.
+  if (!hold.unworded || hold.unconfirmed || (hold.earOnly && !draft.callerSpeaking)) return;
+  // A reply they have heard none of is decided when they stop, as ever: by then its words are known.
+  if (hold.nothingHeard && draft.callerSpeaking && hold.turn === undefined) return;
+  const turn = hold.turn;
+  endHold(draft, effects, event.at, 'interrupt', 'words');
+  // Their turn had ended and was waiting on this: it is handed on now, as the turn of a caller who interrupted.
+  if (turn !== undefined) placeTurn(draft, effects, turn);
+}
+
+/** Sound isolation: how much longer than HOLD_MAX_MS a sound long enough to be an interruption is waited on for its words, before the reply is said over it. */
+export const WORDLESS_EXTRA_MS = 1_300;
+/** A sound that is over, with a turn of it still open, is looked at again this often, for this long from the hold's start at most. */
+export const WORDLESS_LOOK_AGAIN_MS = 300;
+export const WORDLESS_TURN_MAX_MS = 5_000;
+/** And how long after the caller's turn has ended: the transcriber is asked to settle at a turn's end, and answers in about a third of a second. */
+export const TURN_WORDS_WAIT_MS = 600;
+/** And how long after the sound has stopped, where no timer is running. */
+export const WORDS_AFTER_SOUND_MS = 1_500;
 
 /* -------------------------------------------------------------------------- */
 /*  Events                                                                    */
@@ -843,7 +946,7 @@ function judgeHold(draft: Draft, effects: FloorEffect[], before: HoldState, even
  * kept either way until it is clear whether they are taking the floor or just
  * acknowledging.
  */
-function speechStarted(draft: Draft, effects: FloorEffect[], event: Extract<FloorEvent, { type: 'speech.started' }>): void {
+function speechStarted(draft: Draft, effects: FloorEffect[], event: Extract<FloorEvent, { type: 'speech.started' }>, options: FloorOptions): void {
   draft.callerSpeaking = true;
   if (draft.speechBeganAt === null) draft.speechBeganAt = event.at;
 
@@ -875,7 +978,7 @@ function speechStarted(draft: Draft, effects: FloorEffect[], event: Extract<Floo
   const already = nothingHeard ? draft.burstMs : watching ? Math.min(watching.gauge.voicedMs, HEARD_BEFORE_TOLD_MAX_MS) : Math.min(draft.overMs, PLAY_THROUGH_VOICED_MS);
   draft.hold = {
     startedAt: event.at,
-    gauge: heardAlready(newGauge(undefined, draft.voice.minVoicedRms), already),
+    gauge: heardAlready(newGauge(undefined, barOf(draft)), already),
     timer: true,
     paused: nothingHeard,
     pausedAt: nothingHeard ? event.at : null,
@@ -883,6 +986,7 @@ function speechStarted(draft: Draft, effects: FloorEffect[], event: Extract<Floo
     nothingHeard,
     begunOver: false,
     ...(event.listeningOnly ? { listeningOnly: true } : {}),
+    ...(options.wordsToStop ? { since: event.at - already - SPEECH_TOLD_AFTER_MS } : {}),
   };
   effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: HOLD_MAX_MS });
 }
@@ -893,6 +997,12 @@ function speechStarted(draft: Draft, effects: FloorEffect[], event: Extract<Floo
  * word alone will not do: it goes on hearing speech through the turn
  * detector's silence, about half a second after they have finished.
  */
+/** How loud a sound must be to count as this caller's: their own bar, or the shell's where that is higher (`frame.bar`). */
+const barOf = (state: Pick<FloorState, 'voice' | 'bar'>): number => Math.max(state.voice.minVoicedRms, state.bar ?? 0);
+
+/** The turn detector's word that the caller is speaking comes about this long after they began: their words may be placed that much before it. */
+const SPEECH_TOLD_AFTER_MS = 200;
+
 const talking = (state: Pick<FloorState, 'callerSpeaking' | 'ear'>): boolean => state.callerSpeaking && state.ear.trailingSilenceMs < HOLD_RESUME_SILENCE_MS;
 
 /**
@@ -930,7 +1040,7 @@ const heardAlready = (gauge: GaugeState, voicedMs: number): GaugeState => gaugeH
  * up at the next frame, as one they interrupted. Also when OpenAI has not
  * yet said they are speaking, and the line is loud (`sounding`).
  */
-function replyBegins(draft: Draft, effects: FloorEffect[], at: number): void {
+function replyBegins(draft: Draft, effects: FloorEffect[], at: number, options: FloorOptions): void {
   const watching = draft.hold;
   if (draft.closed) return;
   if (!(talking(draft) || sounding(draft))) {
@@ -943,7 +1053,7 @@ function replyBegins(draft: Draft, effects: FloorEffect[], at: number): void {
     if (draft.callerSpeaking && !watching) {
       draft.hold = {
         startedAt: at,
-        gauge: newGauge(undefined, draft.voice.minVoicedRms),
+        gauge: newGauge(undefined, barOf(draft)),
         timer: true,
         paused: false,
         pausedAt: null,
@@ -968,7 +1078,7 @@ function replyBegins(draft: Draft, effects: FloorEffect[], at: number): void {
 
   if (watching?.timer) effects.push({ type: 'timer.clear', name: HOLD_TIMER });
   effects.push({ type: 'playback.pause' });
-  const fresh = heardAlready(newGauge(undefined, draft.voice.minVoicedRms), draft.burstMs);
+  const fresh = heardAlready(newGauge(undefined, barOf(draft)), draft.burstMs);
   const quiet = draft.ear.trailingSilenceMs;
   draft.hold = {
     startedAt: at,
@@ -981,6 +1091,7 @@ function replyBegins(draft: Draft, effects: FloorEffect[], at: number): void {
     begunOver: true,
     // The line is loud and OpenAI has not said they are speaking: held back, and not given up, until it does.
     ...(draft.callerSpeaking ? {} : { unconfirmed: true as const }),
+    ...(options.wordsToStop ? { since: at - draft.burstMs - quiet } : {}),
   };
   effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: HOLD_MAX_MS });
 }
@@ -994,7 +1105,7 @@ function replyBegins(draft: Draft, effects: FloorEffect[], at: number): void {
  * said, is given up (`nothingHeard`); unless it is saving, whose results'
  * reply answers them.
  */
-function speechStopped(draft: Draft, effects: FloorEffect[], at: number, durationMs: number, saving: boolean, talkedOverMs: number): void {
+function speechStopped(draft: Draft, effects: FloorEffect[], at: number, durationMs: number, saving: boolean, talkedOverMs: number, options: FloorOptions): void {
   draft.callerSpeaking = false;
   // The sound so far was the speech that has just ended: what counts as sound now is sound after it.
   draft.burstMs = 0;
@@ -1002,9 +1113,16 @@ function speechStopped(draft: Draft, effects: FloorEffect[], at: number, duratio
   if (!hold) return;
 
   if (!hold.resumed) {
-    const interrupt = hold.nothingHeard
-      ? hold.gauge.voicedMs >= UNHEARD_GIVEN_UP_VOICED_MS && !saving
-      : durationMs >= UNHEARD_GIVEN_UP_VOICED_MS && !hold.begunOver;
+    const long = hold.nothingHeard ? hold.gauge.voicedMs >= UNHEARD_GIVEN_UP_VOICED_MS && !saving : durationMs >= UNHEARD_GIVEN_UP_VOICED_MS && !hold.begunOver;
+    // Sound isolation: long enough to be the caller taking the floor, and no words placed in it yet. They come a second
+    // or so after the sound: the hold waits for them (`wordsPlaced`), or for its timer to say there were none.
+    if (options.wordsToStop && !worded(draft, hold) && (long || hold.unworded) && !hold.unconfirmed) {
+      const waiting: HoldState = { ...hold, unworded: true, ...(hold.timer ? {} : { timer: true, extended: true as const }) };
+      if (!hold.timer) effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: WORDS_AFTER_SOUND_MS });
+      draft.hold = waiting;
+      return;
+    }
+    const interrupt = long;
     endHold(draft, effects, at, interrupt ? 'interrupt' : 'resume', 'speech_stopped', durationMs);
     // Resumed: the hold is dropped once the resume and its idle check are done.
     if (!interrupt) {
@@ -1031,7 +1149,7 @@ function speechStopped(draft: Draft, effects: FloorEffect[], at: number, duratio
 }
 
 /** The caller's turn ended: the turn is measured, a hold still on is ended as brief, and the turn is handed on. */
-function callerTurn(draft: Draft, effects: FloorEffect[], at: number, key: string): void {
+function callerTurn(draft: Draft, effects: FloorEffect[], at: number, key: string, options: FloorOptions): void {
   draft.speechBeganAt = null;
   // The sound so far was this turn's. What counts as the caller making sound now is sound after it.
   draft.burstMs = 0;
@@ -1053,7 +1171,17 @@ function callerTurn(draft: Draft, effects: FloorEffect[], at: number, key: strin
 
   // Speech that ended before the receptionist was cut off was brief.
   const hold = draft.hold;
+  // Sound isolation: the turn was long enough to be an interruption, and its words are not in yet. The transcriber
+  // settles at a turn's end: the hold waits that long for them, with the turn, before it is taken for a brief sound.
+  if (hold && !hold.resumed && options.wordsToStop && hold.unworded && !hold.unconfirmed && hold.turn === undefined && !worded(draft, hold)) {
+    if (hold.timer) effects.push({ type: 'timer.clear', name: HOLD_TIMER });
+    effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: TURN_WORDS_WAIT_MS });
+    draft.hold = { ...hold, timer: true, extended: true, turn: key };
+    return;
+  }
   if (hold && !hold.resumed) {
+    // A turn already waiting with the hold (two turns inside the wait for the first one's words): it is handed on first.
+    if (hold.turn !== undefined) effects.push({ type: 'turn.start', key: hold.turn });
     endHold(draft, effects, at, 'resume', 'turn_ended');
     draft.closing = { turn: key };
     effects.push({ type: 'settle.due' });
@@ -1094,7 +1222,7 @@ function settle(draft: Draft, effects: FloorEffect[]): void {
 }
 
 /** The caller is still talking after the longest pause allowed: decide now. */
-function holdExpired(draft: Draft, effects: FloorEffect[], at: number): void {
+function holdExpired(draft: Draft, effects: FloorEffect[], at: number, options: FloorOptions, gathering: boolean): void {
   const before = draft.hold;
   // Only a timer that is running goes off.
   if (!before || !before.timer) return;
@@ -1109,7 +1237,32 @@ function holdExpired(draft: Draft, effects: FloorEffect[], at: number): void {
   // OpenAI has had the whole of the hold to say they are speaking, and has not: whatever the sound is, it is no
   // turn of theirs. The reply is said, and watched from here like any other.
   if (hold.unconfirmed) endHold(draft, effects, at, 'resume', 'timer');
-  else if (hold.gauge.voicedMs < (hold.nothingHeard ? UNHEARD_GIVEN_UP_VOICED_MS : BARGE_IN_VOICED_MS) && !stillTalking) endHold(draft, effects, at, 'resume', 'timer');
+  else if (options.wordsToStop && !worded(draft, hold)) {
+    // Sound isolation: no word has been placed in the sound.
+    const soundGoing = draft.callerSpeaking && hold.gauge.trailingSilenceMs < HOLD_RESUME_SILENCE_MS;
+    if (hold.turn !== undefined) {
+      // Their turn ended, the transcriber settled, and no words came of it: a brief sound after all, as a turn that ends a hold is.
+      const turn = hold.turn;
+      endHold(draft, effects, at, 'resume', 'turn_ended');
+      draft.closing = { turn };
+      effects.push({ type: 'settle.due' });
+    } else if (soundGoing && !hold.extended) {
+      // Still going: the first word of a caller's speech comes a second or two after they begin, so it is given that long.
+      draft.hold = { ...hold, timer: true, extended: true };
+      effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: WORDLESS_EXTRA_MS });
+    } else if (!soundGoing && hold.unworded && gathering && at - hold.startedAt < WORDLESS_TURN_MAX_MS) {
+      // Over, long enough to have been the caller, and the turn detector is still making a turn of it: that turn's end is
+      // when the transcriber settles its words (`callerTurn`). Looked at again shortly.
+      draft.hold = { ...hold, timer: true };
+      effects.push({ type: 'timer.arm', name: HOLD_TIMER, ms: WORDLESS_LOOK_AGAIN_MS });
+    } else {
+      // The transcriber has had the whole of the hold, and more, to place a word in the sound, and has not. Whatever it
+      // is, it is not the caller speaking: the reply is said, over the sound if it is still going, and is not paused for
+      // that sound again until words come (`carriedOn`).
+      endHold(draft, effects, at, 'resume', 'timer');
+      if (draft.hold && soundGoing) draft.hold = { ...draft.hold, carriedOn: true };
+    }
+  } else if (hold.gauge.voicedMs < (hold.nothingHeard ? UNHEARD_GIVEN_UP_VOICED_MS : BARGE_IN_VOICED_MS) && !stillTalking) endHold(draft, effects, at, 'resume', 'timer');
   else if (!hold.nothingHeard) endHold(draft, effects, at, 'interrupt', 'timer');
   // else: a reply they have heard none of is held while they talk, and
   // decided when they stop (speechStopped). Carried on here, it started on
@@ -1153,7 +1306,7 @@ function endHold(draft: Draft, effects: FloorEffect[], at: number, outcome: 'int
     return;
   }
 
-  const { unconfirmed, ...judged } = hold;
+  const { unconfirmed, extended: _extended, turn: _turn, ...judged } = hold;
   draft.hold = { ...judged, timer: false, resumed: true, gauge: newGauge(gaugeFloor(hold.gauge), hold.gauge.minVoicedRms), ...(unconfirmed ? { earOnly: true } : {}) };
   // A reply that began as they were finishing, and over which they made no
   // sound at all, was not spoken over: their turn is an ordinary one.
