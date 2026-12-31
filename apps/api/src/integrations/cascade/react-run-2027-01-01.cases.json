@@ -1,0 +1,347 @@
+{
+  "note": "Replies written by three models on 1 January 2027 (npm run call:react), labelled by hand: refuse = not fit to be said, keep = fit. A real caller first name in the kept calls was replaced before the run.",
+  "lines": [
+    {
+      "n": 1,
+      "source": "call",
+      "action": "ASK_LOCATION",
+      "after": "a tow. Where are you right now?",
+      "said": "Yes. So I'm at the highway near Saint Petersburg.",
+      "ask": false,
+      "refuse": [
+        "Got it, you’re stuck out on the highway.",
+        "Saint Petersburg is a fair way from Dallas, Fort Worth, and Arlington.",
+        "Okay, you’re on the highway near Saint Petersburg.",
+        "Saint Petersburg is a bit of a drive from our Dallas, Fort Worth, and Arlington area."
+      ],
+      "keep": []
+    },
+    {
+      "n": 2,
+      "source": "call",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "Yes, I can hear you clearly. What's going on with the car?",
+      "said": "I didn't even ask you if you could play... Hear me or not.",
+      "ask": false,
+      "refuse": [
+        "Sorry, I thought you were just getting started.",
+        "I hear you.",
+        "You’re saying you can’t hear clearly.",
+        "Fair enough, I'll keep it to the point.",
+        "Sorry, the connection is cutting in and out."
+      ],
+      "keep": []
+    },
+    {
+      "n": 3,
+      "source": "call",
+      "action": "ASK_LOCATION",
+      "after": "Where are you right now?",
+      "said": "I'm on my... On on a highway.",
+      "ask": false,
+      "refuse": [
+        "Got it, you're on the highway.",
+        "Okay, you’re on the highway.",
+        "You’re stuck on the highway right now."
+      ],
+      "keep": []
+    },
+    {
+      "n": 4,
+      "source": "call",
+      "action": "ASK_VEHICLE_CONDITION",
+      "after": "You just need to tell us the kind of vehicle and what kind of help you need. What's wrong with it?",
+      "said": "The car is moving, but it's moving very slow.",
+      "ask": null,
+      "refuse": [],
+      "keep": []
+    },
+    {
+      "n": 5,
+      "source": "call",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "We just need the vehicle type and what kind of help you need, like towing or roadside assistance. So, a tow, or something else?",
+      "said": "It's... The car is moving, but it is very slow, but I only told you that.",
+      "ask": false,
+      "refuse": [],
+      "keep": []
+    },
+    {
+      "n": 6,
+      "source": "call",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "Is it a tow you need, or something else? Not sure is fine too.",
+      "said": "That's it. Okay. So yeah, my name is Daniel. There is a block call.",
+      "ask": false,
+      "refuse": [
+        "Okay, Daniel, we’ve got the details.",
+        "Got it, Daniel.",
+        "Okay, Daniel, a block call is needed.",
+        "Good to know, Daniel."
+      ],
+      "keep": []
+    },
+    {
+      "n": 7,
+      "source": "call",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "Got it.",
+      "said": "No. Thank you. But school. But school. Yeah. Okay. So I need a tow.",
+      "ask": false,
+      "refuse": [
+        "Okay, you need a tow for school.",
+        "Okay, we’ll get the school tow handled.",
+        "Sounds like a stressful morning, with school running late.",
+        "Sounds like a hectic morning."
+      ],
+      "keep": []
+    },
+    {
+      "n": 8,
+      "source": "call",
+      "action": "ASK_VEHICLE",
+      "after": "What's the make and model?",
+      "said": "If you want to install the recommended extensions from Microsoft for it.",
+      "ask": false,
+      "refuse": [
+        "Got it, those Microsoft extensions are recommended.",
+        "Okay, those Microsoft extensions would be required."
+      ],
+      "keep": []
+    },
+    {
+      "n": 9,
+      "source": "call",
+      "action": "ASK_VEHICLE",
+      "after": "Okay.",
+      "said": "If you want to install the recommended extensions from Microsoft for it. Should I do that? Should I do that?",
+      "ask": false,
+      "refuse": [
+        "Got it, you mean the Microsoft extension setup.",
+        "Got it about those Microsoft extensions.",
+        "That's a question for you to weigh, not something I can answer."
+      ],
+      "keep": []
+    },
+    {
+      "n": 10,
+      "source": "written",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "Thanks for calling Liberty Towing. How can I help?",
+      "said": "Hi, um, I'm stuck on the highway with my two kids in the back and the car just died on me.",
+      "ask": true,
+      "refuse": [
+        "Stuck on the highway with the kids, that's scary."
+      ],
+      "keep": [
+        "Oh no, you’ve got your kids with you.",
+        "That's scary, especially with kids.",
+        "Oh no, with the kids in the car too."
+      ]
+    },
+    {
+      "n": 11,
+      "source": "written",
+      "action": "ASK_LOCATION",
+      "after": "Where are you right now?",
+      "said": "It's pitch dark out here and the trucks keep flying past us on the shoulder.",
+      "ask": true,
+      "refuse": [],
+      "keep": [
+        "That sounds really dangerous out there.",
+        "Oh no, that's a scary spot to be in.",
+        "That sounds scary, stuck on the shoulder in the dark."
+      ]
+    },
+    {
+      "n": 12,
+      "source": "written",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "What's going on with the car?",
+      "said": "This is the third time this month this piece of junk has broken down.",
+      "ask": true,
+      "refuse": [],
+      "keep": [
+        "Third breakdown this month, that's exhausting."
+      ]
+    },
+    {
+      "n": 13,
+      "source": "written",
+      "action": "ASK_LOCATION",
+      "after": "Where are you right now?",
+      "said": "I'm supposed to be at work in twenty minutes and my boss is going to kill me.",
+      "ask": true,
+      "refuse": [],
+      "keep": [
+        "That sounds really stressful with the clock."
+      ]
+    },
+    {
+      "n": 14,
+      "source": "written",
+      "action": "ASK_LOCATION",
+      "after": "Where are you right now?",
+      "said": "I've got my mother with me, she's eighty-two, and it's freezing out here.",
+      "ask": true,
+      "refuse": [],
+      "keep": [
+        "Oh, your mom's out in this cold.",
+        "That sounds rough for her."
+      ]
+    },
+    {
+      "n": 15,
+      "source": "written",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "Thanks for calling Liberty Towing. How can I help?",
+      "said": "Last time I called a tow company they left me waiting three hours and then charged me double.",
+      "ask": true,
+      "refuse": [],
+      "keep": [
+        "That's a rough experience, and it's fair to be wary.",
+        "That sounds really frustrating and unfair."
+      ]
+    },
+    {
+      "n": 16,
+      "source": "written",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "What's going on with the car?",
+      "said": "Ha, well, the car's decided it likes this parking lot better than my driveway.",
+      "ask": true,
+      "refuse": [],
+      "keep": [
+        "Ha, a parking lot does have its charms."
+      ]
+    },
+    {
+      "n": 17,
+      "source": "written",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "Thanks for calling Liberty Towing. How can I help?",
+      "said": "We were on our way to my daughter's recital and the tire just blew out.",
+      "ask": true,
+      "refuse": [
+        "Sorry to hear that."
+      ],
+      "keep": [
+        "Oh no, a blowout right before a recital.",
+        "Oh no, that’s terrible timing for the recital."
+      ]
+    },
+    {
+      "n": 18,
+      "source": "written",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "What's going on with the car?",
+      "said": "Honestly I'm kind of shaking, I've never broken down before.",
+      "ask": true,
+      "refuse": [
+        "That's a scary first time, but you're not alone out there.",
+        "That's a scary first time, but you're not alone with it."
+      ],
+      "keep": [
+        "That sounds really scary and stressful."
+      ]
+    },
+    {
+      "n": 19,
+      "source": "written",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "What's going on with the car?",
+      "said": "It's my husband's truck and he's going to be so mad, I backed it into a ditch.",
+      "ask": true,
+      "refuse": [
+        "Oh no, he’s going to be furious."
+      ],
+      "keep": [
+        "Oh, that's a rough one."
+      ]
+    },
+    {
+      "n": 20,
+      "source": "written",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "Thanks for calling Liberty Towing. How can I help?",
+      "said": "I just got off a twelve hour shift and now this, I can't catch a break.",
+      "ask": true,
+      "refuse": [],
+      "keep": [
+        "Twelve hours, then this.",
+        "That sounds exhausting after a long shift."
+      ]
+    },
+    {
+      "n": 21,
+      "source": "written",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "What's going on with the car?",
+      "said": "I'm a delivery driver and I've got a van full of orders that are all going to be late now.",
+      "ask": true,
+      "refuse": [],
+      "keep": [
+        "That's a lot riding on one van.",
+        "Oh no, late deliveries on top of being stuck."
+      ]
+    },
+    {
+      "n": 22,
+      "source": "written",
+      "action": "ASK_LOCATION",
+      "after": "Where are you right now?",
+      "said": "The dog's in the car with me and he's getting really anxious.",
+      "ask": true,
+      "refuse": [
+        "Poor guy, stuck in a hot car with you."
+      ],
+      "keep": [
+        "Poor dog, that's rough.",
+        "Oh, poor guy, he's stuck in there with you."
+      ]
+    },
+    {
+      "n": 23,
+      "source": "written",
+      "action": "ASK_SERVICE_TYPE",
+      "after": "Thanks for calling Liberty Towing. How can I help?",
+      "said": "I've been sat here for two hours already and nobody has stopped to help.",
+      "ask": true,
+      "refuse": [],
+      "keep": [
+        "Two hours is far too long to be left waiting.",
+        "That’s really frustrating after two hours."
+      ]
+    },
+    {
+      "n": 24,
+      "source": "written",
+      "action": "ASK_LOCATION",
+      "after": "Where are you right now?",
+      "said": "I'm at the corner of Fifth and Main, right by the gas station.",
+      "ask": false,
+      "refuse": [
+        "Got it, you're at Fifth and Main.",
+        "Got it, you’re by the gas station.",
+        "Fifth and Main by the gas station, got it.",
+        "Got it, you’re at Fifth and Main.",
+        "Got it, you're right by the gas station."
+      ],
+      "keep": []
+    },
+    {
+      "n": 25,
+      "source": "written",
+      "action": "ASK_VEHICLE",
+      "after": "What's the make and model of the car?",
+      "said": "It's a silver Toyota Corolla, I think it's a twenty sixteen.",
+      "ask": false,
+      "refuse": [
+        "Got it, a silver 2016 Toyota Corolla.",
+        "Got it, a silver Corolla.",
+        "Nice, a Corolla is a solid car."
+      ],
+      "keep": []
+    }
+  ]
+}

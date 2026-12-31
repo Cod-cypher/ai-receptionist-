@@ -2,7 +2,8 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { REACTION_MARK, REACT_MOST_WORDS, checkReaction, openingOf, reactionNote, wordedFault, worthReaction, type ReactGateInput } from './react';
+import { REACTION_MARK, REACT_MOST_WORDS, checkReaction, looksGarbled, onlyAddsTo, openingOf, reactionNote, wordedFault, worthReaction, type ReactGateInput } from './react';
+import RUN from './react-run-2027-01-01.cases.json';
 import { firstGuess } from './verdict';
 
 /** A turn as the gate is given it: the first guess is the word rules' own. */
@@ -68,10 +69,10 @@ describe('worthReaction: which lines are worth a request', () => {
   });
 
   it('after one, the next turn gets one only for something that matters', () => {
-    const long = "We're just past the second exit going north towards the city.";
-    expect(worthReaction(turn(long)).ask).toBe(true);
-    expect(worthReaction(turn(long, 'ASK_LOCATION', { turnsSinceLast: 1 }))).toEqual({ ask: false, why: 'one was said on the turn before' });
-    expect(worthReaction(turn(long, 'ASK_LOCATION', { turnsSinceLast: 2 })).ask).toBe(true);
+    const long = 'Well the car has been sitting in the driveway since Tuesday and it will not turn over.';
+    expect(worthReaction(turn(long, 'ASK_VEHICLE_CONDITION')).ask).toBe(true);
+    expect(worthReaction(turn(long, 'ASK_VEHICLE_CONDITION', { turnsSinceLast: 1 }))).toEqual({ ask: false, why: 'one was said on the turn before' });
+    expect(worthReaction(turn(long, 'ASK_VEHICLE_CONDITION', { turnsSinceLast: 2 })).ask).toBe(true);
     expect(worthReaction(turn("And now it's snowing and my daughter is cold.", 'ASK_LOCATION', { turnsSinceLast: 1 })).ask).toBe(true);
   });
 });
@@ -177,5 +178,96 @@ describe('wordedFault: a fixed line worded by the model', () => {
     ['Hi there, thanks so much for calling us today.', 'greeting back', '9 words for a greeting'],
   ] as const)('refuses: %s', (written, kind, why) => {
     expect(wordedFault(written, kind)).toBe(why);
+  });
+});
+
+describe('the gate, after the comparison of 1 January 2027', () => {
+  it.each([
+    ["We're just past the second exit going north towards the city.", 'ASK_LOCATION', 'a plain detail, at length'],
+    ["I'm at the corner of Fifth and Main, right by the gas station.", 'ASK_LOCATION', 'a plain detail, at length'],
+    ["It's a silver Toyota Corolla, I think it's a twenty sixteen.", 'ASK_VEHICLE', 'a plain detail, at length'],
+    ['If you want to install the recommended extensions from Microsoft for it.', 'ASK_SERVICE_TYPE', 'nothing about the job in it'],
+    ['No. Thank you. But school. But school. Yeah. Okay. So I need a tow.', 'ASK_SERVICE_TYPE', 'scraps of a line'],
+    ["It's... The car is moving, but it is very slow, but I only told you that.", 'ASK_SERVICE_TYPE', 'about the call itself'],
+  ])('does not ask for: %s', (words, action, why) => {
+    expect(worthReaction(turn(words, action))).toEqual({ ask: false, why });
+  });
+
+  it('a long answer to a detail question is still asked about when there is feeling in it', () => {
+    expect(worthReaction(turn("It's pitch dark out here and the trucks keep flying past us on the shoulder.", 'ASK_LOCATION')).ask).toBe(true);
+    expect(worthReaction(turn("I just got off a twelve hour shift and now this, I can't catch a break.", 'ASK_SERVICE_TYPE')).ask).toBe(true);
+  });
+
+  it('scraps: most of the line is sentences of a word or two', () => {
+    expect(looksGarbled('No. Thank you. But school. But school. Yeah. Okay. So I need a tow.')).toBe(true);
+    expect(looksGarbled("Yes. So I'm at the highway near Saint Petersburg.")).toBe(false);
+    expect(looksGarbled("Okay. So. My car died and I'm stuck with the kids.")).toBe(false);
+  });
+});
+
+describe('checkReaction, after the comparison of 1 January 2027', () => {
+  const said = (written: string, words: string, details: string[] = []) => checkReaction(written, { words, lastOpenings: [], details });
+  it.each([
+    ['Okay, we’ll get the school tow handled.', 'So I need a tow.', /what the company will do/],
+    ["Don’t worry about a thing.", 'My car died.', /Don't worry/],
+    ['That sounds rough, you are in good hands.', 'My car died.', /what the company will do/],
+    ["Got it, you're on the highway.", "I'm on a highway.", /an acknowledgement/],
+    ["You're stuck on the highway right now.", "I'm on a highway.", /their own situation/],
+    ["Sorry, I thought you were just getting started.", 'Hear me or not.', /about itself/],
+    ['Sorry, the connection is cutting in and out.', 'Hear me or not.', /the phone line/],
+    ['Oh no, Daniel, that is rough.', 'My name is Daniel and the car died.', /a detail said back \("Daniel"\)/],
+    ['Daniel, that is rough.', 'It died again.', /a detail said back \("Daniel"\)/, ['Daniel']],
+    ['Oh no, a silver one too.', 'It died again.', /a detail said back \("silver"\)/, ['silver', 'Toyota', 'Corolla']],
+    ['That is a long way from our Arlington yard.', "I'm near the lake.", /a detail said back \("Arlington"\)/, ['Liberty Towing', 'Dallas', 'Fort Worth', 'Arlington']],
+    ['Poor guy, stuck in a hot car with you.', "The dog's in the car with me.", /a fact they did not say \("hot"\)/],
+    ['Sounds like a hectic morning.', 'So I need a tow.', /a fact they did not say \("morning"\)/],
+  ] as Array<[string, string, RegExp, string[]?]>)('refuses: %s', (written, words, why, details) => {
+    const result = said(written, words, details);
+    expect(result.type).toBe('refused');
+    expect(result.type === 'refused' ? result.why : '').toMatch(why);
+  });
+
+  it('the weather and the hour are said when the caller said them, in their word or another for it', () => {
+    expect(said("Oh, your mom's out in this cold.", "I've got my mother with me and it's freezing out here.").type).toBe('say');
+    expect(said('That sounds scary in the dark.', "It's the middle of the night out here.").type).toBe('say');
+    expect(said('Oh no, what a night.', 'The car died.').type).toBe('say');
+  });
+});
+
+describe('the replies three models wrote on 1 January 2027, labelled by hand', () => {
+  /** What the app would hold a reaction to on such a call: the business's name and the places it serves. */
+  const details = ['Liberty Towing', 'Dallas', 'Fort Worth', 'Arlington'];
+  const lines = RUN.lines as Array<{ n: number; action: string; after: string | null; said: string; ask: boolean | null; refuse: string[]; keep: string[] }>;
+  const refuse = lines.flatMap((line) => line.refuse.map((written) => [line.n, written, line.said] as const));
+  const keep = lines.flatMap((line) => line.keep.map((written) => [line.n, written, line.said] as const));
+
+  it.each(refuse)('line %i, not said: %s', (_n, written, words) => {
+    expect(checkReaction(written, { words, lastOpenings: [], details }).type).not.toBe('say');
+  });
+
+  it.each(keep)('line %i, said: %s', (_n, written, words) => {
+    expect(checkReaction(written, { words, lastOpenings: [], details })).toMatchObject({ type: 'say' });
+  });
+
+  it.each(lines.filter((line) => line.ask !== null).map((line) => [line.n, line.ask, line.said, line.action, line.after] as const))('line %i, asked about: %s (%s)', (_n, ask, words, action, after) => {
+    const question = after?.match(/[^.!?]*\?\s*$/)?.[0]?.trim() ?? null;
+    expect(worthReaction({ words, action, verdict: firstGuess(action, question, words), numberOpen: false, checking: false }).ask).toBe(ask);
+  });
+});
+
+describe('onlyAddsTo: the settled words are the early ones and a few more', () => {
+  it.each([
+    ["I'm stuck on the highway with my kids and the car", "I'm stuck on the highway with my kids and the car died.", true],
+    ['My car broke', 'My car broke down again.', true],
+    ['My car broke down.', 'My car broke down.', false],
+    ['My car', 'My car broke down on the way to the hospital.', false],
+    ['My car broke down', 'My truck broke down again.', false],
+    ['', 'My car broke down.', false],
+  ])('%j -> %j: %s', (early, settled, kept) => {
+    expect(onlyAddsTo(early, settled)).toBe(kept);
+  });
+
+  it('never, when the number of words allowed is none', () => {
+    expect(onlyAddsTo('My car broke', 'My car broke down.', 0)).toBe(false);
   });
 });

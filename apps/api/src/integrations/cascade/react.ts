@@ -27,6 +27,14 @@ export const REACT_BUDGET_MS = 300;
  * request began at the turn's end, so it has had the wait for the words as well. Past it, the fixed line.
  */
 export const WORDED_BUDGET_MS = 600;
+/**
+ * A reaction asked for at the turn's end, on the words so far, is kept when the settled words only add this many
+ * words or fewer to them ("…and the car" became "…and the car died."); 0: it is asked for again on any change, as at
+ * first. The transcriber's last word or two come about 0.4 s after the turn ends, and the recorded acknowledgement
+ * plays 0.7 s after that: asked again, a model whose first sentence takes 0.67 s (Claude Haiku, 1 January 2027) made
+ * it about half the time. Kept, it has had about 1.1 s. The gate and every check are run on the settled words.
+ */
+export const REACT_KEEP_EXTRA_WORDS = 4;
 /** A reaction of more words than this is not said: the prompt asks for three to nine. */
 export const REACT_MOST_WORDS = 12;
 /** A line of at least this many words is worth a request whatever it is about. */
@@ -39,11 +47,29 @@ export const REACT_MAX_TOKENS = 40;
 export const REACTION_MARK = 'WRITE A REACTION';
 
 /**
- * Words of feeling or circumstance: who is with them, where they are stuck, the weather, the hour, being late, how
- * often it has happened, how they feel. A short line with one of these is worth a reaction; "A Honda Civic." is not.
+ * Words of feeling or circumstance: who is with them, the weather, the hour, being late, how often it has happened,
+ * how they feel. A line with one of these is worth a reaction. Where they are and what the vehicle did ("on the
+ * highway", "it died") are details the clerk says back itself, and are not here (comparison of 1 January 2027: every
+ * model said them back as its reaction).
  */
 const MATTERS =
-  /\b(?:kids?|child(?:ren)?|baby|toddler|daughter|son|wife|husband|mom|mum|mother|dad|father|grand(?:ma|pa|mother|father)|elderly|pregnant|dog|alone|by myself|on my own)\b|\b(?:cold|freezing|snow(?:ing)?|rain(?:ing)?|pouring|storm|dark|night|midnight|heat|boiling)\b|\b(?:late|shift|flight|appointment|interview|hospital|funeral|wedding|school|pick(?:ing)? (?:up|them up))\b|\b(?:again|third|fourth|second time|twice|every (?:week|month|time)|this (?:week|month|year)|all (?:day|night|morning)|for (?:an hour|hours|ages))\b|\b(?:stuck|stranded|middle of nowhere|shoulder|highway|freeway|interstate|ditch|smok(?:e|ing)|died|dead|broke down|blew|flat)\b|\b(?:scared|afraid|worried|nervous|stress(?:ed|ful)?|panick?(?:ing|ed)?|upset|tired|exhausted|sick of|fed up|hate|nightmare|worst|awful|terrible|horrible|rough|ugh|damn|unbelievable|of course|just my luck)\b/i;
+  /\b(?:kids?|child(?:ren)?|baby|toddler|daughter|son|wife|husband|mom|mum|mother|dad|father|grand(?:ma|pa|mother|father)|elderly|pregnant|dog|alone|by myself|on my own|nobody|no one)\b|\b(?:cold|freezing|snow(?:ing)?|rain(?:ing)?|pouring|storm|dark|night|midnight|heat|boiling)\b|\b(?:late|boss|supposed to be|shift|flight|appointment|interview|hospital|funeral|wedding|recital|school|pick(?:ing)? (?:up|them up))\b|\b(?:again|third|fourth|second time|twice|every (?:week|month|time)|this (?:week|month|year)|all (?:day|night|morning)|for (?:an hour|(?:\w+ )?hours|ages))\b|\b(?:stuck|stranded|middle of nowhere)\b|\b(?:scared|afraid|worried|nervous|shak(?:ing|en|y)|anxious|stress(?:ed|ful)?|panick?(?:ing|ed)?|upset|mad|furious|tired|exhausted|sick of|fed up|hate|nightmare|worst|awful|terrible|horrible|rough|ugh|damn|unbelievable|of course|just my luck|catch a break)\b/i;
+/** A long line with none of those is worth one only when it is about the job: a vehicle, a place, the day they are having. */
+const TOPIC = /\b(?:car|truck|van|suv|vehicle|pickup|bike|motorcycle|trailer|tire|tyre|wheel|engine|battery|brakes?|tow(?:ed|ing)?|road|street|highway|freeway|parking|driveway|garage|home|work|boss|driver|deliver(?:y|ies))\b/i;
+/** The questions a plain detail answers: a long answer to one of them is the detail, however many words it took. */
+const DETAIL_ASK = /^ASK_(?!SERVICE_TYPE$|VEHICLE_CONDITION$)/;
+/** Of the call itself (what was heard, asked or said): the complaint's path answers it, never a reaction. */
+const OF_THE_CALL = /\b(?:hear(?:d|ing)? me|ask(?:ed|ing)? you|told you|tell(?:ing)? you|listen(?:ing)?|repeat(?:ing|ed)?)\b/i;
+
+/**
+ * Scraps, as a transcriber writes background speech or a line it could not follow ("No. Thank you. But school. But
+ * school. Yeah. Okay."): most of its sentences are a word or two.
+ */
+export function looksGarbled(words: string): boolean {
+  const sentences = words.split(/[.?!]+/).map((one) => one.trim()).filter(Boolean);
+  const scraps = sentences.filter((one) => one.split(/\s+/).length <= 2).length;
+  return sentences.length >= 4 && scraps / sentences.length >= 0.6;
+}
 
 /** What the gate knows of a turn. */
 export interface ReactGateInput {
@@ -82,14 +108,28 @@ export function worthReaction(input: ReactGateInput): { ask: boolean; why: strin
   if (wantsAnswer(input.verdict)) return no('the reply model answers it');
   if (input.verdict.kind === 'greeting' || input.verdict.kind === 'line_check' || input.verdict.kind === 'no_words') return no(`a ${input.verdict.kind}`);
   // They have lost the thread, or talk of what was said: the record answers.
-  if (TALKS_OF_THE_TALK.test(words)) return no('about the call itself');
+  // ("I can't catch a break" is of their day, not of what was caught of the call.)
+  const ofTheCall = words.replace(/\bcatch a break\b/gi, '');
+  if (TALKS_OF_THE_TALK.test(ofTheCall) || OF_THE_CALL.test(ofTheCall)) return no('about the call itself');
   if (plainAnswer(input.asking ?? action, words)) return no('a plain answer');
+  if (looksGarbled(words)) return no('scraps of a line');
   const matters = MATTERS.test(words);
   const long = words.split(/\s+/).length >= REACT_LONG_WORDS;
   if (!matters && !long) return no('short, with nothing to react to');
+  // Long, and no feeling in it: an address or a vehicle in many words, or speech that is not about the job at all.
+  if (!matters && DETAIL_ASK.test(input.asking ?? action)) return no('a plain detail, at length');
+  if (!matters && !TOPIC.test(words)) return no('nothing about the job in it');
   // Heard on every turn it is a script: after one, the next turn gets one only for something that matters.
   if (input.turnsSinceLast !== undefined && input.turnsSinceLast <= 1 && !matters) return no('one was said on the turn before');
   return { ask: true, why: matters ? 'feeling or circumstance' : 'a long line' };
+}
+
+/** Whether the settled words are the early ones with at most `most` words more on the end. */
+export function onlyAddsTo(early: string, settled: string, most: number = REACT_KEEP_EXTRA_WORDS): boolean {
+  const before = sameWords(early).split(/\s+/).filter(Boolean);
+  const after = sameWords(settled).split(/\s+/).filter(Boolean);
+  const more = after.length - before.length;
+  return before.length > 0 && more > 0 && more <= most && before.every((word, i) => after[i] === word);
 }
 
 /** What the reaction's note is made of. */
@@ -119,13 +159,16 @@ export function reactionNote(input: ReactionNoteInput): string {
     `${REACTION_MARK}: one short spoken clause or sentence, three to nine words, to the one thing in what they said that matters most to them (who is with them, where they are stuck, the cold or the dark, being late, how often it has happened, how they sound). Say it in your own words, not theirs.`,
     '- Never a question. Never advice, and never an instruction.',
     '- Never a promise, a price, a time, or what the company or the team will do.',
-    '- Never their details said back (no address, vehicle, name or number), and never a list.',
+    '- Never their details said back (no address, road, place, vehicle, name or number), and never a list.',
+    '- Never open with "Okay" or "Got it", and never tell them their own situation ("You\'re stuck on the highway").',
+    '- Only what they said: never add a fact they did not give (the weather, the heat or the cold, the time of day, what is around them).',
+    '- Nothing about the company, where it works, the phone line, or yourself.',
     '- Never "I understand", "I hear you", "I\'m sorry to hear that", "I can imagine", "no worries", "don\'t worry".',
     input.saidSorry ? '- No apology: they have had one on this call.' : '- Sorry at most once, and only if it is the natural thing to say.',
   ];
   if (input.lastOpenings.length > 0) lines.push(`- Do not open the way your last ones did: ${input.lastOpenings.map((one) => `"${one}"`).join(', ')}.`);
   if (input.next) lines.push(`The next thing the caller will hear, from someone else, is: "${input.next}". Do not say it, or anything like it.`);
-  lines.push('If the line is a plain answer with nothing in it to react to (a name, an address, a vehicle, a yes or a no), write the single word: none');
+  lines.push('If the line is a plain answer with nothing in it to react to (a name, an address, a vehicle, a yes or a no), or makes no sense for a call about a vehicle, write the single word: none');
   return lines.join('\n');
 }
 
@@ -151,7 +194,28 @@ const ADVICE =
 /** When help comes, or how fast: never the model's to say. */
 const TIME = /\b(?:\d+\s*(?:minutes?|mins?|hours?)|minutes?|shortly|right away|straight away|soon|asap|in no time|any (?:minute|moment)|on (?:the|our|its|their) way|quick(?:ly)?|fast|hurry)\b/i;
 /** What the company or the team will do: a promise. */
-const WILL_DO = /\b(?:we(?:'ll| will| can|'re going to)|the team(?:'ll| will| can)|someone(?:'ll| will)|I(?:'ll| will) (?:get|send|have|make))\b/i;
+const WILL_DO =
+  /\b(?:we(?:'ll| will| can|'re going to|'ve got)|the team(?:'ll| will| can)|someone(?:'ll| will)|I(?:'ll| will) (?:get|send|have|make)|(?:get|have) (?:you|it|this|that|everything) (?:sorted|handled|taken care of|moving|going|home|fixed|back on)|taken care of|sorted out|handled|in good hands|help is|you(?:'re| are) not alone)\b/i;
+/** "Got it, you're on the highway.": an acknowledgement, then their line again. */
+const ACK_THEN = /^(?:okay|ok|got it|alright|all right|right|i see|noted|understood|good to know)\s*,/i;
+/** "You're stuck on the highway right now.": their own situation, told to them. */
+const TELLS_THEM = /^(?:so,?\s+)?you(?:'re| are|'ve| have| need| mean| said| want)\b/i;
+/** Of itself, or of the phone line: neither is a reaction to the caller. */
+const OF_ITSELF = /\bI(?:'ll|'m|'ve|'d)?\b/;
+const OF_THE_LINE = /\b(?:connection|signal|reception|the line|cutting (?:in|out)|breaking up)\b/i;
+/** The weather and the hour: said only when the caller said them ("stuck in a hot car", of a caller who named no heat). */
+const CIRCUMSTANCES: readonly RegExp[] = [
+  /\b(?:hot|heat|warm|boiling|sunny)\b/i,
+  /\b(?:cold|freezing|chilly|frozen|ice|icy)\b/i,
+  /\b(?:rain(?:y|ing)?|pouring|storm|wet)\b/i,
+  /\b(?:snow(?:y|ing)?)\b/i,
+  /\b(?:dark|night|tonight|midnight|late)\b/i,
+  /\b(?:morning)\b/i,
+  /\b(?:afternoon|evening)\b/i,
+  /\b(?:weekend)\b/i,
+];
+/** Words that begin a sentence or a clause with a capital and name nothing. */
+const CAPITAL_WORDS = new Set(['I', 'Oh', 'Ha', 'Ugh', 'Wow', 'Ah', 'Aw', 'God', 'Lord', 'Yikes', 'Oof', 'Sorry', 'Poor']);
 
 /** What a reaction is checked against, beside the checks every model sentence has. */
 export interface ReactionCheckInput {
@@ -159,6 +223,11 @@ export interface ReactionCheckInput {
   words: string;
   /** How the last reactions opened (`openingOf`). */
   lastOpenings: readonly string[];
+  /**
+   * What must not be said back or named: the details saved on the call (their name, the place, the vehicle's make,
+   * model and colour), and the business's own name and the places it serves.
+   */
+  details?: readonly string[];
 }
 
 export type ReactionCheck =
@@ -175,7 +244,8 @@ export type ReactionCheck =
  * every model sentence passes (a price, a promise of help, their details said back) are the gateway's, after this.
  */
 export function checkReaction(written: string, input: ReactionCheckInput): ReactionCheck {
-  const sentence = written.trim().replace(/^["'“‘]+|["'”’]+$/g, '').trim();
+  // The apostrophe a model writes ("we’ll") is the one the checks are written with: a promise got past them for it.
+  const sentence = written.trim().replace(/[’‘]/g, "'").replace(/^["'“]+|["'”]+$/g, '').trim();
   if (!sentence || NONE.test(sentence)) return { type: 'none' };
   if (BARE_ACK.test(sentence)) return { type: 'none' };
   const no = (why: string): ReactionCheck => ({ type: 'refused', why });
@@ -189,9 +259,49 @@ export function checkReaction(written: string, input: ReactionCheckInput): React
   if (WILL_DO.test(sentence)) return no('what the company will do');
   if (/\d/.test(sentence)) return no('a number said back');
   if (saysTheirWords(sentence, input.words)) return no("the caller's own words");
+  if (ACK_THEN.test(sentence)) return no('an acknowledgement, then their line again');
+  if (TELLS_THEM.test(sentence)) return no('their own situation told to them');
+  if (OF_ITSELF.test(sentence)) return no('about itself');
+  if (OF_THE_LINE.test(sentence)) return no('a remark on the phone line');
+  const named = nameIn(sentence, input.words, input.details ?? []);
+  if (named) return no(`a detail said back ("${named}")`);
+  // "late" is the hour only beside the dark: "running late" names no weather and no time of day.
+  // ("What a night." is a way of speaking, not a report of the hour.)
+  const stated = sentence.replace(/\bwhat an? (?:night|morning|evening|afternoon|weekend)\b/gi, '');
+  const added = CIRCUMSTANCES.map((kind) => (kind.test(input.words) ? null : kind.exec(stated)?.[0])).find((word) => word && word.toLowerCase() !== 'late');
+  if (added) return no(`a fact they did not say ("${added}")`);
   const opening = openingOf(sentence).toLowerCase();
   if (input.lastOpenings.some((one) => one.toLowerCase() === opening)) return no(`opens with "${openingOf(sentence)}" again`);
   return { type: 'say', sentence: /[.!]$/.test(sentence) ? sentence : `${sentence.replace(/[,;:]+$/, '')}.` };
+}
+
+/**
+ * A name, a place or a make in the reaction: a word with a capital that does not begin it (no reaction needs one), its
+ * first word when the caller's line or the call's details have it as a name, or a saved detail whole ("silver").
+ */
+function nameIn(sentence: string, callerWords: string, details: readonly string[]): string | null {
+  const tokens = sentence.split(/\s+/).map((one) => one.replace(/^[^A-Za-z]+|[^A-Za-z']+$/g, '').replace(/'s$/, ''));
+  const names = new Set<string>();
+  const capitals = (text: string, from: number) =>
+    text.split(/[.?!]+/).forEach((part) => part.trim().split(/\s+/).slice(from).forEach((word) => {
+      const bare = word.replace(/^[^A-Za-z]+|[^A-Za-z']+$/g, '').replace(/'s$/, '');
+      if (/^[A-Z][a-z]{2,}/.test(bare) && !CAPITAL_WORDS.has(bare)) names.add(bare.toLowerCase());
+    }));
+  // In the caller's line, a capital inside a sentence is a name; in a saved detail, every capital is.
+  capitals(callerWords, 1);
+  for (const detail of details) capitals(detail, 0);
+  for (const [i, token] of tokens.entries()) {
+    if (!token || CAPITAL_WORDS.has(token)) continue;
+    if (i > 0 && /^[A-Z][a-z]+/.test(token)) return token;
+    // Their name or the business's, opening the reaction (a capital there proves nothing by itself).
+    if (i === 0 && names.has(token.toLowerCase())) return token;
+  }
+  const said = ` ${sameWords(sentence)} `;
+  for (const detail of details) {
+    const whole = sameWords(detail);
+    if (whole.length >= 3 && said.includes(` ${whole} `)) return detail;
+  }
+  return null;
 }
 
 /** Four words running that the caller has just said: their line said back, not a reaction to it. */
