@@ -4,6 +4,7 @@
 
 import type { TextModelEvent } from './text-model';
 import type { Turn } from './cascade-call';
+import { SentenceCutter } from './sentences';
 
 /**
  * A reply begun at our turn end on the words so far (brief B), before Deepgram has settled them. Its events are
@@ -82,5 +83,48 @@ export class EarlyReply extends BegunEarly {
     counted: (event: TextModelEvent) => void,
   ) {
     super(start, counted);
+  }
+}
+
+/** The first whole sentence a request writes; null when it writes none, fails or is given up. */
+export async function firstSentence(source: AsyncIterable<TextModelEvent>): Promise<string | null> {
+  const cutter = new SentenceCutter();
+  try {
+    for await (const event of source) {
+      if (event.type !== 'text') continue;
+      const [sentence] = cutter.push(event.text, false);
+      if (sentence) return sentence;
+    }
+  } catch {
+    return null;
+  }
+  return cutter.flush();
+}
+
+/**
+ * A reaction to a turn's words, asked for as early as the words allow (CASCADE_REACT, `react.ts`). Only its first
+ * sentence is wanted: the request is let go once that is written.
+ */
+export class EarlySentence extends BegunEarly {
+  /** Its first sentence, once written: null when it wrote none or failed. Undefined while it is being written. */
+  written: string | null | undefined;
+  writtenAt?: number;
+  /** Settles when `written` is known. */
+  readonly sentence: Promise<string | null>;
+
+  constructor(
+    readonly turn: Turn,
+    readonly words: string,
+    start: (signal: AbortSignal) => AsyncIterable<TextModelEvent>,
+    counted: (event: TextModelEvent) => void,
+  ) {
+    super(start, counted);
+    this.sentence = firstSentence(this.replay()).then((sentence) => {
+      this.written = this.abort.signal.aborted ? null : sentence;
+      this.writtenAt = Date.now();
+      // The rest is not wanted.
+      this.abort.abort();
+      return this.written;
+    });
   }
 }

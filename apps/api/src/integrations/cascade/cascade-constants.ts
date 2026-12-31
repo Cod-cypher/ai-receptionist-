@@ -39,9 +39,14 @@ export interface CascadeSettings {
   lead: 'clerk' | 'model';
   /** The whole set of questions (`ConversationContext.allQuestions`): safety everywhere, the spare, the drop-off, the number read out. */
   allQuestions: boolean;
+  /**
+   * React first, then ask (CASCADE_REACT=on, `react.ts`): the reply model words a short reaction to what the caller said,
+   * in the recorded acknowledgement's place, and the fixed lines that answer a feeling. Off: nothing is changed.
+   */
+  react: boolean;
 }
 
-export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true };
+export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true, react: false };
 
 /** Model-led: the lead model checking the caller is safe, in its own words. */
 /** The short safety question, for a caller stopped by a road. */

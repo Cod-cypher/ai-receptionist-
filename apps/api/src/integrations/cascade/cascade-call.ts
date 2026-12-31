@@ -39,7 +39,7 @@ import type { FillerKind } from '../realtime/filler-bank';
 import type { OwnTurnModels } from '../realtime/turn-models';
 import type { MediaSocket } from '../telephony/twilio/media-socket';
 import { StreamGate } from '../telephony/twilio/stream-gate';
-import type { BegunEarly, EarlyReply } from './early-request';
+import type { BegunEarly, EarlyReply, EarlySentence } from './early-request';
 
 export type Collaborators = {
   callSession: Pick<CallSessionService, 'applyIntakeOperation' | 'logCallEvent' | 'appendAiTranscriptLine' | 'handleEvent' | 'judgeCallerLine'> &
@@ -119,6 +119,10 @@ export interface Turn {
   acked?: string;
   /** An acknowledgement is due, and waits for its line, so that nothing is heard between the two. */
   ackOwed?: boolean;
+  /** CASCADE_REACT: the turn's words are settled and whole, so a reaction to them may be said (`reactNow`). */
+  reactReady?: boolean;
+  /** CASCADE_REACT: the reaction said on this turn, in the acknowledgement's place. */
+  reacted?: string;
   /**
    * A half answer (item 2): its words stop mid-phrase, or the caller went on within `FRAGMENT_WAIT_MS` of its end
    * before any reply to it was heard. Nothing is saved from it; it is read with the caller's next words as one answer.
@@ -266,6 +270,13 @@ export class CascadeCall {
   readonly saidSentences = new Set<string>();
   /** The reply begun at the latest turn's end, not yet adopted or given up (brief B). */
   early: EarlyReply | null = null;
+  /** CASCADE_REACT: the reaction to the turn's words being written (`beginReaction`). */
+  reaction: EarlySentence | null = null;
+  /** CASCADE_REACT: the reply a reaction was said in, open until the clerk's line has been said after it (`sayText`). */
+  reacting: Reply | null = null;
+  /** CASCADE_REACT: the reactions said on this call, oldest first, and the turn of the last. */
+  reactions: string[] = [];
+  lastReactionTurn: number | null = null;
   /** The last turn an acknowledgement was played on: never two turns running (brief C). */
   lastAckTurn = -10;
   ackCursor = 0;

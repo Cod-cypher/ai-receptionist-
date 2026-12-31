@@ -90,6 +90,12 @@ const EnvSchema = z
     CASCADE_LEAD: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['clerk', 'model']).default('clerk')),
     CASCADE_LEAD_MODEL: optional(trimmedString),
     /**
+     * VOICE_PIPELINE=cascade, clerk-led: on, the reply model words a short reaction to what the caller said, heard in place
+     * of the recorded "Okay." before the clerk's question, and words the apology and the greeting said back
+     * (`integrations/cascade/react.ts`). The clerk still chooses every question. off (default): nothing is changed.
+     */
+    CASCADE_REACT: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['on', 'off']).default('off')),
+    /**
      * VOICE_PIPELINE=cascade: a reply that has not started after this many milliseconds is asked for a second time, and
      * the first of the two to start is spoken (real call 05cc3f4e: one reply took 2.6 s to start, the rest about 1 s).
      * 1500 when unset; 0 never asks twice.
