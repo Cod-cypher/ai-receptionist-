@@ -2940,12 +2940,12 @@ export class CascadeVoiceGateway {
   }
 
   /** A reaction being written is given up: nothing is said of it. */
-  private dropReaction(call: CascadeCall, why: string): void {
+  private dropReaction(call: CascadeCall, why: string, outcome: 'dropped' | 'late' = 'dropped'): void {
     const reaction = call.reaction;
     if (!reaction) return;
     call.reaction = null;
     reaction.abort.abort();
-    call.journal?.output('cascade', 'reaction', { turn: reaction.turn.turn, asked: reaction.words, wrote: reaction.written ?? null, ms: Date.now() - reaction.begunAt, outcome: 'dropped', why });
+    call.journal?.output('cascade', 'reaction', { turn: reaction.turn.turn, asked: reaction.words, wrote: reaction.written ?? null, ms: Date.now() - reaction.begunAt, outcome, why });
   }
 
   /**
@@ -3210,6 +3210,8 @@ export class CascadeVoiceGateway {
     this.toPlayback(call, { type: 'recording.played', kind: 'filler', text, bytes: recorded.length }, recorded);
     turn.acked = text;
     turn.times.ackAt = Date.now();
+    // CASCADE_REACT: the acknowledgement is heard; the reaction being written in its place is let go, and its request with it.
+    if (call.reaction?.turn === turn) this.dropReaction(call, 'the acknowledgement was heard', 'late');
     call.lastAckTurn = turn.turn;
     call.journal?.output('cascade', 'ack', { turn: turn.turn, text });
     return true;
