@@ -113,6 +113,13 @@ const EnvSchema = z
      * calls: turns ended in a pause the caller went on from fell from 25 to 4 of 47, and a typical turn end came about
      * 0.4 s later.
      */
+    /**
+     * VOICE_PIPELINE=cascade: how strongly sound that is not the caller (a television, another voice, a cough) is ignored.
+     * off (default): as before. soft: the bar is set from the caller's own voice, and a reply a wordless sound stopped is
+     * always said again. medium: a sound pauses a reply but only words give it up, and a turn ends by its words. strong: a
+     * sound does not even pause a reply until words arrive. See integrations/cascade/sound-isolation.ts.
+     */
+    CASCADE_SOUND_ISOLATION: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : typeof value === 'string' ? value.trim().toLowerCase() : value), z.enum(['off', 'soft', 'medium', 'strong']).default('off')),
     CASCADE_TURN_HOLD_MS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.coerce.number().int().min(0).max(1_500).default(650)),
     /** VOICE_PIPELINE=cascade: the ElevenLabs model the voice speaks with (eleven_flash_v2_5 when unset). */
     ELEVENLABS_MODEL: optional(trimmedString),

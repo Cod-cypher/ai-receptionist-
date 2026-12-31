@@ -20,6 +20,7 @@ import { LEAVE_IT_LINE, MAKE_AND_MODEL_LINE, SIMPLE, askedLine, SLOW_DOWN_AGAIN,
 import { FILLER_LINES } from '../realtime/filler-bank';
 import { READ_BACK_QUESTION, confirmedGoodbyeLine } from '../realtime/spoken-lines';
 import { SPEECH_PROBABILITY } from '../realtime/turn-models';
+import type { SoundIsolation } from './sound-isolation';
 
 export interface CascadeSettings {
   /** How long a turn's reply waits for Deepgram's settled words after the turn ends. */
@@ -47,9 +48,11 @@ export interface CascadeSettings {
   allQuestions: boolean;
   /** The quiet since the caller's last speech that Smart Turn's "complete" waits for before the turn ends (CASCADE_TURN_HOLD_MS; 650 unless set, 0 for none). */
   turnHoldMs: number;
+  /** How strongly sound that is not the caller is ignored (CASCADE_SOUND_ISOLATION: off, soft, medium, strong; sound-isolation.ts). */
+  soundIsolation: SoundIsolation;
 }
 
-export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true, replyAhead: false, voiceAhead: false, listeningSounds: false, turnHoldMs: 650 };
+export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true, replyAhead: false, voiceAhead: false, listeningSounds: false, turnHoldMs: 650, soundIsolation: 'off' };
 
 /** Model-led: the lead model checking the caller is safe, in its own words. */
 /** The short safety question, for a caller stopped by a road. */
@@ -132,6 +135,9 @@ export const CUT_CHECK_LIMIT = 4;
 export const FRAGMENT_RESCUE_MS = 3_000;
 /** A cut reply is said again only this soon after it was stopped. */
 export const CUT_KEPT_MS = 10_000;
+/** Sound isolation (soft and up): a reply stopped by a wordless sound is said again however long the sound went on, so it is kept, and looked at, for longer. */
+export const CUT_KEPT_ISOLATED_MS = 20_000;
+export const CUT_CHECK_ISOLATED_LIMIT = 12;
 /**
  * Silero's score at and over which a frame is voice for the stop-talking decision (item 8b). The made noises of the
  * rehearsal (cough, door, road, wind, engine) never scored over 0.13; a passing truck reached 0.88, for under 200 ms;
