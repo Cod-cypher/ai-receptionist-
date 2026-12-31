@@ -28,6 +28,7 @@ import { vi } from 'vitest';
 import type { ConversationContext, FlowConfig } from '../../../../conversation/types';
 import { ACK_LINES, HOLD_LINES, EXTRACT_SYSTEM, FIXED_LINES, NOTE_DANGER_TOOL, UNDERSTAND_SYSTEM } from '../../../cascade/cascade-prompt';
 import { GO_ON_LINE } from '../../../cascade/fragments';
+import { REACTION_MARK } from '../../../cascade/react';
 import type { TextModel, TextModelEvent, TextModelRequest } from '../../../cascade/text-model';
 import { UNDERSTAND_TOOL, type AlsoKind, type AnswerKind } from '../../../cascade/understanding';
 import type { CascadeVoice, VoiceCallbacks, VoiceSession } from '../../../cascade/voice';
@@ -155,10 +156,17 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 /*  The text model                                                            */
 /* -------------------------------------------------------------------------- */
 
+/** What the scripted model writes as a reaction (CASCADE_REACT), and how long after the request; `fails`: the request fails instead. */
+export interface ScriptedReaction {
+  text: string;
+  afterMs?: number;
+  fails?: boolean;
+}
+
 /** One request the scripted model was given, and what it gave back. */
 export interface TextRequestLog {
   t: number;
-  kind: 'reply' | 'extract';
+  kind: 'reply' | 'extract' | 'reaction';
   /** The tools it was offered: none for a reply (brief A). */
   offered: number;
   /** The caller's words in the note, and the next thing it asked for. */
@@ -214,7 +222,28 @@ export class ScriptedTextModel implements TextModel {
     private readonly faults: CascadeFaults,
     private readonly rng: Seeded,
     private readonly replies: ((said: string, retry: boolean) => string | null) | null = null,
+    private readonly reactions: ((said: string) => ScriptedReaction | null) | null = null,
   ) {}
+
+  /**
+   * A reaction to the caller's words (CASCADE_REACT, `react.ts`): what the test says the model writes to them, and how
+   * long it takes; `none` when the test says nothing. It reads nothing of what was heard and draws nothing from the
+   * seed, so a call is the same with and without it but for what is said.
+   */
+  private async *react(request: TextModelRequest, note: string): AsyncIterable<TextModelEvent> {
+    const said = /THE CALLER JUST SAID: "(.*)"$/m.exec(note)?.[1] ?? '';
+    const scripted = this.reactions?.(said) ?? { text: 'none' };
+    const entry: TextRequestLog = { t: Date.now() - SIMULATION_EPOCH, kind: 'reaction', offered: request.tools.length, said, text: scripted.text, tools: [] };
+    this.log.push(entry);
+    await sleep(scripted.afterMs ?? this.timings.textFirstMs.min);
+    if (request.signal?.aborted) return;
+    if (scripted.fails) {
+      entry.failed = true;
+      throw new Error('The scripted model failed');
+    }
+    yield { type: 'text', text: scripted.text };
+    yield { type: 'usage', inputTokens: 900, cachedInputTokens: 700, outputTokens: Math.ceil(scripted.text.length / 4) };
+  }
 
   private understand(request: TextModelRequest): AsyncIterable<TextModelEvent> {
     const note = String(request.messages.at(-1)?.content ?? '');
@@ -239,6 +268,10 @@ export class ScriptedTextModel implements TextModel {
       await sleep(this.timings.textFirstMs.min);
       yield { type: 'text', text: 'none' };
       yield { type: 'usage', inputTokens: 400, cachedInputTokens: 0, outputTokens: 2 };
+      return;
+    }
+    if (String(request.messages.at(-1)?.content ?? '').includes(REACTION_MARK)) {
+      yield* this.react(request, String(request.messages.at(-1)?.content ?? ''));
       return;
     }
     const extract = request.system === EXTRACT_SYSTEM;
@@ -596,6 +629,8 @@ export interface CascadeSimulationOptions {
   callerWaitsOutCutOffs?: boolean;
   /** What the reply model writes to the caller's words, in place of the scripted reply; null for that one. */
   replies?: (said: string, retry: boolean) => string | null;
+  /** CASCADE_REACT: what the reply model writes as a reaction to the caller's words; null, or unset, for `none`. */
+  reactions?: (said: string) => ScriptedReaction | null;
   logs?: boolean;
 }
 
@@ -720,7 +755,7 @@ export async function runCascadeCall(scenario: Scenario, options: CascadeSimulat
       load: () => slow(async () => ({ flow, defaultRegionPrefix: '+1', ...(options.maxCallSeconds !== undefined ? { maxCallSeconds: options.maxCallSeconds } : {}) })),
     };
 
-    const model = new ScriptedTextModel(cascadeTimings, faults, seeded.fork('text-model'), options.replies ?? null);
+    const model = new ScriptedTextModel(cascadeTimings, faults, seeded.fork('text-model'), options.replies ?? null, options.reactions ?? null);
     const voice = new ScriptedVoice(cascadeTimings, faults, seeded.fork('voice'));
     const greetingText = scenario.greeting ?? EVAL_GREETING;
     const callId = `${scenario.name}-${options.seed}`;
