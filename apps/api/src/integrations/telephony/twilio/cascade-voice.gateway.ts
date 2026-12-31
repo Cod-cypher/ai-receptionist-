@@ -55,6 +55,7 @@ import {
   FIXED_LINES,
   GREETING_AGAIN_LINE,
   GO_AHEAD_LINE,
+  TAKE_YOUR_TIME_LINE,
   OWN_IT_LINE,
   SORRY_LINE,
   LINE_CUT_LINE,
@@ -82,7 +83,7 @@ import { SentenceCutter, withoutQuestion } from '../../cascade/sentences';
 import { LAYER_NAME, slowLayer, type Stages } from '../../cascade/stages';
 import { intonationOnly, meaningOf, parseUnderstanding, questionIn, settleUnderstanding, topicOf, TALKS_OF_THE_TALK, UNDERSTAND_TOOL, understandByRules, type Understanding } from '../../cascade/understanding';
 import { restatesDetails } from '../../cascade/summary-check';
-import { priceFault, saidByBusiness } from '../../cascade/business-facts';
+import { hasPrices, priceFault, saidByBusiness } from '../../cascade/business-facts';
 import { OPENS_WITH_ACK, SURE, asksWhatTheySaid, fillerFor, firstGuess, fromUnderstanding, noFairChance, notForSaving, restFromCut, wantsAnswer, type Verdict } from '../../cascade/verdict';
 import { wordHazard } from '../../../conversation/risk';
 import { HAZARD_LABEL } from '../../judgment/typesafe-questions';
@@ -90,12 +91,13 @@ import { endOfCallPass } from '../../cascade/end-of-call';
 import { asksForCallback, asksToEnd, saidOnce } from '../../cascade/caller-intent';
 import { FRAGMENT_WAIT_MS, GO_ON_LINE, endsMidPhrase, joinSplitOrdinals, withToo } from '../../cascade/fragments';
 import { natural } from '../../cascade/manners';
-import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, dialable, digitCount, digitsSaid, endOfCallerId, lastTry, numberFix, numberIn, phoneSaid, saysAYear, wholeNumber, type NumberFix } from '../../cascade/phone-words';
+import { ETA_ANSWER, ETA_ANSWER_AGAIN, PRICE_ANSWER, PRICE_ANSWER_AGAIN, owedAnswers } from '../../../conversation/ready-answers';
+import { PHONE_AGAIN_LINES, PHONE_MIN_DIGITS, dialable, digitCount, digitsSaid, endOfCallerId, lastTry, numberFix, numberIn, phoneSaid, saysAYear, stopsOnDigits, wholeNumber, type NumberFix } from '../../cascade/phone-words';
 import {
   NUMBER_FROM_START_LINE,
   numberNow,
   theirVehicle,
-  voicedDigits,
+  voiced,
   allWeHave,
   askAgainFor,
   asksForDetails,
@@ -1103,7 +1105,7 @@ export class CascadeVoiceGateway {
         if (!written || early.abort.signal.aborted || call.closed || call.ending) return;
         const sentence = withoutQuestion(written) ?? written;
         if (sentence.includes('?')) return;
-        const text = voicedDigits(natural(theirVehicle(sentence, call.state?.collected?.vehicleType as string | undefined)));
+        const text = voiced(natural(theirVehicle(sentence, call.state?.collected?.vehicleType as string | undefined)));
         call.journal?.output('voice', 'ahead asked', { text });
         early.voice = session.prepare(text);
       },
@@ -1285,7 +1287,7 @@ export class CascadeVoiceGateway {
     // A line that stops mid-phrase is not an answer (item 2): nothing is read or saved from it, and the caller is given
     // a moment to go on. If they do, their next turn is read from this one's start, as one answer.
     const restOfNumber = call.phonePart !== '' && dialable(call.phonePart + digitsSaid(words)) !== null;
-    const partNumber = !restOfNumber && phoneAsked(call.state?.nextAction) && digitCount(words) > 0 && digitCount(words) < PHONE_MIN_DIGITS && !saysAYear(words) && !addressDigits(words);
+    const partNumber = !restOfNumber && phoneAsked(call.state?.nextAction) && digitCount(words) > 0 && digitCount(words) < PHONE_MIN_DIGITS && !saysAYear(words) && !addressDigits(words) && stopsOnDigits(words);
     if (!given && (endsMidPhrase(words) || partNumber) && !turn.fragment) {
       // A callback number said in groups ("0328 ... 1393 ... 1112") is one answer, however many turns it takes.
       this.markFragment(call, turn, from, partNumber ? 'part of a number' : 'stops mid-phrase', words);
@@ -1914,7 +1916,9 @@ export class CascadeVoiceGateway {
       this.checkIdle(call);
       return;
     }
-    this.sayClerk(call, turn, [this.takeSayBack(call, turn) ?? '', line], path);
+    // A place kept against an unsure hearing of another: the one we have is said, so they can put it right.
+    const kept = turn.placeKept && call.state ? sayBack(savedNow(call.state), ['location']) : null;
+    this.sayClerk(call, turn, [kept ?? this.takeSayBack(call, turn) ?? '', line], path);
   }
 
   /**
@@ -2194,6 +2198,11 @@ export class CascadeVoiceGateway {
     const lines = parts.filter(Boolean);
     if (lines.length === 0) return;
     call.lastClerkLine = lines.at(-1)!;
+    // A ready answer owed, or one to be said in its other words: one line through the voice, in its order (a recording
+    // would start before a voiced line said ahead of it).
+    const whole = lines.join(' ');
+    const answered = this.still(call, turn) ? this.withOwed(call, turn, whole) : whole;
+    if (answered !== whole) return this.sayText(call, turn, answered, path);
     const talking = isCallerSpeaking(call.floor) || isSounding(call.floor) || call.ear.trailingSilenceMs < FILLER_QUIET_MS;
     if (lines.length > 1 && !talking && lines.every((line) => this.lines?.has(line))) {
       lines.forEach((line, i) => {
@@ -2611,6 +2620,20 @@ export class CascadeVoiceGateway {
       // More of a place already saved: kept, and said back, which is the check (real call 84f64230: "Tim Horton's" was
       // held back, and never asked about again because "Iqbal Town" was there).
       const more = doubt.field === 'location' && Boolean(call.state?.collected?.location);
+      // A place saved and clearly heard, no question about it on the table, and another place in words Deepgram was
+      // unsure of: the place they gave stands, once. Real call 1486ee4b: "I-75" came back as "975. 97." (0.57) while the
+      // details were being read back, replaced "I 75 going north, just passed Exit 12", and was read back word for word.
+      // Said again in other words, it is saved as not clearly heard, as any second doubtful answer is.
+      const asking = turn.asking ?? call.state?.nextAction ?? '';
+      const clear = more && !(call.state?.unsure ?? []).includes('location') && !/^ASK_LOCATION/.test(asking);
+      const sameLine = call.placeKeptWords !== '' && sameWords(turn.words ?? '').startsWith(call.placeKeptWords);
+      if (clear && this.settings.lead !== 'model' && (call.placeKeptWords === '' || sameLine)) {
+        for (const key of doubt.keys) delete slots[key];
+        if (!sameLine) call.placeKeptWords = sameWords(turn.words ?? '') || ' ';
+        turn.placeKept = true;
+        call.journal?.output('cascade', 'kept the place', { turn: turn.turn, had: call.state?.collected?.location, ...doubt });
+        continue;
+      }
       // Not what is no place at all: the place they gave stands.
       if (more && /is not a place$/.test(doubt.why)) {
         for (const key of doubt.keys) delete slots[key];
@@ -2812,6 +2835,8 @@ export class CascadeVoiceGateway {
     const reply = this.newReply(call, 'model', turn.turn);
     reply.times = turn.times;
     turn.times.path = 'model';
+    // The model answers what they asked: the clerk's line after it puts no ready answer before itself.
+    turn.owedSaid = true;
     let source: AsyncIterable<TextModelEvent>;
     if (kept) {
       call.journal?.output('cascade', 'early', { turn: turn.turn, kept: true, reply: reply.id });
@@ -3211,7 +3236,7 @@ export class CascadeVoiceGateway {
     // `readyMs`: how long the voice took to its first audio, when that has come. `savedMs`: how long before now it was
     // asked, and no more than that took: what the caller does not wait.
     const readyMs = !prepared || prepared.firstAudioAt === null ? null : prepared.firstAudioAt - prepared.begunAt;
-    if (prepared && !prepared.used && call.aheadVoice && prepared.text === voicedDigits(sentence) && call.aheadVoice.speakPrepared(reply.id, prepared)) {
+    if (prepared && !prepared.used && call.aheadVoice && prepared.text === voiced(sentence) && call.aheadVoice.speakPrepared(reply.id, prepared)) {
       prepared.used = true;
       const savedMs = Math.min(Date.now() - prepared.begunAt, readyMs ?? Infinity);
       if (reply.times) reply.times.voiceAheadMs ??= savedMs;
@@ -3222,7 +3247,7 @@ export class CascadeVoiceGateway {
         prepared.used = true;
         call.journal?.output('voice', 'ahead', { id: reply.id, kept: false, why: 'the sentence said is not the one voiced', readyMs });
       }
-      call.voice?.speak(reply.id, voicedDigits(sentence));
+      call.voice?.speak(reply.id, voiced(sentence));
     }
     this.toPlayback(call, { type: 'words.received', key: reply.id, responseId: reply.id, text: reply.text });
   }
@@ -3245,8 +3270,9 @@ export class CascadeVoiceGateway {
 
   /** A whole line said for a turn: from the bank of recordings when it is there, else by the voice. */
   private sayText(call: CascadeCall, turn: Turn, said: string, path: StageTimes['path']): void {
-    const text = natural(theirVehicle(said, call.state?.collected?.vehicleType as string | undefined));
     if (!this.still(call, turn) && !(path === 'goodbye')) return;
+    // A question in their line the clerk's own line says nothing to: its ready answer first (`owed`).
+    const text = natural(theirVehicle(turn.wentOn || path === 'goodbye' ? said : this.withOwed(call, turn, said), call.state?.collected?.vehicleType as string | undefined));
     // The caller went on before this turn was answered: it is half of the answer the next turn reads whole, and that
     // turn answers it. A line for the half was a question about what they were still saying (rehearsal f1).
     if (turn.wentOn && path !== 'goodbye') {
@@ -3327,9 +3353,52 @@ export class CascadeVoiceGateway {
     return reply;
   }
 
+  /**
+   * The ready answer owed to this turn's words, before a line of the clerk's own: a question about the arrival time
+   * or the price said among details, a correction or a complaint, which the read-back, the slow-down and the goodbye
+   * said nothing to (real call 1486ee4b: "how long until the truck gets here?" on five lines, never answered). Once a
+   * turn; in other words the second time on a call. Not where the reply model has the turn, which answers it itself,
+   * nor before a line that only waits for the rest of what they are saying. A price the business has written down is
+   * the model's to say, never a line of the clerk's.
+   */
+  private withOwed(call: CascadeCall, turn: Turn, line: string): string {
+    if (turn.owedSaid || turn.wentOn) return line;
+    const count = (about: string) => call.readySaid.get(about) ?? 0;
+    const said = (about: string) => call.readySaid.set(about, count(about) + 1);
+    // The ready answer is the line itself (`decideOnPlan`): counted, and in its other words once it has been heard.
+    if (line.includes(ETA_ANSWER) || line.includes(PRICE_ANSWER)) {
+      let out = line;
+      if (line.includes(ETA_ANSWER)) {
+        if (count('eta') > 0) out = out.replace(ETA_ANSWER, ETA_ANSWER_AGAIN);
+        said('eta');
+      }
+      if (line.includes(PRICE_ANSWER)) {
+        if (count('price') > 0) out = out.replace(PRICE_ANSWER, PRICE_ANSWER_AGAIN);
+        said('price');
+      }
+      turn.owedSaid = true;
+      return out;
+    }
+    if (turn.times.path === 'model' || this.settings.lead === 'model' || !turn.words) return line;
+    if (line === GO_ON_LINE || line === GO_AHEAD_LINE || line === TAKE_YOUR_TIME_LINE) return line;
+    const answers: string[] = [];
+    for (const about of owedAnswers(turn.words)) {
+      if (about === 'price' && hasPrices(call.facts)) continue;
+      const again = count(about) > 0;
+      answers.push(about === 'eta' ? (again ? ETA_ANSWER_AGAIN : ETA_ANSWER) : again ? PRICE_ANSWER_AGAIN : PRICE_ANSWER);
+      said(about);
+    }
+    if (answers.length === 0) return line;
+    turn.owedSaid = true;
+    call.journal?.output('cascade', 'owed answer', { turn: turn.turn, answers });
+    return `${answers.join(' ')} ${line}`;
+  }
+
   /** The goodbye: said, heard out, and the line closed. Anything still being said is given up first. */
-  private async goodbye(call: CascadeCall, line: string, turn?: Turn): Promise<void> {
+  private async goodbye(call: CascadeCall, said: string, turn?: Turn): Promise<void> {
     if (call.ending || call.closed) return;
+    // A question still open in their last line is answered before the line closes.
+    const line = turn ? this.withOwed(call, turn, said) : said;
     call.ending = true;
     this.clearSilence(call);
     this.clearFiller(call);
@@ -3525,7 +3594,7 @@ export class CascadeVoiceGateway {
     if (reply.times) (reply.times.broke ??= []).push({ layer: 'voice', what: `failed: ${error.message}` });
     if (reply.voiceRetries > 0 && reply.text && !itemOf(call.playback, id)?.bytesReceived) {
       reply.voiceRetries -= 1;
-      call.voice?.speak(id, voicedDigits(reply.text));
+      call.voice?.speak(id, voiced(reply.text));
       if (reply.ended) call.voice?.end(id);
       return;
     }

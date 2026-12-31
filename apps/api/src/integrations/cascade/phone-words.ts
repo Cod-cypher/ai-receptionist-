@@ -79,6 +79,27 @@ export function saysAYear(words: string): boolean {
   return figures.length === 1 && /^(19[5-9]\d|20[0-4]\d)$/.test(figures[0]!) && digitsSaid(words) === figures[0];
 }
 
+/** Words that say nothing more: a line may trail off in them after its digits. */
+const TRAILING_WORDS = /^(?:um+|uh+|and|so|then|okay|ok|yeah|it'?s|is)$/i;
+
+/**
+ * The line's digits are where it stops: the caller is part way through a number. Not digits said earlier in a line
+ * that then went on to something else, and not a sum of money. Real call 1486ee4b: "Okay. 195. Got it. That's steep,
+ * but fine. And, yeah, you can call me on this number. So how long till someone gets it?" was held as part of a
+ * number while the number was being asked for, and met with "Go ahead." in place of an answer.
+ */
+export function stopsOnDigits(words: string): boolean {
+  const sentences = words
+    .split(/(?<=[.?!])\s+/)
+    .map((one) => one.trim())
+    .filter(Boolean);
+  while (sentences.length > 1 && sentences.at(-1)!.replace(/[.?!,]+$/, '').split(/\s+/).every((word) => TRAILING_WORDS.test(word))) sentences.pop();
+  const last = sentences.at(-1) ?? '';
+  if (last.endsWith('?')) return false;
+  const bare = last.replace(/\$\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?\s*(?:dollars?|bucks|cents)\b/gi, ' ');
+  return digitCount(bare) > 0;
+}
+
 /** A whole phone number in the caller's words, 7 to 15 digits, or null. */
 export function phoneSaid(words: string): string | null {
   const said = digitsSaid(words);

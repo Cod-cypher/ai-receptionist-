@@ -48,3 +48,29 @@ export function askedAbout(text: string): AskedAbout[] {
   if (PRICE.test(text)) asked.push('price');
   return asked;
 }
+
+/** The same answers, for a caller who asks again: never the first one word for word. */
+export const ETA_ANSWER_AGAIN = "Like I said, I don't have an arrival time from here: the team will call you with one.";
+export const PRICE_ANSWER_AGAIN = 'Like I said, the team will confirm the price with you before anything is done.';
+
+/**
+ * What a line asks about that is owed an answer whatever else the line holds: a question in it about the arrival
+ * time or the price, among details, a correction or a complaint. `askedAbout` reads the whole line; this reads it a
+ * sentence at a time, so "I don't know how long I've been here" is not a question about the truck.
+ *
+ * Real call 1486ee4b (1 January 2027): "It's 404 555-0137. And how long until the truck gets here?" was met with the
+ * read-back, and the question, asked on five lines, was never answered: the clerk's own lines (the read-back, the
+ * slow-down, the goodbye) said nothing to it.
+ */
+export function owedAnswers(text: string): AskedAbout[] {
+  const owed = new Set<AskedAbout>();
+  for (const sentence of text.split(/(?<=[.?!])\s+/)) {
+    const asks = sentence.trim().endsWith('?');
+    const about = askedAbout(sentence);
+    const short = sentence.trim().split(/\s+/).length <= 4;
+    // Asked, or told of having asked ("I asked how long until the truck gets to me.").
+    if (about.includes('eta') && (ABOUT_ARRIVAL.test(sentence) || (asks && short))) owed.add('eta');
+    if (about.includes('price') && asks) owed.add('price');
+  }
+  return [...owed];
+}

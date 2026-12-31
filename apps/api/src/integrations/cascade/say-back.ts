@@ -278,6 +278,24 @@ export function numberNow(number: string, changed: boolean): string {
   return `${changed ? "Okay, I've changed it to" : 'I have'} ${spokenDigits(groupedNumber(number))}. Is that right?`;
 }
 
+/**
+ * Money as the voice is sent it: "$95" is "95 dollars", "$4 a mile" is "4 dollars a mile", "$12.50" is "12 dollars
+ * and 50 cents". The words written down stay as they were. Real call 1486ee4b: the local voice was sent "$95", and
+ * the caller heard "a dollar 95", then "195".
+ */
+export function voicedMoney(text: string): string {
+  return text.replace(/\$\s?(\d[\d,]*)(?:\.(\d{2}))?(?!\d)/g, (_all, whole: string, cents: string | undefined) => {
+    const dollars = `${whole} ${whole === '1' ? 'dollar' : 'dollars'}`;
+    if (!cents || cents === '00') return dollars;
+    return whole === '0' ? `${Number(cents)} cents` : `${dollars} and ${Number(cents)} cents`;
+  });
+}
+
+/** A line as the voice is sent it: money in words, and a pause between the groups of a number. */
+export function voiced(text: string): string {
+  return voicedDigits(voicedMoney(text));
+}
+
 /** Digits as the voice is sent them: a full stop between the groups, for a longer pause. The words written down stay as they were. */
 export function voicedDigits(text: string): string {
   return text.replace(/(\d(?: \d)+), (?=\d \d)/g, '$1. ');
