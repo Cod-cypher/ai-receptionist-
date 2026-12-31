@@ -214,7 +214,7 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
         replyAhead: config.get<string>('CASCADE_REPLY_AHEAD') === 'on',
         voiceAhead: config.get<string>('CASCADE_VOICE_AHEAD') === 'on',
         listeningSounds: config.get<string>('CASCADE_LISTENING_SOUNDS') === 'on',
-        turnHoldMs: config.get<number>('CASCADE_TURN_HOLD_MS') ?? 0,
+        turnHoldMs: config.get<number>('CASCADE_TURN_HOLD_MS') ?? DEFAULT_CASCADE_SETTINGS.turnHoldMs,
       }),
     },
     CascadeVoiceGateway,

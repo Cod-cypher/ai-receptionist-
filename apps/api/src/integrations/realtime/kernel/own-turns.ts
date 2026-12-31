@@ -52,7 +52,8 @@
  * took "Hello" for unfinished on a real call (151e1a32), and the caller
  * waited for the 1 s ceiling.
  *
- * THE EXTRA WAIT (CASCADE_TURN_HOLD_MS, `holdMs`; 0 for none). Smart Turn's
+ * THE EXTRA WAIT (CASCADE_TURN_HOLD_MS, `holdMs`: 650 ms on a call unless set
+ * otherwise; none where the shell passes none). Smart Turn's
  * complete then ends the turn only once the caller has been quiet that long
  * since their last speech. Speech in the wait cancels the end like any other,
  * and Smart Turn is asked again after the next quiet. The ceiling, and a short

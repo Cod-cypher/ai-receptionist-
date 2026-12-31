@@ -45,11 +45,11 @@ export interface CascadeSettings {
   lead: 'clerk' | 'model';
   /** The whole set of questions (`ConversationContext.allQuestions`): safety everywhere, the spare, the drop-off, the number read out. */
   allQuestions: boolean;
-  /** The quiet since the caller's last speech that Smart Turn's "complete" waits for before the turn ends (CASCADE_TURN_HOLD_MS; 0 for none). */
+  /** The quiet since the caller's last speech that Smart Turn's "complete" waits for before the turn ends (CASCADE_TURN_HOLD_MS; 650 unless set, 0 for none). */
   turnHoldMs: number;
 }
 
-export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true, replyAhead: false, voiceAhead: false, listeningSounds: false, turnHoldMs: 0 };
+export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true, replyAhead: false, voiceAhead: false, listeningSounds: false, turnHoldMs: 650 };
 
 /** Model-led: the lead model checking the caller is safe, in its own words. */
 /** The short safety question, for a caller stopped by a road. */

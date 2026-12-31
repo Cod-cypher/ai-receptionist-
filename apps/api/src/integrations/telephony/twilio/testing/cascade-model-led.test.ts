@@ -59,8 +59,11 @@ describe('model-led mode', () => {
     const call = await run(PLAIN_TOW);
     expect(checkCascadeCall(call, PLAIN_TOW).map(describeCascadeViolation)).toEqual([]);
     expect(call.lead).not.toBeNull();
-    const lead = journalled(call, 'text', 'request').filter((one) => one.kind === 'lead' || one.kind === 'lead again');
+    // Asked at the turn's end, or early (while the turn was still being judged over): with the extra wait before a
+    // turn ends (CASCADE_TURN_HOLD_MS), more of the replies are the early request's.
+    const lead = journalled(call, 'text', 'request').filter((one) => one.kind === 'lead' || one.kind === 'lead again' || one.kind === 'lead early');
     expect(lead.length).toBeGreaterThanOrEqual(3);
+    expect(call.receptionist.filter((line) => line.kind === 'model').length).toBeGreaterThanOrEqual(3);
     // The read-back is the clerk's line, word for word, and the goodbye is said.
     expect(call.receptionist.some((line) => /Is all that right\?|Does that sound right\?|Did I get all that right\?|Are those details right\?|So, is everything right\?/.test(line.text))).toBe(true);
     expect(call.receptionist.at(-1)?.kind).toBe('goodbye');
