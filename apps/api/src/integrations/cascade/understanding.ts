@@ -200,12 +200,37 @@ export function saysNothingMore(words: string): boolean {
   return NOTHING_MORE.test(words.trim().replace(/[‘’]/g, "'"));
 }
 
+/** "I don't have that.", "Yeah. I don't have any of that.": asked for a sign, a number or a landmark, they have none to give. */
+const HAS_NONE = /^(?:(?:yeah|yes|yep|no|nope|nah|sorry)[,.!\s]+)?i (?:don't|do not) have (?:that|any(?: of that)?|one|anything)[.!\s]*$/i;
+
+/**
+ * "It's Trevor.", "My name is Ali.", "Yeah. It's Michael.": a word or two given as the name, and nothing else. Odd ones
+ * too ("It's travel." is Trevor as the transcriber wrote it, real call 579edadd): Haiku 5.5 called that no answer on
+ * both runs of 30 December 2026, so the name was asked for again as if they had not answered. Read here as the detail
+ * asked for, the save takes it or the clerk says it back to be checked (`oddLine`). Not a remark in the same shape
+ * ("It's fine.", "It's ridiculous."), which is left to the model.
+ */
+const GIVES_NAME = /^(?:(?:yeah|yes|yep|um+|uh+|oh|so|well|okay|ok|sure|hi|hello|hey)[,.!]*\s+)*(?:it's|it is|this is|my name is|my name's|the name is|the name's|name's|call me)\s+([\p{L}'-]+)(?:\s+([\p{L}'-]+))?[.!]*$/iu;
+const NOT_A_NAME =
+  /^(?:a|an|the|my|your|me|him|her|it|that|this|not|no|none|nothing|something|anything|everything|just|so|very|really|too|still|all|fine|good|okay|ok|alright|great|bad|terrible|awful|ridiculous|annoying|stupid|crazy|weird|funny|urgent|important|private|personal|irrelevant|unnecessary|complicated|simple|obvious|late|cold|hot|dark|broken|dead|flat|empty|true|right|wrong|correct|over|enough|mine|yours|time|work|home|now|here|there|going|calling|driving|stuck|lost|done|ready|sure|in|on|at|with|from|for|about|because|like|what|who|why|how|where|when|under|is|are|was)$/i;
+
+export function givesName(words: string): boolean {
+  const line = words.trim().replace(/[‘’]/g, "'");
+  const found = GIVES_NAME.exec(line);
+  if (!found || [found[1], found[2]].some((word) => word !== undefined && NOT_A_NAME.test(word))) return false;
+  // Two words are a name only when both are written as names ("Sarah Jones"; not "taking forever", "pretty bad"); one
+  // word in small letters may be a name misheard ("travel"), but not a word in -ing ("It's raining.").
+  if (found[2] !== undefined ? !/^\p{Lu}/u.test(found[1]!) || !/^\p{Lu}/u.test(found[2]) : /^\p{Ll}.*ing$/u.test(found[1]!)) return false;
+  const kind = classifyCallerWords(line);
+  return kind !== 'complaint' && kind !== 'small_talk' && kind !== 'question' && kind !== 'line_check';
+}
+
 export function understandByRules(action: string, question: string | null, words: string): Understanding | null {
   if (asksTheCompany(words)) return null;
   const line = words.trim();
   if (!line) return null;
   // Asked for more of the place, they have no more: a no, which closes the question (`meaningOf`: no_more).
-  if (action === 'ASK_LOCATION_DETAIL' && saysNothingMore(line)) return { answer: 'no', also: 'none', by: 'rules' };
+  if (action === 'ASK_LOCATION_DETAIL' && (saysNothingMore(line) || HAS_NONE.test(line.replace(/[‘’]/g, "'")))) return { answer: 'no', also: 'none', by: 'rules' };
   const kind = classifyCallerWords(line);
   const yesNo = readYesNo(line);
   const short = line.split(/\s+/).length <= 4;
@@ -213,6 +238,8 @@ export function understandByRules(action: string, question: string | null, words
   if ((saysDoesNotKnow(line) || saysUnsure(line)) && short && !line.includes('?')) return { answer: 'dont_know', also: 'none', by: 'rules' };
   if (action === 'ASK_SERVICE_TYPE' && saysSomethingElse(line)) return { answer: 'option', option: 'something else', also: 'none', by: 'rules' };
   if (action === 'ASK_SERVICE_TYPE' && short && serviceNamed(line) && kind === 'detail') return { answer: 'option', option: serviceNamed(line)!, also: 'none', by: 'rules' };
+  // The name, given as one ("It's travel."), however odd the word.
+  if (action === 'ASK_CUSTOMER_NAME' && givesName(line)) return { answer: 'detail', also: 'none', by: 'rules' };
   return null;
 }
 
@@ -262,11 +289,20 @@ export function settleUnderstanding(understood: Understanding, question: string 
   // A yes, then a question or a complaint of their own, is still a yes ("Yeah. So what's what's the holdup?" to "Is it
   // a tow you need, or something else?" was read as a complaint and no answer, and no tow saved: 324 lines, 30 December 2026).
   if (answer === 'none' && understood.thread === undefined && (also === 'question' || also === 'complaint') && question !== null && yesNoQuestion(question) && yesThenMore(words)) answer = 'yes';
+  // A complaint that ends on its own yes ("Are you dumb or what? Obviously." to "Should we call you back on this number?"
+  // was a yes on one run of the 324 lines and no answer on the next, 30 December 2026): the yes stands.
+  if (answer === 'none' && understood.thread === undefined && also === 'complaint' && question !== null && yesNoQuestion(question) && ENDS_ON_YES.test(words.trim())) answer = 'yes';
   const { option, thread, meant, ...rest } = understood;
   // A plain answer has lost nothing, whatever the request says: only a line that asks, objects or talks of the talk.
   const astray = thread !== undefined && (couldAsk(words) || TALKS_OF_THE_TALK.test(words.replace(/[‘’]/g, "'")));
+  // A yes or a no from a line that has lost the thread of the questions answers nothing ("No. I asked you how I can help
+  // you..." to "Is it a tow you need, or something else?" was a no, and "something else" saved: fresh lines, 30 December 2026).
+  if ((answer === 'yes' || answer === 'no') && astray) answer = 'none';
   return { ...rest, answer, also, ...(astray ? { thread, ...(meant ? { meant } : {}) } : {}), ...(answer === 'option' && option ? { option } : {}) };
 }
+
+/** A sentence of its own that says yes, last in the line: "... or what? Obviously.", "Why do you keep asking? Yes." */
+const ENDS_ON_YES = /[.?!]\s+(?:obviously|of course|yes|yeah|yep|yup)[.!]*$/i;
 
 /** A yes that ends its sentence, before more: "Yeah. So", "Yes! Why". Not "Yeah, but", where the rest takes the yes back. */
 const YES_SENTENCE = /^(?:(?:um+|uh+|oh|well|okay|ok)[,.!]*\s+)*(?:yes|yeah|yep|yup|yea|ya|yah|sure)[.!]+\s+(\S.*)$/i;

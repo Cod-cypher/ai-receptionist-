@@ -105,6 +105,42 @@ describe('understanding a reply with the question asked (item 1)', () => {
     expect(settleUnderstanding(model('none'), tow, 'Yeah. So I was driving home.').answer).toBe('none');
   });
 
+  it('reads a word or two given as the name as the detail asked for, however odd, by its rules (31 December 2026)', () => {
+    const q = 'And who am I speaking with?';
+    for (const said of ["It's travel.", "It's Trevor.", 'My name is Ali.', "Yeah. It's Michael.", 'Hi. This is Sarah Jones.', 'Call me Winter.']) expect(understandByRules('ASK_CUSTOMER_NAME', q, said), said).toEqual({ answer: 'detail', also: 'none', by: 'rules' });
+    // A remark in the same shape, a question, or more than the name is the model's to read.
+    for (const said of ["It's fine.", "It's ridiculous.", "It's terrible.", "It's raining.", 'This is taking forever.', "It's a Ford.", "It's none of your business.", "It's me.", "It's 2015.", "It's Michael?", "It's Michael. What did you ask?", 'My name is']) expect(understandByRules('ASK_CUSTOMER_NAME', q, said), said).toBeNull();
+    // Only to the question of the name.
+    expect(understandByRules('ASK_VEHICLE', "What's the make and model?", "It's travel.")).toBeNull();
+  });
+
+  it('reads "I don\'t have that." to a question for more of the place as a no, by its rules (31 December 2026)', () => {
+    const q = 'Any landmark near you, a gas station or a store?';
+    for (const said of ["Yeah. I don't have that.", "I don't have any of that.", 'No, I do not have one.']) expect(understandByRules('ASK_LOCATION_DETAIL', q, said), said).toEqual({ answer: 'no', also: 'none', by: 'rules' });
+    for (const said of ["I don't have a car.", "I don't have that information, why?", "I don't have that?"]) expect(understandByRules('ASK_LOCATION_DETAIL', q, said), said).toBeNull();
+    expect(understandByRules('ASK_VEHICLE', "What's the make and model?", "I don't have that.")).toBeNull();
+  });
+
+  it('takes no yes or no from a line that has lost the thread, and keeps the yes a complaint ends on (31 December 2026)', () => {
+    const model = (answer: Understanding['answer'], also: Understanding['also'], thread?: Understanding['thread']): Understanding => ({ answer, also, by: 'model', ...(thread ? { thread } : {}) });
+    const tow = 'Is it a tow you need, or something else?';
+    const number = 'Should we call you back on this number?';
+    // Lost the thread: the no pushes back, it does not choose "something else".
+    expect(settleUnderstanding(model('no', 'complaint', 'question'), tow, 'No. I asked you how I can help you. So why were you giving me the options?')).toMatchObject({ answer: 'none', also: 'complaint', thread: 'question' });
+    expect(settleUnderstanding(model('yes', 'question', 'lost'), number, 'Yes. What do you mean by model?').answer).toBe('none');
+    // A plain answer has lost nothing, whatever the request says; a detail given stays one.
+    expect(settleUnderstanding(model('no', 'none', 'lost'), number, 'No.').answer).toBe('no');
+    expect(settleUnderstanding(model('detail', 'question', 'question'), "What's the make and model?", "It's a Ford. No. What did you ask me?").answer).toBe('detail');
+    // A complaint that ends on a yes of its own sentence.
+    expect(settleUnderstanding(model('none', 'complaint'), number, 'Are you dumb or what? Obviously')).toMatchObject({ answer: 'yes', also: 'complaint' });
+    expect(settleUnderstanding(model('none', 'complaint'), number, 'Why do you keep asking? Yes.').answer).toBe('yes');
+    // Not a yes inside a sentence, to a question no yes answers, with the thread lost, or without a complaint.
+    for (const said of ['Obviously you are not listening.', 'Why would I say yes?']) expect(settleUnderstanding(model('none', 'complaint'), number, said).answer, said).toBe('none');
+    expect(settleUnderstanding(model('none', 'complaint'), 'Where are you right now?', 'Are you dumb or what? Obviously').answer).toBe('none');
+    expect(settleUnderstanding(model('none', 'complaint', 'question'), number, 'What did you ask? Obviously.').answer).toBe('none');
+    expect(settleUnderstanding(model('none', 'question'), number, 'What number? Yes.').answer).toBe('none');
+  });
+
   it('reads a bare yes, a bare no and "I don\'t know" by its rules; a line with a question in it is for the model', () => {
     const q = 'Is it a tow you need, or something else?';
     expect(understandByRules('ASK_SERVICE_TYPE', q, 'Yeah.')).toMatchObject({ answer: 'yes', also: 'none', by: 'rules' });
