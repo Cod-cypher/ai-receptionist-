@@ -76,6 +76,11 @@ interface KeptCall {
   lines?: Array<{ call: string; after: string | null; said: string; action?: string }>;
 }
 
+/** A real caller's first name in the kept calls is never sent to a model provider: another first name stands in for it. */
+const REAL_FIRST_NAMES = /\bwaqar\b/gi;
+const STAND_IN_NAME = 'Daniel';
+const named = <T extends string | null>(text: T): T => (text === null ? text : (text.replace(REAL_FIRST_NAMES, STAND_IN_NAME) as T));
+
 /** The caller lines of real calls the gate would ask about, each with what the receptionist really said next. */
 function realLines(): Line[] {
   const dir = join(__dirname, 'from-calls');
@@ -87,7 +92,7 @@ function realLines(): Line[] {
       const gate = worthReaction({ words: line.said, action, verdict: firstGuess(action, questionIn(line.after), line.said), numberOpen: false, checking: false });
       // The next line's `after` is what was said to this one: the same call's next entry.
       const old = all[i + 1]?.after ?? null;
-      if (gate.ask && old && old !== line.after) lines.push({ id: `${kept.call} #${i + 1}`, source: 'call', after: line.after, action, said: line.said, old, next: questionIn(old) });
+      if (gate.ask && old && old !== line.after) lines.push({ id: `${kept.call} #${i + 1}`, source: 'call', after: named(line.after), action, said: named(line.said), old: named(old), next: named(questionIn(old)) });
     });
   }
   // Spread over the calls: every nth, so no one call fills the list.
