@@ -76,9 +76,9 @@ describe('AssemblyAiVoice', () => {
     await ticks();
     expect(pings).toEqual(['https://tts.us.assemblyai.com/']);
     expect(requests).toHaveLength(1);
-    expect(requests[0].url).toBe('https://tts.us.assemblyai.com/v1/speech');
-    expect(requests[0].headers.Authorization).toBe('key-1');
-    expect(requests[0].body).toEqual({ text: 'Where are you now?', voice_id: 'aai-montgomery', model_id: 'assemblyai-tts-1-1', language: 'english', sample_rate: 8000, encoding: 'pcm_mulaw' });
+    expect(requests[0]!.url).toBe('https://tts.us.assemblyai.com/v1/speech');
+    expect(requests[0]!.headers.Authorization).toBe('key-1');
+    expect(requests[0]!.body).toEqual({ text: 'Where are you now?', voice_id: 'aai-montgomery', model_id: 'assemblyai-tts-1-1', language: 'english', sample_rate: 8000, encoding: 'pcm_mulaw' });
     expect(session.characters).toBe(18);
   });
 
@@ -86,10 +86,10 @@ describe('AssemblyAiVoice', () => {
     const { session, requests, events } = fakeVoice();
     session.speak('a', 'One.');
     await ticks();
-    requests[0].push(160);
+    requests[0]!.push(160);
     await ticks();
     expect(events).toEqual(['a:audio:160']);
-    requests[0].finish();
+    requests[0]!.finish();
     await ticks();
     expect(events).toEqual(['a:audio:160']);
     session.end('a');
@@ -103,14 +103,14 @@ describe('AssemblyAiVoice', () => {
     session.end('a');
     await ticks();
     expect(requests).toHaveLength(2);
-    requests[1].push(80);
-    requests[1].finish();
+    requests[1]!.push(80);
+    requests[1]!.finish();
     await ticks();
     expect(events).toEqual([]);
-    requests[0].push(160);
+    requests[0]!.push(160);
     await ticks();
     expect(events).toEqual(['a:audio:160']);
-    requests[0].finish();
+    requests[0]!.finish();
     await ticks();
     expect(events).toEqual(['a:audio:160', 'a:audio:80', 'a:done']);
   });
@@ -120,7 +120,7 @@ describe('AssemblyAiVoice', () => {
     session.speak('a', 'One.');
     session.speak('a', 'Two.');
     await ticks();
-    requests[0].push(160);
+    requests[0]!.push(160);
     await ticks();
     session.cancel('a');
     await ticks();
@@ -130,8 +130,8 @@ describe('AssemblyAiVoice', () => {
     session.speak('b', 'Three.');
     session.end('b');
     await ticks();
-    requests[2].push(40);
-    requests[2].finish();
+    requests[2]!.push(40);
+    requests[2]!.finish();
     await ticks();
     expect(events.slice(2)).toEqual(['b:audio:40', 'b:done']);
   });
@@ -154,7 +154,7 @@ describe('AssemblyAiVoice', () => {
     const { session, requests, events } = fakeVoice({ timeoutMs: 20 });
     session.speak('a', 'One.');
     await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(requests[0].aborted).toBe(true);
+    expect(requests[0]!.aborted).toBe(true);
     expect(events).toEqual(['a:error:The AssemblyAI voice gave no audio in 20 ms']);
   });
 
@@ -164,7 +164,7 @@ describe('AssemblyAiVoice', () => {
     await ticks();
     session.close();
     await ticks();
-    expect(requests[0].aborted).toBe(true);
+    expect(requests[0]!.aborted).toBe(true);
     expect(events).toEqual([]);
   });
 
@@ -172,8 +172,8 @@ describe('AssemblyAiVoice', () => {
     const { voice, requests } = fakeVoice({ answers: [new Response('slow down', { status: 429 })] });
     const line = voice.synthesize('One moment.');
     await ticks();
-    requests[0].push(320);
-    requests[0].finish();
+    requests[0]!.push(320);
+    requests[0]!.finish();
     expect((await line).length).toBe(320);
   });
 
