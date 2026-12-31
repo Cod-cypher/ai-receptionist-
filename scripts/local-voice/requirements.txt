@@ -1,0 +1,11 @@
+# The local test voice's helper (server.py). Installed into a virtual environment outside the repository:
+#   python -m venv <LOCAL_VOICE_DIR>/venv
+#   <LOCAL_VOICE_DIR>/venv/Scripts/python -m pip install -r scripts/local-voice/requirements.txt
+# For a graphics card, also install onnxruntime-gpu (NVIDIA) or onnxruntime-directml (Windows) into the same environment.
+
+# LOCAL_VOICE_ENGINE=kokoro (the default). kokoro-onnx is MIT, the model and voices Apache 2.0.
+kokoro-onnx>=0.7,<1
+
+# LOCAL_VOICE_ENGINE=piper. Optional: leave it out if only Kokoro is used.
+# Piper's engine is GPL-3.0: it runs here as a separate local process, for testing, and is not shipped.
+piper-tts>=1.9,<2

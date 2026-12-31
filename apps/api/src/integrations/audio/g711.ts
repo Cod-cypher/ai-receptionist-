@@ -139,3 +139,102 @@ export function mulawToWav(mulaw: Buffer): Buffer {
   header.writeUInt32LE(mulaw.length, 54);
   return Buffer.concat([header, mulaw]);
 }
+
+/* -------------------------------------------------------------------------- */
+/*  22.05 kHz → 8 kHz                                                         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 22 050 / 8 000 is 441 / 160, not a whole number, so an output sample falls
+ * between input samples at one of 160 positions. Each position has its own row
+ * of filter weights: the same low-pass as above (windowed sinc, 3.4 kHz), read
+ * at that position. Filtering and stepping are one pass.
+ */
+const RATE_22K = 22_050;
+const STEP_NUM = 441;
+const STEP_DEN = 160;
+/** Input samples on each side of an output sample: about seven turns of the sinc at 3.4 kHz. */
+const HALF_22K = 24;
+const WIDTH_22K = HALF_22K * 2;
+
+/** `PHASES_22K[phase]` weighs the input samples `base - HALF + 1 … base + HALF` for a position `phase / 160` past `base`. */
+const PHASES_22K: Float64Array[] = (() => {
+  const fc = CUTOFF_HZ / RATE_22K;
+  const rows: Float64Array[] = [];
+  for (let phase = 0; phase < STEP_DEN; phase += 1) {
+    const row = new Float64Array(WIDTH_22K);
+    let sum = 0;
+    for (let k = 0; k < WIDTH_22K; k += 1) {
+      const x = k - HALF_22K + 1 - phase / STEP_DEN;
+      const sinc = x === 0 ? 2 * fc : Math.sin(2 * Math.PI * fc * x) / (Math.PI * x);
+      const window = 0.5 + 0.5 * Math.cos((Math.PI * x) / HALF_22K);
+      row[k] = sinc * Math.max(0, window);
+      sum += row[k]!;
+    }
+    for (let k = 0; k < WIDTH_22K; k += 1) row[k] = row[k]! / sum;
+    rows.push(row);
+  }
+  return rows;
+})();
+
+/**
+ * Streaming converter from 22.05 kHz 16-bit little-endian PCM (Piper's medium
+ * voices) to 8 kHz μ-law. As `Pcm24kToMulaw8k`: chunks may end anywhere, and
+ * one piece or a thousand give the same output. The last millisecond waits
+ * for samples that never come; `flush` gives it, against silence.
+ */
+export class Pcm22kToMulaw8k {
+  /** Input samples not yet done with, the first of them being sample `start` of the stream. */
+  private samples: number[] = new Array<number>(HALF_22K - 1).fill(0);
+  private start = -(HALF_22K - 1);
+  /** The next output sample's index. */
+  private next = 0;
+  private carry: number | null = null;
+
+  push(chunk: Buffer): Buffer {
+    let bytes = chunk;
+    if (this.carry !== null) {
+      bytes = Buffer.concat([Buffer.from([this.carry]), chunk]);
+      this.carry = null;
+    }
+    const count = Math.floor(bytes.length / 2);
+    if (bytes.length % 2 === 1) this.carry = bytes[bytes.length - 1]!;
+    for (let i = 0; i < count; i += 1) this.samples.push(bytes.readInt16LE(i * 2));
+    return this.drain();
+  }
+
+  /** What is left at the end of the audio. The converter starts afresh after it. */
+  flush(): Buffer {
+    for (let i = 0; i < HALF_22K; i += 1) this.samples.push(0);
+    const out = this.drain();
+    this.samples = new Array<number>(HALF_22K - 1).fill(0);
+    this.start = -(HALF_22K - 1);
+    this.next = 0;
+    this.carry = null;
+    return out;
+  }
+
+  private drain(): Buffer {
+    const end = this.start + this.samples.length;
+    const out = Buffer.allocUnsafe(Math.ceil((this.samples.length * STEP_DEN) / STEP_NUM) + 1);
+    let written = 0;
+    for (;;) {
+      const position = this.next * STEP_NUM;
+      const base = Math.floor(position / STEP_DEN);
+      if (base + HALF_22K >= end) break;
+      const row = PHASES_22K[position % STEP_DEN]!;
+      const from = base - HALF_22K + 1 - this.start;
+      let y = 0;
+      for (let k = 0; k < WIDTH_22K; k += 1) y += row[k]! * this.samples[from + k]!;
+      out[written++] = linearToMulaw(y);
+      this.next += 1;
+    }
+    // Samples before the next output's window are done with.
+    const keepFrom = Math.floor((this.next * STEP_NUM) / STEP_DEN) - HALF_22K + 1 - this.start;
+    if (keepFrom > 0) {
+      this.samples.splice(0, keepFrom);
+      this.start += keepFrom;
+    }
+    return out.subarray(0, written);
+  }
+}
