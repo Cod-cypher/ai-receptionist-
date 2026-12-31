@@ -353,6 +353,8 @@ export class CascadeCall {
   readonly ahead = new Map<ReadKind, { key: string; read: BegunEarly }>();
   /** The reply begun in the quiet after the line, the turn still open (CASCADE_REPLY_AHEAD): kept at the turn's end if its request is the same. */
   aheadReply: { key: string; read: BegunEarly } | null = null;
+  /** The last sound of listening played into a caller's pause, and the turn it was on (CASCADE_LISTENING_SOUNDS). */
+  listened: { at: number; turn: number } | null = null;
   /** The voice session as it takes audio made ahead (CASCADE_VOICE_AHEAD); null with the setting off. */
   aheadVoice: VoiceAheadSession | null = null;
   /** The questions the caller has heard, oldest first, by what each was about: what "what did you ask?" is answered from. */

@@ -170,6 +170,7 @@ import { type Collaborators, type OperationResult, type Turn, type ReadResult, t
 import { BegunEarly, EarlyReply } from '../../cascade/early-request';
 import { ownCleared, ownSent, textOf as ownTextOf, withoutOwnWords } from '../../cascade/own-voice';
 import { VoiceAheadSession, firstSentenceOf } from '../../cascade/voice-ahead';
+import { LISTENING_SOUND, listeningSoundDue } from '../../cascade/listening-sounds';
 import { describe, median, isShortCompleteLine, withoutPlaceholders, replyStillComing, untilAborted, sameWords, phoneAsked, yesOrNo, addressDigits } from '../../cascade/cascade-helpers';
 import { LeadMode, type LeadHost } from '../../cascade/lead-mode';
 import { decideAnswer, ringFirstLine, type Decision, type Outcome, type Said } from '../../cascade/decide-answer';
@@ -264,7 +265,7 @@ export class CascadeVoiceGateway {
     // The fixed lines and fillers, made once in this voice and kept: a call that starts before they are made speaks them live.
     // With them, every line the clerk leads with (item 14): each question's wordings with no name, road or vehicle in
     // them (those are voiced live), the ready answers, and the clerk's own follow-ups.
-    void this.makeLines([...new Set([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, ...ACK_LINES, ...HOLD_LINES, ...Object.values(FILLER_LINES).flat(), ...CLERK_LINES])]);
+    void this.makeLines([...new Set([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, LISTENING_SOUND, ...ACK_LINES, ...HOLD_LINES, ...Object.values(FILLER_LINES).flat(), ...CLERK_LINES])]);
   }
 
   /** Lines made once in this voice and kept: at start-up, the businesses' greetings too. */
@@ -1289,6 +1290,7 @@ export class CascadeVoiceGateway {
       // A callback number said in groups ("0328 ... 1393 ... 1112") is one answer, however many turns it takes.
       this.markFragment(call, turn, from, partNumber ? 'part of a number' : 'stops mid-phrase', words);
       this.clearFiller(call);
+      this.listeningSound(call, turn, words);
       const wentOn = await this.waitToGoOn(call, turn);
       if (wentOn || !this.still(call, turn)) return;
       // They were told to go on: the half answer is not answered a second time by the rescue (fuzz seeds 457, 987).
@@ -1312,6 +1314,7 @@ export class CascadeVoiceGateway {
     // 1.7 s after the turn ended, "7th Street on Michael Avenue in Saint Johns.", read alone, and the house number was
     // lost). A moment for them to go on; if they do, one answer.
     if (!given && /,\s*$/.test(words)) {
+      this.listeningSound(call, turn, words);
       const wentOn = await this.waitToGoOn(call, turn, COMMA_WAIT_MS);
       if (!this.still(call, turn)) return;
       if (wentOn) {
@@ -1326,6 +1329,7 @@ export class CascadeVoiceGateway {
     // (audit: the old path's patience). If they do, their next turn is read from this one's start, as one answer.
     if (!given && this.thinkingItOver(call, turn, words)) {
       const quietMs = turn.endedAt - turn.lastSoundAt;
+      this.listeningSound(call, turn, words);
       const wentOn = await this.waitToGoOn(call, turn, Math.min(PATIENCE_MS, Math.max(0, PATIENCE_FROM_SOUND_MS - quietMs)));
       if (!this.still(call, turn)) return;
       if (wentOn) {
@@ -1424,6 +1428,26 @@ export class CascadeVoiceGateway {
       return this.sayText(call, turn, line ?? NOT_CAUGHT_LINE, 'fixed line');
     }
     await this.answer(call, turn, words, judged, read, askedBefore);
+  }
+
+  /**
+   * CASCADE_LISTENING_SOUNDS: the caller has stopped in the middle of an answer and is being waited for. One recorded
+   * "Mm-hm." into the pause, when one is due (`listening-sounds.ts`), and only into quiet: never over the caller or
+   * anything being said. It is a filler and no reply: nothing is answered by it, what is owed an answer is still owed,
+   * and the wait, and the "Go ahead." after a longer silence, go on as they were. The turn's own line then opens with
+   * no second acknowledgement (`filled`). Its echo, if it comes back, is its own whole line (`own-voice.ts`).
+   */
+  private listeningSound(call: CascadeCall, turn: Turn, words: string): void {
+    if (!this.settings.listeningSounds || this.settings.lead === 'model' || turn.filled || turn.acked) return;
+    if (!listeningSoundDue({ now: Date.now(), turn: turn.turn, last: call.listened, action: call.state?.nextAction, hazard: Boolean(wordHazard(words)) })) return;
+    if (call.closed || call.ending || isPlaying(call.playback) || call.reply?.busy || isCallerSpeaking(call.floor) || isHeld(call.floor) || isSounding(call.floor) || call.ear.trailingSilenceMs < FILLER_QUIET_MS) return;
+    const recorded = this.lines?.get(LISTENING_SOUND);
+    if (!recorded) return;
+    this.toPlayback(call, { type: 'recording.played', kind: 'filler', text: LISTENING_SOUND, bytes: recorded.length }, recorded);
+    call.listened = { at: Date.now(), turn: turn.turn };
+    turn.filled = LISTENING_SOUND;
+    call.lastFiller = LISTENING_SOUND;
+    call.journal?.output('cascade', 'listening sound', { turn: turn.turn, text: LISTENING_SOUND, words });
   }
 
   /**
