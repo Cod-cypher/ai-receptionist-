@@ -26,6 +26,12 @@ export interface CascadeSettings {
   wordsWaitMs: number;
   /** The caller's line is read while our detector is still deciding the turn has ended (`readAhead`). CASCADE_READ_AHEAD=off turns it off. */
   readAhead: boolean;
+  /** The reply itself is begun in that same quiet, on the words so far (CASCADE_REPLY_AHEAD=on); kept at the turn's end if nothing changed. */
+  replyAhead: boolean;
+  /** An early reply's first sentence goes to the voice at once, and its audio is kept back until the sentence is approved (CASCADE_VOICE_AHEAD=on). */
+  voiceAhead: boolean;
+  /** A recorded "Mm-hm." in the pause of a caller whose answer is being waited out (CASCADE_LISTENING_SOUNDS=on). */
+  listeningSounds: boolean;
   /** The same while Deepgram has stalled: it is being reconnected, and may yet answer. */
   stalledWordsWaitMs: number;
   /** How long a turn waits for the background read of the turn before it (brief: 1.5 s). */
@@ -39,6 +45,8 @@ export interface CascadeSettings {
   lead: 'clerk' | 'model';
   /** The whole set of questions (`ConversationContext.allQuestions`): safety everywhere, the spare, the drop-off, the number read out. */
   allQuestions: boolean;
+  /** The quiet since the caller's last speech that Smart Turn's "complete" waits for before the turn ends (CASCADE_TURN_HOLD_MS; 650 unless set, 0 for none). */
+  turnHoldMs: number;
   /**
    * React first, then ask (CASCADE_REACT=on, `react.ts`): the reply model words a short reaction to what the caller said,
    * in the recorded acknowledgement's place, and the fixed lines that answer a feeling. Off: nothing is changed.
@@ -46,7 +54,7 @@ export interface CascadeSettings {
   react: boolean;
 }
 
-export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true, react: false };
+export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true, replyAhead: false, voiceAhead: false, listeningSounds: false, turnHoldMs: 650, react: false };
 
 /** Model-led: the lead model checking the caller is safe, in its own words. */
 /** The short safety question, for a caller stopped by a road. */

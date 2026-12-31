@@ -5,6 +5,7 @@
 import type { TextModelEvent } from './text-model';
 import type { Turn } from './cascade-call';
 import { SentenceCutter } from './sentences';
+import type { PreparedVoice } from './voice-ahead';
 
 /**
  * A reply begun at our turn end on the words so far (brief B), before Deepgram has settled them. Its events are
@@ -18,7 +19,10 @@ export class BegunEarly {
   error: unknown = null;
   readonly begunAt = Date.now();
   firstTextAt?: number;
-  private wake: (() => void) | null = null;
+  /** Its first sentence's audio, asked of the voice ahead (CASCADE_VOICE_AHEAD, `voice-ahead.ts`). */
+  voice?: PreparedVoice;
+  /** Everyone waiting for its next event: it may be played to more than one at once (the reply, and the voice asked ahead). */
+  private readonly wakes = new Set<() => void>();
 
   constructor(
     start: (signal: AbortSignal) => AsyncIterable<TextModelEvent>,
@@ -59,20 +63,22 @@ export class BegunEarly {
         if (this.error && !this.abort.signal.aborted) throw this.error;
         return;
       }
-      await new Promise<void>((resolve) => (this.wake = resolve));
+      await new Promise<void>((resolve) => this.wakes.add(resolve));
     }
   }
 
   private nudge(): void {
-    const wake = this.wake;
-    this.wake = null;
-    wake?.();
+    const wakes = [...this.wakes];
+    this.wakes.clear();
+    for (const wake of wakes) wake();
   }
 }
 
 export class EarlyReply extends BegunEarly {
   /** Model-led: the request it was begun with, whole. Kept only for a turn whose own request is the same. */
   key?: string;
+  /** The request begun in the quiet before the turn ended that this one is (CASCADE_REPLY_AHEAD): its events are played from it. */
+  source?: BegunEarly;
 
   constructor(
     readonly turn: Turn,

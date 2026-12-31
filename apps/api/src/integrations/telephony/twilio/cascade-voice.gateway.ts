@@ -119,8 +119,8 @@ import {
 } from '../../cascade/say-back';
 import { SERVICE_WHAT_LINES, serviceNamed } from '../../cascade/service-words';
 import { locationAnswer } from '../../cascade/known-follow-ups';
-import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type TextModel, type TextModelEvent, type TextModelRequest } from '../../cascade/text-model';
-import { CASCADE_VOICE, type CascadeVoice } from '../../cascade/voice';
+import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type ChatMessage, type TextModel, type TextModelEvent, type TextModelRequest } from '../../cascade/text-model';
+import { CASCADE_VOICE, type CascadeVoice, type VoiceCallbacks } from '../../cascade/voice';
 import { reasonFor } from '../../realtime/action-note';
 import { KEY_OF_TOPIC, LEAVE_IT_LINE, PLAIN_TRIES, RECALL_TRIES, SIMPLE, askedLine, asksWhatWeAsked, detailBeside, explains, questionNamed, SLOW_DOWN_AGAIN, SLOW_DOWN_SORRY, TOPIC_OF_KEY, answerTo, askingLine, confusion, deniedDetail, plainWords, type AskedAbout } from '../../cascade/slow-down';
 import { asksToHearAgain, asksWhy, saysUnsure, classifyCallerWords, completeAnswer, isAskingForTime, isBackchannel, isNoise, isPresenceCheck } from '../../realtime/caller-words';
@@ -170,6 +170,9 @@ import { UNDERSTOOD_WAIT_MS } from '../../cascade/lead-constants';
 import { type Collaborators, type OperationResult, type Turn, type ReadResult, type ReadKind, type StageTimes, type Reply, CascadeCall, type Timeless } from '../../cascade/cascade-call';
 import { BegunEarly, EarlyReply, EarlySentence, firstSentence } from '../../cascade/early-request';
 import { REACT_BUDGET_MS, WORDED_BUDGET_MS, REACT_MAX_TOKENS, REACT_OPENINGS_KEPT, checkReaction, openingOf, reactionNote, wordedFault, worthReaction, type WordedLine } from '../../cascade/react';
+import { ownCleared, ownSent, textOf as ownTextOf, withoutOwnWords } from '../../cascade/own-voice';
+import { VoiceAheadSession, firstSentenceOf } from '../../cascade/voice-ahead';
+import { LISTENING_SOUND, listeningSoundDue } from '../../cascade/listening-sounds';
 import { describe, median, isShortCompleteLine, withoutPlaceholders, replyStillComing, untilAborted, sameWords, phoneAsked, yesOrNo, addressDigits } from '../../cascade/cascade-helpers';
 import { LeadMode, type LeadHost } from '../../cascade/lead-mode';
 import { decideAnswer, ringFirstLine, type Decision, type Outcome, type Said } from '../../cascade/decide-answer';
@@ -264,7 +267,7 @@ export class CascadeVoiceGateway {
     // The fixed lines and fillers, made once in this voice and kept: a call that starts before they are made speaks them live.
     // With them, every line the clerk leads with (item 14): each question's wordings with no name, road or vehicle in
     // them (those are voiced live), the ready answers, and the clerk's own follow-ups.
-    void this.makeLines([...new Set([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, ...ACK_LINES, ...HOLD_LINES, ...Object.values(FILLER_LINES).flat(), ...CLERK_LINES])]);
+    void this.makeLines([...new Set([...FIXED_LINES, SILENCE_CHECK_LINE, NOT_CAUGHT_LINE, GO_ON_LINE, LISTENING_SOUND, ...ACK_LINES, ...HOLD_LINES, ...Object.values(FILLER_LINES).flat(), ...CLERK_LINES])]);
   }
 
   /** Lines made once in this voice and kept: at start-up, the businesses' greetings too. */
@@ -488,11 +491,13 @@ export class CascadeVoiceGateway {
     call.startTimer = null;
 
     // The voice first: its socket opens while the rest is set up, and the greeting goes out on it.
-    call.voice = this.voice.open({
+    const fromVoice: VoiceCallbacks = {
       onAudio: (id, audio) => this.enter(call, 'voice', 'audio', { id, bytes: audio.length }, () => this.voiceAudio(call, id, audio)),
       onDone: (id) => this.enter(call, 'voice', 'done', { id }, () => this.voiceDone(call, id)),
       onError: (id, error) => this.enter(call, 'voice', 'error', { id, message: error.message }, () => this.voiceFailed(call, id, error)),
-    });
+    };
+    // CASCADE_VOICE_AHEAD: audio made before its sentence was approved reaches the call as any of the voice's does.
+    call.voice = this.settings.voiceAhead ? (call.aheadVoice = new VoiceAheadSession((callbacks) => this.voice.open(callbacks), fromVoice)) : this.voice.open(fromVoice);
     if (this.transcriber) {
       const provider = this.preopener ? this.preopener.forCall(call.callSid) : this.transcriber;
       call.liveWords = new LiveWords(this.fromTranscriber(call, provider), { label: callId, onWords: () => this.wordsCame(call), newConnectionWins: true });
@@ -645,7 +650,7 @@ export class CascadeVoiceGateway {
 
   private toOwn(call: CascadeCall, event: OwnTurnsEvent): void {
     if (call.closed) return;
-    const next = stepOwnTurns(call.own, event);
+    const next = stepOwnTurns(call.own, event, { holdMs: this.settings.turnHoldMs });
     call.own = next.state;
     for (const effect of next.effects) this.afterOwn(call, effect);
   }
@@ -829,7 +834,9 @@ export class CascadeVoiceGateway {
     const turns = keys.map((key) => call.turns.get(key)).filter((turn): turn is Turn => Boolean(turn));
     const last = turns.at(-1);
     if (!last) return;
-    const words = turns.map((turn) => this.wordsOf(call, turn).text).filter(Boolean).join(' ').trim();
+    const taken = turns.map((turn) => this.wordsOf(call, turn));
+    taken.forEach((one, index) => this.noteOwnWords(call, turns[index]!, one));
+    const words = taken.map((one) => one.text).filter(Boolean).join(' ').trim();
     // "Hello?" said over a reply that carried on is answered by the reply they then heard (audit: the old path's `isPresenceCheck`).
     if (!words || isBackchannel(words) || isNoise(words) || isPresenceCheck(words)) {
       call.journal?.output('cascade', 'overlap', { keys, words, answered: false });
@@ -845,21 +852,47 @@ export class CascadeVoiceGateway {
   /* ------------------------------------------------------------------------ */
 
   /** The caller's words on a turn, as Deepgram has placed them in the audio, and whether they are settled. */
-  private wordsOf(call: CascadeCall, turn: Turn, from: Turn = turn): { text: string; final: boolean } {
+  private wordsOf(call: CascadeCall, turn: Turn, from: Turn = turn): { text: string; final: boolean; heard?: string } {
     const live = call.liveWords;
     if (!live) return { text: '', final: true };
-    const placed = live.between(from.fromMs - 200, turn.lastSpeechMs + 300);
-    if (placed) return { text: placed.text.trim(), final: placed.final };
+    const placed = this.heardBetween(call, from.fromMs - 200, turn.lastSpeechMs + 300);
+    if (placed) return placed;
     // Its words cannot be placed in the audio (its count went adrift): what it has made out since the turn began, by the clock.
     const since = from.startedAt - 200;
     const text = live.words(since);
     return { text, final: Boolean(text) && !live.hasInterim(since) };
   }
 
+  /**
+   * What Deepgram made of a stretch of the caller's audio, with the receptionist's own words taken out: those heard
+   * while one of its lines was playing that follow that line's words (`own-voice.ts`). `heard`: the words as they came,
+   * when any were taken out. Null as `between` is: the words cannot be placed.
+   */
+  private heardBetween(call: CascadeCall, fromMs: number, toMs: number): { text: string; final: boolean; heard?: string } | null {
+    const live = call.liveWords;
+    const placed = live?.between(fromMs, toMs);
+    if (!live || !placed) return null;
+    const text = placed.text.trim();
+    if (!text || call.ownVoice.length === 0) return { text, final: placed.final };
+    const words = live.placedWords(fromMs, toMs);
+    if (!words) return { text, final: placed.final };
+    const { kept, removed } = withoutOwnWords(words, call.ownVoice);
+    if (removed.length === 0) return { text, final: placed.final };
+    return { text: ownTextOf(kept), final: placed.final, heard: text };
+  }
+
+  /** The receptionist's own words were taken out of a turn's: written in the journal, once for each wording. */
+  private noteOwnWords(call: CascadeCall, turn: Turn, taken: { text: string; heard?: string }): void {
+    if (!taken.heard || call.ownNoted.has(`${turn.key}:${taken.heard}`)) return;
+    call.ownNoted.add(`${turn.key}:${taken.heard}`);
+    call.journal?.output('cascade', 'own words removed', { turn: turn.turn, words: taken.heard, as: taken.text });
+  }
+
   /** Waits for a turn's settled words, at most `ms`: what there is by then. */
   private async waitForWords(call: CascadeCall, turn: Turn, ms: number, from: Turn = turn): Promise<string> {
     const words = this.wordsOf(call, turn, from);
-    if (words.final && words.text && this.pastTurn(call, turn)) return words.text;
+    // Settled, and nothing in them but the receptionist's own words: there is nothing more to wait for.
+    if (words.final && (words.text || words.heard) && this.pastTurn(call, turn)) return words.text;
     await new Promise<void>((resolve) => {
       let waiters = this.wordWaiters.get(call);
       if (!waiters) this.wordWaiters.set(call, (waiters = new Set()));
@@ -870,7 +903,7 @@ export class CascadeVoiceGateway {
       };
       const check = () => {
         const now = this.wordsOf(call, turn, from);
-        if ((now.final && now.text && this.pastTurn(call, turn)) || call.closed) done();
+        if ((now.final && (now.text || now.heard) && this.pastTurn(call, turn)) || call.closed) done();
       };
       const timer = setTimeout(done, ms);
       waiters.add(check);
@@ -979,17 +1012,19 @@ export class CascadeVoiceGateway {
     const state = call.state;
     if (!state || !call.replySystem) return;
     const words = this.wordsOf(call, turn, from).text;
-    // Nothing yet, a noise, a bare yes or no, or anything the clerk answers itself (item 12): nothing begun. Only a
-    // question, a complaint or small talk is answered by the model, in one sentence that asks nothing (item 13), so
-    // a reply begun on the plan before the turn can no longer put the wrong question.
-    if (!words || isNoise(words) || yesOrNo(words) || asksToHearAgain(words)) return;
-    // By the first guess at the turn (`verdict.ts`): the reply is kept only if the turn's verdict still wants one.
-    const guess = firstGuess(state.nextAction, call.lastQuestion || null, words);
-    // CASCADE_REACT: a bare greeting too, so the greeting said back can be worded from it (`wordedLine`).
-    if (!wantsAnswer(guess) && !(this.settings.react && guess.kind === 'greeting' && guess.bare)) return;
+    const messages = this.earlyMessages(call, words);
+    if (!messages) return;
     const acked = null;
-    const note = turnNote(state, { words, ...(call.unheard ? { unheard: call.unheard } : {}), replyOnly: true, answerOnly: true, turnKind: noteKind(guess) });
-    const messages = call.history.messagesIfCaller(words, note);
+    // CASCADE_REPLY_AHEAD: the reply begun in the quiet before the turn ended is this one, if it was asked for the same.
+    const ahead = this.takeAheadReply(call, messages);
+    if (ahead) {
+      call.journal?.output('text', 'request', { turn: turn.turn, kind: 'early', words, ahead: true });
+      const early = new EarlyReply(turn, from, words, acked, () => ahead.replay(), () => undefined);
+      early.source = ahead;
+      early.abort.signal.addEventListener('abort', () => ahead.abort.abort());
+      call.early = early;
+      return;
+    }
     call.usage.modelRequests += 1;
     call.journal?.output('text', 'request', { turn: turn.turn, kind: 'early', words });
     call.early = new EarlyReply(
@@ -1000,6 +1035,94 @@ export class CascadeVoiceGateway {
       (signal) => this.model.stream({ system: call.replySystem, messages, tools: [], maxTokens: this.settings.maxReplyTokens, signal }),
       (event) => this.counted(call, event),
     );
+    this.voiceAhead(call, call.early);
+  }
+
+  /** What an early reply to `words` is asked with; null when no reply is begun on them. */
+  private earlyMessages(call: CascadeCall, words: string): ChatMessage[] | null {
+    const state = call.state;
+    if (!state || !call.replySystem) return null;
+    // Nothing yet, a noise, a bare yes or no, or anything the clerk answers itself (item 12): nothing begun. Only a
+    // question, a complaint or small talk is answered by the model, in one sentence that asks nothing (item 13), so
+    // a reply begun on the plan before the turn can no longer put the wrong question.
+    if (!words || isNoise(words) || yesOrNo(words) || asksToHearAgain(words)) return null;
+    // By the first guess at the turn (`verdict.ts`): the reply is kept only if the turn's verdict still wants one.
+    const guess = firstGuess(state.nextAction, call.lastQuestion || null, words);
+    // CASCADE_REACT: a bare greeting too, so the greeting said back can be worded from it (`wordedLine`).
+    if (!wantsAnswer(guess) && !(this.settings.react && guess.kind === 'greeting' && guess.bare)) return null;
+    const note = turnNote(state, { words, ...(call.unheard ? { unheard: call.unheard } : {}), replyOnly: true, answerOnly: true, turnKind: noteKind(guess) });
+    return call.history.messagesIfCaller(words, note);
+  }
+
+  /**
+   * CASCADE_REPLY_AHEAD: the reply begun in the quiet after the caller's words, while the turn is still open, on the
+   * words so far (`readAhead` begins the reads of the line at the same moment). Nothing is said of it: it is taken up
+   * at the turn's end if the reply wanted then is asked for with the very same messages (`beginEarly`), and given up
+   * the moment the caller goes on (`dropAhead`).
+   */
+  private replyAhead(call: CascadeCall, words: string): void {
+    const messages = endsMidPhrase(words) ? null : this.earlyMessages(call, words);
+    const key = messages ? JSON.stringify([call.replySystem, messages]) : null;
+    if (call.aheadReply && call.aheadReply.key === key) return;
+    this.dropAheadReply(call, 'the words changed');
+    if (!messages || !key) return;
+    call.usage.modelRequests += 1;
+    call.journal?.output('text', 'request', { kind: 'reply ahead', words });
+    const read = new BegunEarly((signal) => this.model.stream({ system: call.replySystem, messages, tools: [], maxTokens: this.settings.maxReplyTokens, signal }), (event) => this.counted(call, event));
+    call.aheadReply = { key, read };
+    this.voiceAhead(call, read);
+  }
+
+  /** The reply begun in the quiet, if it was asked with these messages and has not failed; any other is given up. */
+  private takeAheadReply(call: CascadeCall, messages: ChatMessage[]): BegunEarly | null {
+    const ahead = call.aheadReply;
+    if (!ahead) return null;
+    if (ahead.key !== JSON.stringify([call.replySystem, messages]) || ahead.read.abort.signal.aborted || (ahead.read.done && ahead.read.error)) {
+      this.dropAheadReply(call, 'the turn is asked otherwise');
+      return null;
+    }
+    call.aheadReply = null;
+    call.journal?.output('cascade', 'reply ahead', { kept: true, headStartMs: Date.now() - ahead.read.begunAt });
+    return ahead.read;
+  }
+
+  private dropAheadReply(call: CascadeCall, why: string): void {
+    const ahead = call.aheadReply;
+    if (!ahead) return;
+    call.aheadReply = null;
+    ahead.read.abort.abort();
+    this.voiceAheadUnused(call, ahead.read, why);
+    call.journal?.output('cascade', 'reply ahead', { kept: false, why });
+  }
+
+  /**
+   * CASCADE_VOICE_AHEAD: the first whole sentence of a reply begun early goes to the voice at once, worded as it would
+   * be said, and its audio is kept back (`voice-ahead.ts`). It is played only if that sentence is approved as it stands
+   * (`speak`). A sentence with a question in it is refused whatever it asks, and is not voiced.
+   */
+  private voiceAhead(call: CascadeCall, early: BegunEarly): void {
+    const session = call.aheadVoice;
+    if (!session) return;
+    void firstSentenceOf(early.replay()).then(
+      (written) => {
+        if (!written || early.abort.signal.aborted || call.closed || call.ending) return;
+        const sentence = withoutQuestion(written) ?? written;
+        if (sentence.includes('?')) return;
+        const text = voicedDigits(natural(theirVehicle(sentence, call.state?.collected?.vehicleType as string | undefined)));
+        call.journal?.output('voice', 'ahead asked', { text });
+        early.voice = session.prepare(text);
+      },
+      () => undefined,
+    );
+  }
+
+  /** Audio made ahead for a reply that is not being said after all: thrown away, and written down as such. */
+  private voiceAheadUnused(call: CascadeCall, early: BegunEarly & { source?: BegunEarly }, why: string): void {
+    const prepared = early.voice ?? early.source?.voice;
+    if (!prepared || prepared.used) return;
+    call.aheadVoice?.discard(prepared);
+    prepared.used = true;
+    call.journal?.output('voice', 'ahead', { kept: false, why, readyMs: prepared.firstAudioAt === null ? null : prepared.firstAudioAt - prepared.begunAt });
   }
 
   private extractRequest(call: CascadeCall, asking: string, words: string): TextModelRequest {
@@ -1035,7 +1158,10 @@ export class CascadeVoiceGateway {
       fromMs = (call.unansweredFrom ?? current).fromMs;
       toMs = current.lastSpeechMs;
     } else return;
-    let words = call.liveWords?.between(fromMs - 200, toMs + 300)?.text.trim() ?? '';
+    const heard = this.heardBetween(call, fromMs - 200, toMs + 300)?.text ?? '';
+    // The reply too, while the turn is still open (CASCADE_REPLY_AHEAD): on the words as the turn's end would take them.
+    if (this.settings.replyAhead && own.open) this.replyAhead(call, heard);
+    let words = heard;
     words = joinSplitOrdinals(withToo(saidOnce(words))).replace(/,\s*$/, '.');
     // What the clerk answers by its own rules, and half a line, are not read ahead.
     if (!words || isNoise(words) || yesOrNo(words) || endsMidPhrase(words) || asksToHearAgain(words)) return;
@@ -1067,6 +1193,7 @@ export class CascadeVoiceGateway {
   private dropAhead(call: CascadeCall): void {
     for (const { read } of call.ahead.values()) read.abort.abort();
     call.ahead.clear();
+    this.dropAheadReply(call, 'the caller went on');
   }
 
   /** The read of a line: the one begun in the quiet, if it was made of the same words, else a request of its own. */
@@ -1086,6 +1213,7 @@ export class CascadeVoiceGateway {
     if (!early) return;
     call.early = null;
     early.abort.abort();
+    this.voiceAheadUnused(call, early, why);
     call.journal?.output('cascade', 'early', { turn: early.turn.turn, kept: false, why });
   }
 
@@ -1128,7 +1256,17 @@ export class CascadeVoiceGateway {
     }
     turn.times.words = words;
     if (!this.still(call, turn)) return;
+    const taken = given ? null : this.wordsOf(call, turn, from);
+    if (taken) this.noteOwnWords(call, turn, taken);
     call.journal?.output('cascade', 'words', { turn: turn.turn, words, final: this.wordsOf(call, turn, from).final, ...(from !== turn ? { fromTurn: from.turn } : {}) });
+    // Nothing in the turn but the receptionist's own words, come back up the line: nothing was said (as `echo`, below).
+    if (!words && taken?.heard) {
+      call.journal?.output('cascade', 'echo', { turn: turn.turn, words: taken.heard, voicedMs: turn.lastSpeechMs - turn.fromMs, own: true });
+      this.clearFiller(call);
+      if (this.sayCutAgain(call, turn, 'an echo')) return;
+      this.checkIdle(call);
+      return;
+    }
     // The first guess at the turn, by the word rules (Part 2): the understanding overrules it when it is back.
     turn.verdict = firstGuess(call.state?.nextAction, call.lastQuestion || null, words);
     if (words) call.journal?.output('cascade', 'verdict', { turn: turn.turn, ...turn.verdict });
@@ -1157,6 +1295,7 @@ export class CascadeVoiceGateway {
       // A callback number said in groups ("0328 ... 1393 ... 1112") is one answer, however many turns it takes.
       this.markFragment(call, turn, from, partNumber ? 'part of a number' : 'stops mid-phrase', words);
       this.clearFiller(call);
+      this.listeningSound(call, turn, words);
       const wentOn = await this.waitToGoOn(call, turn);
       if (wentOn || !this.still(call, turn)) return;
       // They were told to go on: the half answer is not answered a second time by the rescue (fuzz seeds 457, 987).
@@ -1180,6 +1319,7 @@ export class CascadeVoiceGateway {
     // 1.7 s after the turn ended, "7th Street on Michael Avenue in Saint Johns.", read alone, and the house number was
     // lost). A moment for them to go on; if they do, one answer.
     if (!given && /,\s*$/.test(words)) {
+      this.listeningSound(call, turn, words);
       const wentOn = await this.waitToGoOn(call, turn, COMMA_WAIT_MS);
       if (!this.still(call, turn)) return;
       if (wentOn) {
@@ -1194,6 +1334,7 @@ export class CascadeVoiceGateway {
     // (audit: the old path's patience). If they do, their next turn is read from this one's start, as one answer.
     if (!given && this.thinkingItOver(call, turn, words)) {
       const quietMs = turn.endedAt - turn.lastSoundAt;
+      this.listeningSound(call, turn, words);
       const wentOn = await this.waitToGoOn(call, turn, Math.min(PATIENCE_MS, Math.max(0, PATIENCE_FROM_SOUND_MS - quietMs)));
       if (!this.still(call, turn)) return;
       if (wentOn) {
@@ -1301,6 +1442,26 @@ export class CascadeVoiceGateway {
       return this.sayText(call, turn, line ?? NOT_CAUGHT_LINE, 'fixed line');
     }
     await this.answer(call, turn, words, judged, read, askedBefore);
+  }
+
+  /**
+   * CASCADE_LISTENING_SOUNDS: the caller has stopped in the middle of an answer and is being waited for. One recorded
+   * "Mm-hm." into the pause, when one is due (`listening-sounds.ts`), and only into quiet: never over the caller or
+   * anything being said. It is a filler and no reply: nothing is answered by it, what is owed an answer is still owed,
+   * and the wait, and the "Go ahead." after a longer silence, go on as they were. The turn's own line then opens with
+   * no second acknowledgement (`filled`). Its echo, if it comes back, is its own whole line (`own-voice.ts`).
+   */
+  private listeningSound(call: CascadeCall, turn: Turn, words: string): void {
+    if (!this.settings.listeningSounds || this.settings.lead === 'model' || turn.filled || turn.acked) return;
+    if (!listeningSoundDue({ now: Date.now(), turn: turn.turn, last: call.listened, action: call.state?.nextAction, hazard: Boolean(wordHazard(words)) })) return;
+    if (call.closed || call.ending || isPlaying(call.playback) || call.reply?.busy || isCallerSpeaking(call.floor) || isHeld(call.floor) || isSounding(call.floor) || call.ear.trailingSilenceMs < FILLER_QUIET_MS) return;
+    const recorded = this.lines?.get(LISTENING_SOUND);
+    if (!recorded) return;
+    this.toPlayback(call, { type: 'recording.played', kind: 'filler', text: LISTENING_SOUND, bytes: recorded.length }, recorded);
+    call.listened = { at: Date.now(), turn: turn.turn };
+    turn.filled = LISTENING_SOUND;
+    call.lastFiller = LISTENING_SOUND;
+    call.journal?.output('cascade', 'listening sound', { turn: turn.turn, text: LISTENING_SOUND, words });
   }
 
   /**
@@ -2651,6 +2812,8 @@ export class CascadeVoiceGateway {
     const reading = turn.reading ?? this.extract(call, turn, words, state.nextAction);
     // CASCADE_REACT: the model's sentence answers them; a reaction not said yet is not said before it.
     if (call.reaction) this.dropReaction(call, 'the reply model answers');
+    // A reaction to this turn is being said already, its reply open for the clerk's line: the turn stays one reply.
+    if (call.reacting?.turn === turn.turn && !retryBecause) return this.afterReaction(call, turn, words, judged, reading);
 
     // The reply begun at our turn end, if its words are the settled ones (brief B); else one begun now.
     const early = call.early?.turn === turn && !retryBecause ? call.early : null;
@@ -2658,6 +2821,7 @@ export class CascadeVoiceGateway {
     const kept = early !== null && sameWords(early.words) === sameWords(words) && !(early.done && early.error);
     if (early && !kept) {
       early.abort.abort();
+      this.voiceAheadUnused(call, early, 'the settled words differ');
       call.journal?.output('cascade', 'early', { turn: turn.turn, kept: false, why: 'the settled words differ', early: early.words, settled: words });
     }
     if (early) turn.times.early = kept ? 'kept' : 'restarted';
@@ -2677,6 +2841,7 @@ export class CascadeVoiceGateway {
     let source: AsyncIterable<TextModelEvent>;
     if (kept) {
       call.journal?.output('cascade', 'early', { turn: turn.turn, kept: true, reply: reply.id });
+      if (call.aheadVoice) reply.prepared = () => early!.voice ?? early!.source?.voice;
       reply.abort.signal.addEventListener('abort', () => early!.abort.abort());
       turn.times.modelAskedAt ??= early!.begunAt;
       if (early!.firstTextAt !== undefined) turn.times.modelFirstTextAt ??= early!.firstTextAt;
@@ -2845,6 +3010,55 @@ export class CascadeVoiceGateway {
       (turn.unsaid ??= []).push(waiting.join(' '));
     }
     this.endReply(call, reply);
+  }
+
+  /**
+   * CASCADE_REACT: the turn was found to want the model's sentence (`decideAfterRead`) after its reaction had begun to
+   * be said. The reaction is that sentence, unless they asked something: then the answer is written, waited for whole
+   * and checked as any model sentence is, and said after it. The clerk's line follows in the same reply (`sayText`),
+   * so the caller hears one reply to the turn, never two.
+   */
+  private async afterReaction(call: CascadeCall, turn: Turn, words: string, judged: Promise<boolean>, reading: NonNullable<Turn['reading']>): Promise<void> {
+    const state = call.state!;
+    const early = call.early?.turn === turn ? call.early : null;
+    if (early) call.early = null;
+    let answer = '';
+    if (turn.verdict?.kind === 'question') {
+      const kept = early !== null && sameWords(early.words) === sameWords(words) && !(early.done && early.error);
+      const abort = new AbortController();
+      const note = turnNote(state, { words, ...(call.unheard ? { unheard: call.unheard } : {}), replyOnly: true, answerOnly: true, turnKind: noteKind(turn.verdict) });
+      if (!kept) {
+        call.usage.modelRequests += 1;
+        call.journal?.output('text', 'request', { turn: turn.turn, kind: 'reply', after: 'reaction' });
+      }
+      const source = kept ? early!.replay() : this.model.stream({ system: call.replySystem, messages: call.history.messagesFor(note), tools: [], maxTokens: this.settings.maxReplyTokens, signal: abort.signal });
+      const left = Math.max(0, (turn.times.wordsAt ?? Date.now()) + MODEL_DEADLINE_MS - Date.now());
+      const wrote = await Promise.race([firstSentence(source), new Promise<null>((resolve) => setTimeout(() => resolve(null), left))]);
+      abort.abort();
+      if (kept) early!.abort.abort();
+      const sentence = wrote ? (withoutQuestion(wrote) ?? wrote) : null;
+      const refused = sentence ? this.refusalOf(call, words, sentence) : { why: 'nothing was written in time' };
+      call.journal?.output('cascade', 'answer after reaction', { turn: turn.turn, wrote, said: refused ? null : sentence, ...(refused ? { why: refused.why } : {}) });
+      // They asked something: never nothing in place of an answer.
+      answer = refused ? NOT_SURE_LINE : sentence!;
+    } else {
+      if (early) early.abort.abort();
+      call.journal?.output('cascade', 'answer after reaction', { turn: turn.turn, wrote: null, said: null, why: 'the reaction is the answer' });
+    }
+    call.refused = [];
+    call.unheard = '';
+    // The read must be in before the clerk's line is chosen, as after any model sentence (`modelReply`).
+    let results: ReadResult[] | null = null;
+    const readLeft = Math.max(0, (turn.times.wordsAt ?? Date.now()) + CLERK_READ_WAIT_MS - Date.now());
+    await Promise.race([reading.then((one) => (results = one)), new Promise((resolve) => setTimeout(resolve, readLeft))]);
+    if (!this.still(call, turn)) return;
+    const ending = (results as ReadResult[] | null)?.find((one) => one.result?.ended);
+    if (ending?.result) return this.endingAfter(call, turn, ending.result, ending.name);
+    if (await Promise.race([judged, Promise.resolve(false)])) return this.sayPlan(call, turn, 'fixed line');
+    if (call.state?.nextAction === 'CLOSE') return this.goodbye(call, goodbyeLine(call.state), turn);
+    const back = this.takeSayBack(call, turn);
+    const line = this.understoodLine(call, turn) ?? this.clerkLine(call) ?? (call.lastClerkLine !== GO_AHEAD_LINE ? GO_AHEAD_LINE : null);
+    this.sayClerk(call, turn, [answer, back ?? '', line ?? ''], 'model');
   }
 
   /**
@@ -3268,10 +3482,27 @@ export class CascadeVoiceGateway {
   private speak(call: CascadeCall, reply: Reply, said: string): void {
     if (reply.abort.signal.aborted || reply.silenced || call.closed) return;
     const sentence = natural(theirVehicle(said, call.state?.collected?.vehicleType as string | undefined));
+    // The reply's first words, and the voice was asked for them ahead (CASCADE_VOICE_AHEAD): that audio, if the words are the same.
+    const prepared = reply.text ? undefined : reply.prepared?.();
     reply.text = reply.text ? `${reply.text} ${sentence}` : sentence;
     call.journal?.output('voice', 'speak', { id: reply.id, text: sentence });
     if (reply.times && reply.kind !== 'filler') reply.times.voiceAskedAt ??= Date.now();
-    call.voice?.speak(reply.id, voicedDigits(sentence));
+    // `readyMs`: how long the voice took to its first audio, when that has come. `savedMs`: how long before now it was
+    // asked, and no more than that took: what the caller does not wait.
+    const readyMs = !prepared || prepared.firstAudioAt === null ? null : prepared.firstAudioAt - prepared.begunAt;
+    if (prepared && !prepared.used && call.aheadVoice && prepared.text === voicedDigits(sentence) && call.aheadVoice.speakPrepared(reply.id, prepared)) {
+      prepared.used = true;
+      const savedMs = Math.min(Date.now() - prepared.begunAt, readyMs ?? Infinity);
+      if (reply.times) reply.times.voiceAheadMs ??= savedMs;
+      call.journal?.output('voice', 'ahead', { id: reply.id, kept: true, readyMs, savedMs });
+    } else {
+      if (prepared && !prepared.used) {
+        call.aheadVoice?.discard(prepared);
+        prepared.used = true;
+        call.journal?.output('voice', 'ahead', { id: reply.id, kept: false, why: 'the sentence said is not the one voiced', readyMs });
+      }
+      call.voice?.speak(reply.id, voicedDigits(sentence));
+    }
     this.toPlayback(call, { type: 'words.received', key: reply.id, responseId: reply.id, text: reply.text });
   }
 
@@ -3625,6 +3856,9 @@ export class CascadeVoiceGateway {
         if (reply?.times && effect.from === 0) reply.times.firstFrameAt ??= Date.now();
         // A reply to a turn has begun to reach the caller: the turns up to it are answered.
         if (reply && reply.turn > 0 && reply.kind !== 'filler' && call.unansweredFrom && call.unansweredFrom.turn <= reply.turn && !call.turns.get(`t${reply.turn}`)?.fragment) call.unansweredFrom = null;
+        // What plays, and when, in the caller's audio clock: its echo is known for the receptionist's own (`own-voice.ts`).
+        const playing = itemOf(call.playback, effect.key);
+        call.ownVoice = ownSent(call.ownVoice, { key: effect.key, text: playing?.text ?? reply?.text ?? '', fromByte: effect.from, toByte: effect.to, receivedBytes: playing?.bytesReceived, atMs: call.callerAudioMs });
         call.journal?.output('twilio', 'media', { item: effect.key, bytes: frame.length });
         call.sentAudio?.push(frame);
         this.send(call, { event: 'media', streamSid: call.streamSid, media: { payload: frame.toString('base64') } });
@@ -3635,6 +3869,7 @@ export class CascadeVoiceGateway {
         this.send(call, { event: 'mark', streamSid: call.streamSid, mark: { name: effect.name } });
         return;
       case 'audio.clear':
+        call.ownVoice = ownCleared(call.ownVoice, call.callerAudioMs);
         if (!call.streamSid) return;
         call.journal?.output('twilio', 'clear', {});
         this.send(call, { event: 'clear', streamSid: call.streamSid });
@@ -3803,6 +4038,7 @@ export class CascadeVoiceGateway {
       ...(t.ackAt !== undefined ? { ackPlayed: since(t.ackAt) } : {}),
       ...(t.early ? { early: t.early } : {}),
       ...(turn.reacted ? { reacted: turn.reacted } : {}),
+      ...(t.voiceAheadMs !== undefined ? { voiceAheadMs: t.voiceAheadMs } : {}),
       ...(t.extractWaitMs !== undefined ? { extractWaitMs: t.extractWaitMs } : {}),
       ...(t.regenerated ? { regenerated: true } : {}),
       ...(t.fallback ? { fallback: true } : {}),

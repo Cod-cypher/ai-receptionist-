@@ -96,11 +96,30 @@ const EnvSchema = z
      */
     CASCADE_REACT: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['on', 'off']).default('off')),
     /**
+     * VOICE_PIPELINE=cascade, clerk-led: work begun before the caller's turn has ended, all off by default.
+     * CASCADE_REPLY_AHEAD=on: the reply is begun in the quiet after their words, the turn still open, and kept if nothing
+     * changes by its end (one more paid reply request whenever they go on instead).
+     * CASCADE_VOICE_AHEAD=on: an early reply's first sentence is sent to the voice at once and its audio kept back until
+     * the sentence is approved (its characters are paid for when it is thrown away, too).
+     * CASCADE_LISTENING_SOUNDS=on: a recorded "Mm-hm." in the pause of a caller whose unfinished answer is being waited out.
+     */
+    CASCADE_REPLY_AHEAD: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['on', 'off']).default('off')),
+    CASCADE_VOICE_AHEAD: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['on', 'off']).default('off')),
+    CASCADE_LISTENING_SOUNDS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['on', 'off']).default('off')),
+    /**
      * VOICE_PIPELINE=cascade: a reply that has not started after this many milliseconds is asked for a second time, and
      * the first of the two to start is spoken (real call 05cc3f4e: one reply took 2.6 s to start, the rest about 1 s).
      * 1500 when unset; 0 never asks twice.
      */
     CASCADE_REPLY_HEDGE_MS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.coerce.number().int().min(0).max(10_000).optional()),
+    /**
+     * VOICE_PIPELINE=cascade: when our turn detector's Smart Turn says the caller's sentence is complete, the turn ends
+     * only once they have been quiet this many milliseconds since their last speech. 650 when unset; 0 for no extra wait.
+     * The ceilings (0.8 / 1 / 1.5 s by the question) still end the turn when they come first. Measured on 8 recorded
+     * calls: turns ended in a pause the caller went on from fell from 25 to 4 of 47, and a typical turn end came about
+     * 0.4 s later.
+     */
+    CASCADE_TURN_HOLD_MS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.coerce.number().int().min(0).max(1_500).default(650)),
     /** VOICE_PIPELINE=cascade: the ElevenLabs model the voice speaks with (eleven_flash_v2_5 when unset). */
     ELEVENLABS_MODEL: optional(trimmedString),
     /**
