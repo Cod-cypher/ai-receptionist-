@@ -185,9 +185,14 @@ const EnvSchema = z
     /**
      * Who transcribes the caller on the cascade pipeline: deepgram (default, needs DEEPGRAM_API_KEY) or tinyasr, an
      * open source model run on this machine (free, no key, less accurate: 40 of 50 important words against Deepgram's
-     * 44 of 50 on real caller turns, 31 December 2026). tinyasr needs the three TINYASR_ paths below.
+     * 44 of 50 on real caller turns, 31 December 2026). tinyasr needs the three TINYASR_ paths below. Or assemblyai,
+     * AssemblyAI's streaming service (needs ASSEMBLYAI_API_KEY): 65 of 74 important words against Deepgram's 61 of 74 on
+     * 40 real caller turns that day. A free AssemblyAI account opens 5 sessions a minute, a paid one 200.
      */
-    CASCADE_STT_PROVIDER: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['deepgram', 'tinyasr']).default('deepgram')),
+    CASCADE_STT_PROVIDER: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['deepgram', 'tinyasr', 'assemblyai']).default('deepgram')),
+    ASSEMBLYAI_API_KEY: optional(trimmedString),
+    /** AssemblyAI's `speech_model`: the one it makes for voice agents, or universal-3-6-pro. */
+    ASSEMBLYAI_STT_MODEL: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), trimmedString.default('assemblyai-stt-3-7-realtime-agent')),
     /** The helper program (tinyasr-stt.exe), the unpacked English model (en-ru-uk.tzf) and Silero VAD (silero_vad.onnx). */
     TINYASR_BINARY: optional(trimmedString),
     TINYASR_MODEL: optional(trimmedString),
@@ -239,7 +244,9 @@ const EnvSchema = z
               ['TINYASR_MODEL', 'TinyASR needs its model file'],
               ['TINYASR_VAD', 'TinyASR needs silero_vad.onnx'],
             ] as Array<[keyof typeof env, string]>)
-          : ([['DEEPGRAM_API_KEY', 'CASCADE_STT_PROVIDER=deepgram is the transcriber']] as Array<[keyof typeof env, string]>)),
+          : env.CASCADE_STT_PROVIDER === 'assemblyai'
+            ? ([['ASSEMBLYAI_API_KEY', 'CASCADE_STT_PROVIDER=assemblyai is the transcriber']] as Array<[keyof typeof env, string]>)
+            : ([['DEEPGRAM_API_KEY', 'CASCADE_STT_PROVIDER=deepgram is the transcriber']] as Array<[keyof typeof env, string]>)),
         ...(env.CASCADE_VOICE_PROVIDER === 'elevenlabs'
           ? ([
               ['ELEVENLABS_API_KEY', 'CASCADE_VOICE_PROVIDER=elevenlabs is the voice'],

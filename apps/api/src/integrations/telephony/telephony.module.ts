@@ -57,7 +57,9 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
       useFactory: (config: ConfigService) => {
         if (config.get<string>('VOICE_PIPELINE') !== 'cascade') return null;
         const provider = createLiveWordsProvider({
-          // The cascade pipeline hears through Deepgram, or through TinyASR on this machine when asked to.
+          // The cascade pipeline hears through Deepgram, or through AssemblyAI or TinyASR (on this machine) when asked to.
+          assemblyaiApiKey: config.get<string>('ASSEMBLYAI_API_KEY'),
+          assemblyaiModel: config.get<string>('ASSEMBLYAI_STT_MODEL'),
           setting: config.get<string>('CASCADE_STT_PROVIDER') ?? 'deepgram',
           deepgramApiKey: config.get<string>('DEEPGRAM_API_KEY'),
           deepgramModel: config.get<string>('DEEPGRAM_MODEL'),

@@ -583,4 +583,9 @@ describe('the live transcriber chosen by AI_REALTIME_LIVE_WORDS', () => {
   it('is none, with the call left as it was, when Deepgram is named without a key', () => {
     expect(createLiveWordsProvider({ setting: 'deepgram' })).toBeNull();
   });
+
+  it('is AssemblyAI when named and given its key, and none without it', () => {
+    expect(createLiveWordsProvider({ setting: 'assemblyai', assemblyaiApiKey: 'aai-key', deepgramApiKey: 'dg-key' })?.name).toBe('assemblyai');
+    expect(createLiveWordsProvider({ setting: 'assemblyai', deepgramApiKey: 'dg-key' })).toBeNull();
+  });
 });

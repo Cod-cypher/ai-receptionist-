@@ -20,6 +20,7 @@
 
 import { Logger } from '@nestjs/common';
 
+import { AssemblyAiSttProvider } from '../stt/assemblyai.provider';
 import { DeepgramSttProvider } from '../stt/deepgram.provider';
 import { TinyAsrSttProvider, type TinyAsrOptions } from '../stt/tinyasr.provider';
 import type { SttHealth, SttOpened, SttProvider, SttResultMeta, SttSession, SttWord } from '../stt/stt-provider.interface';
@@ -74,7 +75,22 @@ function placeWords(words: readonly SttWord[] | undefined, origin: number): Plac
  * only: it sends the words of a sentence while the sentence is still being
  * said, which a transcriber that works turn by turn cannot.
  */
-export function createLiveWordsProvider(env: { setting?: string; deepgramApiKey?: string; deepgramModel?: string; tinyasr?: Partial<TinyAsrOptions> }): SttProvider | null {
+export function createLiveWordsProvider(env: {
+  setting?: string;
+  deepgramApiKey?: string;
+  deepgramModel?: string;
+  tinyasr?: Partial<TinyAsrOptions>;
+  assemblyaiApiKey?: string;
+  assemblyaiModel?: string;
+}): SttProvider | null {
+  // AssemblyAI: it sends a turn's words while the turn is being said, each text in place of the last.
+  if (env.setting === 'assemblyai') {
+    if (!env.assemblyaiApiKey) {
+      new Logger('LiveWords').warn('CASCADE_STT_PROVIDER=assemblyai needs ASSEMBLYAI_API_KEY; replies will wait for the words as before.');
+      return null;
+    }
+    return new AssemblyAiSttProvider({ apiKey: env.assemblyaiApiKey, ...(env.assemblyaiModel ? { model: env.assemblyaiModel } : {}) });
+  }
   // TinyASR, on this machine: it too sends a sentence's words while it is being said (its partial events).
   if (env.setting === 'tinyasr') {
     const { binary, model, vad, threads } = env.tinyasr ?? {};
