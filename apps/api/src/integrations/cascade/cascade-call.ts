@@ -40,6 +40,7 @@ import type { OwnTurnModels } from '../realtime/turn-models';
 import type { MediaSocket } from '../telephony/twilio/media-socket';
 import { StreamGate } from '../telephony/twilio/stream-gate';
 import type { BegunEarly, EarlyReply } from './early-request';
+import type { OwnVoice } from './own-voice';
 
 export type Collaborators = {
   callSession: Pick<CallSessionService, 'applyIntakeOperation' | 'logCallEvent' | 'appendAiTranscriptLine' | 'handleEvent' | 'judgeCallerLine'> &
@@ -264,6 +265,10 @@ export class CascadeCall {
   reread = false;
   /** Every sentence the caller has heard on this call, words only: none is said twice (model-led). */
   readonly saidSentences = new Set<string>();
+  /** What has played to the line, and when, in the caller's audio clock: its echo is taken out of the caller's words (`own-voice.ts`). */
+  ownVoice: OwnVoice = [];
+  /** The own words already written in the journal as removed, so each is written once. */
+  readonly ownNoted = new Set<string>();
   /** The reply begun at the latest turn's end, not yet adopted or given up (brief B). */
   early: EarlyReply | null = null;
   /** The last turn an acknowledgement was played on: never two turns running (brief C). */

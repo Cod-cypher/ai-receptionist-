@@ -713,6 +713,25 @@ export class LiveWords {
   }
 
   /**
+   * The words `between` gives for a stretch, one by one, each with its place in the call's audio: what is needed to tell
+   * the receptionist's own words, come back up the line, from the caller's (`own-voice.ts`). Null when the words cannot
+   * be placed, or any result in the stretch came with no place for each word.
+   */
+  placedWords(fromMs: number, toMs: number): Array<{ word: string; startMs: number; endMs: number }> | null {
+    if (!this.positioned) return null;
+    const out: Array<{ word: string; startMs: number; endMs: number }> = [];
+    for (const result of [...this.placed].sort((a, b) => a.startMs - b.startMs)) {
+      if (result.endMs <= fromMs || result.startMs >= toMs) continue;
+      if (!result.words) return null;
+      for (const word of result.words) {
+        const middle = (word.startMs + word.endMs) / 2;
+        if (middle >= fromMs && middle < toMs) out.push({ word: word.word, startMs: word.startMs, endMs: word.endMs });
+      }
+    }
+    return out;
+  }
+
+  /**
    * Whether the transcriber has worked through the call's audio up to `callMs` (a position in the call's audio):
    * its own report of how far it has got, which every result moves on, an empty one too, has passed it. A turn it has
    * not caught up with may still have words on their way: late words are not missing words. Null when that cannot be

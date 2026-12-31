@@ -168,6 +168,7 @@ import { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, ROADSIDE_LINES, READ_BA
 import { UNDERSTOOD_WAIT_MS } from '../../cascade/lead-constants';
 import { type Collaborators, type OperationResult, type Turn, type ReadResult, type ReadKind, type StageTimes, type Reply, CascadeCall, type Timeless } from '../../cascade/cascade-call';
 import { BegunEarly, EarlyReply } from '../../cascade/early-request';
+import { ownCleared, ownSent, textOf as ownTextOf, withoutOwnWords } from '../../cascade/own-voice';
 import { describe, median, isShortCompleteLine, withoutPlaceholders, replyStillComing, untilAborted, sameWords, phoneAsked, yesOrNo, addressDigits } from '../../cascade/cascade-helpers';
 import { LeadMode, type LeadHost } from '../../cascade/lead-mode';
 import { decideAnswer, ringFirstLine, type Decision, type Outcome, type Said } from '../../cascade/decide-answer';
@@ -827,7 +828,9 @@ export class CascadeVoiceGateway {
     const turns = keys.map((key) => call.turns.get(key)).filter((turn): turn is Turn => Boolean(turn));
     const last = turns.at(-1);
     if (!last) return;
-    const words = turns.map((turn) => this.wordsOf(call, turn).text).filter(Boolean).join(' ').trim();
+    const taken = turns.map((turn) => this.wordsOf(call, turn));
+    taken.forEach((one, index) => this.noteOwnWords(call, turns[index]!, one));
+    const words = taken.map((one) => one.text).filter(Boolean).join(' ').trim();
     // "Hello?" said over a reply that carried on is answered by the reply they then heard (audit: the old path's `isPresenceCheck`).
     if (!words || isBackchannel(words) || isNoise(words) || isPresenceCheck(words)) {
       call.journal?.output('cascade', 'overlap', { keys, words, answered: false });
@@ -843,21 +846,47 @@ export class CascadeVoiceGateway {
   /* ------------------------------------------------------------------------ */
 
   /** The caller's words on a turn, as Deepgram has placed them in the audio, and whether they are settled. */
-  private wordsOf(call: CascadeCall, turn: Turn, from: Turn = turn): { text: string; final: boolean } {
+  private wordsOf(call: CascadeCall, turn: Turn, from: Turn = turn): { text: string; final: boolean; heard?: string } {
     const live = call.liveWords;
     if (!live) return { text: '', final: true };
-    const placed = live.between(from.fromMs - 200, turn.lastSpeechMs + 300);
-    if (placed) return { text: placed.text.trim(), final: placed.final };
+    const placed = this.heardBetween(call, from.fromMs - 200, turn.lastSpeechMs + 300);
+    if (placed) return placed;
     // Its words cannot be placed in the audio (its count went adrift): what it has made out since the turn began, by the clock.
     const since = from.startedAt - 200;
     const text = live.words(since);
     return { text, final: Boolean(text) && !live.hasInterim(since) };
   }
 
+  /**
+   * What Deepgram made of a stretch of the caller's audio, with the receptionist's own words taken out: those heard
+   * while one of its lines was playing that follow that line's words (`own-voice.ts`). `heard`: the words as they came,
+   * when any were taken out. Null as `between` is: the words cannot be placed.
+   */
+  private heardBetween(call: CascadeCall, fromMs: number, toMs: number): { text: string; final: boolean; heard?: string } | null {
+    const live = call.liveWords;
+    const placed = live?.between(fromMs, toMs);
+    if (!live || !placed) return null;
+    const text = placed.text.trim();
+    if (!text || call.ownVoice.length === 0) return { text, final: placed.final };
+    const words = live.placedWords(fromMs, toMs);
+    if (!words) return { text, final: placed.final };
+    const { kept, removed } = withoutOwnWords(words, call.ownVoice);
+    if (removed.length === 0) return { text, final: placed.final };
+    return { text: ownTextOf(kept), final: placed.final, heard: text };
+  }
+
+  /** The receptionist's own words were taken out of a turn's: written in the journal, once for each wording. */
+  private noteOwnWords(call: CascadeCall, turn: Turn, taken: { text: string; heard?: string }): void {
+    if (!taken.heard || call.ownNoted.has(`${turn.key}:${taken.heard}`)) return;
+    call.ownNoted.add(`${turn.key}:${taken.heard}`);
+    call.journal?.output('cascade', 'own words removed', { turn: turn.turn, words: taken.heard, as: taken.text });
+  }
+
   /** Waits for a turn's settled words, at most `ms`: what there is by then. */
   private async waitForWords(call: CascadeCall, turn: Turn, ms: number, from: Turn = turn): Promise<string> {
     const words = this.wordsOf(call, turn, from);
-    if (words.final && words.text && this.pastTurn(call, turn)) return words.text;
+    // Settled, and nothing in them but the receptionist's own words: there is nothing more to wait for.
+    if (words.final && (words.text || words.heard) && this.pastTurn(call, turn)) return words.text;
     await new Promise<void>((resolve) => {
       let waiters = this.wordWaiters.get(call);
       if (!waiters) this.wordWaiters.set(call, (waiters = new Set()));
@@ -868,7 +897,7 @@ export class CascadeVoiceGateway {
       };
       const check = () => {
         const now = this.wordsOf(call, turn, from);
-        if ((now.final && now.text && this.pastTurn(call, turn)) || call.closed) done();
+        if ((now.final && (now.text || now.heard) && this.pastTurn(call, turn)) || call.closed) done();
       };
       const timer = setTimeout(done, ms);
       waiters.add(check);
@@ -1030,7 +1059,7 @@ export class CascadeVoiceGateway {
       fromMs = (call.unansweredFrom ?? current).fromMs;
       toMs = current.lastSpeechMs;
     } else return;
-    let words = call.liveWords?.between(fromMs - 200, toMs + 300)?.text.trim() ?? '';
+    let words = this.heardBetween(call, fromMs - 200, toMs + 300)?.text ?? '';
     words = joinSplitOrdinals(withToo(saidOnce(words))).replace(/,\s*$/, '.');
     // What the clerk answers by its own rules, and half a line, are not read ahead.
     if (!words || isNoise(words) || yesOrNo(words) || endsMidPhrase(words) || asksToHearAgain(words)) return;
@@ -1123,7 +1152,17 @@ export class CascadeVoiceGateway {
     }
     turn.times.words = words;
     if (!this.still(call, turn)) return;
+    const taken = given ? null : this.wordsOf(call, turn, from);
+    if (taken) this.noteOwnWords(call, turn, taken);
     call.journal?.output('cascade', 'words', { turn: turn.turn, words, final: this.wordsOf(call, turn, from).final, ...(from !== turn ? { fromTurn: from.turn } : {}) });
+    // Nothing in the turn but the receptionist's own words, come back up the line: nothing was said (as `echo`, below).
+    if (!words && taken?.heard) {
+      call.journal?.output('cascade', 'echo', { turn: turn.turn, words: taken.heard, voicedMs: turn.lastSpeechMs - turn.fromMs, own: true });
+      this.clearFiller(call);
+      if (this.sayCutAgain(call, turn, 'an echo')) return;
+      this.checkIdle(call);
+      return;
+    }
     // The first guess at the turn, by the word rules (Part 2): the understanding overrules it when it is back.
     turn.verdict = firstGuess(call.state?.nextAction, call.lastQuestion || null, words);
     if (words) call.journal?.output('cascade', 'verdict', { turn: turn.turn, ...turn.verdict });
@@ -3386,6 +3425,9 @@ export class CascadeVoiceGateway {
         if (reply?.times && effect.from === 0) reply.times.firstFrameAt ??= Date.now();
         // A reply to a turn has begun to reach the caller: the turns up to it are answered.
         if (reply && reply.turn > 0 && reply.kind !== 'filler' && call.unansweredFrom && call.unansweredFrom.turn <= reply.turn && !call.turns.get(`t${reply.turn}`)?.fragment) call.unansweredFrom = null;
+        // What plays, and when, in the caller's audio clock: its echo is known for the receptionist's own (`own-voice.ts`).
+        const playing = itemOf(call.playback, effect.key);
+        call.ownVoice = ownSent(call.ownVoice, { key: effect.key, text: playing?.text ?? reply?.text ?? '', fromByte: effect.from, toByte: effect.to, receivedBytes: playing?.bytesReceived, atMs: call.callerAudioMs });
         call.journal?.output('twilio', 'media', { item: effect.key, bytes: frame.length });
         call.sentAudio?.push(frame);
         this.send(call, { event: 'media', streamSid: call.streamSid, media: { payload: frame.toString('base64') } });
@@ -3396,6 +3438,7 @@ export class CascadeVoiceGateway {
         this.send(call, { event: 'mark', streamSid: call.streamSid, mark: { name: effect.name } });
         return;
       case 'audio.clear':
+        call.ownVoice = ownCleared(call.ownVoice, call.callerAudioMs);
         if (!call.streamSid) return;
         call.journal?.output('twilio', 'clear', {});
         this.send(call, { event: 'clear', streamSid: call.streamSid });
