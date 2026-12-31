@@ -52,6 +52,14 @@
  * took "Hello" for unfinished on a real call (151e1a32), and the caller
  * waited for the 1 s ceiling.
  *
+ * THE EXTRA WAIT (CASCADE_TURN_HOLD_MS, `holdMs`; 0 for none). Smart Turn's
+ * complete then ends the turn only once the caller has been quiet that long
+ * since their last speech. Speech in the wait cancels the end like any other,
+ * and Smart Turn is asked again after the next quiet. The ceiling, and a short
+ * complete line's 500 ms, still end the turn when they come first. On 8
+ * recorded calls Smart Turn alone ended the turn in 15 of 47 pauses the caller
+ * went on from; counted afterwards with 650 ms of quiet required, in 1.
+ *
  * Stalls of the live transcriber are not this machine's: the shell judges
  * them from the transcriber's own account of how far it has got.
  */
@@ -226,12 +234,17 @@ export function isStrongVoice(probabilities: readonly number[], peaks: readonly 
 const PLACE_SLACK_MS = 120;
 const midOf = (word: { fromMs: number; toMs: number }) => (word.fromMs + word.toMs) / 2;
 
-export function stepOwnTurns(state: OwnTurnsState, event: OwnTurnsEvent): { state: OwnTurnsState; effects: OwnTurnsEffect[] } {
+/** What the shell sets for the call. `holdMs`: the quiet since the last speech that Smart Turn's complete waits for. */
+export interface OwnTurnsOptions {
+  holdMs?: number;
+}
+
+export function stepOwnTurns(state: OwnTurnsState, event: OwnTurnsEvent, options: OwnTurnsOptions = {}): { state: OwnTurnsState; effects: OwnTurnsEffect[] } {
   const draft: Draft = { ...state };
   const effects: OwnTurnsEffect[] = [];
   if (event.type === 'window') window(draft, effects, event);
   else if (event.type === 'words') words(draft, effects, event);
-  else answer(draft, effects, event);
+  else answer(draft, effects, event, Math.max(0, options.holdMs ?? 0));
   return { state: draft, effects };
 }
 
@@ -364,7 +377,7 @@ function words(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurnsE
   settle(draft, effects, event.atMs);
 }
 
-function answer(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurnsEvent, { type: 'answer' }>): void {
+function answer(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurnsEvent, { type: 'answer' }>, holdMs: number): void {
   const asked = draft.asked;
   if (!asked || asked.id !== event.id || asked.answered) return;
   draft.asked = { ...asked, answered: true };
@@ -373,8 +386,8 @@ function answer(draft: Draft, effects: OwnTurnsEffect[], event: Extract<OwnTurns
   if (!plan || plan.lastSpeechMs !== asked.lastSpeechMs) return;
   const withAnswer = { ...plan, probability: event.probability };
   if (event.complete && event.atMs - asked.atMs <= SMART_TURN_WAIT_MS) {
-    // Quiet by Silero and by the gauge both.
-    const endMs = Math.max(event.atMs, asked.lastSpeechMs + SMART_TURN_END_QUIET_MS, (draft.lastLoudMs ?? -Infinity) + LOUD_QUIET_MS);
+    // Quiet by Silero and by the gauge both, and for the extra wait where one is set.
+    const endMs = Math.max(event.atMs, asked.lastSpeechMs + SMART_TURN_END_QUIET_MS, asked.lastSpeechMs + holdMs, (draft.lastLoudMs ?? -Infinity) + LOUD_QUIET_MS);
     if (endMs < plan.endMs) {
       withAnswer.endMs = draft.open ? Math.max(endMs, draft.open.atMs) : endMs;
       withAnswer.endedBy = 'smart turn';

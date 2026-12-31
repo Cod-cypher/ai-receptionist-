@@ -105,6 +105,65 @@ describe('our own turns', () => {
   });
 });
 
+describe('the extra wait after Smart Turn says complete (CASCADE_TURN_HOLD_MS)', () => {
+  /** `run`, with the wait set. */
+  function held(holdMs: number, events: OwnTurnsEvent[], start: OwnTurnsState = initialOwnTurns()): { state: OwnTurnsState; effects: OwnTurnsEffect[] } {
+    let state = start;
+    const effects: OwnTurnsEffect[] = [];
+    for (const event of events) {
+      const next = stepOwnTurns(state, event, { holdMs });
+      state = next.state;
+      effects.push(...next.effects);
+    }
+    return { state, effects };
+  }
+  // Speech to 320, Smart Turn asked at 448, and its "complete" at 560.
+  const spoken = [...windows(0, 320, 0.95), ...windows(320, 128, 0.02)];
+  const complete: OwnTurnsEvent = { type: 'answer', id: 1, probability: 0.9, complete: true, atMs: 560 };
+
+  it('is no wait at 0: every step gives what it gives with no setting', () => {
+    const events = [...spoken, complete, ...windows(448, 320, 0.02), ...windows(768, 320, 0.95), ...windows(1_088, 1_400, 0.02)];
+    const none = held(0, events);
+    expect(none.effects).toEqual(run(events).effects);
+    expect(none.state).toEqual(run(events).state);
+    expect(of(none.effects, 'end')[0]).toMatchObject({ atMs: 576, endedBy: 'smart turn' });
+  });
+
+  it('ends the turn once the caller has been quiet that long since their last speech', () => {
+    const { effects } = held(650, [...spoken, complete, ...windows(448, 700, 0.02)]);
+    // 320 + 650 = 970: the window that ends at 992, not the one at 576.
+    expect(of(effects, 'end')).toEqual([{ type: 'end', atMs: 992, fromMs: 0, lastSpeechMs: 320, openedBy: 'strong voice', endedBy: 'smart turn', probability: 0.9, ceilingMs: CEILING_MS.default }]);
+  });
+
+  it('ends nothing when they speak again inside the wait, and a later answer ends the longer turn', () => {
+    // Quiet to 640, then they go on to 960; asked again at 1,088.
+    const went = held(650, [...spoken, complete, ...windows(448, 192, 0.02), ...windows(640, 320, 0.95), ...windows(960, 128, 0.02)]);
+    expect(of(went.effects, 'end')).toEqual([]);
+    expect(of(went.effects, 'ask').map((ask) => ask.id)).toEqual([1, 2]);
+    expect(of(went.effects, 'ask')[1]).toMatchObject({ fromMs: 0, atMs: 1_088 });
+    const after = held(650, [{ type: 'answer', id: 2, probability: 0.8, complete: true, atMs: 1_150 }, ...windows(1_088, 700, 0.02)], went.state);
+    // 960 + 650 = 1,610: the window that ends at 1,632. One turn, from the start.
+    expect(of(after.effects, 'end')).toEqual([expect.objectContaining({ atMs: 1_632, fromMs: 0, lastSpeechMs: 960, endedBy: 'smart turn', probability: 0.8 })]);
+  });
+
+  it('leaves the turn to the ceiling when the ceiling comes first', () => {
+    const yesNo = { action: 'AWAIT_CONFIRMATION' };
+    const { effects } = held(1_000, [...windows(0, 320, 0.95, -20, yesNo), ...windows(320, 128, 0.02, -20, yesNo), complete, ...windows(448, 1_000, 0.02, -20, yesNo)]);
+    // 320 + 800, not 320 + 1,000.
+    expect(of(effects, 'end')).toEqual([expect.objectContaining({ atMs: 1_120, endedBy: 'ceiling', probability: 0.9, ceilingMs: CEILING_MS.yesNo })]);
+  });
+
+  it('ends at once on an answer that comes when the quiet is already longer than the wait', () => {
+    const { effects } = held(300, [...spoken, ...windows(448, 224, 0.02), { ...complete, atMs: 700 }]);
+    expect(of(effects, 'end')).toEqual([expect.objectContaining({ atMs: 700, endedBy: 'smart turn' })]);
+  });
+
+  it('still ends a short complete line at 500 ms', () => {
+    const { effects } = held(650, [...spoken, complete, { type: 'words', fromMs: 40, toMs: 300, atMs: 600, short: true }, ...windows(448, 700, 0.02)]);
+    expect(of(effects, 'end')[0]).toMatchObject({ atMs: 832, endedBy: 'short line' });
+  });
+});
+
 /**
  * Turns 18 and 20 of a real call (151e1a32), as Silero and the gauge heard
  * them up to the moment the turn was ended: each window's probability, and

@@ -648,7 +648,7 @@ export class CascadeVoiceGateway {
 
   private toOwn(call: CascadeCall, event: OwnTurnsEvent): void {
     if (call.closed) return;
-    const next = stepOwnTurns(call.own, event);
+    const next = stepOwnTurns(call.own, event, { holdMs: this.settings.turnHoldMs });
     call.own = next.state;
     for (const effect of next.effects) this.afterOwn(call, effect);
   }

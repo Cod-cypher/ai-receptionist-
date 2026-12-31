@@ -106,6 +106,12 @@ const EnvSchema = z
      * 1500 when unset; 0 never asks twice.
      */
     CASCADE_REPLY_HEDGE_MS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.coerce.number().int().min(0).max(10_000).optional()),
+    /**
+     * VOICE_PIPELINE=cascade: when our turn detector's Smart Turn says the caller's sentence is complete, the turn ends
+     * only once they have been quiet this many milliseconds since their last speech. 0 (the default): no extra wait.
+     * The ceilings (0.8 / 1 / 1.5 s by the question) still end the turn when they come first.
+     */
+    CASCADE_TURN_HOLD_MS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.coerce.number().int().min(0).max(1_500).default(0)),
     /** VOICE_PIPELINE=cascade: the ElevenLabs model the voice speaks with (eleven_flash_v2_5 when unset). */
     ELEVENLABS_MODEL: optional(trimmedString),
     /**
