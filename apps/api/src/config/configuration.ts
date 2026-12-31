@@ -90,6 +90,17 @@ const EnvSchema = z
     CASCADE_LEAD: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['clerk', 'model']).default('clerk')),
     CASCADE_LEAD_MODEL: optional(trimmedString),
     /**
+     * VOICE_PIPELINE=cascade, clerk-led: work begun before the caller's turn has ended, all off by default.
+     * CASCADE_REPLY_AHEAD=on: the reply is begun in the quiet after their words, the turn still open, and kept if nothing
+     * changes by its end (one more paid reply request whenever they go on instead).
+     * CASCADE_VOICE_AHEAD=on: an early reply's first sentence is sent to the voice at once and its audio kept back until
+     * the sentence is approved (its characters are paid for when it is thrown away, too).
+     * CASCADE_LISTENING_SOUNDS=on: a recorded "Mm-hm." in the pause of a caller whose unfinished answer is being waited out.
+     */
+    CASCADE_REPLY_AHEAD: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['on', 'off']).default('off')),
+    CASCADE_VOICE_AHEAD: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['on', 'off']).default('off')),
+    CASCADE_LISTENING_SOUNDS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['on', 'off']).default('off')),
+    /**
      * VOICE_PIPELINE=cascade: a reply that has not started after this many milliseconds is asked for a second time, and
      * the first of the two to start is spoken (real call 05cc3f4e: one reply took 2.6 s to start, the rest about 1 s).
      * 1500 when unset; 0 never asks twice.

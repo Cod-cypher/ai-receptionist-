@@ -41,6 +41,7 @@ import type { MediaSocket } from '../telephony/twilio/media-socket';
 import { StreamGate } from '../telephony/twilio/stream-gate';
 import type { BegunEarly, EarlyReply } from './early-request';
 import type { OwnVoice } from './own-voice';
+import type { PreparedVoice, VoiceAheadSession } from './voice-ahead';
 
 export type Collaborators = {
   callSession: Pick<CallSessionService, 'applyIntakeOperation' | 'logCallEvent' | 'appendAiTranscriptLine' | 'handleEvent' | 'judgeCallerLine'> &
@@ -174,6 +175,8 @@ export interface StageTimes {
   stored?: boolean;
   /** The reply begun at our turn end: kept, or begun again on the settled words (brief B). */
   early?: 'kept' | 'restarted';
+  /** The reply's first audio was made ahead (CASCADE_VOICE_AHEAD): how long before it was wanted the voice was asked, at most the time it took to make. */
+  voiceAheadMs?: number;
 }
 
 /** One thing the receptionist says: a reply of the model's, a line, the greeting, a goodbye. */
@@ -202,6 +205,8 @@ export interface Reply {
   asked?: string;
   /** The voice finished it while its audio waited behind an earlier reply's. */
   waitedDone?: boolean;
+  /** Its first sentence's audio, if the voice was asked ahead for the early reply it is made from (CASCADE_VOICE_AHEAD). */
+  prepared?: () => PreparedVoice | undefined;
 }
 
 export class CascadeCall {
@@ -346,6 +351,10 @@ export class CascadeCall {
   callerId = '';
   /** The reads of the line begun in the quiet after it, before our detector has ended the turn (`readAhead`). */
   readonly ahead = new Map<ReadKind, { key: string; read: BegunEarly }>();
+  /** The reply begun in the quiet after the line, the turn still open (CASCADE_REPLY_AHEAD): kept at the turn's end if its request is the same. */
+  aheadReply: { key: string; read: BegunEarly } | null = null;
+  /** The voice session as it takes audio made ahead (CASCADE_VOICE_AHEAD); null with the setting off. */
+  aheadVoice: VoiceAheadSession | null = null;
   /** The questions the caller has heard, oldest first, by what each was about: what "what did you ask?" is answered from. */
   readonly asks: AskedAbout[] = [];
   /** The emergency number the safety question gave, and whether a caller who was not safe has been told to ring it. */

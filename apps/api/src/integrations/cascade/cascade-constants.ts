@@ -26,6 +26,12 @@ export interface CascadeSettings {
   wordsWaitMs: number;
   /** The caller's line is read while our detector is still deciding the turn has ended (`readAhead`). CASCADE_READ_AHEAD=off turns it off. */
   readAhead: boolean;
+  /** The reply itself is begun in that same quiet, on the words so far (CASCADE_REPLY_AHEAD=on); kept at the turn's end if nothing changed. */
+  replyAhead: boolean;
+  /** An early reply's first sentence goes to the voice at once, and its audio is kept back until the sentence is approved (CASCADE_VOICE_AHEAD=on). */
+  voiceAhead: boolean;
+  /** A recorded "Mm-hm." in the pause of a caller whose answer is being waited out (CASCADE_LISTENING_SOUNDS=on). */
+  listeningSounds: boolean;
   /** The same while Deepgram has stalled: it is being reconnected, and may yet answer. */
   stalledWordsWaitMs: number;
   /** How long a turn waits for the background read of the turn before it (brief: 1.5 s). */
@@ -41,7 +47,7 @@ export interface CascadeSettings {
   allQuestions: boolean;
 }
 
-export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true };
+export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true, replyAhead: false, voiceAhead: false, listeningSounds: false };
 
 /** Model-led: the lead model checking the caller is safe, in its own words. */
 /** The short safety question, for a caller stopped by a road. */

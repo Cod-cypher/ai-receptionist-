@@ -206,7 +206,13 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
     {
       provide: CASCADE_SETTINGS,
       inject: [ConfigService],
-      useFactory: (config: ConfigService) => ({ ...DEFAULT_CASCADE_SETTINGS, lead: config.get<string>('CASCADE_LEAD') === 'model' ? ('model' as const) : ('clerk' as const) }),
+      useFactory: (config: ConfigService) => ({
+        ...DEFAULT_CASCADE_SETTINGS,
+        lead: config.get<string>('CASCADE_LEAD') === 'model' ? ('model' as const) : ('clerk' as const),
+        replyAhead: config.get<string>('CASCADE_REPLY_AHEAD') === 'on',
+        voiceAhead: config.get<string>('CASCADE_VOICE_AHEAD') === 'on',
+        listeningSounds: config.get<string>('CASCADE_LISTENING_SOUNDS') === 'on',
+      }),
     },
     CascadeVoiceGateway,
   ],
