@@ -91,6 +91,10 @@ export interface Turn {
   filled?: string;
   /** A detail of this turn's save held back as probably misheard (B5): asked once more, in other words. */
   misheard?: Doubt;
+  /** The ready answer owed to a question in this turn's words has been said, or the reply model has the turn (`owed`). */
+  owedSaid?: boolean;
+  /** Another place in this turn's words was not saved over the one heard clearly: that one is said back (`heldAsMisheard`). */
+  placeKept?: boolean;
   /** The question these words answer, when it was one put in plain words and not the plan's (`slowDown`). */
   plainAsk?: string;
   /** What the line makes of the number saved, at the read-back. */
@@ -410,6 +414,10 @@ export class CascadeCall {
   serviceWhatSaid = 0;
   /** Details asked once more because they were probably misheard (B5): a second doubtful answer is saved as unsure. */
   readonly misheardAsked = new Set<HeardField>();
+  /** The caller's words a place was kept against: an unsure hearing of another place, with a clear one saved (`heldAsMisheard`). */
+  placeKeptWords = '';
+  /** Times each ready answer (the arrival time, the price) has been said on this call: the second time in other words. */
+  readonly readySaid = new Map<string, number>();
   /** The line-cut line was said in the present stall. */
   lineCutSaid = false;
   /** The backend's operations, one at a time, in order. */
