@@ -91,8 +91,28 @@ const EnvSchema = z
     CASCADE_LEAD_MODEL: optional(trimmedString),
     /** VOICE_PIPELINE=cascade: the ElevenLabs model the voice speaks with (eleven_flash_v2_5 when unset). */
     ELEVENLABS_MODEL: optional(trimmedString),
-    /** VOICE_PIPELINE=cascade: who carries the voice. openrouter: ElevenLabs' models through OpenRouter, with OPENROUTER_API_KEY. */
-    CASCADE_VOICE_PROVIDER: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openrouter', 'elevenlabs']).default('openrouter')),
+    /**
+     * VOICE_PIPELINE=cascade: who carries the voice. openrouter: ElevenLabs' models through OpenRouter, with OPENROUTER_API_KEY.
+     * elevenlabs: ElevenLabs itself. local: an open model on this computer, for testing, with no key (LOCAL_VOICE_* below).
+     */
+    CASCADE_VOICE_PROVIDER: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openrouter', 'elevenlabs', 'local']).default('openrouter')),
+    /**
+     * CASCADE_VOICE_PROVIDER=local: the engine the helper (scripts/local-voice/server.py) runs. kokoro (default): the more
+     * natural voice, slow on a laptop processor. piper: plainer, fast on one.
+     */
+    LOCAL_VOICE_ENGINE: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['kokoro', 'piper']).default('kokoro')),
+    /** The engine's voice: af_heart for kokoro, en_US-ljspeech-medium for piper when unset. */
+    LOCAL_VOICE_NAME: optional(trimmedString),
+    /** Where the helper's Python environment (venv) and each engine's model files (kokoro, piper) are. Outside the repository. D:/ai-models when unset. */
+    LOCAL_VOICE_DIR: optional(trimmedString),
+    /** The Python that runs the helper, when not the one in LOCAL_VOICE_DIR/venv. */
+    LOCAL_VOICE_PYTHON: optional(trimmedString),
+    /** The helper's port on 127.0.0.1 (5055 when unset). */
+    LOCAL_VOICE_PORT: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.coerce.number().int().min(1).max(65535).optional()),
+    /** Processor threads for the model (kokoro); unset leaves it to the engine. */
+    LOCAL_VOICE_THREADS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.coerce.number().int().min(1).max(64).optional()),
+    /** A helper already running (http://127.0.0.1:<port>): the API then starts none. Only this computer's own address is accepted. */
+    LOCAL_VOICE_URL: optional(trimmedString),
     /** CASCADE_VOICE_PROVIDER=openrouter: the speech model (elevenlabs/eleven-flash-v2.5 when unset) and voice (sarah when unset). */
     CASCADE_VOICE_MODEL: optional(trimmedString),
     CASCADE_VOICE_ID: optional(trimmedString),
@@ -202,13 +222,19 @@ const EnvSchema = z
               ['ELEVENLABS_API_KEY', 'CASCADE_VOICE_PROVIDER=elevenlabs is the voice'],
               ['ELEVENLABS_VOICE_ID', 'ElevenLabs needs a voice'],
             ] as Array<[keyof typeof env, string]>)
-          : ([['OPENROUTER_API_KEY', 'CASCADE_VOICE_PROVIDER=openrouter carries the voice']] as Array<[keyof typeof env, string]>)),
+          : env.CASCADE_VOICE_PROVIDER === 'local'
+            ? []
+            : ([['OPENROUTER_API_KEY', 'CASCADE_VOICE_PROVIDER=openrouter carries the voice']] as Array<[keyof typeof env, string]>)),
         [env.CASCADE_TEXT_MODEL === 'anthropic' ? 'ANTHROPIC_API_KEY' : env.CASCADE_TEXT_MODEL === 'openrouter' ? 'OPENROUTER_API_KEY' : 'OPENAI_API_KEY', `CASCADE_TEXT_MODEL=${env.CASCADE_TEXT_MODEL} writes the replies`],
       ];
       const reads = env.CASCADE_EXTRACT_PROVIDER;
       if (reads) needed.push([reads === 'anthropic' ? 'ANTHROPIC_API_KEY' : reads === 'openrouter' ? 'OPENROUTER_API_KEY' : 'OPENAI_API_KEY', `CASCADE_EXTRACT_PROVIDER=${reads} reads the caller's lines`]);
       for (const [key, why] of needed) {
         if (!env[key]) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key], message: `${key} is required when VOICE_PIPELINE=cascade: ${why}` });
+      }
+      // The local voice has no key, and a call's words go to it: only this computer's own address.
+      if (env.CASCADE_VOICE_PROVIDER === 'local' && env.LOCAL_VOICE_URL && !/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\/?$/.test(env.LOCAL_VOICE_URL)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['LOCAL_VOICE_URL'], message: 'LOCAL_VOICE_URL must be this computer (http://127.0.0.1:<port>)' });
       }
     }
     if (env.NODE_ENV === 'production') {

@@ -20,6 +20,7 @@ import { CASCADE_VOICE, type CascadeVoice } from '../cascade/voice';
 import { createCascadeModels, readTextModelProvider } from '../cascade/text-model.factory';
 import type { TextModelProvider } from '../cascade/text-model';
 import { ElevenLabsVoice } from '../cascade/elevenlabs-voice';
+import { DEFAULT_LOCAL_VOICE_DIR, DEFAULT_LOCAL_VOICE_PORT, LocalVoice, LocalVoiceHelper, defaultLocalVoice, type LocalVoiceEngine } from '../cascade/local-voice';
 import { OpenRouterVoice } from '../cascade/openrouter-voice';
 
 import { LineBank, lineVoiceOf } from '../cascade/line-bank';
@@ -145,6 +146,29 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
             voiceId: config.get<string>('ELEVENLABS_VOICE_ID') ?? '',
             model: config.get<string>('ELEVENLABS_MODEL') || undefined,
           });
+        }
+        if (config.get<string>('CASCADE_VOICE_PROVIDER') === 'local') {
+          // An open model on this computer, for testing: a helper process started here and stopped with the API.
+          const logger = new Logger('TelephonyModule');
+          const engine = (config.get<string>('LOCAL_VOICE_ENGINE') ?? 'kokoro') as LocalVoiceEngine;
+          const name = config.get<string>('LOCAL_VOICE_NAME') || defaultLocalVoice(engine);
+          const url = config.get<string>('LOCAL_VOICE_URL');
+          const port = config.get<number>('LOCAL_VOICE_PORT') ?? DEFAULT_LOCAL_VOICE_PORT;
+          const helper = url
+            ? null
+            : new LocalVoiceHelper({
+                engine,
+                voice: name,
+                dir: config.get<string>('LOCAL_VOICE_DIR') || DEFAULT_LOCAL_VOICE_DIR,
+                port,
+                python: config.get<string>('LOCAL_VOICE_PYTHON') || undefined,
+                threads: config.get<number>('LOCAL_VOICE_THREADS') ?? undefined,
+              });
+          const ready = helper?.start();
+          ready?.catch((error: Error) => logger.error(`The local voice is not available: ${error.message}`));
+          const local = new LocalVoice({ engine, voice: name, baseUrl: url || `http://127.0.0.1:${port}`, ready, stop: () => helper?.stop() });
+          logger.log(`Cascade voice: ${local.name}.`);
+          return local;
         }
         const voice = new OpenRouterVoice({
           apiKey: config.get<string>('OPENROUTER_API_KEY') ?? '',
