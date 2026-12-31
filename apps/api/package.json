@@ -26,6 +26,7 @@
     "call:questions": "tsx src/integrations/cascade/common-questions.cli.ts",
     "call:layers": "tsx src/integrations/cascade/call-layers.cli.ts",
     "call:thread": "tsx src/integrations/cascade/lost-thread.cli.ts",
+    "call:react": "tsx src/integrations/cascade/compare-reactions.cli.ts",
     "call:counts": "tsx src/integrations/telephony/twilio/testing/audio-rehearsal/count-journal.cli.ts",
     "cascade:collect": "tsx src/integrations/cascade/scoreboard/collect.cli.ts",
     "cascade:scoreboard": "tsx src/integrations/cascade/scoreboard/scoreboard.cli.ts",

@@ -37,6 +37,7 @@
     "call:counts": "npm run call:counts -w @towai/api --",
     "call:layers": "npm run call:layers -w @towai/api --",
     "call:thread": "npm run call:thread -w @towai/api --",
+    "call:react": "npm run call:react -w @towai/api --",
     "typesafe:check": "npm run typesafe:check -w @towai/api --"
   },
   "devDependencies": {

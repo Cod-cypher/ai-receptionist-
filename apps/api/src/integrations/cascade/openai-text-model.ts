@@ -23,6 +23,11 @@ export interface OpenAiTextModelOptions {
   baseURL?: string;
   /** A ready client, so tests can hand in a fake and make no network calls. */
   client?: OpenAI;
+  /**
+   * More of the request's body, as the gateway takes it: OpenRouter's `provider` (which host serves the model) and
+   * `reasoning`. For the measuring scripts; the app sets none.
+   */
+  extra?: Record<string, unknown>;
 }
 
 /** A tool call as its pieces arrive: the first delta for an index carries the id and name, later ones more of the arguments. */
@@ -37,8 +42,10 @@ export class OpenAiTextModel implements TextModel {
 
   private readonly client: OpenAI;
   private readonly model: string;
+  private readonly extra: Record<string, unknown>;
 
   constructor(options: OpenAiTextModelOptions) {
+    this.extra = options.extra ?? {};
     this.client =
       options.client ??
       new OpenAI({
@@ -97,6 +104,7 @@ export class OpenAiTextModel implements TextModel {
           ],
           // An empty tools list is refused by the API, so it is left out.
           ...(request.tools.length > 0 ? { tools: request.tools.map(toOpenAiTool) } : {}),
+          ...(this.extra as Record<string, never>),
         },
         { signal },
       );
