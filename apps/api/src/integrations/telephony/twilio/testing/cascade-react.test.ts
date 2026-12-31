@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { GREETING_BACK_LINE, SORRY_LINE } from '../../../cascade/cascade-prompt';
+import { GREETING_BACK_LINE, NOT_SURE_LINE, SORRY_LINE } from '../../../cascade/cascade-prompt';
 import { mannersFaults, type SpokenTurn } from '../../../cascade/manners';
 import { cascadeTranscript, checkCascadeCall } from './cascade-invariants';
 import { runCascadeCall, understood, type CascadeSimulatedCall, type CascadeSimulationOptions, type ScriptedReaction } from './cascade-simulated-call';
@@ -194,5 +194,62 @@ describe('the fixed lines the model words', () => {
     expect(heardAfter(on, 1)).toMatch(/^Hey, good to hear from you\. /);
     expect(heardAfter(on, 1).slice('Hey, good to hear from you.'.length)).toBe(heardAfter(off, 1).slice(GREETING_BACK_LINE.length));
     expect(on.lead).not.toBeNull();
+  });
+});
+
+describe("a reaction said, and then the turn wants the model's own sentence", () => {
+  const DAY = 'Honestly this whole day has been a nightmare, the kids are screaming in the back.';
+  const ROUGH = 'That sounds like an awful day.';
+  const ASKS = 'This whole day has been a nightmare with the kids screaming, do you guys cover the highway.';
+  const ANSWER = 'Yes, we cover the highways around here.';
+  const opening = tell("My car died, I need a tow.", { serviceType: 'tow', vehicleCondition: 'died', vehicleType: 'car' });
+  /** The reaction is written before the understanding is back (420 ms): it is being said when the turn's kind is known. */
+  const early = (said: string): ScriptedReaction | null => (said === DAY || said === ASKS ? { text: ROUGH, afterMs: 100 } : null);
+  const quick = { cascadeTimings: { textFirstMs: { min: 420, max: 420 } } };
+  const repliesTo = (call: CascadeSimulatedCall, turn: number) => call.receptionist.filter((line) => line.turn === turn && line.kind !== 'filler');
+  const answersOf = (call: CascadeSimulatedCall) =>
+    (call.journal?.entries ?? []).filter((entry) => entry.dir === 'out' && entry.source === 'cascade' && entry.name === 'answer after reaction').map((entry) => entry.data as { turn: number; wrote: string | null; said: string | null; why?: string });
+
+  /** One reply to the turn, the reaction first, the clerk's own next question last, and the call none the worse. */
+  const oneReply = (on: CascadeSimulatedCall, calls: CallerStep[], between: string) => {
+    expect(repliesTo(on, 2).map((line) => line.heard)).toEqual([`${ROUGH} ${between}And where are you?`]);
+    expect(reactionsOf(on).filter((one) => one.turn === 2).at(-1)).toMatchObject({ outcome: 'said', wrote: ROUGH });
+    expect(on.finalContext.values).toMatchObject({ location: expect.stringContaining('I-95'), customerName: 'Daniel' });
+    expect(on.lead).not.toBeNull();
+    expect(on.errors).toEqual([]);
+    expect(on.timersLeft).toBe(0);
+    expect(checkCascadeCall(on, { name: 'after a reaction', steps: calls }).filter((one) => one.rule === 'one-reply-per-turn')).toEqual([]);
+  };
+
+  it('no question in it: the reaction stands, and the clerk\'s question follows in the one reply', async () => {
+    const calls = [opening, say(DAY, { calls: understood('none', 'small_talk') }), ...steps().slice(1)];
+    const asked: string[] = [];
+    const on = await run('small talk after a reaction', early, calls, { ...quick, replies: (said) => (asked.push(said), null) });
+    oneReply(on, calls, '');
+    expect(answersOf(on)).toEqual([{ turn: 2, wrote: null, said: null, why: 'the reaction is the answer' }]);
+    // The reply model is not asked for a sentence of its own on that line.
+    expect(asked).not.toContain(DAY);
+  });
+
+  it('a question in it: the answer is said after the reaction, then the clerk\'s question, in the one reply', async () => {
+    const calls = [opening, say(ASKS, { calls: understood('none', 'question') }), ...steps().slice(1)];
+    const on = await run('a question after a reaction', early, calls, { ...quick, replies: (said) => (said === ASKS ? ANSWER : null) });
+    oneReply(on, calls, `${ANSWER} `);
+    expect(answersOf(on)).toEqual([{ turn: 2, wrote: ANSWER, said: ANSWER }]);
+  });
+
+  it('the answer is refused by a check: "not sure" in its place, never nothing', async () => {
+    const calls = [opening, say(ASKS, { calls: understood('none', 'question') }), ...steps().slice(1)];
+    const on = await run('a refused answer after a reaction', early, calls, { ...quick, replies: (said) => (said === ASKS ? 'Yes, a driver is on the way to you now.' : null) });
+    oneReply(on, calls, `${NOT_SURE_LINE} `);
+    expect(answersOf(on)).toEqual([expect.objectContaining({ turn: 2, said: null, why: expect.stringMatching(/promised a call or help/) })]);
+  });
+
+  it('the answer is late: "not sure" in its place, and the turn is not kept past the model\'s deadline', async () => {
+    const calls = [opening, say(ASKS, { calls: understood('none', 'question') }), ...steps().slice(1)];
+    // Its first words come, and the rest of the sentence does not: never whole by the deadline.
+    const on = await run('a late answer after a reaction', early, calls, { cascadeTimings: { textFirstMs: { min: 420, max: 420 }, textPieceMs: { min: 5_000, max: 5_000 } }, replies: (said) => (said === ASKS ? ANSWER : null) });
+    oneReply(on, calls, `${NOT_SURE_LINE} `);
+    expect(answersOf(on)).toEqual([{ turn: 2, wrote: null, said: null, why: 'nothing was written in time' }]);
   });
 });
