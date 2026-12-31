@@ -242,7 +242,7 @@ describe("a reaction said, and then the turn wants the model's own sentence", ()
     const calls = [opening, say(ASKS, { calls: understood('none', 'question') }), ...steps().slice(1)];
     const on = await run('a refused answer after a reaction', early, calls, { ...quick, replies: (said) => (said === ASKS ? 'Yes, a driver is on the way to you now.' : null) });
     oneReply(on, calls, `${NOT_SURE_LINE} `);
-    expect(answersOf(on)).toEqual([expect.objectContaining({ turn: 2, said: null, why: expect.stringMatching(/promised a call or help/) })]);
+    expect(answersOf(on)).toEqual([expect.objectContaining({ turn: 2, said: null, why: expect.stringMatching(/dispatched/) })]);
   });
 
   it('the answer is late: "not sure" in its place, and the turn is not kept past the model\'s deadline', async () => {
