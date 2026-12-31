@@ -159,6 +159,19 @@ export function bridged(question: string, hearings: number): string {
   return `${BRIDGES[hearings % BRIDGES.length]} ${lowered}`;
 }
 
+/** Wording that takes a vehicle or a fault for granted: "What's going on with the car?". */
+const ASSUMES_A_JOB = /\b(?:the|your|that) (?:car|vehicle|truck|van|bike)\b|\bwrong with\b|\bgoing on with\b|\bhappened to\b/i;
+
+/**
+ * The wording the open question is led back to in: another of its whole wordings each time, and, while nothing about
+ * a job is known, never one that takes a vehicle or a fault for granted (the caller has mentioned neither).
+ */
+export function leadBackWording(wordings: readonly string[], line: string, hearings: number, jobKnown: boolean): string {
+  const whole = wordings.filter((one) => !one.includes('{') && (jobKnown || !ASSUMES_A_JOB.test(one)));
+  if (whole.length > 0) return whole[hearings % whole.length]!;
+  return line;
+}
+
 /** Said once, when the question is given up on a caller who has described no job. */
 export const DOOR_LINE = 'Whenever you need a tow or a hand with a vehicle, I can take the details.';
 

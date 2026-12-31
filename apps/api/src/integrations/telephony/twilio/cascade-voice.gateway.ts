@@ -169,7 +169,7 @@ import { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, ROADSIDE_LINES, READ_BA
 import { UNDERSTOOD_WAIT_MS } from '../../cascade/lead-constants';
 import { type Collaborators, type OperationResult, type Turn, type ReadResult, type ReadKind, type StageTimes, type Reply, CascadeCall, type Timeless } from '../../cascade/cascade-call';
 import { BegunEarly, EarlyReply, EarlySentence, firstSentence } from '../../cascade/early-request';
-import { DEFLECT_LINE, DOOR_LINE, SMALL_TALK_RULES, aboutTheJob, asksAboutItself, bridged, chatPace, isChat, itselfLine, ofItsManner, offersTheTeam, saysTheDoor } from '../../cascade/small-talk';
+import { DEFLECT_LINE, DOOR_LINE, SMALL_TALK_RULES, aboutTheJob, asksAboutItself, bridged, chatPace, isChat, itselfLine, leadBackWording, ofItsManner, offersTheTeam, saysTheDoor } from '../../cascade/small-talk';
 import { REACT_BUDGET_MS, WORDED_BUDGET_MS, REACT_MAX_TOKENS, REACT_OPENINGS_KEPT, checkReaction, onlyAddsTo, openingOf, reactionNote, wordedFault, worthReaction, type WordedLine } from '../../cascade/react';
 import { ownCleared, ownSent, textOf as ownTextOf, withoutOwnWords } from '../../cascade/own-voice';
 import { VoiceAheadSession, firstSentenceOf } from '../../cascade/voice-ahead';
@@ -3137,8 +3137,8 @@ export class CascadeVoiceGateway {
         call.chatHearings += 1;
         turn.bridge = true;
         // The question whole, in another of its wordings each time: "And the vehicle?" is no question to lead back to.
-        const wordings = (ASK_PHRASINGS[action] ?? []).filter((one) => !one.includes('{'));
-        const whole = wordings.length > 0 && (line === SHORT_ASKS[action] || wordings.includes(line)) ? wordings[call.chatHearings % wordings.length]! : line;
+        const known = (ASK_PHRASINGS[action] ?? []).includes(line) || line === SHORT_ASKS[action];
+        const whole = known ? leadBackWording(ASK_PHRASINGS[action] ?? [], line, call.chatHearings, jobKnown) : line;
         return bridged(whole, call.chatHearings - 1);
       }
       case 'next':

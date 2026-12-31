@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { CHAT_PACE, DOOR_LINE, aboutTheJob, asksAboutItself, bridged, chatPace, isChat, itselfLine, ofItsManner, offersTheTeam, saysTheDoor } from './small-talk';
+import { CHAT_PACE, DOOR_LINE, aboutTheJob, asksAboutItself, bridged, chatPace, isChat, itselfLine, leadBackWording, ofItsManner, offersTheTeam, saysTheDoor } from './small-talk';
 
 describe('asksAboutItself', () => {
   it.each([
@@ -120,5 +120,22 @@ describe('bridged, saysTheDoor', () => {
   it('the door line is not said after a sentence that says it', () => {
     expect(saysTheDoor(`Sure. ${DOOR_LINE}`)).toBe(true);
     expect(saysTheDoor('Sure.')).toBe(false);
+  });
+});
+
+describe('leadBackWording', () => {
+  const NEED = ["What's going on with the car?", 'Is it a tow you need, or something else? Not sure is fine too.'];
+
+  it('no job known: never a wording that takes a vehicle or a fault for granted, however often', () => {
+    for (let hearings = 0; hearings < 4; hearings += 1) expect(leadBackWording(NEED, 'So, a tow, or something else?', hearings, false)).toBe(NEED[1]);
+  });
+
+  it('a job known: its wordings in turn', () => {
+    expect([1, 2].map((hearings) => leadBackWording(NEED, NEED[1]!, hearings, true))).toEqual([NEED[1], NEED[0]]);
+  });
+
+  it('nothing fit to say: the line as given', () => {
+    expect(leadBackWording(["What's wrong with the car?"], 'So, a tow, or something else?', 0, false)).toBe('So, a tow, or something else?');
+    expect(leadBackWording(['Where on {road}?'], 'And where exactly?', 0, true)).toBe('And where exactly?');
   });
 });

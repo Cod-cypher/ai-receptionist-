@@ -81,7 +81,9 @@ describe('the six turns of real call babb4c39', () => {
     // 1: the answer alone. 2: led back to what they need. 3: alone. 4: led back, the same question. 5: the door. 6: alone.
     expect(asked[0]).toBe('');
     expect(heardAfter(call, 2)).toBe("I'm Liberty Towing's virtual receptionist. Whenever you're ready, is it a tow you need, or something else?");
-    expect(asked[3]).toMatch(/^No rush, but /);
+    // The same first question again, and nothing that takes a car or a fault for granted: none was mentioned.
+    expect(asked[3]).toBe('No rush, but is it a tow you need, or something else?');
+    expect(SIX.map((_, i) => heardAfter(call, i + 1)).join(' ')).not.toMatch(/the car|wrong with/i);
     expect(heardAfter(call, 5)).toContain(`Yeah, that's fine, you can chat for a bit. ${DOOR_LINE}`);
     expect(heardAfter(call, 6)).toMatch(new RegExp(`${DEFLECT_LINE}$`));
     // Never where they are, never the vehicle: nothing about a job was said.
