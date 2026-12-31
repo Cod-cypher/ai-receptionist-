@@ -51,6 +51,10 @@ export function endsMidPhrase(text: string): boolean {
   if (tooHeardAsTo(text)) return false;
   // "It's got", "I've got": what it has is still to come (real call 84f64230: the read-back was said over it).
   if (last === 'got') return /^(?:it's|it|i've|i|we've|we|he's|she's|has|have|just)$/.test(before);
+  // "then" at the end is a tag as often as a start: "You sound old, then." (real call 05cc3f4e: held as half a line,
+  // and "Go ahead." said to it), "Okay then.", "Go ahead then.". It leaves the line open alone, or after a word that
+  // joins what comes next ("and then", "but then", "so then", "if it starts then", "just then").
+  if (last === 'then') return words.length === 1 || /^(?:and|but|so|or|because|cause|if|when|until|till|just|right|um|uh|er)$/.test(before) || (words.includes('if') && !/[,;]\s*then\W*$/i.test(text));
   return DANGLING.has(last);
 }
 

@@ -20,6 +20,7 @@ import { CASCADE_VOICE, type CascadeVoice } from '../cascade/voice';
 import { createCascadeModels, readTextModelProvider } from '../cascade/text-model.factory';
 import type { TextModelProvider } from '../cascade/text-model';
 import { ElevenLabsVoice } from '../cascade/elevenlabs-voice';
+import { hedged } from '../cascade/hedged-text-model';
 import { DEFAULT_LOCAL_VOICE_DIR, DEFAULT_LOCAL_VOICE_PORT, LocalVoice, LocalVoiceHelper, defaultLocalVoice, type LocalVoiceEngine } from '../cascade/local-voice';
 import { OpenRouterVoice } from '../cascade/openrouter-voice';
 
@@ -137,7 +138,16 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
         return models;
       },
     },
-    { provide: CASCADE_TEXT_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { reply: TextModel } | null) => models?.reply ?? null },
+    {
+      provide: CASCADE_TEXT_MODEL,
+      inject: [CASCADE_MODELS, ConfigService],
+      // A reply slow to start is asked for a second time (CASCADE_REPLY_HEDGE_MS; 0 for never).
+      useFactory: (models: { reply: TextModel } | null, config: ConfigService) => {
+        if (!models) return null;
+        const logger = new Logger('ReplyModel');
+        return hedged(models.reply, config.get<number>('CASCADE_REPLY_HEDGE_MS'), (ms) => logger.warn(`No word of a reply after ${ms} ms: asked a second time.`));
+      },
+    },
     { provide: CASCADE_EXTRACT_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { extract: TextModel } | null) => models?.extract ?? null },
     { provide: CASCADE_CHECK_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { check: TextModel } | null) => models?.check ?? null },
     { provide: CASCADE_LEAD_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { lead: TextModel } | null) => models?.lead ?? null },

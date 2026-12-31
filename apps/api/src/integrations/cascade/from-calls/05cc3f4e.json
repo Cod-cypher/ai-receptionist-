@@ -1,0 +1,124 @@
+{
+ "call": "05cc3f4e",
+ "why": "no lead: abandoned",
+ "made": "2026-12-31T02:08:12.902Z",
+ "lines": [
+  {
+   "call": "05cc3f4e",
+   "after": "Thanks for calling Liberty Towing. How can",
+   "question": null,
+   "said": "Hello?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  },
+  {
+   "call": "05cc3f4e",
+   "after": "Thanks for calling Liberty Towing. How can",
+   "question": null,
+   "said": "That's the basic. Hey. Can you hear me?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "05cc3f4e",
+   "after": "Is it a tow you need, or something else? Not sure is fine too.",
+   "question": "Is it a tow you need, or something else?",
+   "said": "What the hell?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "complaint"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "05cc3f4e",
+   "after": "Yeah, we can hear you, and we’ll get this sorted. So, a tow, or something else?",
+   "question": "So, a tow, or something else?",
+   "said": "How are you doing in this fine day?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "small_talk"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "05cc3f4e",
+   "after": "We’re doing well, thanks for asking. What's going on with the car?",
+   "question": "What's going on with the car?",
+   "said": "You sound old, then.",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [],
+    "also": []
+   },
+   "unsure": "from a real call: not labelled yet"
+  },
+  {
+   "call": "05cc3f4e",
+   "after": "Go ahead.",
+   "question": "What's going on with the car?",
+   "said": "You sound old, then. Go ahead. Where?",
+   "action": "ASK_SERVICE_TYPE",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "question"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  },
+  {
+   "call": "05cc3f4e",
+   "after": "We’re open 24 hours, 7 days a week, and we’re based in Dallas, Texas. Where are you right now?",
+   "question": "Where are you right now?",
+   "said": "You sound old, bro.",
+   "action": "ASK_LOCATION",
+   "expect": {
+    "answer": [
+     "none"
+    ],
+    "also": [
+     "complaint"
+    ]
+   },
+   "unsure": "from a real call: labelled with what the call read it as, not checked"
+  }
+ ],
+ "persona": {
+  "id": "call-05cc3f4e",
+  "name": "real call 05cc3f4e (no lead: abandoned)",
+  "persona": "You are the caller of a real call, played again. Talk the way they did: as short, as plain, as off-topic at times. Their lines on the call, as the line heard them (some words misheard), were:\n1. \"Hello?\"\n2. \"That's the basic. Hey. Can you hear me?\"\n3. \"What the hell?\"\n4. \"How are you doing in this fine day?\"\n5. \"You sound old, then. Go ahead. Where?\"\n6. \"You sound old, bro.\"\nSay the same kind of things, in your own words, in answer to what you are asked. Correct the receptionist if they get one of your details wrong.",
+  "facts": "The number you are calling from is 2145550123. That number is fine to call back on.",
+  "expect": {},
+  "phone": {
+   "digits": "2145550123",
+   "callerId": true
+  },
+  "outcome": "callback",
+  "readBack": false
+ }
+}

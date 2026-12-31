@@ -89,6 +89,12 @@ const EnvSchema = z
      */
     CASCADE_LEAD: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['clerk', 'model']).default('clerk')),
     CASCADE_LEAD_MODEL: optional(trimmedString),
+    /**
+     * VOICE_PIPELINE=cascade: a reply that has not started after this many milliseconds is asked for a second time, and
+     * the first of the two to start is spoken (real call 05cc3f4e: one reply took 2.6 s to start, the rest about 1 s).
+     * 1500 when unset; 0 never asks twice.
+     */
+    CASCADE_REPLY_HEDGE_MS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.coerce.number().int().min(0).max(10_000).optional()),
     /** VOICE_PIPELINE=cascade: the ElevenLabs model the voice speaks with (eleven_flash_v2_5 when unset). */
     ELEVENLABS_MODEL: optional(trimmedString),
     /**
