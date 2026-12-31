@@ -99,3 +99,24 @@ describe('CASCADE_REACT on', () => {
     if (process.env.CASCADE_LOGS) console.log(`${_name}: reactions asked for: ${asked}, said: ${said}`);
   }, 1_800_000);
 });
+
+describe('CASCADE_SMALL_TALK and CASCADE_STAY_ON_QUESTION on', () => {
+  it.each([
+    ['alone', {}],
+    ['with reactions', { react: true }],
+  ] as const)('hold every rule on 150 simulated calls (%s)', async (_name, more) => {
+    const failures: string[] = [];
+    let paced = 0;
+    for (const seed of SEEDS) {
+      const { scenario, options } = fuzzCase(seed);
+      const rng = new Seeded(seed).fork('reactions');
+      const call = await runCascadeCall(scenario, { ...options, settings: { ...options.settings, ...more, smallTalk: true, stayOnQuestion: true }, reactions: () => rng.pick(WRITTEN) });
+      const twoTranscribers = scenario.steps.some((step) => step.kind === 'say' && (step.parts ?? []).some((part) => part.liveTranscript !== undefined && part.liveTranscript !== part.text));
+      const broken = checkCascadeCall(call, scenario, twoTranscribers ? { skip: ['confirmed-details'] } : {});
+      if (broken.length > 0) failures.push(`seed ${seed} (${scenario.name}): ${broken.map(describeCascadeViolation).join(' | ')}`);
+      paced += (call.journal?.entries ?? []).filter((entry) => entry.dir === 'out' && entry.source === 'cascade' && entry.name === 'chat pace').length;
+    }
+    expect(failures, failures.join('\n')).toEqual([]);
+    if (process.env.CASCADE_LOGS) console.log(`${_name}: turns paced as chat: ${paced}`);
+  }, 1_800_000);
+});

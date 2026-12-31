@@ -169,6 +169,7 @@ import { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, ROADSIDE_LINES, READ_BA
 import { UNDERSTOOD_WAIT_MS } from '../../cascade/lead-constants';
 import { type Collaborators, type OperationResult, type Turn, type ReadResult, type ReadKind, type StageTimes, type Reply, CascadeCall, type Timeless } from '../../cascade/cascade-call';
 import { BegunEarly, EarlyReply, EarlySentence, firstSentence } from '../../cascade/early-request';
+import { DEFLECT_LINE, DOOR_LINE, SMALL_TALK_RULES, aboutTheJob, asksAboutItself, bridged, chatPace, isChat, itselfLine, ofItsManner, offersTheTeam, saysTheDoor } from '../../cascade/small-talk';
 import { REACT_BUDGET_MS, WORDED_BUDGET_MS, REACT_MAX_TOKENS, REACT_OPENINGS_KEPT, checkReaction, onlyAddsTo, openingOf, reactionNote, wordedFault, worthReaction, type WordedLine } from '../../cascade/react';
 import { ownCleared, ownSent, textOf as ownTextOf, withoutOwnWords } from '../../cascade/own-voice';
 import { VoiceAheadSession, firstSentenceOf } from '../../cascade/voice-ahead';
@@ -515,7 +516,7 @@ export class CascadeVoiceGateway {
     const config = (await call.services.businessConfig.load(businessId)) as { flow?: { facts?: BusinessFacts }; maxCallSeconds?: number };
     const facts = config.flow?.facts;
     call.facts = facts ? { ...facts, serviceAreas: facts.serviceAreas ?? [], services: facts.services ?? [], businessHoursText: facts.businessHoursText ?? null } : { name: 'the towing company', serviceAreas: [], services: [], businessHoursText: null };
-    call.replySystem = cascadeReplyPrompt(call.facts);
+    call.replySystem = cascadeReplyPrompt(call.facts, this.settings.smallTalk ? SMALL_TALK_RULES : []);
     call.leadSystem = leadPrompt(call.facts);
     if (typeof config.maxCallSeconds === 'number' && config.maxCallSeconds > 0) {
       call.limitTimer = this.timer(call, 'limit', config.maxCallSeconds * 1000, () => this.goodbye(call, TURN_LIMIT_GOODBYE_LINE));
@@ -699,6 +700,8 @@ export class CascadeVoiceGateway {
   private turnEnded(call: CascadeCall, effect: Extract<OwnTurnsEffect, { type: 'end' }>): void {
     if (call.closed || !call.callId) return;
     call.turnCount += 1;
+    // CASCADE_STAY_ON_QUESTION: what is saved as the caller's turn opens, to tell whether the turn itself saved anything.
+    if (this.settings.stayOnQuestion && call.state) call.savedAtTurn = JSON.stringify(savedNow(call.state));
     const key = `t${call.turnCount}`;
     const now = Date.now();
     const turn: Turn = {
@@ -1016,6 +1019,8 @@ export class CascadeVoiceGateway {
     const state = call.state;
     if (!state || !call.replySystem) return;
     const words = this.wordsOf(call, turn, from).text;
+    // CASCADE_SMALL_TALK: who it is, is the code's to say (`modelReply`): no model is asked.
+    if (this.settings.smallTalk && asksAboutItself(words)) return;
     const messages = this.earlyMessages(call, words);
     if (!messages) return;
     const acked = null;
@@ -2843,7 +2848,19 @@ export class CascadeVoiceGateway {
     reply.times = turn.times;
     turn.times.path = 'model';
     let source: AsyncIterable<TextModelEvent>;
-    if (kept) {
+    // CASCADE_SMALL_TALK: asked who or what it is, the answer is the code's, with the business's name; no model writes it.
+    const itself = this.settings.smallTalk && call.facts ? asksAboutItself(words) : null;
+    const fixed = itself ? itselfLine(itself, call.facts!.name) : null;
+    if (fixed) {
+      if (early) {
+        early.abort.abort();
+        this.voiceAheadUnused(call, early, 'asked who it is');
+      }
+      call.journal?.output('cascade', 'who it is', { turn: turn.turn, reply: reply.id, asked: itself, text: fixed });
+      source = (async function* (): AsyncIterable<TextModelEvent> {
+        yield { type: 'text', text: fixed } as TextModelEvent;
+      })();
+    } else if (kept) {
       call.journal?.output('cascade', 'early', { turn: turn.turn, kept: true, reply: reply.id });
       if (call.aheadVoice) reply.prepared = () => early!.voice ?? early!.source?.voice;
       reply.abort.signal.addEventListener('abort', () => early!.abort.abort());
@@ -2893,7 +2910,7 @@ export class CascadeVoiceGateway {
       const answer = withoutQuestion(written);
       const sentence = answer ?? written;
       if (answer) call.journal?.output('cascade', 'question left off', { reply: reply.id, wrote: written, said: answer });
-      const refused = this.refusalOf(call, words, sentence);
+      const refused = fixed ? null : (this.smallTalkRefusal(words, sentence) ?? this.refusalOf(call, words, sentence));
       if (!refused) {
         turn.times.firstApprovedAt ??= Date.now();
         say(sentence);
@@ -2908,7 +2925,7 @@ export class CascadeVoiceGateway {
 
     try {
       for await (const event of untilAborted(source, reply.abort.signal)) {
-        if (!kept) this.counted(call, event);
+        if (!kept && !fixed) this.counted(call, event);
         if (event.type !== 'text') continue;
         if (turn.times.modelFirstTextAt === undefined) {
           turn.times.modelFirstTextAt = Date.now();
@@ -2977,10 +2994,13 @@ export class CascadeVoiceGateway {
       // They asked something: never "Okay." in place of an answer.
       // Asked why, the clerk has the reason itself.
       const reason = asksWhy(words) ? reasonFor(words, call.state?.nextAction) : undefined;
-      const opening = reason ? `It's ${reason}.` : turn.verdict?.kind === 'question' ? NOT_SURE_LINE : FALLBACK_OPENING;
+      // CASCADE_SMALL_TALK: a question that is not about the job is never the team's to answer.
+      const notSure = this.settings.smallTalk && !aboutTheJob(words) ? DEFLECT_LINE : NOT_SURE_LINE;
+      const opening = reason ? `It's ${reason}.` : turn.verdict?.kind === 'question' ? notSure : FALLBACK_OPENING;
       // A detail they gave is said back: after the answer to a question, in place of a bare "Okay.".
       const back = this.takeSayBack(call, turn);
-      return this.sayClerk(call, turn, [back && opening === FALLBACK_OPENING ? '' : opening, back ?? '', line ?? ''], 'model');
+      const paced = this.settings.stayOnQuestion ? await this.paced(call, turn, words, back !== null, line, opening) : line;
+      return this.sayClerk(call, turn, [back && opening === FALLBACK_OPENING ? '' : opening, back ?? '', paced ?? ''], 'model');
     }
     // The clerk's line after the sentence, voiced with it (the sentence is playing while it is made).
     // The understanding found a complaint about being asked the same thing, or the pace, after the reply was begun
@@ -2999,7 +3019,12 @@ export class CascadeVoiceGateway {
     const saved = savedNow(call.state!);
     const told = [...waiting, reply.text].join(' ').toLowerCase();
     if (back && !(call.saidBack?.keys ?? []).every((key) => told.includes(String(saved[key] ?? '').toLowerCase()))) say(back);
-    const line = this.understoodLine(call, turn) ?? this.clerkLine(call) ?? (call.lastClerkLine !== GO_AHEAD_LINE && !reply.text.includes('?') ? GO_AHEAD_LINE : null);
+    const understood = this.understoodLine(call, turn);
+    const line = understood ?? (this.settings.stayOnQuestion ? await this.paced(call, turn, words, back !== null, this.clerkLine(call), told) : this.clerkLine(call)) ?? (!this.settings.stayOnQuestion && call.lastClerkLine !== GO_AHEAD_LINE && !reply.text.includes('?') ? GO_AHEAD_LINE : null);
+    if (this.settings.stayOnQuestion && (reply.silenced || !this.still(call, turn))) {
+      this.endReply(call, reply);
+      return;
+    }
     if (call.state?.nextAction === 'CLOSE') {
       this.endReply(call, reply);
       return this.goodbye(call, goodbyeLine(call.state), turn);
@@ -3041,10 +3066,10 @@ export class CascadeVoiceGateway {
       abort.abort();
       if (kept) early!.abort.abort();
       const sentence = wrote ? (withoutQuestion(wrote) ?? wrote) : null;
-      const refused = sentence ? this.refusalOf(call, words, sentence) : { why: 'nothing was written in time' };
+      const refused = sentence ? (this.smallTalkRefusal(words, sentence) ?? this.refusalOf(call, words, sentence)) : { why: 'nothing was written in time' };
       call.journal?.output('cascade', 'answer after reaction', { turn: turn.turn, wrote, said: refused ? null : sentence, ...(refused ? { why: refused.why } : {}) });
       // They asked something: never nothing in place of an answer.
-      answer = refused ? NOT_SURE_LINE : sentence!;
+      answer = refused ? (this.settings.smallTalk && !aboutTheJob(words) ? DEFLECT_LINE : NOT_SURE_LINE) : sentence!;
     } else {
       if (early) early.abort.abort();
       call.journal?.output('cascade', 'answer after reaction', { turn: turn.turn, wrote: null, said: null, why: 'the reaction is the answer' });
@@ -3061,8 +3086,68 @@ export class CascadeVoiceGateway {
     if (await Promise.race([judged, Promise.resolve(false)])) return this.sayPlan(call, turn, 'fixed line');
     if (call.state?.nextAction === 'CLOSE') return this.goodbye(call, goodbyeLine(call.state), turn);
     const back = this.takeSayBack(call, turn);
-    const line = this.understoodLine(call, turn) ?? this.clerkLine(call) ?? (call.lastClerkLine !== GO_AHEAD_LINE ? GO_AHEAD_LINE : null);
+    const line = this.understoodLine(call, turn) ?? (this.settings.stayOnQuestion ? await this.paced(call, turn, words, back !== null, this.clerkLine(call), answer) : this.clerkLine(call)) ?? (!this.settings.stayOnQuestion && call.lastClerkLine !== GO_AHEAD_LINE ? GO_AHEAD_LINE : null);
+    if (this.settings.stayOnQuestion && !this.still(call, turn)) return;
     this.sayClerk(call, turn, [answer, back ?? '', line ?? ''], 'model');
+  }
+
+  /** CASCADE_SMALL_TALK: why a model sentence is not said to a caller who chats; null when it may be, and always with the setting off. */
+  private smallTalkRefusal(words: string, sentence: string): { why: string } | null {
+    if (!this.settings.smallTalk) return null;
+    if (ofItsManner(sentence)) return { why: 'talks of its own name or manner: answer what they said, in a few plain words' };
+    if (!aboutTheJob(words) && offersTheTeam(sentence)) return { why: "offers the team for something that is not about a vehicle or the company: say lightly that you wouldn't know" };
+    return null;
+  }
+
+  /**
+   * CASCADE_STAY_ON_QUESTION: the clerk's question after a model sentence, paced while the caller chats (`chatPace`):
+   * left off, led back to in soft words (heard, never counted as a try: `Turn.bridge`), given up for the door line, or
+   * set aside for the next. With the setting off, or on a turn that is not chat, the line as it was given.
+   */
+  private async paced(call: CascadeCall, turn: Turn, words: string, saidBack: boolean, line: string | null, said: string): Promise<string | null> {
+    const state = call.state;
+    if (!this.settings.stayOnQuestion || !state || !line) return line;
+    const action = state.nextAction ?? '';
+    if (!/^ASK_/.test(action)) return line;
+    const saved = JSON.stringify(savedNow(state));
+    const key = `${action}|${saved}`;
+    const savedSomething = saidBack || (call.savedAtTurn !== null && call.savedAtTurn !== saved);
+    if (call.chatQuestion !== key) {
+      call.chatQuestion = key;
+      call.chatRun = 0;
+      call.chatHearings = 0;
+    }
+    const chat = (turn.verdict?.answered ?? null) === null && isChat(words, savedSomething);
+    if (!chat) {
+      call.chatRun = 0;
+      return line;
+    }
+    const c = state.collected as Record<string, unknown>;
+    const jobKnown = ['location', 'vehicleMake', 'vehicleModel', 'vehicleType', 'vehicleCondition', 'destination'].some((one) => Boolean(c[one])) || c.vehicleMovable !== undefined && c.vehicleMovable !== null;
+    const pace = chatPace({ chat, run: call.chatRun, jobKnown, hearings: call.chatHearings, doorSaid: call.doorSaid, noJobHearings: this.settings.stayNoJobAsks, jobHearings: this.settings.stayJobHearings });
+    call.journal?.output('cascade', 'chat pace', { turn: turn.turn, pace: pace.type, run: call.chatRun, hearings: call.chatHearings, jobKnown, question: action });
+    call.chatRun += 1;
+    switch (pace.type) {
+      case 'alone':
+        return null;
+      case 'door':
+        call.doorSaid = true;
+        return saysTheDoor(said) ? null : DOOR_LINE;
+      case 'bridge': {
+        call.chatHearings += 1;
+        turn.bridge = true;
+        // The question whole, in another of its wordings each time: "And the vehicle?" is no question to lead back to.
+        const wordings = (ASK_PHRASINGS[action] ?? []).filter((one) => !one.includes('{'));
+        const whole = wordings.length > 0 && (line === SHORT_ASKS[action] || wordings.includes(line)) ? wordings[call.chatHearings % wordings.length]! : line;
+        return bridged(whole, call.chatHearings - 1);
+      }
+      case 'next':
+        call.chatHearings += 1;
+        await this.operate(call, { kind: 'set_aside' } as IntakeOperation, { callerTurn: turn.turn });
+        return line;
+      default:
+        return line;
+    }
   }
 
   /**
@@ -3981,7 +4066,7 @@ export class CascadeVoiceGateway {
         // neither is counted, as an ask or as a hearing (item 7; real call 2eb47190 gave up on what they needed after
         // two checks of the line).
         const lineCheck = reply.turn > 0 && from?.verdict?.kind === 'line_check' && from.verdict.answered === null;
-        const notAnAsk = lineCheck || from?.confused === true;
+        const notAnAsk = lineCheck || from?.confused === true || from?.bridge === true;
         if (reply.kind !== 'greeting') for (const topic of topics) call.heardTopics.add(topic);
         call.journal?.output('cascade', 'asked', { reply: reply.id, turn: reply.turn, topics, ...(uncounted ? { uncounted } : {}), ...(notAnAsk ? { notAnAsk } : {}) });
         if (!notAnAsk) void this.operate(call, { kind: 'question_heard', topics, ...(uncounted ? { uncounted } : {}), ...(reply.kind === 'greeting' ? { greeting: true } : {}) } as IntakeOperation, { callerTurn: reply.turn > 0 ? reply.turn : call.turnCount });

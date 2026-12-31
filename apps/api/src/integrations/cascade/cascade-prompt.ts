@@ -228,7 +228,7 @@ function companyRules(facts: PromptFacts): string[] {
  * (`prompt-duties.test.ts`). Until 17 December 2026 it was also told to "ask the next thing" while its note said never
  * to ask, and it did ask (real call 3008c30e: "Okay, Michael, can we call you on this number?", then the clerk's own).
  */
-export function cascadeReplyPrompt(facts: PromptFacts): string {
+export function cascadeReplyPrompt(facts: PromptFacts, extra: readonly string[] = []): string {
   return [
     `You are the receptionist at ${facts.name}, a towing company, on the phone. Your words are read aloud to the caller.`,
     'You have one job: when the caller asks something, complains or chats, write the sentence that answers them. Everything else on the call is done by someone else, who speaks right after you.',
@@ -248,6 +248,7 @@ export function cascadeReplyPrompt(facts: PromptFacts): string {
     'WHAT YOU MAY SAY',
     ...companyRules(facts),
     "- When they complain, own it in a few words (\"You're right.\"), with no excuse.",
+    ...extra,
     '',
     businessBlock(facts),
   ].join('\n');

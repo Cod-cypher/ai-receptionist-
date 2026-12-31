@@ -52,9 +52,23 @@ export interface CascadeSettings {
    * in the recorded acknowledgement's place, and the fixed lines that answer a feeling. Off: nothing is changed.
    */
   react: boolean;
+  /**
+   * A caller who chats or asks who they are talking to (CASCADE_SMALL_TALK=on, `small-talk.ts`): who it is, said by the
+   * code; nothing off the subject passed to the team; and the clerk's question paced while they chat. Off: nothing is changed.
+   */
+  smallTalk: boolean;
+  /**
+   * The clerk's question while the caller chats (CASCADE_STAY_ON_QUESTION=on, `chatPace`): not on every reply, the same
+   * question led back to, and given up after `stayNoJobAsks` hearings while no job is known (CASCADE_STAY_NO_JOB_ASKS) or
+   * handed back to the usual rules after `stayJobHearings` once one is (CASCADE_STAY_JOB_HEARINGS). Off: the question
+   * follows every reply, and one heard twice is set aside for the next, as before.
+   */
+  stayOnQuestion: boolean;
+  stayNoJobAsks: number;
+  stayJobHearings: number;
 }
 
-export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true, replyAhead: false, voiceAhead: false, listeningSounds: false, turnHoldMs: 650, react: false };
+export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = { allQuestions: true, wordsWaitMs: 1_200, stalledWordsWaitMs: 2_000, extractWaitMs: 1_500, maxReplyTokens: 160, lead: 'clerk', readAhead: true, replyAhead: false, voiceAhead: false, listeningSounds: false, turnHoldMs: 650, react: false, smallTalk: false, stayOnQuestion: false, stayNoJobAsks: 2, stayJobHearings: 3 };
 
 /** Model-led: the lead model checking the caller is safe, in its own words. */
 /** The short safety question, for a caller stopped by a road. */

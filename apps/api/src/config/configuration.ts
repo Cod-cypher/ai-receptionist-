@@ -89,6 +89,22 @@ const EnvSchema = z
      */
     CASCADE_LEAD: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['clerk', 'model']).default('clerk')),
     CASCADE_LEAD_MODEL: optional(trimmedString),
+    /**
+     * VOICE_PIPELINE=cascade, clerk-led: on, a caller who chats is answered without the next question on every reply, led
+     * back to the same question, and told who they are talking to by the code (`integrations/cascade/small-talk.ts`).
+     * off (default): nothing is changed.
+     */
+    CASCADE_SMALL_TALK: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['on', 'off']).default('off')),
+    /**
+     * VOICE_PIPELINE=cascade, clerk-led: on, the clerk's question is paced while the caller chats or veers off: it does not
+     * follow every reply, the same question is led back to (never the next one), and it is put CASCADE_STAY_NO_JOB_ASKS
+     * times (2) while nothing about a job is known, then no more; once a job is known the open question gets
+     * CASCADE_STAY_JOB_HEARINGS hearings (3) before the usual rules move on. off (default): a question heard twice is set
+     * aside for the next, as before.
+     */
+    CASCADE_STAY_ON_QUESTION: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['on', 'off']).default('off')),
+    CASCADE_STAY_NO_JOB_ASKS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.coerce.number().int().min(0).max(10).default(2)),
+    CASCADE_STAY_JOB_HEARINGS: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.coerce.number().int().min(0).max(10).default(3)),
     /** CASCADE_REACT=on: the model that words a reaction, when not the reply model (on OpenRouter any maker's, such as claude-haiku-5-5). */
     CASCADE_REACT_MODEL: optional(trimmedString),
     /**

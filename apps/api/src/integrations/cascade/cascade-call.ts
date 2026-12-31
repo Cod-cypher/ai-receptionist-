@@ -55,6 +55,8 @@ export type OperationResult = Awaited<ReturnType<CallSessionService['applyIntake
 /** One caller turn, as our detector ended it. */
 export interface Turn {
   turn: number;
+  /** CASCADE_STAY_ON_QUESTION: the question after its reply was led back to on a turn of chat: heard, not counted as a try at it. */
+  bridge?: boolean;
   key: string;
   /** What opened it: words from the transcriber, or a strong voice (`own-turns`). Absent on a turn made by the gateway. */
   openedBy?: OpenedBy;
@@ -286,6 +288,14 @@ export class CascadeCall {
   reacting: Reply | null = null;
   /** CASCADE_REACT: the reactions said on this call, oldest first, and the turn of the last. */
   reactions: string[] = [];
+  /** CASCADE_STAY_ON_QUESTION (`small-talk.ts`): chat turns in a row, the question open through them (with what was saved), and how often it was put. */
+  chatRun = 0;
+  /** What was saved as the caller's last turn opened. */
+  savedAtTurn: string | null = null;
+  chatQuestion: string | null = null;
+  chatHearings = 0;
+  /** The door has been left open in words once (`DOOR_LINE`). */
+  doorSaid = false;
   lastReactionTurn: number | null = null;
   /** The last turn an acknowledgement was played on: never two turns running (brief C). */
   lastAckTurn = -10;
