@@ -91,9 +91,11 @@ const audio = (socket: { sent: Array<Buffer | Record<string, unknown>> }) => soc
 const control = (socket: { sent: Array<Buffer | Record<string, unknown>> }) => socket.sent.filter((one): one is Record<string, unknown> => !Buffer.isBuffer(one));
 
 describe('the AssemblyAI connection', () => {
-  it('asks for the agent model and 8 kHz mu-law, with the key as it is', async () => {
+  it('asks for the realtime model and 8 kHz mu-law, with the key as it is, or for the model named', async () => {
     const { socket } = await listening();
-    expect(socket.url).toBe('wss://streaming.assemblyai.com/v3/ws?speech_model=assemblyai-stt-3-7-realtime-agent&encoding=pcm_mulaw&sample_rate=8000');
+    expect(socket.url).toBe('wss://streaming.assemblyai.com/v3/ws?speech_model=assemblyai-stt-3-7-realtime&encoding=pcm_mulaw&sample_rate=8000');
+    await new AssemblyAiSttProvider({ apiKey: KEY, model: 'assemblyai-stt-3-7-realtime-agent' }).open({ encoding: 'mulaw', sampleRate: 8000, language: 'en', callbacks: { onFinalTranscript: vi.fn(), onError: vi.fn() } });
+    expect(fake.FakeSocket.instances.at(-1)!.url).toContain('speech_model=assemblyai-stt-3-7-realtime-agent&');
     expect(socket.options.headers).toEqual({ Authorization: KEY });
     expect(socket.url).not.toContain(KEY);
   });

@@ -28,11 +28,15 @@ import type { SttHealth, SttProvider, SttResultMeta, SttSession, SttSessionOptio
 
 export interface AssemblyAiOptions {
   apiKey: string;
-  /** `speech_model`: assemblyai-stt-3-7-realtime-agent unless another is named (ASSEMBLYAI_STT_MODEL). */
+  /** `speech_model`: assemblyai-stt-3-7-realtime unless another is named (ASSEMBLYAI_STT_MODEL). */
   model?: string;
 }
 
-export const ASSEMBLYAI_DEFAULT_MODEL = 'assemblyai-stt-3-7-realtime-agent';
+/**
+ * The cheaper of its two realtime models: on the 40 turns it got the same words right as the Agent model
+ * (assemblyai-stt-3-7-realtime-agent), whose running words come about 0.4 s sooner.
+ */
+export const ASSEMBLYAI_DEFAULT_MODEL = 'assemblyai-stt-3-7-realtime';
 const URL = 'wss://streaming.assemblyai.com/v3/ws';
 /**
  * AssemblyAI takes 20 to 1000 ms of audio a message and asks for 50 to 100. A call's frames are 20 ms, the least it

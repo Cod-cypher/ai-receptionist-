@@ -191,8 +191,11 @@ const EnvSchema = z
      */
     CASCADE_STT_PROVIDER: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['deepgram', 'tinyasr', 'assemblyai']).default('deepgram')),
     ASSEMBLYAI_API_KEY: optional(trimmedString),
-    /** AssemblyAI's `speech_model`: the one it makes for voice agents, or universal-3-6-pro. */
-    ASSEMBLYAI_STT_MODEL: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), trimmedString.default('assemblyai-stt-3-7-realtime-agent')),
+    /**
+     * AssemblyAI's `speech_model`. The default heard the same words on 40 caller turns as its Agent model
+     * (assemblyai-stt-3-7-realtime-agent, dearer), which shows running words about 0.4 s sooner (31 December 2026).
+     */
+    ASSEMBLYAI_STT_MODEL: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), trimmedString.default('assemblyai-stt-3-7-realtime')),
     /** The helper program (tinyasr-stt.exe), the unpacked English model (en-ru-uk.tzf) and Silero VAD (silero_vad.onnx). */
     TINYASR_BINARY: optional(trimmedString),
     TINYASR_MODEL: optional(trimmedString),
