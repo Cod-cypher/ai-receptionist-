@@ -56,10 +56,16 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
       useFactory: (config: ConfigService) => {
         if (config.get<string>('VOICE_PIPELINE') !== 'cascade') return null;
         const provider = createLiveWordsProvider({
-          // The cascade pipeline hears through Deepgram alone.
-          setting: 'deepgram',
+          // The cascade pipeline hears through Deepgram, or through TinyASR on this machine when asked to.
+          setting: config.get<string>('CASCADE_STT_PROVIDER') ?? 'deepgram',
           deepgramApiKey: config.get<string>('DEEPGRAM_API_KEY'),
           deepgramModel: config.get<string>('DEEPGRAM_MODEL'),
+          tinyasr: {
+            binary: config.get<string>('TINYASR_BINARY'),
+            model: config.get<string>('TINYASR_MODEL'),
+            vad: config.get<string>('TINYASR_VAD'),
+            threads: config.get<number>('TINYASR_THREADS'),
+          },
         });
         if (provider) new Logger('TelephonyModule').log(`The caller's words are read live by ${provider.name}; the first reply does not wait for the transcript.`);
         return provider;
