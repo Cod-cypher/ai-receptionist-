@@ -89,6 +89,8 @@ const EnvSchema = z
      */
     CASCADE_LEAD: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['clerk', 'model']).default('clerk')),
     CASCADE_LEAD_MODEL: optional(trimmedString),
+    /** CASCADE_REACT=on: the model that words a reaction, when not the reply model (on OpenRouter any maker's, such as claude-haiku-5-5). */
+    CASCADE_REACT_MODEL: optional(trimmedString),
     /**
      * VOICE_PIPELINE=cascade, clerk-led: on, the reply model words a short reaction to what the caller said, heard in place
      * of the recorded "Okay." before the clerk's question, and words the apology and the greeting said back

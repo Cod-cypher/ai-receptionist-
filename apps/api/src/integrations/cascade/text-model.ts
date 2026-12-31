@@ -11,6 +11,8 @@ export const CASCADE_TEXT_MODEL = Symbol('CASCADE_TEXT_MODEL');
 export const CASCADE_EXTRACT_MODEL = Symbol('CASCADE_EXTRACT_MODEL');
 /** The lead model of the model-led mode (CASCADE_LEAD=model): it writes the whole reply on every caller turn. */
 export const CASCADE_LEAD_MODEL = Symbol('CASCADE_LEAD_MODEL');
+/** The model that words a reaction (CASCADE_REACT_MODEL); null when the reply model does. */
+export const CASCADE_REACT_MODEL = Symbol('CASCADE_REACT_MODEL');
 /** The model that looks over a call after it, with no one waiting. */
 export const CASCADE_CHECK_MODEL = Symbol('CASCADE_CHECK_MODEL');
 

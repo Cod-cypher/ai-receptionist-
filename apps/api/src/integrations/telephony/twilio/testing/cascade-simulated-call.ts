@@ -629,6 +629,8 @@ export interface CascadeSimulationOptions {
   callerWaitsOutCutOffs?: boolean;
   /** What the reply model writes to the caller's words, in place of the scripted reply; null for that one. */
   replies?: (said: string, retry: boolean) => string | null;
+  /** A model of its own for the reactions (CASCADE_REACT_MODEL); without one the scripted reply model words them. */
+  reactModel?: TextModel;
   /** CASCADE_REACT: what the reply model writes as a reaction to the caller's words; null, or unset, for `none`. */
   reactions?: (said: string) => ScriptedReaction | null;
   logs?: boolean;
@@ -793,6 +795,7 @@ export async function runCascadeCall(scenario: Scenario, options: CascadeSimulat
       sink,
       // The scripted callers of the older tests answer the older questions: the whole set is asked where a test says so.
       { ...DEFAULT_CASCADE_SETTINGS, allQuestions: process.env.CASCADE_ALL_QUESTIONS === '1', ...options.settings },
+      ...(options.reactModel ? [null, null, null, options.reactModel] : []),
     );
     const line = new TwilioLine(SIMULATION_EPOCH, seeded.fork('twilio').in(timings.markEchoMs), { ...NO_TWILIO_FAULTS, ...options.twilio }, options.twilio ? seeded.fork('twilio-faults') : null, timings.lateMarkMs);
     gateway.handleConnection(line as never);

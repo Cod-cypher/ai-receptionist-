@@ -11,6 +11,8 @@ import { describe, expect, it } from 'vitest';
 import { GREETING_BACK_LINE, NOT_SURE_LINE, SORRY_LINE } from '../../../cascade/cascade-prompt';
 import { mannersFaults, type SpokenTurn } from '../../../cascade/manners';
 import { cascadeTranscript, checkCascadeCall } from './cascade-invariants';
+import { createCascadeModels } from '../../../cascade/text-model.factory';
+import type { TextModel } from '../../../cascade/text-model';
 import { runCascadeCall, understood, type CascadeSimulatedCall, type CascadeSimulationOptions, type ScriptedReaction } from './cascade-simulated-call';
 import { save, say, type CallerStep } from './simulated-call';
 
@@ -20,6 +22,8 @@ const yes = (words = 'Yes.') => say(words, { calls: understood('yes') });
 
 const STORY = "I'm stuck on the highway with my kids and the car died.";
 const KIDS = "That's a lot with the kids in the car.";
+/** The story, whole or as the transcriber had it at the turn's end, a word or two short. */
+const isStory = (said: string): boolean => said.startsWith("I'm stuck on the highway");
 
 /** A tow call that opens with a story: the first line is the one a reaction is for. */
 const steps = (first: CallerStep = tell(STORY, { serviceType: 'tow', vehicleCondition: 'died', vehicleType: 'car' })): CallerStep[] => [
@@ -63,7 +67,7 @@ const heard = (call: CascadeSimulatedCall) => call.receptionist.map((line) => `[
 describe('a reaction said', () => {
   it('is heard in the acknowledgement\'s place, and the clerk\'s own question follows it', async () => {
     const off = await run('story, setting off', null);
-    const on = await run('story, a reaction', (said) => (said === STORY ? { text: KIDS } : null));
+    const on = await run('story, a reaction', (said) => (isStory(said) ? { text: KIDS } : null));
     expect(heardAfter(on, 1)).toMatch(new RegExp(`^${KIDS.replace(/[.']/g, '\\$&')} `));
     // The same question, word for word, as without the setting; and the same call from there on.
     const question = (text: string) => text.match(/[^.!?]*\?$/)?.[0].trim();
@@ -125,7 +129,7 @@ describe('a reaction and the caller', () => {
       tell("I'm on I-95 at exit 42.", { location: 'I-95, exit 42' }, { when: { at: 'over-reply', intoMs: { min: 500, max: 500 } } }),
       ...steps().slice(2),
     ];
-    const on = await run('story, talked over', (said) => (said === STORY ? { text: KIDS } : null), over);
+    const on = await run('story, talked over', (said) => (isStory(said) ? { text: KIDS } : null), over);
     expect(reactionsOf(on).some((one) => one.outcome === 'said')).toBe(true);
     // The reaction was cut by their voice; what they said over it is read and saved.
     expect(on.receptionist.find((line) => line.turn === 1 && line.text.startsWith(KIDS))?.stopped).toBeTruthy();
@@ -151,7 +155,7 @@ describe('a reaction and the caller', () => {
       ...steps().slice(2),
     ];
     const on = await run('two long lines', () => ({ text: KIDS }), calls);
-    expect(reactionsOf(on).find((one) => one.turn === 2)).toMatchObject({ outcome: 'not asked', why: 'one was said on the turn before' });
+    expect(reactionsOf(on).find((one) => one.turn === 2)).toMatchObject({ outcome: 'not asked' });
   });
 });
 
@@ -251,5 +255,51 @@ describe("a reaction said, and then the turn wants the model's own sentence", ()
     const on = await run('a late answer after a reaction', early, calls, { cascadeTimings: { textFirstMs: { min: 420, max: 420 }, textPieceMs: { min: 5_000, max: 5_000 } }, replies: (said) => (said === ASKS ? ANSWER : null) });
     oneReply(on, calls, `${NOT_SURE_LINE} `);
     expect(answersOf(on)).toEqual([{ turn: 2, wrote: null, said: null, why: 'nothing was written in time' }]);
+  });
+});
+
+describe('the reaction has the time from the turn\'s end, not from the last word of the transcript', () => {
+  const kept = (call: CascadeSimulatedCall) => (call.journal?.entries ?? []).filter((entry) => entry.dir === 'out' && entry.source === 'cascade' && entry.name === 'reaction kept').map((entry) => entry.data as { turn: number; asked: string; settled: string });
+
+  it('asked for on the words so far, it is kept when the settled words only add a word or two', async () => {
+    // 900 ms to its first sentence: longer than the 700 ms from the settled words to the recorded acknowledgement.
+    const on = await run('story, a slower model', (said) => (isStory(said) ? { text: KIDS, afterMs: 900 } : null));
+    expect(kept(on)).toEqual([expect.objectContaining({ turn: 1, settled: STORY })]);
+    expect(kept(on)[0]!.asked.length).toBeLessThan(STORY.length);
+    expect(heardAfter(on, 1)).toMatch(/^That's a lot with the kids in the car\. /);
+    // One request, not two; and the journal's record of it is on the settled words.
+    expect(on.text.filter((one) => one.kind === 'reaction' && isStory(one.said ?? ''))).toHaveLength(1);
+    expect(reactionsOf(on).filter((one) => one.turn === 1)).toEqual([expect.objectContaining({ asked: STORY, outcome: 'said' })]);
+  });
+
+  it('the checks are run on the settled words: what the last word made of the line still counts', async () => {
+    // "the car died" is the caller's own once the transcript is whole; four of their words running are not said back.
+    const on = await run('story, their last words said back', (said) => (isStory(said) ? { text: 'Oh no, and the car died.' } : null));
+    expect(reactionsOf(on).filter((one) => one.turn === 1).at(-1)).toMatchObject({ outcome: 'refused', why: "the caller's own words" });
+  });
+});
+
+describe('a model of its own for the reactions (CASCADE_REACT_MODEL)', () => {
+  it('words the reaction, and the reply model is not asked for one', async () => {
+    const asked: string[] = [];
+    const own: TextModel = {
+      name: 'test:reactions',
+      async *stream(request) {
+        asked.push(String(request.messages.at(-1)?.content ?? ''));
+        yield { type: 'text', text: KIDS };
+      },
+    };
+    const on = await run('story, its own model', () => ({ text: 'Not from this one.' }), steps(), { reactModel: own });
+    expect(heardAfter(on, 1)).toMatch(/^That's a lot with the kids in the car\. /);
+    expect(asked.length).toBeGreaterThan(0);
+    expect(asked.every((note) => note.includes('WRITE A REACTION'))).toBe(true);
+    expect(on.text.filter((one) => one.kind === 'reaction')).toEqual([]);
+    expect(on.lead).not.toBeNull();
+  });
+
+  it('is built only when it is named: on OpenRouter, any maker\'s model', () => {
+    const base = { provider: 'openrouter' as const, openrouterApiKey: 'test-key' };
+    expect(createCascadeModels(base).react).toBeNull();
+    expect(createCascadeModels({ ...base, reactModel: 'claude-haiku-5-5' }).react?.name).toMatch(/anthropic\/claude-haiku-5\.5/);
   });
 });

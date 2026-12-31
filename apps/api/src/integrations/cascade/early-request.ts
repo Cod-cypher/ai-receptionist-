@@ -115,12 +115,15 @@ export class EarlySentence extends BegunEarly {
   /** Its first sentence, once written: null when it wrote none or failed. Undefined while it is being written. */
   written: string | null | undefined;
   writtenAt?: number;
+  /** The words it was asked on, when the turn's settled words added a few to them and it was kept. */
+  askedOn?: string;
   /** Settles when `written` is known. */
   readonly sentence: Promise<string | null>;
 
   constructor(
     readonly turn: Turn,
-    readonly words: string,
+    /** The caller's words it answers: those it was asked on, or the settled words that only added to them (`askedOn`). */
+    public words: string,
     start: (signal: AbortSignal) => AsyncIterable<TextModelEvent>,
     counted: (event: TextModelEvent) => void,
   ) {

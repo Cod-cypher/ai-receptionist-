@@ -15,7 +15,7 @@ import { REALTIME_TURN_MODELS, TurnModels } from '../realtime/turn-models';
 import { CALL_JOURNAL_SINK } from '../realtime/journal/call-journal';
 import { createJournalSink } from '../realtime/journal/file-sink';
 import { CASCADE_LINE_BANK, CASCADE_SETTINGS, CascadeVoiceGateway, DEFAULT_CASCADE_SETTINGS } from './twilio/cascade-voice.gateway';
-import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type TextModel } from '../cascade/text-model';
+import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_REACT_MODEL, CASCADE_TEXT_MODEL, type TextModel } from '../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice } from '../cascade/voice';
 import { createCascadeModels, readTextModelProvider } from '../cascade/text-model.factory';
 import type { TextModelProvider } from '../cascade/text-model';
@@ -128,6 +128,7 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
           extractModel: config.get<string>('CASCADE_EXTRACT_MODEL'),
           extractProvider: config.get<TextModelProvider>('CASCADE_EXTRACT_PROVIDER'),
           leadModel: config.get<string>('CASCADE_LEAD_MODEL'),
+          reactModel: config.get<string>('CASCADE_REACT') === 'on' ? config.get<string>('CASCADE_REACT_MODEL') : undefined,
           openaiModel: config.get<string>('CASCADE_OPENAI_MODEL'),
           anthropicModel: config.get<string>('CASCADE_ANTHROPIC_MODEL'),
         });
@@ -135,7 +136,7 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
         new Logger('TelephonyModule').log(
           led
             ? `Cascade is MODEL-LED: every reply is written by ${models.lead.name}, checked by the clerk; details are read by ${models.extract.name}.`
-            : `Cascade is clerk-led: replies are written by ${models.reply.name}; details are read by ${models.extract.name}.`,
+            : `Cascade is clerk-led: replies are written by ${models.reply.name}; details are read by ${models.extract.name}.${models.react ? ` Reactions are written by ${models.react.name}.` : ''}`,
         );
         return models;
       },
@@ -153,6 +154,7 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
     { provide: CASCADE_EXTRACT_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { extract: TextModel } | null) => models?.extract ?? null },
     { provide: CASCADE_CHECK_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { check: TextModel } | null) => models?.check ?? null },
     { provide: CASCADE_LEAD_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { lead: TextModel } | null) => models?.lead ?? null },
+    { provide: CASCADE_REACT_MODEL, inject: [CASCADE_MODELS], useFactory: (models: { react: TextModel | null } | null) => models?.react ?? null },
     {
       provide: CASCADE_VOICE,
       inject: [ConfigService],

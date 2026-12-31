@@ -119,7 +119,7 @@ import {
 } from '../../cascade/say-back';
 import { SERVICE_WHAT_LINES, serviceNamed } from '../../cascade/service-words';
 import { locationAnswer } from '../../cascade/known-follow-ups';
-import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_TEXT_MODEL, type ChatMessage, type TextModel, type TextModelEvent, type TextModelRequest } from '../../cascade/text-model';
+import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE_REACT_MODEL, CASCADE_TEXT_MODEL, type ChatMessage, type TextModel, type TextModelEvent, type TextModelRequest } from '../../cascade/text-model';
 import { CASCADE_VOICE, type CascadeVoice, type VoiceCallbacks } from '../../cascade/voice';
 import { reasonFor } from '../../realtime/action-note';
 import { KEY_OF_TOPIC, LEAVE_IT_LINE, PLAIN_TRIES, RECALL_TRIES, SIMPLE, askedLine, asksWhatWeAsked, detailBeside, explains, questionNamed, SLOW_DOWN_AGAIN, SLOW_DOWN_SORRY, TOPIC_OF_KEY, answerTo, askingLine, confusion, deniedDetail, plainWords, type AskedAbout } from '../../cascade/slow-down';
@@ -169,7 +169,7 @@ import { type CascadeSettings, DEFAULT_CASCADE_SETTINGS, ROADSIDE_LINES, READ_BA
 import { UNDERSTOOD_WAIT_MS } from '../../cascade/lead-constants';
 import { type Collaborators, type OperationResult, type Turn, type ReadResult, type ReadKind, type StageTimes, type Reply, CascadeCall, type Timeless } from '../../cascade/cascade-call';
 import { BegunEarly, EarlyReply, EarlySentence, firstSentence } from '../../cascade/early-request';
-import { REACT_BUDGET_MS, WORDED_BUDGET_MS, REACT_MAX_TOKENS, REACT_OPENINGS_KEPT, checkReaction, openingOf, reactionNote, wordedFault, worthReaction, type WordedLine } from '../../cascade/react';
+import { REACT_BUDGET_MS, WORDED_BUDGET_MS, REACT_MAX_TOKENS, REACT_OPENINGS_KEPT, checkReaction, onlyAddsTo, openingOf, reactionNote, wordedFault, worthReaction, type WordedLine } from '../../cascade/react';
 import { ownCleared, ownSent, textOf as ownTextOf, withoutOwnWords } from '../../cascade/own-voice';
 import { VoiceAheadSession, firstSentenceOf } from '../../cascade/voice-ahead';
 import { LISTENING_SOUND, listeningSoundDue } from '../../cascade/listening-sounds';
@@ -201,6 +201,8 @@ export class CascadeVoiceGateway {
   private readonly checkModel: TextModel;
   /** The model that leads the conversation in model-led mode (`CascadeSettings.lead`). */
   private readonly leadModel: TextModel;
+  /** The model that words a reaction (CASCADE_REACT_MODEL): the reply model unless another is named. */
+  private readonly reactModel: TextModel;
   /** The model-led mode (`CascadeSettings.lead`), in its own file: it works through this gateway's own methods (`leadHost`). */
   private readonly lead: LeadMode;
 
@@ -219,11 +221,13 @@ export class CascadeVoiceGateway {
     @Optional() @Inject(CASCADE_EXTRACT_MODEL) extractModel?: TextModel | null,
     @Optional() @Inject(CASCADE_LEAD_MODEL) leadModel?: TextModel | null,
     @Optional() @Inject(CASCADE_CHECK_MODEL) checkModel?: TextModel | null,
+    @Optional() @Inject(CASCADE_REACT_MODEL) reactModel?: TextModel | null,
   ) {
     this.services = { callSession, businessConfig, ...(gate ? { gate } : {}) };
     this.extractModel = extractModel ?? model;
     this.checkModel = checkModel ?? this.extractModel;
     this.leadModel = leadModel ?? extractModel ?? model;
+    this.reactModel = reactModel ?? model;
     this.settings = { ...DEFAULT_CASCADE_SETTINGS, ...(settings ?? {}) };
     this.lead = new LeadMode(this.leadHost());
   }
@@ -3118,9 +3122,6 @@ export class CascadeVoiceGateway {
     const pending = call.reaction;
     // Asked for already, on these words: kept.
     if (pending && pending.turn === turn && sameWords(pending.words) === sameWords(words)) return;
-    if (pending) this.dropReaction(call, pending.turn === turn ? 'the settled words differ' : 'a newer turn');
-    // Said already on this turn, or the acknowledgement was heard: nothing more is asked for.
-    if (turn.reacted || turn.acked) return;
     const action = state.nextAction;
     const gate = worthReaction({
       words,
@@ -3131,6 +3132,17 @@ export class CascadeVoiceGateway {
       checking: call.nameCheckPending || call.heardCheck !== null,
       turnsSinceLast: call.lastReactionTurn === null ? undefined : turn.turn - call.lastReactionTurn,
     });
+    // The settled words only add a word or two to those it was asked on, and are still worth one: it is kept, with the
+    // time it has had (`REACT_KEEP_EXTRA_WORDS`), and held to the settled words from here.
+    if (pending && pending.turn === turn && settled !== undefined && gate.ask && onlyAddsTo(pending.words, words)) {
+      call.journal?.output('cascade', 'reaction kept', { turn: turn.turn, asked: pending.words, settled: words, afterMs: Date.now() - pending.begunAt });
+      pending.askedOn = pending.words;
+      pending.words = words;
+      return;
+    }
+    if (pending) this.dropReaction(call, pending.turn === turn ? 'the settled words differ' : 'a newer turn');
+    // Said already on this turn, or the acknowledgement was heard: nothing more is asked for.
+    if (turn.reacted || turn.acked) return;
     if (!gate.ask) {
       // Journalled once a turn, on its settled words.
       if (settled !== undefined) call.journal?.output('cascade', 'reaction', { turn: turn.turn, asked: words, outcome: 'not asked', why: gate.why });
@@ -3143,7 +3155,7 @@ export class CascadeVoiceGateway {
     const reaction = new EarlySentence(
       turn,
       words,
-      (signal) => this.model.stream({ system: call.replySystem, messages, tools: [], maxTokens: REACT_MAX_TOKENS, signal }),
+      (signal) => this.reactModel.stream({ system: call.replySystem, messages, tools: [], maxTokens: REACT_MAX_TOKENS, signal }),
       (event) => this.counted(call, event),
     );
     call.reaction = reaction;
@@ -3190,7 +3202,7 @@ export class CascadeVoiceGateway {
     // The goodbye and the number to ring are said alone, and a question or a complaint is the reply model's to answer.
     if (plan === 'CLOSE' || (plan === 'HANDLE_SAFETY' && !this.onlyByTheRoad(call))) return outcome('dropped', `the plan is ${plan}`);
     if (turn.verdict && wantsAnswer(turn.verdict)) return outcome('dropped', 'the reply model answers it');
-    const checked = checkReaction(reaction.written, { words: reaction.words, lastOpenings: call.reactions.slice(-REACT_OPENINGS_KEPT).map(openingOf) });
+    const checked = checkReaction(reaction.written, { words: reaction.words, lastOpenings: call.reactions.slice(-REACT_OPENINGS_KEPT).map(openingOf), details: this.reactionDetails(call) });
     if (checked.type === 'none') return outcome('none');
     if (checked.type === 'refused') return outcome('refused', checked.why);
     const refused = this.refusalOf(call, reaction.words, checked.sentence);
@@ -3213,6 +3225,13 @@ export class CascadeVoiceGateway {
     call.reacting = reply;
     this.speak(call, reply, checked.sentence);
     return outcome('said', undefined, reply.text);
+  }
+
+  /** What a reaction never says back or names: the details saved on the call, the business's name and the places it serves. */
+  private reactionDetails(call: CascadeCall): string[] {
+    const saved = (call.state ? savedNow(call.state) : {}) as Record<string, unknown>;
+    const details = ['customerName', 'location', 'destination', 'vehicleMake', 'vehicleModel', 'vehicleColor', 'vehicleYear'].map((key) => saved[key]);
+    return [...details, call.facts?.name, ...(call.facts?.serviceAreas ?? [])].filter((one): one is string => typeof one === 'string' && one.trim().length > 0);
   }
 
   /** The clerk's line is ready: a reaction still being written is waited for `REACT_BUDGET_MS`, and no longer. */
