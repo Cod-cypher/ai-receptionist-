@@ -35,3 +35,6 @@ realtime-eval-results/
 # Journals of real calls (CALL_JOURNAL_DIR): callers' words, names, numbers
 # and locations.
 call-journals/
+
+# The TinyASR helper is built from tools/tinyasr-stt/tinyasr-stt.c; the program itself is not kept here.
+tools/tinyasr-stt/*.exe

@@ -21,6 +21,7 @@
 import { Logger } from '@nestjs/common';
 
 import { DeepgramSttProvider } from '../stt/deepgram.provider';
+import { TinyAsrSttProvider, type TinyAsrOptions } from '../stt/tinyasr.provider';
 import type { SttHealth, SttOpened, SttProvider, SttResultMeta, SttSession, SttWord } from '../stt/stt-provider.interface';
 
 /** The transcriber that listens beside the realtime session, when one is set up. */
@@ -73,7 +74,16 @@ function placeWords(words: readonly SttWord[] | undefined, origin: number): Plac
  * only: it sends the words of a sentence while the sentence is still being
  * said, which a transcriber that works turn by turn cannot.
  */
-export function createLiveWordsProvider(env: { setting?: string; deepgramApiKey?: string; deepgramModel?: string }): SttProvider | null {
+export function createLiveWordsProvider(env: { setting?: string; deepgramApiKey?: string; deepgramModel?: string; tinyasr?: Partial<TinyAsrOptions> }): SttProvider | null {
+  // TinyASR, on this machine: it too sends a sentence's words while it is being said (its partial events).
+  if (env.setting === 'tinyasr') {
+    const { binary, model, vad, threads } = env.tinyasr ?? {};
+    if (!binary || !model || !vad) {
+      new Logger('LiveWords').warn('CASCADE_STT_PROVIDER=tinyasr needs TINYASR_BINARY, TINYASR_MODEL and TINYASR_VAD; replies will wait for the words as before.');
+      return null;
+    }
+    return new TinyAsrSttProvider({ binary, model, vad, ...(threads ? { threads } : {}) });
+  }
   if (env.setting !== 'deepgram') return null;
   if (!env.deepgramApiKey) {
     new Logger('LiveWords').warn('AI_REALTIME_LIVE_WORDS=deepgram needs DEEPGRAM_API_KEY; replies will wait for the words as before.');

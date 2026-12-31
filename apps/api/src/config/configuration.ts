@@ -156,6 +156,17 @@ const EnvSchema = z
 
     DEEPGRAM_API_KEY: optional(trimmedString),
     DEEPGRAM_MODEL: trimmedString.default('nova-3'),
+    /**
+     * Who transcribes the caller on the cascade pipeline: deepgram (default, needs DEEPGRAM_API_KEY) or tinyasr, an
+     * open source model run on this machine (free, no key, less accurate: 40 of 50 important words against Deepgram's
+     * 44 of 50 on real caller turns, 31 December 2026). tinyasr needs the three TINYASR_ paths below.
+     */
+    CASCADE_STT_PROVIDER: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['deepgram', 'tinyasr']).default('deepgram')),
+    /** The helper program (tinyasr-stt.exe), the unpacked English model (en-ru-uk.tzf) and Silero VAD (silero_vad.onnx). */
+    TINYASR_BINARY: optional(trimmedString),
+    TINYASR_MODEL: optional(trimmedString),
+    TINYASR_VAD: optional(trimmedString),
+    TINYASR_THREADS: z.coerce.number().int().min(1).max(8).default(1),
     ELEVENLABS_API_KEY: optional(trimmedString),
     ELEVENLABS_VOICE_ID: optional(trimmedString),
 
@@ -196,7 +207,13 @@ const EnvSchema = z
     }
     if (env.VOICE_PIPELINE === 'cascade') {
       const needed: Array<[keyof typeof env, string]> = [
-        ['DEEPGRAM_API_KEY', 'Deepgram is the only transcriber'],
+        ...(env.CASCADE_STT_PROVIDER === 'tinyasr'
+          ? ([
+              ['TINYASR_BINARY', 'CASCADE_STT_PROVIDER=tinyasr runs this helper program'],
+              ['TINYASR_MODEL', 'TinyASR needs its model file'],
+              ['TINYASR_VAD', 'TinyASR needs silero_vad.onnx'],
+            ] as Array<[keyof typeof env, string]>)
+          : ([['DEEPGRAM_API_KEY', 'CASCADE_STT_PROVIDER=deepgram is the transcriber']] as Array<[keyof typeof env, string]>)),
         ...(env.CASCADE_VOICE_PROVIDER === 'elevenlabs'
           ? ([
               ['ELEVENLABS_API_KEY', 'CASCADE_VOICE_PROVIDER=elevenlabs is the voice'],
