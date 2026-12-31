@@ -19,6 +19,7 @@ import { CASCADE_CHECK_MODEL, CASCADE_EXTRACT_MODEL, CASCADE_LEAD_MODEL, CASCADE
 import { CASCADE_VOICE, type CascadeVoice } from '../cascade/voice';
 import { createCascadeModels, readTextModelProvider } from '../cascade/text-model.factory';
 import type { TextModelProvider } from '../cascade/text-model';
+import { AssemblyAiVoice } from '../cascade/assemblyai-voice';
 import { ElevenLabsVoice } from '../cascade/elevenlabs-voice';
 import { hedged } from '../cascade/hedged-text-model';
 import { DEFAULT_LOCAL_VOICE_DIR, DEFAULT_LOCAL_VOICE_PORT, LocalVoice, LocalVoiceHelper, defaultLocalVoice, type LocalVoiceEngine } from '../cascade/local-voice';
@@ -167,6 +168,15 @@ const CASCADE_MODELS = Symbol('CASCADE_MODELS');
             voiceId: config.get<string>('ELEVENLABS_VOICE_ID') ?? '',
             model: config.get<string>('ELEVENLABS_MODEL') || undefined,
           });
+        }
+        if (config.get<string>('CASCADE_VOICE_PROVIDER') === 'assemblyai') {
+          const assembly = new AssemblyAiVoice({
+            apiKey: config.get<string>('ASSEMBLYAI_API_KEY') ?? '',
+            voice: config.get<string>('ASSEMBLYAI_VOICE_ID') || undefined,
+            model: config.get<string>('ASSEMBLYAI_VOICE_MODEL') || undefined,
+          });
+          new Logger('TelephonyModule').log(`Cascade voice: ${assembly.name}.`);
+          return assembly;
         }
         if (config.get<string>('CASCADE_VOICE_PROVIDER') === 'local') {
           // An open model on this computer, for testing: a helper process started here and stopped with the API.

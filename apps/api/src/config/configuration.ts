@@ -149,9 +149,15 @@ const EnvSchema = z
     ELEVENLABS_MODEL: optional(trimmedString),
     /**
      * VOICE_PIPELINE=cascade: who carries the voice. openrouter: ElevenLabs' models through OpenRouter, with OPENROUTER_API_KEY.
-     * elevenlabs: ElevenLabs itself. local: an open model on this computer, for testing, with no key (LOCAL_VOICE_* below).
+     * elevenlabs: ElevenLabs itself. assemblyai: AssemblyAI's text-to-speech, with ASSEMBLYAI_API_KEY. local: an open model on this computer, for testing, with no key (LOCAL_VOICE_* below).
      */
-    CASCADE_VOICE_PROVIDER: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openrouter', 'elevenlabs', 'local']).default('openrouter')),
+    CASCADE_VOICE_PROVIDER: z.preprocess((value) => (typeof value === 'string' && value.trim() === '' ? undefined : value), z.enum(['openrouter', 'elevenlabs', 'local', 'assemblyai']).default('openrouter')),
+    /**
+     * CASCADE_VOICE_PROVIDER=assemblyai: AssemblyAI's text-to-speech, with ASSEMBLYAI_API_KEY (the transcriber's key).
+     * The voice (aai-montgomery when unset) and the model (assemblyai-tts-1-1 when unset). See integrations/cascade/assemblyai-voice.ts.
+     */
+    ASSEMBLYAI_VOICE_ID: optional(trimmedString),
+    ASSEMBLYAI_VOICE_MODEL: optional(trimmedString),
     /**
      * CASCADE_VOICE_PROVIDER=local: the engine the helper (scripts/local-voice/server.py) runs. kokoro (default): the more
      * natural voice, slow on a laptop processor. piper: plainer, fast on one.
@@ -307,6 +313,8 @@ const EnvSchema = z
             ] as Array<[keyof typeof env, string]>)
           : env.CASCADE_VOICE_PROVIDER === 'local'
             ? []
+            : env.CASCADE_VOICE_PROVIDER === 'assemblyai'
+              ? ([['ASSEMBLYAI_API_KEY', 'CASCADE_VOICE_PROVIDER=assemblyai is the voice']] as Array<[keyof typeof env, string]>)
             : ([['OPENROUTER_API_KEY', 'CASCADE_VOICE_PROVIDER=openrouter carries the voice']] as Array<[keyof typeof env, string]>)),
         [env.CASCADE_TEXT_MODEL === 'anthropic' ? 'ANTHROPIC_API_KEY' : env.CASCADE_TEXT_MODEL === 'openrouter' ? 'OPENROUTER_API_KEY' : 'OPENAI_API_KEY', `CASCADE_TEXT_MODEL=${env.CASCADE_TEXT_MODEL} writes the replies`],
       ];
